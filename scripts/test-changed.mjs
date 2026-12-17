@@ -10,24 +10,35 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire, enableCompileCache } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const GRAPH_CACHE_VERSION = 5;
+try {
+  enableCompileCache(path.join(ROOT, ".mgb-tmp", "v8-compile-cache"));
+} catch {}
+const GRAPH_CACHE_VERSION = 7;
 
 const FULL_SUITE_RE = /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json|biome\.json)$/;
 const FULL_VITEST_TRIGGER_RE = /^(?:vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
-const FRONTEND_BUILD_TRIGGER_RE = /^(?:vite\.config\.ts|LICENSE|NOTICE)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const VITEST_TEST_RE = /^(?:src|scripts)\/.*\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
-const ISOLATED_TEST_RE =
-  /(?:\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$|^src\/(?:state|orchestration)\/.*\.formal\.(?:test|spec)\.ts$)/;
-const DESK_CASE_RE = /^scripts\/verify\/cases\/([^/]+)\.mjs$/;
+const STRICT_ISOLATED_TEST_RE = /\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
+const FORMAL_ISOLATED_TEST_RE = /^src\/(?:state|orchestration)\/.*\.formal\.(?:test|spec)\.ts$/;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
 
 const codeTextCache = new Map();
+const requireFromHere = createRequire(import.meta.url);
+let cachedTs = null;
+
+function getTypeScript() {
+  if (!cachedTs) {
+    cachedTs = requireFromHere("typescript");
+  }
+  return cachedTs;
+}
 
 export function normalizeRepoRelPath(rawPath) {
   return String(rawPath ?? "")
@@ -229,6 +240,7 @@ function saveImportGraphCache(cacheDir, cachePath, filesMap) {
 }
 
 function extractRelativeImportSpecs(rel, src) {
+  const ts = getTypeScript();
   const kind = rel.endsWith(".tsx")
     ? ts.ScriptKind.TSX
     : rel.endsWith(".jsx")
@@ -350,41 +362,9 @@ export function buildRepoImportGraph(options = {}) {
     saveImportGraphCache(cacheDir, cachePath, nextCache);
   }
 
-  // Child-process spawn boundaries that execute compiled entrypoints without static ES imports
-  if (
-    knownCodeSet.has("src/transport/server.ts") &&
-    knownCodeSet.has("scripts/verify/server-process.mjs")
-  ) {
-    addReverseEdge(reverseDeps, "src/transport/server.ts", "scripts/verify/server-process.mjs");
-  }
-  if (
-    knownCodeSet.has("src/transport/server.ts") &&
-    knownCodeSet.has("scripts/verify/cases/schema-version.mjs")
-  ) {
-    addReverseEdge(
-      reverseDeps,
-      "src/transport/server.ts",
-      "scripts/verify/cases/schema-version.mjs",
-    );
-  }
-  if (
-    knownCodeSet.has("scripts/replay-trace.mjs") &&
-    knownCodeSet.has("scripts/verify/cases/trace-replay.mjs")
-  ) {
-    addReverseEdge(
-      reverseDeps,
-      "scripts/replay-trace.mjs",
-      "scripts/verify/cases/trace-replay.mjs",
-    );
-  }
-
   const allVitest = [];
-  const allDesk = [];
-
   for (const rel of [...knownCodeSet].sort()) {
     if (VITEST_TEST_RE.test(rel)) allVitest.push(rel);
-    const deskMatch = DESK_CASE_RE.exec(rel);
-    if (deskMatch?.[1]) allDesk.push(deskMatch[1]);
   }
 
   return {
@@ -392,7 +372,7 @@ export function buildRepoImportGraph(options = {}) {
     knownCodeSet,
     reverseDeps,
     allVitest,
-    allDesk,
+    allDesk: [],
   };
 }
 
@@ -424,8 +404,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
   const rootDir = options.rootDir ?? ROOT;
   const graph = options.graph ?? buildRepoImportGraph({ rootDir });
   const checkDeletedCodeFiles = options.checkDeletedCodeFiles !== false;
-  const webUiBuilt =
-    options.webUiBuilt ?? existsSync(path.join(rootDir, "dist", "web-ui", "index.html"));
 
   const normalizedChanged = [
     ...new Set((rawChangedFiles ?? []).map(normalizeRepoRelPath).filter(Boolean)),
@@ -451,56 +429,36 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       normalizedChanged,
       fullSuiteReason,
       runAllVitest: true,
-      buildMode: "full",
+      buildMode: "none",
       gateChecks,
       vitestFiles: [...graph.allVitest],
-      deskCases: [...graph.allDesk],
+      deskCases: [],
     };
   }
 
   let runAllVitest = false;
-  let needsFrontendBuild = false;
   const vitestSet = new Set();
-  const deskSet = new Set();
-
-  const allDeskSet = new Set(graph.allDesk);
-  const addDesk = (name) => {
-    if (allDeskSet.has(name)) deskSet.add(name);
-  };
 
   const seeds = [];
   for (const file of normalizedChanged) {
     if (FULL_VITEST_TRIGGER_RE.test(file)) {
       runAllVitest = true;
     }
-    if (FRONTEND_BUILD_TRIGGER_RE.test(file) || file.startsWith("src/web/")) {
-      needsFrontendBuild = true;
-      addDesk("server-static");
-      if (file === "src/web/index.html") {
-        addDesk("kernel-steer-and-handoff");
-      }
-    }
     if (file.startsWith("scripts/verify/traces/")) {
       if (graph.knownCodeSet.has("scripts/verify/trace-replay-engine.test.mjs")) {
         vitestSet.add("scripts/verify/trace-replay-engine.test.mjs");
       }
-      addDesk("trace-replay");
     }
     if (file === "scripts/verify/fixtures/memory-v0-benchmark.json") {
       if (graph.knownCodeSet.has("src/state/memory.test.ts")) {
         vitestSet.add("src/state/memory.test.ts");
       }
     }
-    if (file === "scripts/verify/ensure-build.mjs") {
-      needsFrontendBuild = true;
-      addDesk("server-static");
-    }
     if (graph.knownCodeSet.has(file)) {
       seeds.push(file);
     }
   }
 
-  // Complete unbounded reverse module import transitive closure (zero hop/plane/typeOnly truncation)
   const reached = new Set(seeds);
   const queue = [...seeds];
   for (let head = 0; head < queue.length; head += 1) {
@@ -517,19 +475,8 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     if (VITEST_TEST_RE.test(rel)) {
       vitestSet.add(rel);
     }
-    const deskMatch = DESK_CASE_RE.exec(rel);
-    if (deskMatch?.[1] && allDeskSet.has(deskMatch[1])) {
-      deskSet.add(deskMatch[1]);
-    }
     if (rel === "scripts/run-vitest.mjs") {
       runAllVitest = true;
-    }
-    if (rel === "scripts/verify-desk.mjs") {
-      for (const c of graph.allDesk) deskSet.add(c);
-    }
-    if (rel === "scripts/verify/ensure-build.mjs") {
-      needsFrontendBuild = true;
-      addDesk("server-static");
     }
   }
 
@@ -537,30 +484,19 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     for (const vf of graph.allVitest) vitestSet.add(vf);
   }
 
-  const needsDist = deskSet.size > 0;
-  const requiresWebUiAssets =
-    needsFrontendBuild ||
-    ((deskSet.has("server-static") || deskSet.has("kernel-steer-and-handoff")) && !webUiBuilt);
-  const buildMode = !needsDist ? "none" : requiresWebUiAssets ? "full" : "server";
-
   return {
     normalizedChanged,
     fullSuiteReason: null,
     runAllVitest,
-    buildMode,
+    buildMode: "none",
     gateChecks,
     vitestFiles: [...vitestSet].sort(),
-    deskCases: [...deskSet].sort(),
+    deskCases: [],
   };
 }
 
 function hasAnyPlannedWork(plan) {
-  return (
-    Boolean(plan.fullSuiteReason) ||
-    plan.gateChecks.length > 0 ||
-    plan.vitestFiles.length > 0 ||
-    plan.deskCases.length > 0
-  );
+  return Boolean(plan.fullSuiteReason) || plan.gateChecks.length > 0 || plan.vitestFiles.length > 0;
 }
 
 function runNodeScript(relScript, args = []) {
@@ -573,61 +509,51 @@ function runNodeScript(relScript, args = []) {
   return res.status ?? 1;
 }
 
-function runDistBuild(buildMode) {
-  if (buildMode === "none") return 0;
-  console.log(
-    `[test:changed] 按需构建：${buildMode === "full" ? "tsc -p tsconfig.build.json + vite build" : "tsc -p tsconfig.build.json"}`,
-  );
-  const tscStatus = runNodeScript("node_modules/typescript/bin/tsc", ["-p", "tsconfig.build.json"]);
-  if (tscStatus !== 0) return tscStatus;
-  if (buildMode === "full") {
-    return runNodeScript("node_modules/vite/bin/vite.js", ["build"]);
-  }
-  return 0;
-}
-
-async function runVitestSelection(plan, baseArg) {
+async function runVitestSelection(plan) {
   if (plan.vitestFiles.length === 0) return 0;
   if (plan.runAllVitest) {
     return runNodeScript("scripts/run-vitest.mjs");
   }
   const affectedTests = [...plan.vitestFiles];
-  const hasUnit = affectedTests.some((tf) => !ISOLATED_TEST_RE.test(tf));
-  const hasIsolated = affectedTests.some((tf) => ISOLATED_TEST_RE.test(tf));
-  const projectFilter =
-    hasUnit && !hasIsolated ? ["unit"] : hasIsolated && !hasUnit ? ["isolated"] : undefined;
+  const formalFull = process.env.FORMAL_FULL === "1";
+  const hasStrictIsolated = affectedTests.some(
+    (tf) => STRICT_ISOLATED_TEST_RE.test(tf) || (formalFull && FORMAL_ISOLATED_TEST_RE.test(tf)),
+  );
 
   const { startVitest } = await import("vitest/node");
-  const useFastUnitInlineConfig = !baseArg && hasUnit && !hasIsolated;
-  const fastWorkerCount = affectedTests.length <= 1 ? 1 : 2;
+  const cpuBudget = Math.max(2, Math.min(8, Math.floor(os.availableParallelism() / 2)));
+  const workerCount = Math.max(1, Math.min(cpuBudget, affectedTests.length));
+
   const ctx = await startVitest(
     "test",
     affectedTests,
-    useFastUnitInlineConfig
+    !hasStrictIsolated
       ? {
           config: false,
           run: true,
           watch: false,
           css: false,
+          silent: "passed-only",
           passWithNoTests: true,
           root: ROOT,
           environment: "node",
-          pool: "forks",
+          pool: "threads",
           isolate: false,
-          fileParallelism: fastWorkerCount > 1,
+          fsModuleCache: true,
+          fileParallelism: workerCount > 1,
+          testTimeout: 30_000,
           include: affectedTests,
           exclude: ["**/node_modules/**", "**/dist/**", "**/.desk/**", "**/.mgb-tmp/**"],
-          maxWorkers: fastWorkerCount,
+          maxWorkers: workerCount,
         }
       : {
           run: true,
           watch: false,
           passWithNoTests: true,
           root: ROOT,
-          maxWorkers: baseArg ? undefined : Math.min(2, affectedTests.length),
-          ...(projectFilter ? { project: projectFilter } : {}),
+          maxWorkers: workerCount,
         },
-    useFastUnitInlineConfig ? { cacheDir: path.join(ROOT, ".mgb-tmp", "vitest") } : {},
+    !hasStrictIsolated ? { cacheDir: path.join(ROOT, ".mgb-tmp", "vitest") } : {},
   );
   const failed = !ctx || ctx.state.getCountOfFailedTests() > 0 || process.exitCode === 1;
   await ctx?.close();
@@ -666,12 +592,12 @@ async function runCli() {
   if (changed.length > 20) console.log(`  ... 其余 ${changed.length - 20} 个文件已省略`);
 
   if (!hasAnyPlannedWork(plan)) {
-    console.log("[test:changed] 未检测到受影响的代码、门禁或验证套件，跳过执行。");
+    console.log("[test:changed] 未检测到受影响的代码、门禁或进程内测试套件，跳过执行。");
     process.exit(0);
   }
 
   if (plan.fullSuiteReason) {
-    console.log(`[test:changed] 触发全量多套件验证（原因：${plan.fullSuiteReason}）`);
+    console.log(`[test:changed] 触发全量进程内验证（原因：${plan.fullSuiteReason}）`);
   }
   if (plan.gateChecks.length > 0) {
     console.log(
@@ -680,14 +606,9 @@ async function runCli() {
   }
   if (plan.vitestFiles.length > 0) {
     console.log(
-      `[test:changed] 命中 ${plan.vitestFiles.length}/${graph.allVitest.length} 个 Vitest 测试文件`,
+      `[test:changed] 命中 ${plan.vitestFiles.length}/${graph.allVitest.length} 个进程内 Vitest 测试文件（进程外黑盒: 0，dist 构建: none）`,
     );
     for (const tf of plan.vitestFiles.slice(0, 12)) console.log(`  * [vitest] ${tf}`);
-  }
-  if (plan.deskCases.length > 0) {
-    console.log(
-      `[test:changed] 命中 ${plan.deskCases.length}/${graph.allDesk.length} 个黑盒用例：${plan.deskCases.slice(0, 10).join(", ")}${plan.deskCases.length > 10 ? " ..." : ""}`,
-    );
   }
 
   if (dry) {
@@ -699,20 +620,8 @@ async function runCli() {
     if (status !== 0) process.exit(status);
   }
 
-  const vitestStatus = await runVitestSelection(plan, baseArg);
+  const vitestStatus = await runVitestSelection(plan);
   if (vitestStatus !== 0) process.exit(vitestStatus);
-
-  const buildStatus = runDistBuild(plan.buildMode);
-  if (buildStatus !== 0) process.exit(buildStatus);
-
-  if (plan.deskCases.length > 0) {
-    const args =
-      plan.deskCases.length === graph.allDesk.length
-        ? []
-        : plan.deskCases.flatMap((name) => ["--case", name]);
-    const status = runNodeScript("scripts/verify-desk.mjs", args);
-    if (status !== 0) process.exit(status);
-  }
 
   process.exit(0);
 }

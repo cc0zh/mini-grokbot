@@ -577,4 +577,100 @@ describe("transport createService end-to-end orchestration invariants", () => {
       "attachment_not_found",
     );
   });
+
+  it("enforces Bearer authentication with Cache-Control: no-store across /api/v1/desk and /api/v1/desk/memory while serving schema-valid 200 responses to authorized callers", async () => {
+    const token = `auth-${Math.random().toString(36).slice(2)}`;
+    const privateText = "只给授权人员的内部纪要：核对口令 🚀";
+    const { httpEndpoints } = await import("../contracts/http.js");
+    const { CAPABILITY_PACK_IDS } = await import("../contracts/tool-catalog.js");
+    const { createTopic, deskSnapshot, deskListMemory, deskMutateMemory } = httpEndpoints;
+
+    const svc = createService({
+      dbPath: ":memory:",
+      accessToken: token,
+      env: {
+        AI_MODE: "disabled",
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
+      },
+    });
+    services.push(svc);
+
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    const createdTopicRes = await svc.app.request(createTopic.path, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "私有鉴权主题",
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+        autoDispatch: false,
+      }),
+    });
+    expect(createdTopicRes.status).toBe(201);
+    const createdTopic = createTopic.json[201].parse(await createdTopicRes.json());
+
+    const createdMemoryRes = await svc.app.request(deskMutateMemory.path, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: "create",
+        scope: "topic",
+        topicId: createdTopic.id,
+        kind: "rule",
+        summary: privateText,
+        detail: privateText,
+      }),
+    });
+    expect(createdMemoryRes.status).toBe(201);
+
+    const topicMemoryPath = `${deskListMemory.path}?scope=topic&topicId=${encodeURIComponent(createdTopic.id)}`;
+
+    for (const unauthHeaders of [{}, { Authorization: "Bearer local-wrong-credential" }]) {
+      for (const reqPath of [deskSnapshot.path, topicMemoryPath]) {
+        const res = await svc.app.request(reqPath, { headers: unauthHeaders });
+        expect(res.status).toBe(401);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(await res.text()).toBe('{"error":{"code":"unauthorized"}}');
+      }
+    }
+
+    const okSnap = await svc.app.request(deskSnapshot.path, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(okSnap.status).toBe(200);
+    const snap = deskSnapshot.json[200].parse(await okSnap.json());
+    expect(snap.topics.some((t) => t.id === createdTopic.id)).toBe(true);
+
+    const okMemory = await svc.app.request(topicMemoryPath, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(okMemory.status).toBe(200);
+    const mem = deskListMemory.json[200].parse(await okMemory.json());
+    expect(mem.items.some((m) => m.summary === privateText)).toBe(true);
+
+    let seededTables = 0;
+    const seededSvc = createService({
+      dbPath: ":memory:",
+      accessToken: token,
+      env: {
+        AI_MODE: "disabled",
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
+      },
+      onSeedDatabase: (db) => {
+        const row = db
+          .prepare("SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table'")
+          .get() as { cnt: number };
+        seededTables = Number(row.cnt);
+      },
+    });
+    services.push(seededSvc);
+    expect(seededTables).toBeGreaterThan(0);
+  });
 });

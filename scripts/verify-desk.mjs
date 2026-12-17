@@ -11,15 +11,12 @@ const rootDir = fileURLToPath(new URL("../", import.meta.url));
 
 // Longest-Processing-Time-First (LPT) dispatch order so multi-process/heavy cases start at t=0.
 const HEAVY_CASES_FIRST = [
-  "live-config",
-  "schema-version",
-  "workflow-arena-and-tdd",
-  "coworker-subagent-and-rewind",
-  "secretary-coworker-empirical",
-  "kernel-steer-and-handoff",
-  "receipt-and-ask-relay",
-  "skill-v0-benchmark",
-  "live-openai-compat",
+  "server-boot-contract",
+  "server-static-and-auth",
+  "openai-wire-roundtrip",
+  "sse-stream-and-cursor",
+  "attachments-binary-wire",
+  "trace-cli-smoke",
 ];
 
 async function runCaseInProcess(name) {

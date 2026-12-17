@@ -2,6 +2,13 @@ import type { DeskTopicView } from "../contracts/desk-views.js";
 import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../contracts/domain.js";
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason, RunOwnerKind, SessionKind } from "../contracts/session-state.js";
+import type {
+  ActivateSkillResult,
+  DiscoveredSkillMeta,
+  FrozenSkillCatalog,
+  PublicSkillMeta,
+} from "../contracts/skill-schemas.js";
+import { SkillPolicy } from "../governance/skill-policy.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { ScopedLiveHandles } from "./live-handles.js";
@@ -29,6 +36,56 @@ export interface SkillAssignmentTracker {
   assignSkills(threadId: string, skills: readonly string[] | undefined): readonly string[];
   getAssignedSkills(threadId: string): readonly string[];
   clearThread(threadId: string): void;
+  prepareControlTurn?(input: {
+    readonly threadId: string;
+    readonly workspaceRoots: readonly string[];
+  }): {
+    readonly availableSkillsXml?: string;
+    readonly loadedSkills?: readonly DiscoveredSkillMeta[];
+  };
+  prepareDataTurn?(input: {
+    readonly threadId: string;
+    readonly executionRootDir: string | null;
+    readonly topicWorkspacePath: string | null;
+    readonly explicitSkills: readonly string[] | null;
+  }): {
+    readonly skillCatalog: FrozenSkillCatalog | undefined;
+    readonly activatedGlobalSkillDirs: Set<string>;
+    readonly promptFields: {
+      readonly availableSkillsXml?: string;
+      readonly loadedSkills?: readonly DiscoveredSkillMeta[];
+      readonly activatedGlobalSkillDirs: Set<string>;
+    };
+  };
+  activateSkill?(input: {
+    readonly catalog?: FrozenSkillCatalog | undefined;
+    readonly name: string;
+    readonly resourcePath?: string | undefined;
+    readonly activatedGlobalSkillDirs?: Set<string> | undefined;
+  }): ActivateSkillResult;
+  listSessionSkills?(input: {
+    readonly plane: "control" | "data";
+    readonly workspaceRoot: string | null;
+  }): readonly PublicSkillMeta[];
+}
+
+export function createInMemorySkillAssignmentTracker(): SkillAssignmentTracker {
+  const assignedByThread = new Map<string, readonly string[]>();
+  return {
+    assignSkills(threadId, skills) {
+      const existing = assignedByThread.get(threadId);
+      if (!skills || skills.length === 0) return existing ?? [];
+      const merged = SkillPolicy.mergeSkillNames(existing, skills);
+      if (merged.length > 0) assignedByThread.set(threadId, merged);
+      return merged;
+    },
+    getAssignedSkills(threadId) {
+      return assignedByThread.get(threadId) ?? [];
+    },
+    clearThread(threadId) {
+      assignedByThread.delete(threadId);
+    },
+  };
 }
 
 export const MAX_CALLBACK_AUTO_RETRIES = 1;

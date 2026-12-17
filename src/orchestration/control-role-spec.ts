@@ -2,6 +2,7 @@ import {
   type DeskQueuedUpdate,
   type EpochFenceToken,
   mintEpochFenceToken,
+  type Topic,
   type WorkerReceipt,
 } from "../contracts/domain.js";
 import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
@@ -15,12 +16,28 @@ import { resolveCallbackDispatchAllowancesInTx } from "./empirical-settlement-op
 import { recallControlRulesForPromptInTx } from "./memory-operations.js";
 import type { EngineTurnDescriptor, RoleSpecCore } from "./role-specs.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
-import {
-  collectControlWorkspaceRoots,
-  prepareControlTurnSkills,
-  type SkillTurnContext,
-} from "./skill-sessions.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
+
+function collectActiveControlWorkspaceRoots(
+  topics: readonly Topic[],
+  preferredTopicId: string | null,
+): string[] {
+  const active = topics.filter((t) => !t.archivedAt && Boolean(t.workspacePath));
+  const preferred = preferredTopicId ? active.find((t) => t.id === preferredTopicId) : undefined;
+  const rest = active
+    .filter((t) => t.id !== preferred?.id)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ordered = preferred ? [preferred, ...rest] : rest;
+  const seen = new Set<string>();
+  const roots: string[] = [];
+  for (const topic of ordered) {
+    if (topic.workspacePath && !seen.has(topic.workspacePath)) {
+      seen.add(topic.workspacePath);
+      roots.push(topic.workspacePath);
+    }
+  }
+  return roots;
+}
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   if (!receipt) return null;
@@ -103,7 +120,10 @@ export function createControlPlaneRoleSpec(): RoleSpecCore {
           isUpdatesTurn,
           turn.claimedNotices,
         );
-        const workspaceRoots = collectControlWorkspaceRoots(ctx.store.listTopics(), focusTopicId);
+        const workspaceRoots = collectActiveControlWorkspaceRoots(
+          ctx.store.listTopics(),
+          focusTopicId,
+        );
         return {
           history: msgs,
           handoffSummary: handoff.handoffSummary,
@@ -119,12 +139,11 @@ export function createControlPlaneRoleSpec(): RoleSpecCore {
         ? ctx.store.transaction(() => ctx.store.mailbox.claimSilentParentNotices(turn.threadId))
         : [];
       const situation = buildSituationSnapshotWithContext(ctx);
-      const skillCtx = ctx as DeskRuntimeContext & SkillTurnContext;
-      const controlSkillFields = prepareControlTurnSkills(ctx.skillSessions, {
-        threadId: turn.threadId,
-        workspaceRoots: loaded.workspaceRoots,
-        skillRuntime: skillCtx.skillRuntime,
-      });
+      const controlSkillFields =
+        ctx.skillSessions?.prepareControlTurn?.({
+          threadId: turn.threadId,
+          workspaceRoots: loaded.workspaceRoots,
+        }) ?? {};
       const allowDispatch =
         !isUpdatesTurn ||
         Boolean(turn.allowNoticeRetryDispatch) ||

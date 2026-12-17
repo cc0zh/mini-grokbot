@@ -4,7 +4,8 @@
     "composite": true,
     "emitDeclarationOnly": true,
     "outDir": ".mgb-tmp/tsc-types",
-    "tsBuildInfoFile": ".mgb-tmp/tsconfig.app.tsbuildinfo"
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.app.tsbuildinfo",
+    "assumeChangesOnlyAffectDirectDependencies": true
   },
   "references": [
     {
@@ -12,18 +13,29 @@
     },
     {
       "path": "./tsconfig.governance.json"
+    },
+    {
+      "path": "./tsconfig.state.json"
+    },
+    {
+      "path": "./tsconfig.runtime.json"
+    },
+    {
+      "path": "./tsconfig.orchestration.json"
+    },
+    {
+      "path": "./tsconfig.transport.json"
+    },
+    {
+      "path": "./tsconfig.web.json"
     }
   ],
   "include": [
-    "src/state/**/*.ts",
-    "src/runtime/**/*.ts",
-    "src/orchestration/**/*.ts",
-    "src/transport/**/*.ts",
-    "src/web/**/*.ts",
-    "src/web/**/*.tsx",
     "src/**/*.test.ts",
     "src/**/*.test.tsx",
     "src/**/*.spec.ts",
-    "src/**/*.spec.tsx"
+    "src/**/*.spec.tsx",
+    "src/orchestration/driver-test-fixture.ts",
+    "src/orchestration/narrow-runtime-fixture.ts"
   ]
 }

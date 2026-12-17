@@ -65,4 +65,32 @@ describe("governance/todo-policy deterministic normalization invariants", () => 
       }
     }
   });
+
+  it("enforces exact normalization on duplicate IDs, blank entries, completed->done alias, and extra in_progress demotion", () => {
+    const normalized = TodoPolicy.normalizeTodoWriteInput([
+      { id: "dup", text: "第一步：读取配置", status: "completed" },
+      { id: "dup", text: "   ", status: "pending" },
+      { id: "dup", text: "第二步：实现核心逻辑", status: "in_progress" },
+      { text: "第三步：运行验证", status: "in_progress" },
+    ]);
+
+    expect(normalized).toHaveLength(3);
+    expect(new Set(normalized.map((item) => item.id)).size).toBe(3);
+    expect(normalized.map((item) => item.text)).toEqual([
+      "第一步：读取配置",
+      "第二步：实现核心逻辑",
+      "第三步：运行验证",
+    ]);
+    expect(normalized.map((item) => item.status)).toEqual(["done", "in_progress", "pending"]);
+    expect(TodoPolicy.isTodoListAllDone(normalized)).toBe(false);
+
+    const allCompleted = TodoPolicy.normalizeTodoWriteInput(
+      normalized.map((item, idx) => ({
+        id: item.id,
+        text: item.text,
+        status: idx % 2 === 0 ? "completed" : "done",
+      })),
+    );
+    expect(TodoPolicy.isTodoListAllDone(allCompleted)).toBe(true);
+  });
 });

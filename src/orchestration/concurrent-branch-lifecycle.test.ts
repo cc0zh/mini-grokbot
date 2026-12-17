@@ -2,14 +2,13 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
 } from "../contracts/driver-port.js";
 import type { WorkflowRunSummary } from "../contracts/workflow-schemas.js";
-import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { buildSituationXml } from "../runtime/desk-prompt-parts.js";
 import {
@@ -40,23 +39,37 @@ function computeTreeSha256(wsPath: string): string {
   return SnapshotMergePolicy.computeTreeSha256(scanWorkspaceManifest(wsPath));
 }
 
-function makeWorkspaceHooks(): WorkspaceToolHooks {
+function makeWorkspaceHooks() {
   return {
-    listProjectFiles: (_topicId, wsPath) =>
+    listProjectFiles: (_topicId: string, wsPath: string | null) =>
       wsPath ? listWorkspaceTree(wsPath) : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (_topicId, wsPath, relPath, options) =>
+    readProjectFile: (
+      _topicId: string,
+      wsPath: string | null,
+      relPath: string,
+      options?: { offset?: number; limit?: number },
+    ) =>
       wsPath
         ? readWorkspaceFileRange(wsPath, relPath, options)
         : { ok: false, code: "workspace_not_bound" },
-    writeProjectFile: (_topicId, wsPath, relPath, content) =>
+    writeProjectFile: (
+      _topicId: string,
+      wsPath: string | null,
+      relPath: string,
+      content: string,
+    ) =>
       wsPath
         ? writeWorkspaceFile(wsPath, relPath, content)
         : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (_topicId, wsPath, input) =>
+    editProjectFile: (
+      _topicId: string,
+      wsPath: string | null,
+      input: Parameters<typeof editWorkspaceFile>[2] & { path: string },
+    ) =>
       wsPath
         ? editWorkspaceFile(wsPath, input.path, input)
         : { ok: false, code: "workspace_not_bound" },
-    runProjectScript: (wsPath) => ({
+    runProjectScript: (wsPath: string | null) => ({
       ok: true,
       exitCode: 0,
       stdout: "VERIFY_OK\n",
@@ -119,16 +132,6 @@ async function waitForWorkflowStatus(
 }
 
 describe("concurrent candidate branches, cross-branch reads, drift promotion & multi-gen derivation", () => {
-  const tempDirs: string[] = [];
-  const coordinators: DeskCoordinator[] = [];
-  const dbs: Array<{ close(): void }> = [];
-
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
   const makeEnv = (root: string): NodeJS.ProcessEnv => ({
     DESK_SANDBOX_ROOT: path.join(root, "sandboxes"),
     DESK_DISABLE_SCHEDULE_RUNNER: "1",
@@ -136,28 +139,14 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
     DESK_DISABLE_MEMORY_COMPACTION: "1",
   });
 
-  afterEach(() => {
-    while (coordinators.length > 0) {
-      coordinators.pop()?.stop();
-    }
-    while (dbs.length > 0) {
-      dbs.pop()?.close();
-    }
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("1. isolates waiting_human candidate branches from main-workspace checkpoint rewind and reconciles orphan waiting_human workflows", async () => {
-    const root = makeTempDir("mgb-branch-rewind-");
+  it.concurrent("1. isolates waiting_human candidate branches from main-workspace checkpoint rewind and reconciles orphan waiting_human workflows", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "mgb-branch-rewind-"));
     const ws = path.join(root, "ws");
     mkdirSync(ws, { recursive: true });
     const resumeFile = path.join(ws, "resume.md");
     writeFileSync(resumeFile, "# V1 initial\n", "utf8");
 
     const db = openDatabase(":memory:");
-    dbs.push(db);
     const env = makeEnv(root);
     const hooks = makeWorkspaceHooks();
 
@@ -193,110 +182,114 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
     };
 
     const desk = new DeskCoordinator(db, driver, env, null, null, null, hooks);
-    coordinators.push(desk);
-    const topic = desk.createTopic({
-      title: "简历优化",
-      workspacePath: ws,
-      capabilityPackIds: ["project_fs", "project_exec"],
-    });
-
-    const m0 = {};
-    const m1 = scanWorkspaceManifest(ws);
-    const cp1 = desk.store.checkpoints.commitPrepared(
-      prepareCheckpointDiffAssets({
-        topicId: topic.id,
+    try {
+      const topic = desk.createTopic({
+        title: "简历优化",
         workspacePath: ws,
-        baselineManifest: m0,
-        currentManifest: m1,
-        taskId: null,
-        kind: "task_complete",
-        intentSummary: "初版简历 V1",
-      }),
-    );
+        capabilityPackIds: ["project_fs", "project_exec"],
+      });
 
-    writeFileSync(resumeFile, "# V2 main\n", "utf8");
-    const m2 = scanWorkspaceManifest(ws);
-    const cp2 = desk.store.checkpoints.commitPrepared(
-      prepareCheckpointDiffAssets({
+      const m0 = {};
+      const m1 = scanWorkspaceManifest(ws);
+      const cp1 = desk.store.checkpoints.commitPrepared(
+        prepareCheckpointDiffAssets({
+          topicId: topic.id,
+          workspacePath: ws,
+          baselineManifest: m0,
+          currentManifest: m1,
+          taskId: null,
+          kind: "task_complete",
+          intentSummary: "初版简历 V1",
+        }),
+      );
+
+      writeFileSync(resumeFile, "# V2 main\n", "utf8");
+      const m2 = scanWorkspaceManifest(ws);
+      const cp2 = desk.store.checkpoints.commitPrepared(
+        prepareCheckpointDiffAssets({
+          topicId: topic.id,
+          workspacePath: ws,
+          baselineManifest: m1,
+          currentManifest: m2,
+          taskId: null,
+          kind: "task_complete",
+          intentSummary: "主线改版 V2",
+        }),
+      );
+
+      const dispatched = desk.dispatchWorkflow({
         topicId: topic.id,
-        workspacePath: ws,
-        baselineManifest: m1,
-        currentManifest: m2,
-        taskId: null,
-        kind: "task_complete",
-        intentSummary: "主线改版 V2",
-      }),
-    );
+        presetId: "arena-compare",
+        title: "并发候选简历对比",
+        prompt: "产出两版简历",
+        verifyCommand: "node -e 0",
+        branches: ["严谨架构版", "高并发实战版"],
+      });
+      expect(dispatched.status).toBe(200);
+      if (dispatched.status !== 200) throw new Error("dispatch failed");
+      const wfId = dispatched.data.workflowRun.id;
 
-    const dispatched = desk.dispatchWorkflow({
-      topicId: topic.id,
-      presetId: "arena-compare",
-      title: "并发候选简历对比",
-      prompt: "产出两版简历",
-      verifyCommand: "node -e 0",
-      branches: ["严谨架构版", "高并发实战版"],
-    });
-    expect(dispatched.status).toBe(200);
-    if (dispatched.status !== 200) throw new Error("dispatch failed");
-    const wfId = dispatched.data.workflowRun.id;
+      const settled = await waitForWorkflowStatus(desk, wfId, "waiting_human");
+      expect(settled.branches).toHaveLength(2);
 
-    const settled = await waitForWorkflowStatus(desk, wfId, "waiting_human");
-    expect(settled.branches).toHaveLength(2);
+      writeFileSync(path.join(ws, "fusion.md"), "# Bad fusion\n", "utf8");
+      const m3 = scanWorkspaceManifest(ws);
+      desk.store.checkpoints.commitPrepared(
+        prepareCheckpointDiffAssets({
+          topicId: topic.id,
+          workspacePath: ws,
+          baselineManifest: m2,
+          currentManifest: m3,
+          taskId: null,
+          kind: "task_complete",
+          intentSummary: "主线融合草稿 V3",
+        }),
+      );
 
-    writeFileSync(path.join(ws, "fusion.md"), "# Bad fusion\n", "utf8");
-    const m3 = scanWorkspaceManifest(ws);
-    desk.store.checkpoints.commitPrepared(
-      prepareCheckpointDiffAssets({
-        topicId: topic.id,
-        workspacePath: ws,
-        baselineManifest: m2,
-        currentManifest: m3,
-        taskId: null,
-        kind: "task_complete",
-        intentSummary: "主线融合草稿 V3",
-      }),
-    );
+      // Rewind main workspace back to checkpoint #2!
+      const rewound = desk.rewindCheckpoint(cp2.id);
+      expect(rewound.status).toBe(200);
+      expect(existsSync(path.join(ws, "fusion.md"))).toBe(false);
+      expect(readFileSync(resumeFile, "utf8")).toBe("# V2 main\n");
 
-    // Rewind main workspace back to checkpoint #2!
-    const rewound = desk.rewindCheckpoint(cp2.id);
-    expect(rewound.status).toBe(200);
-    expect(existsSync(path.join(ws, "fusion.md"))).toBe(false);
-    expect(readFileSync(resumeFile, "utf8")).toBe("# V2 main\n");
+      // Candidate branches & sandboxes & open attention MUST remain completely untouched!
+      const afterRewind = desk.store.workflows.getSummaryById(wfId);
+      expect(afterRewind?.status).toBe("waiting_human");
+      for (const br of afterRewind?.branches ?? []) {
+        const snap = desk.store.snapshots.getById(br.snapshotId);
+        expect(snap?.status).toBe("verified");
+        expect(Boolean(snap?.sandboxRelDir && existsSync(snap.sandboxRelDir))).toBe(true);
+      }
+      const openAttentions = desk.store
+        .listAttentionItems({ status: "open", topicId: topic.id })
+        .filter((item) => (item.payload as { workflowRunId?: string }).workflowRunId === wfId);
+      expect(openAttentions).toHaveLength(1);
 
-    // Candidate branches & sandboxes & open attention MUST remain completely untouched!
-    const afterRewind = desk.store.workflows.getSummaryById(wfId);
-    expect(afterRewind?.status).toBe("waiting_human");
-    for (const br of afterRewind?.branches ?? []) {
-      const snap = desk.store.snapshots.getById(br.snapshotId);
-      expect(snap?.status).toBe("verified");
-      expect(Boolean(snap?.sandboxRelDir && existsSync(snap.sandboxRelDir))).toBe(true);
+      // Simulate all non-root snapshots of wfId becoming dropped (orphan waiting_human state),
+      // then rewind to cp1 -> orphan waiting_human workflow is automatically cancelled & attention dismissed!
+      for (const br of afterRewind?.branches ?? []) {
+        desk.store.dropSnapshotSubtreeInTx(br.snapshotId);
+      }
+      expect(desk.rewindCheckpoint(cp1.id).status).toBe(200);
+      expect(desk.store.workflows.getSummaryById(wfId)?.status).toBe("cancelled");
+      const remainingOpen = desk.store
+        .listAttentionItems({ status: "open", topicId: topic.id })
+        .filter((item) => (item.payload as { workflowRunId?: string }).workflowRunId === wfId);
+      expect(remainingOpen).toHaveLength(0);
+    } finally {
+      desk.stop();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
     }
-    const openAttentions = desk.store
-      .listAttentionItems({ status: "open", topicId: topic.id })
-      .filter((item) => (item.payload as { workflowRunId?: string }).workflowRunId === wfId);
-    expect(openAttentions).toHaveLength(1);
-
-    // Simulate all non-root snapshots of wfId becoming dropped (orphan waiting_human state),
-    // then rewind to cp1 -> orphan waiting_human workflow is automatically cancelled & attention dismissed!
-    for (const br of afterRewind?.branches ?? []) {
-      desk.store.dropSnapshotSubtreeInTx(br.snapshotId);
-    }
-    expect(desk.rewindCheckpoint(cp1.id).status).toBe(200);
-    expect(desk.store.workflows.getSummaryById(wfId)?.status).toBe("cancelled");
-    const remainingOpen = desk.store
-      .listAttentionItems({ status: "open", topicId: topic.id })
-      .filter((item) => (item.payload as { workflowRunId?: string }).workflowRunId === wfId);
-    expect(remainingOpen).toHaveLength(0);
   });
 
-  it("2. persists CAS blobs on refresh, guards dropped cow_isolated snapshots against main-workspace fallback, and promotes human branch overlays with automatic rewind_backup on drift", async () => {
-    const root = makeTempDir("mgb-branch-drift-");
+  it.concurrent("2. persists CAS blobs on refresh, guards dropped cow_isolated snapshots against main-workspace fallback, and promotes human branch overlays with automatic rewind_backup on drift", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "mgb-branch-drift-"));
     const ws = path.join(root, "ws");
     mkdirSync(ws, { recursive: true });
     writeFileSync(path.join(ws, "resume.md"), "line-0\n", "utf8");
 
     const db = openDatabase(":memory:");
-    dbs.push(db);
     const env = makeEnv(root);
     const hooks = makeWorkspaceHooks();
 
@@ -333,95 +326,99 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
     };
 
     const desk = new DeskCoordinator(db, driver, env, null, null, null, hooks);
-    coordinators.push(desk);
-    const topic = desk.createTopic({
-      title: "漂移合入验证",
-      workspacePath: ws,
-      capabilityPackIds: ["project_fs", "project_exec"],
-    });
+    try {
+      const topic = desk.createTopic({
+        title: "漂移合入验证",
+        workspacePath: ws,
+        capabilityPackIds: ["project_fs", "project_exec"],
+      });
 
-    const dispatched = desk.dispatchWorkflow({
-      topicId: topic.id,
-      presetId: "arena-compare",
-      title: "漂移容忍测试",
-      prompt: "写简历",
-      verifyCommand: "node -e 0",
-      branches: ["方案A", "方案B"],
-    });
-    if (dispatched.status !== 200) throw new Error("dispatch failed");
-    const wf = await waitForWorkflowStatus(desk, dispatched.data.workflowRun.id, "waiting_human");
+      const dispatched = desk.dispatchWorkflow({
+        topicId: topic.id,
+        presetId: "arena-compare",
+        title: "漂移容忍测试",
+        prompt: "写简历",
+        verifyCommand: "node -e 0",
+        branches: ["方案A", "方案B"],
+      });
+      if (dispatched.status !== 200) throw new Error("dispatch failed");
+      const wf = await waitForWorkflowStatus(desk, dispatched.data.workflowRun.id, "waiting_human");
 
-    const branch1 = wf.branches.find((b) => b.branchKey === "branch_1");
-    const branch2 = wf.branches.find((b) => b.branchKey === "branch_2");
-    if (!branch1 || !branch2) throw new Error("missing branches");
+      const branch1 = wf.branches.find((b) => b.branchKey === "branch_1");
+      const branch2 = wf.branches.find((b) => b.branchKey === "branch_2");
+      if (!branch1 || !branch2) throw new Error("missing branches");
 
-    // CAS blobs for branch_2 outputs were persisted immediately upon branch settle!
-    expect(existsSync(path.join(ws, ".desk", "blobs", sha256("branch-2-winner\n")))).toBe(true);
+      // CAS blobs for branch_2 outputs were persisted immediately upon branch settle!
+      expect(existsSync(path.join(ws, ".desk", "blobs", sha256("branch-2-winner\n")))).toBe(true);
 
-    // Drop branch_1 and write unrelated main-workspace file -> dropped snapshot must NEVER scan main workspace
-    // and summary must report verifyStatus === "failed" even though verify_gate had passed!
-    desk.store.dropSnapshotSubtreeInTx(branch1.snapshotId);
-    const droppedSnap = desk.store.snapshots.getById(branch1.snapshotId);
-    if (!droppedSnap) throw new Error("missing droppedSnap");
-    expect(resolveSnapshotExecutionDir(desk.store, droppedSnap, ws).executionRootDir).toBeNull();
+      // Drop branch_1 and write unrelated main-workspace file -> dropped snapshot must NEVER scan main workspace
+      // and summary must report verifyStatus === "failed" even though verify_gate had passed!
+      desk.store.dropSnapshotSubtreeInTx(branch1.snapshotId);
+      const droppedSnap = desk.store.snapshots.getById(branch1.snapshotId);
+      if (!droppedSnap) throw new Error("missing droppedSnap");
+      expect(resolveSnapshotExecutionDir(desk.store, droppedSnap, ws).executionRootDir).toBeNull();
 
-    writeFileSync(path.join(ws, "resume.md"), "main-drifted-edit\n", "utf8");
-    writeFileSync(path.join(ws, "unrelated-notes.md"), "keep-me\n", "utf8");
+      writeFileSync(path.join(ws, "resume.md"), "main-drifted-edit\n", "utf8");
+      writeFileSync(path.join(ws, "unrelated-notes.md"), "keep-me\n", "utf8");
 
-    expect(desk.promoteSnapshot({ snapshotId: branch1.snapshotId })).toEqual({
-      ok: false,
-      code: "invalid_snapshot_status",
-    });
-    expect(
-      desk.store.snapshots
-        .getById(branch1.snapshotId)
-        ?.writeSet.some((w) => w.path === "unrelated-notes.md"),
-    ).toBe(false);
-    const summaryWithDropped = desk.store.workflows.getSummaryById(wf.id);
-    expect(summaryWithDropped?.branches.find((b) => b.branchKey === "branch_1")?.verifyStatus).toBe(
-      "failed",
-    );
+      expect(desk.promoteSnapshot({ snapshotId: branch1.snapshotId })).toEqual({
+        ok: false,
+        code: "invalid_snapshot_status",
+      });
+      expect(
+        desk.store.snapshots
+          .getById(branch1.snapshotId)
+          ?.writeSet.some((w) => w.path === "unrelated-notes.md"),
+      ).toBe(false);
+      const summaryWithDropped = desk.store.workflows.getSummaryById(wf.id);
+      expect(
+        summaryWithDropped?.branches.find((b) => b.branchKey === "branch_1")?.verifyStatus,
+      ).toBe("failed");
 
-    // Strict automated promotion on branch_2 detects live_workspace_drift,
-    // while human promoteWorkflowBranch (adopt_branch_tree) succeeds, preserves unrelated-notes.md,
-    // and creates an automatic rewind_backup checkpoint of main-drifted-edit!
-    const strictRes = desk.promoteSnapshot({
-      snapshotId: branch2.snapshotId,
-      strategy: "strict_patch",
-    });
-    expect(strictRes.ok).toBe(false);
-    if (!strictRes.ok) {
-      expect(strictRes.code).toBe("snapshot_conflict");
+      // Strict automated promotion on branch_2 detects live_workspace_drift,
+      // while human promoteWorkflowBranch (adopt_branch_tree) succeeds, preserves unrelated-notes.md,
+      // and creates an automatic rewind_backup checkpoint of main-drifted-edit!
+      const strictRes = desk.promoteSnapshot({
+        snapshotId: branch2.snapshotId,
+        strategy: "strict_patch",
+      });
+      expect(strictRes.ok).toBe(false);
+      if (!strictRes.ok) {
+        expect(strictRes.code).toBe("snapshot_conflict");
+      }
+
+      const humanPromo = desk.promoteWorkflowBranch({
+        workflowRunId: wf.id,
+        branchKey: "branch_2",
+      });
+      expect(humanPromo.status).toBe(200);
+      if (humanPromo.status !== 200) throw new Error("human promote failed");
+      expect(humanPromo.data.backupCheckpointId).toBeTruthy();
+
+      expect(readFileSync(path.join(ws, "resume.md"), "utf8")).toBe("branch-2-winner\n");
+      expect(readFileSync(path.join(ws, "highlights.md"), "utf8")).toBe("extra-impl_branch_2\n");
+      expect(readFileSync(path.join(ws, "unrelated-notes.md"), "utf8")).toBe("keep-me\n");
+
+      // Rewinding to backupCheckpointId restores the drifted main-workspace edit cleanly!
+      const backupId = humanPromo.data.backupCheckpointId as string;
+      expect(desk.rewindCheckpoint(backupId).status).toBe(200);
+      expect(readFileSync(path.join(ws, "resume.md"), "utf8")).toBe("main-drifted-edit\n");
+      expect(existsSync(path.join(ws, "highlights.md"))).toBe(false);
+      expect(readFileSync(path.join(ws, "unrelated-notes.md"), "utf8")).toBe("keep-me\n");
+    } finally {
+      desk.stop();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
     }
-
-    const humanPromo = desk.promoteWorkflowBranch({
-      workflowRunId: wf.id,
-      branchKey: "branch_2",
-    });
-    expect(humanPromo.status).toBe(200);
-    if (humanPromo.status !== 200) throw new Error("human promote failed");
-    expect(humanPromo.data.backupCheckpointId).toBeTruthy();
-
-    expect(readFileSync(path.join(ws, "resume.md"), "utf8")).toBe("branch-2-winner\n");
-    expect(readFileSync(path.join(ws, "highlights.md"), "utf8")).toBe("extra-impl_branch_2\n");
-    expect(readFileSync(path.join(ws, "unrelated-notes.md"), "utf8")).toBe("keep-me\n");
-
-    // Rewinding to backupCheckpointId restores the drifted main-workspace edit cleanly!
-    const backupId = humanPromo.data.backupCheckpointId as string;
-    expect(desk.rewindCheckpoint(backupId).status).toBe(200);
-    expect(readFileSync(path.join(ws, "resume.md"), "utf8")).toBe("main-drifted-edit\n");
-    expect(existsSync(path.join(ws, "highlights.md"))).toBe(false);
-    expect(readFileSync(path.join(ws, "unrelated-notes.md"), "utf8")).toBe("keep-me\n");
   });
 
-  it("3. supports cross-branch read_project_file/list_project_files by snapshotId without polluting main freshness, and multi-generation derivation (B -> B1, B2) with cumulative promotion", async () => {
-    const root = makeTempDir("mgb-branch-derive-");
+  it.concurrent("3. supports cross-branch read_project_file/list_project_files by snapshotId without polluting main freshness, and multi-generation derivation (B -> B1, B2) with cumulative promotion", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "mgb-branch-derive-"));
     const ws = path.join(root, "ws");
     mkdirSync(ws, { recursive: true });
     writeFileSync(path.join(ws, "doc.md"), "base-v0\n", "utf8");
 
     const db = openDatabase(":memory:");
-    dbs.push(db);
     const env = makeEnv(root);
     const hooks = makeWorkspaceHooks();
 
@@ -574,139 +571,144 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
     };
 
     const desk = new DeskCoordinator(db, driver, env, null, null, null, hooks);
-    coordinators.push(desk);
-    const topic = desk.createTopic({
-      title: "多代分支衍生",
-      workspacePath: ws,
-      capabilityPackIds: ["project_fs", "project_exec"],
-    });
-
-    // Generation 1: A & B
-    const gen1Res = desk.dispatchWorkflow({
-      topicId: topic.id,
-      presetId: "arena-compare",
-      title: "第一代赛马",
-      prompt: "GEN1",
-      verifyCommand: "node -e 0",
-      branches: ["方案A", "方案B"],
-    });
-    if (gen1Res.status !== 200) throw new Error("gen1 dispatch failed");
-    const wf1 = await waitForWorkflowStatus(desk, gen1Res.data.workflowRun.id, "waiting_human");
-    const branchB = wf1.branches.find((b) => b.branchKey === "branch_2");
-    if (!branchB) throw new Error("missing branch_2");
-
-    // Verify Position 3 <desk-situation> exposes candidate branch snapshotId & files to Secretary!
-    const workflowsForSituation = selectTopicWorkflowSummaries(
-      desk.store.workflows.listSummariesByTopic(topic.id, 30),
-    );
-    const situationXml = buildSituationXml({
-      openAttentionCount: 1,
-      topics: [
-        {
-          topicId: topic.id,
-          title: topic.title,
-          openAttentionCount: 1,
-          activeCoworkerCount: 0,
-          maxActiveCoworkers: 4,
-          workers: [],
-          workflows: workflowsForSituation,
-        },
-      ],
-    });
-    expect(situationXml.xml).toContain(`snapshotId="${branchB.snapshotId}"`);
-    expect(situationXml.xml).toContain("b-only.md");
-
-    // Cross-branch read from a main-workspace coworker ("B + D 融合")
-    const sessionCreated = desk.createCoworkerSession({ topicId: topic.id, name: "融合执行者" });
-    if (sessionCreated.status !== 201) throw new Error("createCoworkerSession failed");
-    const coworkerId = sessionCreated.data.id;
-    await desk.sendMessage(coworkerId, {
-      submissionId: "sub-fuse-1",
-      text: `FUSE_FROM:${branchB.snapshotId}`,
-    });
-    await fuseTurnDone;
-
-    expect(coworkerCrossBranchList).toMatchObject({
-      ok: true,
-      snapshotId: branchB.snapshotId,
-    });
-    expect(coworkerCrossBranchRead).toMatchObject({
-      ok: true,
-      snapshotId: branchB.snapshotId,
-      path: "b-only.md",
-      content: "created-in-B\n",
-    });
-
-    // Generation 2: Derive B1 & B2 from Branch B (without promoting B to main workspace!)
-    expect(existsSync(path.join(ws, "b-only.md"))).toBe(false);
-    const gen2Res = desk.dispatchWorkflow({
-      topicId: topic.id,
-      baseSnapshotId: branchB.snapshotId,
-      presetId: "arena-compare",
-      title: "基于方案B继续衍生",
-      prompt: "GEN2_DERIVE",
-      verifyCommand: "node -e 0",
-      branches: ["B1子方案", "B2子方案"],
-    });
-    expect(gen2Res.status).toBe(200);
-    if (gen2Res.status !== 200) throw new Error("gen2 dispatch failed");
-    const wf2 = await waitForWorkflowStatus(desk, gen2Res.data.workflowRun.id, "waiting_human");
-
-    expect(wf2.derivedFrom).toEqual({
-      snapshotId: branchB.snapshotId,
-      branchKey: "branch_2",
-      workflowRunId: wf1.id,
-    });
-
-    const branchB2 = wf2.branches.find((b) => b.branchKey === "branch_2");
-    if (!branchB2) throw new Error("missing B2");
-    expect(branchB2.writeSet.map((w) => w.path).sort()).toEqual([
-      "b-only.md",
-      "b2-extra.md",
-      "doc.md",
-    ]);
-
-    // Diff inspector against="base" shows cumulative diff from main baseline ("base-v0") -> "gen2-B2-final"
-    const diffRes = desk.store.snapshots.readFileDiff({
-      topicId: topic.id,
-      workspacePath: ws,
-      snapshotId: branchB2.snapshotId,
-      relPath: "doc.md",
-      against: "base",
-    });
-    expect(diffRes.ok).toBe(true);
-    if (diffRes.ok) {
-      expect(diffRes.diff.baseText).toBe("base-v0\n");
-      expect(diffRes.diff.branchText).toBe("gen2-B2-final\n");
-      expect(diffRes.diff.unifiedDiff).toContain("-base-v0");
-      expect(diffRes.diff.unifiedDiff).toContain("+gen2-B2-final");
-    }
-
-    // Promoting B2 applies cumulative (main -> B -> B2) files AND settles both wf2 and parent wf1!
-    const promoB2 = desk.promoteWorkflowBranch({
-      workflowRunId: wf2.id,
-      branchKey: "branch_2",
-    });
-    expect(promoB2.status).toBe(200);
-    expect(readFileSync(path.join(ws, "doc.md"), "utf8")).toBe("gen2-B2-final\n");
-    expect(readFileSync(path.join(ws, "b-only.md"), "utf8")).toBe("created-in-B\n");
-    expect(readFileSync(path.join(ws, "b2-extra.md"), "utf8")).toBe("added-in-B2\n");
-
-    expect(desk.store.workflows.getSummaryById(wf2.id)?.status).toBe("completed");
-    expect(desk.store.workflows.getSummaryById(wf1.id)?.status).toBe("completed");
-    expect(desk.store.snapshots.getById(branchB.snapshotId)?.status).toBe("promoted");
-    const openWfAttentions = desk.store
-      .listAttentionItems({ status: "open", topicId: topic.id })
-      .filter((item) => {
-        const id = (item.payload as { workflowRunId?: string }).workflowRunId;
-        return id === wf1.id || id === wf2.id;
+    try {
+      const topic = desk.createTopic({
+        title: "多代分支衍生",
+        workspacePath: ws,
+        capabilityPackIds: ["project_fs", "project_exec"],
       });
-    expect(openWfAttentions).toHaveLength(0);
 
-    const postPromoRefresh = refreshSnapshotStateOp(
-      { store: desk.store, env } as Parameters<typeof refreshSnapshotStateOp>[0],
-      branchB2.snapshotId,
-    );
-    expect(postPromoRefresh.ok).toBe(true);
+      // Generation 1: A & B
+      const gen1Res = desk.dispatchWorkflow({
+        topicId: topic.id,
+        presetId: "arena-compare",
+        title: "第一代赛马",
+        prompt: "GEN1",
+        verifyCommand: "node -e 0",
+        branches: ["方案A", "方案B"],
+      });
+      if (gen1Res.status !== 200) throw new Error("gen1 dispatch failed");
+      const wf1 = await waitForWorkflowStatus(desk, gen1Res.data.workflowRun.id, "waiting_human");
+      const branchB = wf1.branches.find((b) => b.branchKey === "branch_2");
+      if (!branchB) throw new Error("missing branch_2");
+
+      // Verify Position 3 <desk-situation> exposes candidate branch snapshotId & files to Secretary!
+      const workflowsForSituation = selectTopicWorkflowSummaries(
+        desk.store.workflows.listSummariesByTopic(topic.id, 30),
+      );
+      const situationXml = buildSituationXml({
+        openAttentionCount: 1,
+        topics: [
+          {
+            topicId: topic.id,
+            title: topic.title,
+            openAttentionCount: 1,
+            activeCoworkerCount: 0,
+            maxActiveCoworkers: 4,
+            workers: [],
+            workflows: workflowsForSituation,
+          },
+        ],
+      });
+      expect(situationXml.xml).toContain(`snapshotId="${branchB.snapshotId}"`);
+      expect(situationXml.xml).toContain("b-only.md");
+
+      // Cross-branch read from a main-workspace coworker ("B + D 融合")
+      const sessionCreated = desk.createCoworkerSession({ topicId: topic.id, name: "融合执行者" });
+      if (sessionCreated.status !== 201) throw new Error("createCoworkerSession failed");
+      const coworkerId = sessionCreated.data.id;
+      await desk.sendMessage(coworkerId, {
+        submissionId: "sub-fuse-1",
+        text: `FUSE_FROM:${branchB.snapshotId}`,
+      });
+      await fuseTurnDone;
+
+      expect(coworkerCrossBranchList).toMatchObject({
+        ok: true,
+        snapshotId: branchB.snapshotId,
+      });
+      expect(coworkerCrossBranchRead).toMatchObject({
+        ok: true,
+        snapshotId: branchB.snapshotId,
+        path: "b-only.md",
+        content: "created-in-B\n",
+      });
+
+      // Generation 2: Derive B1 & B2 from Branch B (without promoting B to main workspace!)
+      expect(existsSync(path.join(ws, "b-only.md"))).toBe(false);
+      const gen2Res = desk.dispatchWorkflow({
+        topicId: topic.id,
+        baseSnapshotId: branchB.snapshotId,
+        presetId: "arena-compare",
+        title: "基于方案B继续衍生",
+        prompt: "GEN2_DERIVE",
+        verifyCommand: "node -e 0",
+        branches: ["B1子方案", "B2子方案"],
+      });
+      expect(gen2Res.status).toBe(200);
+      if (gen2Res.status !== 200) throw new Error("gen2 dispatch failed");
+      const wf2 = await waitForWorkflowStatus(desk, gen2Res.data.workflowRun.id, "waiting_human");
+
+      expect(wf2.derivedFrom).toEqual({
+        snapshotId: branchB.snapshotId,
+        branchKey: "branch_2",
+        workflowRunId: wf1.id,
+      });
+
+      const branchB2 = wf2.branches.find((b) => b.branchKey === "branch_2");
+      if (!branchB2) throw new Error("missing B2");
+      expect(branchB2.writeSet.map((w) => w.path).sort()).toEqual([
+        "b-only.md",
+        "b2-extra.md",
+        "doc.md",
+      ]);
+
+      // Diff inspector against="base" shows cumulative diff from main baseline ("base-v0") -> "gen2-B2-final"
+      const diffRes = desk.store.snapshots.readFileDiff({
+        topicId: topic.id,
+        workspacePath: ws,
+        snapshotId: branchB2.snapshotId,
+        relPath: "doc.md",
+        against: "base",
+      });
+      expect(diffRes.ok).toBe(true);
+      if (diffRes.ok) {
+        expect(diffRes.diff.baseText).toBe("base-v0\n");
+        expect(diffRes.diff.branchText).toBe("gen2-B2-final\n");
+        expect(diffRes.diff.unifiedDiff).toContain("-base-v0");
+        expect(diffRes.diff.unifiedDiff).toContain("+gen2-B2-final");
+      }
+
+      // Promoting B2 applies cumulative (main -> B -> B2) files AND settles both wf2 and parent wf1!
+      const promoB2 = desk.promoteWorkflowBranch({
+        workflowRunId: wf2.id,
+        branchKey: "branch_2",
+      });
+      expect(promoB2.status).toBe(200);
+      expect(readFileSync(path.join(ws, "doc.md"), "utf8")).toBe("gen2-B2-final\n");
+      expect(readFileSync(path.join(ws, "b-only.md"), "utf8")).toBe("created-in-B\n");
+      expect(readFileSync(path.join(ws, "b2-extra.md"), "utf8")).toBe("added-in-B2\n");
+
+      expect(desk.store.workflows.getSummaryById(wf2.id)?.status).toBe("completed");
+      expect(desk.store.workflows.getSummaryById(wf1.id)?.status).toBe("completed");
+      expect(desk.store.snapshots.getById(branchB.snapshotId)?.status).toBe("promoted");
+      const openWfAttentions = desk.store
+        .listAttentionItems({ status: "open", topicId: topic.id })
+        .filter((item) => {
+          const id = (item.payload as { workflowRunId?: string }).workflowRunId;
+          return id === wf1.id || id === wf2.id;
+        });
+      expect(openWfAttentions).toHaveLength(0);
+
+      const postPromoRefresh = refreshSnapshotStateOp(
+        { store: desk.store, env } as Parameters<typeof refreshSnapshotStateOp>[0],
+        branchB2.snapshotId,
+      );
+      expect(postPromoRefresh.ok).toBe(true);
+    } finally {
+      desk.stop();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

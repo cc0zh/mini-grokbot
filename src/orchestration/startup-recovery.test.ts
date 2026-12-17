@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 
 describe("startup-recovery cross-restart mailbox/epoch persistence & orphan worker reconciliation", () => {

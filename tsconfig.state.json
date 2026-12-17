@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": ".mgb-tmp/tsc-types",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.state.tsbuildinfo",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "assumeChangesOnlyAffectDirectDependencies": true
+  },
+  "references": [
+    {
+      "path": "./tsconfig.contracts.json"
+    }
+  ],
+  "include": ["src/state/**/*.ts"],
+  "exclude": ["src/state/**/*.test.ts", "src/state/**/*.spec.ts"]
+}

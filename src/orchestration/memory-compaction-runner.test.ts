@@ -17,7 +17,7 @@ import { startUnrefTimer } from "../contracts/timers.js";
 import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { MemoryCompactionPrompt } from "../runtime/desk-context.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
-import { createInertTurnDriver, createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
+import { createInertTurnDriver } from "./driver-test-fixture.js";
 import {
   MemoryCompactionRunner,
   reconcileTopicMemoryWatermarkOp,
@@ -31,6 +31,7 @@ import {
   resolveWorkerL1MemoryInTx,
   searchAgentMemoryOp,
 } from "./memory-operations.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createCoworkerSessionOp, rewindCheckpointOp } from "./project-operations.js";
 import {
   commitPreparedTaskCompletionInTx,
@@ -1002,5 +1003,116 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
     expect(
       listMemoryOp(fx.ctx, { scope: "topic", topicId: topicRace.id, status: "all" }).items,
     ).toHaveLength(0);
+  });
+});
+
+describe("memory-compaction-runner transient 429 backoff + 1+2=3 parse-failure dead-lettering & watermark advance", () => {
+  const tempDirs: string[] = [];
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()?.();
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not deduct parse retry budget on transient 429, feeds <previous-output-error> across 2 parse retries (4 total calls, attempts=3), records 1 DLQ row, and advances watermark past poison-pill interval", async () => {
+    const wsDir = mkdtempSync(path.join(os.tmpdir(), "mgb-mem-dlq-"));
+    tempDirs.push(wsDir);
+
+    let compactionCalls = 0;
+    let compactionRetryFeedbacks = 0;
+
+    const driver = createInertTurnDriver({
+      paidLlmCallCount: 1,
+      distillTopicMemory: async (
+        req: MemoryCompactionDistillRequest,
+      ): Promise<MemoryCompactionDistillResult> => {
+        compactionCalls += 1;
+        const promptText = MemoryCompactionPrompt.buildUserPrompt(req);
+        if (promptText.includes("<previous-output-error")) {
+          compactionRetryFeedbacks += 1;
+        }
+        if (compactionCalls === 1) {
+          return {
+            ok: false,
+            errorKind: "transient_network",
+            errorMessage: "429 rate_limit exceeded",
+          };
+        }
+        const badPayloads = ["{not-valid-json", '{"wrong_schema": true}', '{"unclosed_final": '];
+        const rawText = badPayloads[compactionCalls - 2] ?? "{bad";
+        const parsed = MemoryCompactionPrompt.parseReply(rawText);
+        expect(parsed.ok).toBe(false);
+        return {
+          ok: false,
+          errorKind: "invalid_output",
+          errorMessage: parsed.ok ? "" : parsed.errorMessage,
+          rawText,
+        };
+      },
+    });
+
+    const fx = createNarrowRuntimeContextFixture({
+      driver,
+      env: {
+        DESK_MEMORY_COMPACTION_TURNS: "2",
+        DESK_COMPACTION_TRANSIENT_BACKOFF_MS: "1",
+      },
+    });
+    const compactor = new MemoryCompactionRunner(fx.ctx, {
+      idleDebounceMs: 60_000,
+      pollIntervalMs: 60_000,
+    });
+    cleanups.push(() => {
+      compactor.stop();
+      fx.close();
+    });
+
+    const topic = fx.ctx.createTopic({
+      title: "Mem DLQ Topic",
+      workspacePath: wsDir,
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    });
+    const wRes = createCoworkerSessionOp(fx.ctx, { topicId: topic.id, name: "mem-worker" });
+    expect(wRes.status).toBe(201);
+    if (wRes.status !== 201) return;
+    const workerId = wRes.data.id;
+
+    for (const label of ["第一条真实工程约束总结", "第二条接口参数校验规律"]) {
+      fx.store.transaction(() => {
+        const started = fx.store.startRun({
+          threadId: workerId,
+          submissionId: `sub_${randomUUID()}`,
+          userText: `请落定架构规范：${label}`,
+          ownerKind: "human",
+        });
+        fx.store.completeRun({
+          runId: started.runId,
+          threadId: workerId,
+          replyText: `已整理并确认规范：${label}（包含完整校验边界与执行要求）。`,
+        });
+        fx.store.saveWorkerReceipt(workerId, { status: "done", summary: label }, "done");
+      });
+      compactor.onMainlineTurnFinishedSync(workerId);
+    }
+
+    const wmBefore = fx.store.memory.getWatermark(topic.id);
+    expect(wmBefore.unmergedTurns).toBeGreaterThanOrEqual(2);
+
+    const compactOut = await compactor.compactTopic(topic.id, { force: true });
+    expect(compactOut).toMatchObject({ executed: false, reason: "poison_pill_dead_lettered" });
+    expect(compactionCalls).toBe(4);
+    expect(compactionRetryFeedbacks).toBe(2);
+
+    const dlqs = fx.store.memory.listCompactionDeadLetters(topic.id);
+    expect(dlqs).toHaveLength(1);
+    expect(dlqs[0]?.attempts).toBe(3);
+
+    const wmAfter = fx.store.memory.getWatermark(topic.id);
+    expect(wmAfter.compactedMessageRowid).toBeGreaterThan(wmBefore.compactedMessageRowid);
+    expect(wmAfter.unmergedTurns).toBe(0);
   });
 });

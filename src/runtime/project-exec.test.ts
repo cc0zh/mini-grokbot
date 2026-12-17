@@ -284,4 +284,113 @@ describe("project-exec", () => {
     });
     expect(out).toBe(rawArg);
   });
+
+  it("executes in subdirectory cwd, rejects ../outside cwd, strips secret env vars in real child processes, drains leaked grandchild stdio within grace window, and force-kills hung scripts on timeout", async () => {
+    const ws = makeTempDir("mgb-exec-hardening-");
+    const subAppDir = path.join(ws, "packages", "app");
+    mkdirSync(subAppDir, { recursive: true });
+
+    writeFileSync(
+      path.join(subAppDir, "subcheck.mjs"),
+      'console.log("SUB_CWD=" + process.cwd());\n',
+      "utf8",
+    );
+    writeFileSync(
+      path.join(ws, "check-secrets.mjs"),
+      [
+        "console.log(JSON.stringify({",
+        "  openai: Boolean(process.env.OPENAI_API_KEY),",
+        "  deskToken: Boolean(process.env.DESK_ACCESS_TOKEN),",
+        "  customSecret: Boolean(process.env.CUSTOM_APP_SECRET),",
+        "  rootSet: process.env.DESK_PROJECT_ROOT === process.argv[2],",
+        "}));",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(ws, "pipe-leak.mjs"),
+      [
+        'import { spawn } from "node:child_process";',
+        'import os from "node:os";',
+        'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 12000)"], {',
+        '  cwd: os.tmpdir(), detached: true, stdio: ["ignore", "inherit", "inherit"], windowsHide: true',
+        "});",
+        "child.unref();",
+        'console.log("PARENT_EXITED pid=" + child.pid);',
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(path.join(ws, "hang.mjs"), "setInterval(() => {}, 1000);\n", "utf8");
+
+    // 1. Subdirectory cwd resolves inside workspace root
+    const subRes = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: ["subcheck.mjs"],
+      cwd: "packages/app",
+    });
+    expect(subRes.ok).toBe(true);
+    expect(subRes.stdout).toContain("SUB_CWD=");
+    expect(subRes.stdout).toContain("packages");
+    expect(subRes.stdout).toContain("app");
+
+    // 2. Out-of-bounds ../outside cwd is rejected with invalid_path
+    const outsideCwd = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: ["subcheck.mjs"],
+      cwd: "../outside",
+    });
+    expect(outsideCwd.ok).toBe(false);
+    expect(outsideCwd.code).toBe("invalid_path");
+
+    // 3. Real spawned child process receives stripped env without OPENAI_API_KEY / DESK_ACCESS_TOKEN / CUSTOM_APP_SECRET while preserving DESK_PROJECT_ROOT
+    const syntheticApiKey = ["s", "k", "-canary-must-not-leak"].join("");
+    const secretProbe = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: ["check-secrets.mjs", ws],
+      env: {
+        ...process.env,
+        OPENAI_API_KEY: syntheticApiKey,
+        DESK_ACCESS_TOKEN: "desk-token-canary",
+        CUSTOM_APP_SECRET: "super-secret-canary",
+      },
+    });
+    expect(secretProbe.ok).toBe(true);
+    expect(JSON.parse((secretProbe.stdout ?? "").trim())).toEqual({
+      openai: false,
+      deskToken: false,
+      customSecret: false,
+      rootSet: true,
+    });
+
+    // 4. Grandchild holding inherited stdout/stderr drains via 250ms post-exit grace without hanging 12s
+    const drainRes = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: ["pipe-leak.mjs"],
+    });
+    const leakedPidMatch = /pid=(\d+)/.exec(drainRes.stdout ?? "");
+    if (leakedPidMatch?.[1]) {
+      try {
+        process.kill(Number(leakedPidMatch[1]));
+      } catch {
+        // Grandchild may already have exited
+      }
+    }
+    expect(drainRes.ok).toBe(true);
+    expect(drainRes.stdout).toContain("PARENT_EXITED");
+    expect(drainRes.durationMs ?? 99_999).toBeLessThan(4_000);
+
+    // 5. Hung child process is forcefully terminated on timeoutMs
+    const hangRes = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: ["hang.mjs"],
+      timeoutMs: 350,
+    });
+    expect(hangRes.ok).toBe(false);
+    expect(hangRes.timedOut).toBe(true);
+  });
 });

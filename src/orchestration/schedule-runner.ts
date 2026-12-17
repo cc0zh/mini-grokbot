@@ -1,10 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DeskCreateScheduleBody, DeskRunScheduleResponse } from "../contracts/desk-views.js";
-import type { AttentionItemType, Schedule, ScheduleKind } from "../contracts/domain.js";
-import type {
-  ScheduleExternalDigests,
-  ScheduleExternalProbePort,
-} from "../contracts/schedule-probe-port.js";
+import type { AttentionItemType, Schedule, ScheduleKind, Topic } from "../contracts/domain.js";
 import type { DeskUpdateReason } from "../contracts/session-state.js";
 import { startUnrefInterval, type UnrefTimer } from "../contracts/timers.js";
 import type { WorkflowPresetId } from "../contracts/workflow-schemas.js";
@@ -22,6 +18,16 @@ import {
   type WorkspaceManifestEntry,
 } from "../state/workspace-fs.js";
 import { dispatchWorker } from "./desk-actions.js";
+
+export type ScheduleDigestMap = Readonly<Record<string, string | null | undefined>>;
+
+export interface ScheduleProbeLike {
+  probe(input: {
+    readonly schedule: Schedule;
+    readonly topic: Topic | null;
+    readonly signal?: AbortSignal;
+  }): Promise<ScheduleDigestMap | null | undefined> | ScheduleDigestMap | null | undefined;
+}
 
 export type ScheduleEvaluationResult =
   | {
@@ -109,7 +115,7 @@ function computeScheduleWorkspaceDigest(workspacePath: string | null | undefined
 export function buildScheduleDigestInput(
   store: DeskStore,
   schedule: Schedule,
-  externalDigests?: ScheduleExternalDigests | null,
+  externalDigests?: ScheduleDigestMap | null,
 ): string {
   const { topic, workers, rules, experiences } = store.transaction(() => {
     const t = store.getTopic(schedule.topicId);
@@ -137,10 +143,10 @@ export function buildScheduleDigestInput(
 }
 
 export async function probeScheduleExternalDigestsSafe(
-  externalProbe: ScheduleExternalProbePort | undefined,
+  externalProbe: ScheduleProbeLike | undefined,
   store: DeskStore,
   schedule: Schedule,
-): Promise<ScheduleExternalDigests | undefined> {
+): Promise<ScheduleDigestMap | undefined> {
   if (!externalProbe) return undefined;
   const topic = store.transaction(() => store.getTopic(schedule.topicId), "BEGIN");
   try {
@@ -523,7 +529,7 @@ export function runScheduleNowOp(
   scheduleId: string,
   options: {
     digestInput?: string;
-    externalDigests?: ScheduleExternalDigests | null;
+    externalDigests?: ScheduleDigestMap | null;
     nowMs?: number;
     onLaunchWorker?: (workerSessionId: string, taskPrompt: string) => void;
     onLaunchWorkflow?: (launch: {

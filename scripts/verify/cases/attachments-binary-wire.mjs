@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { deflateSync } from "node:zlib";
+import { serve } from "@hono/node-server";
 import { MAX_IMAGE_RAW_BYTES } from "../../../dist/contracts/attachment-schemas.js";
 import { createService } from "../../../dist/transport/service.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
@@ -35,8 +37,8 @@ function makeTinyPng() {
   ]);
 }
 
-export default async function verifyMultimodalImageLoop() {
-  const token = `mm-smoke-${randomUUID()}`;
+export default async function verifyAttachmentsBinaryWire() {
+  const token = `att-wire-${randomUUID()}`;
   const service = createService({
     dbPath: ":memory:",
     accessToken: token,
@@ -47,32 +49,43 @@ export default async function verifyMultimodalImageLoop() {
       DESK_DISABLE_MEMORY_COMPACTION: "1",
     },
   });
+  const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
   try {
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${server.address().port}`;
     const png = makeTinyPng();
     const expectedSha = createHash("sha256").update(png).digest("hex");
-    const up = await service.app.request("/api/v1/desk/attachments", {
+
+    const up = await fetch(`${origin}/api/v1/desk/attachments`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "image/png" },
       body: new Uint8Array(png),
+      signal: AbortSignal.timeout(5_000),
     });
     assert.equal(up.status, 200);
     assert.equal((await up.json()).sha256, expectedSha);
 
-    const dl = await service.app.request(`/api/v1/desk/attachments/${expectedSha}`, {
+    const dl = await fetch(`${origin}/api/v1/desk/attachments/${expectedSha}`, {
       headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
     });
     assert.equal(dl.status, 200);
+    assert.equal(dl.headers.get("content-type"), "image/png");
     assert.equal(Buffer.from(await dl.arrayBuffer()).equals(png), true);
 
     const tooLarge = Buffer.alloc(MAX_IMAGE_RAW_BYTES + 64, 0x41);
     png.copy(tooLarge, 0);
-    const rej = await service.app.request("/api/v1/desk/attachments", {
+    const rej = await fetch(`${origin}/api/v1/desk/attachments`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "image/png" },
       body: new Uint8Array(tooLarge),
+      signal: AbortSignal.timeout(5_000),
     });
     assert.equal(rej.status, 413);
+    assert.equal((await rej.json()).error.code, "image_too_large");
   } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
     service.close();
   }
 }
