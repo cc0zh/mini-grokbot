@@ -1,4 +1,4 @@
-import type { DeskSseEventName } from "../contracts/index.js";
+import type { DeskSseEventName } from "../contracts/domain.js";
 import type { KernelEffect } from "../governance/turn-kernel.js";
 import type { DeskSseDataMap } from "./desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";

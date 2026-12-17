@@ -1,19 +1,19 @@
 import {
   type DeskQueuedUpdate,
-  type DeskSituationSnapshot,
-  type DispatchedWorkerRecord,
   type EpochFenceToken,
-  MAX_ACTIVE_COWORKERS,
   mintEpochFenceToken,
   type WorkerReceipt,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
+import type { DispatchedWorkerRecord } from "../contracts/receipt-schemas.js";
+import { MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { resolveCallbackDispatchAllowancesInTx } from "./empirical-settlement-ops.js";
 import { recallControlRulesForPromptInTx } from "./memory-operations.js";
-import type { EngineTurnDescriptor, RoleSpec } from "./role-specs.js";
+import type { EngineTurnDescriptor, RoleSpecCore } from "./role-specs.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
 import { collectControlWorkspaceRoots, prepareControlTurnSkills } from "./skill-sessions.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
@@ -80,7 +80,7 @@ export function resolveTurnFence(
   return turn.fence ?? mintEpochFenceToken(turn.threadId, turn.epoch);
 }
 
-export function createControlPlaneRoleSpec(): RoleSpec {
+export function createControlPlaneRoleSpec(): RoleSpecCore {
   const sessionKind = "secretary" as const;
   const capabilities = DispatchPolicy.resolveCapabilities(sessionKind);
   return {
@@ -189,8 +189,7 @@ export function createControlPlaneRoleSpec(): RoleSpec {
           plane: "control",
           sessionKind,
           actorTopicId: loaded.actorTopicId,
-          toolHandlers: controlTools.toolHandlers,
-          handlers: controlTools.handlers,
+          toolHandlers: controlTools,
         },
         prepareFailureEvidence: ({ evidence }) => evidence,
         onBeforeSettleInTx: () => false,

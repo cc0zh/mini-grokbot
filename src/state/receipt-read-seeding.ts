@@ -3,8 +3,8 @@ import {
   FILE_READ_TOOL_SET,
   FILE_WRITE_TOOL_SET,
   MULTI_FILE_READ_TOOL_SET,
-  type WorkspaceManifest,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
+import type { WorkspaceManifest } from "../contracts/workspace-schemas.js";
 import {
   evaluateDirectReadSlice,
   parseGrepMatchesByPath,

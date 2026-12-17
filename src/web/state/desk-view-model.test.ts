@@ -1,17 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type {
-  AttentionItem,
-  Checkpoint,
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
-  Message,
-  TaskMeta,
-  TaskTodo,
-  WorkerState,
-  WorkflowBlueprint,
-  WorkflowRunSummary,
-} from "../../contracts/index.js";
+} from "../../contracts/desk-views.js";
+import type { AttentionItem, Message } from "../../contracts/domain.js";
+import type { WorkerState } from "../../contracts/session-state.js";
+import type { WorkflowBlueprint, WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
+import type { Checkpoint, TaskMeta, TaskTodo } from "../../contracts/workspace-schemas.js";
 import {
   collectSessionFileTouches,
   collectVisibleWorkflows,
@@ -201,7 +197,11 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
           rewoundIds.length > 0
             ? makeEmptyTaskMeta({
                 rewoundMessageGroups: [
-                  { checkpointId: "cp-1", anchorMessageId: null, excludedMessageIds: rewoundIds },
+                  {
+                    checkpointId: "cp-1",
+                    anchorMessageId: null,
+                    excludedMessageIds: rewoundIds,
+                  },
                 ],
               })
             : null,
@@ -276,7 +276,10 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
         createdAt: iso,
         updatedAt: iso,
         resolvedAt: null,
-        payload: { needs_user_input: "Use Redis or SQLite?", options: ["SQLite", "Redis"] },
+        payload: {
+          needs_user_input: "Use Redis or SQLite?",
+          options: ["SQLite", "Redis"],
+        },
       },
     ];
     if (!items[0] || !items[1]) throw new Error("missing items");
@@ -419,7 +422,12 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       {},
       {
         type: "run_started",
-        evt: { threadId: "w-1", runId: "r-old", role: "coworker", topicId: "t-1" },
+        evt: {
+          threadId: "w-1",
+          runId: "r-old",
+          role: "coworker",
+          topicId: "t-1",
+        },
       },
     );
     streams = reduceLiveStreams(streams, {
@@ -433,22 +441,43 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     });
     streams = reduceLiveStreams(streams, {
       type: "run_started",
-      evt: { threadId: "w-1", runId: "r-new", role: "coworker", topicId: "t-1" },
+      evt: {
+        threadId: "w-1",
+        runId: "r-new",
+        role: "coworker",
+        topicId: "t-1",
+      },
     });
     streams = reduceLiveStreams(streams, {
       type: "text_delta",
-      evt: { threadId: "w-1", runId: "r-new", role: "coworker", delta: "first-turn" },
+      evt: {
+        threadId: "w-1",
+        runId: "r-new",
+        role: "coworker",
+        delta: "first-turn",
+      },
     });
     // Out-of-order stale delta ignored
     streams = reduceLiveStreams(streams, {
       type: "text_delta",
-      evt: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "zombie" },
+      evt: {
+        threadId: "w-1",
+        runId: "r-old",
+        role: "coworker",
+        delta: "zombie",
+      },
     });
     expect(streams["w-1"]?.text).toBe("first-turn");
     // Multi-turn reset replaces prior turn draft cleanly
     streams = reduceLiveStreams(streams, {
       type: "text_delta",
-      evt: { threadId: "w-1", runId: "r-new", role: "coworker", delta: "final-turn", reset: true },
+      evt: {
+        threadId: "w-1",
+        runId: "r-new",
+        role: "coworker",
+        delta: "final-turn",
+        reset: true,
+      },
     });
     expect(streams["w-1"]?.text).toBe("final-turn");
 
@@ -482,11 +511,21 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     });
     proj = reduceDeskProjection(proj, {
       type: "sse_run_started",
-      evt: { threadId: "secretary", runId: "run-fail-1", role: "secretary", topicId: null },
+      evt: {
+        threadId: "secretary",
+        runId: "run-fail-1",
+        role: "secretary",
+        topicId: null,
+      },
     });
     proj = reduceDeskProjection(proj, {
       type: "sse_text_delta",
-      evt: { threadId: "secretary", runId: "run-fail-1", role: "secretary", delta: "partial..." },
+      evt: {
+        threadId: "secretary",
+        runId: "run-fail-1",
+        role: "secretary",
+        delta: "partial...",
+      },
     });
     const reqMeta = {
       gen: proj.sessionReqGen + 1,
@@ -495,9 +534,16 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       atStreamSeq: proj.nextStreamSeq,
       isResync: false,
     };
-    proj = reduceDeskProjection(proj, { type: "begin_session_sync", req: reqMeta });
+    proj = reduceDeskProjection(proj, {
+      type: "begin_session_sync",
+      req: reqMeta,
+    });
     const failedSession = {
-      session: { id: "secretary", sessionKind: "secretary", handoffSummary: null },
+      session: {
+        id: "secretary",
+        sessionKind: "secretary",
+        handoffSummary: null,
+      },
       topic: null,
       messages: [
         {
@@ -566,9 +612,26 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
           agentType: "worker",
           promptTemplate: "go",
         },
-        { nodeId: "b0", kind: "task", title: "B0", agentType: "worker", promptTemplate: "impl" },
-        { nodeId: "b1", kind: "task", title: "B1", agentType: "worker", promptTemplate: "impl" },
-        { nodeId: "join", kind: "join", title: "Join", strategy: "human_compare_pick" },
+        {
+          nodeId: "b0",
+          kind: "task",
+          title: "B0",
+          agentType: "worker",
+          promptTemplate: "impl",
+        },
+        {
+          nodeId: "b1",
+          kind: "task",
+          title: "B1",
+          agentType: "worker",
+          promptTemplate: "impl",
+        },
+        {
+          nodeId: "join",
+          kind: "join",
+          title: "Join",
+          strategy: "human_compare_pick",
+        },
       ],
       edges: [
         {
@@ -605,9 +668,15 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
           kind: "assistant_turn",
           createdAt: "2026-01-01T00:00:00Z",
           message: { id: "m-1" },
-          checkpointAnchor: { checkpoint: { id: "cp-1", files: [{ path: "src/a.ts" }] } },
+          checkpointAnchor: {
+            checkpoint: { id: "cp-1", files: [{ path: "src/a.ts" }] },
+          },
           toolReceipts: [
-            { receiptId: "r1", toolName: "write_project_file", targetPath: "src/a.ts" },
+            {
+              receiptId: "r1",
+              toolName: "write_project_file",
+              targetPath: "src/a.ts",
+            },
           ],
         } as unknown as StreamBlock,
       ],
@@ -624,7 +693,14 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     expect(touches.get("src/b.ts")?.count).toBe(1);
 
     const quoted = composeMessageWithQuotes(
-      [{ id: "q1", source: "file", label: "src/a.ts:10-12", excerpt: "const b = 3;" }],
+      [
+        {
+          id: "q1",
+          source: "file",
+          label: "src/a.ts:10-12",
+          excerpt: "const b = 3;",
+        },
+      ],
       "请简化这里",
     );
     expect(quoted).toContain("> [src/a.ts:10-12]");
@@ -679,9 +755,24 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       shaD,
     ]);
     const initialSlots = [
-      { localId: "slot-0", previewUrl: "blob:0", status: "uploading" as const, sha256: null },
-      { localId: "slot-1", previewUrl: "blob:1", status: "uploading" as const, sha256: null },
-      { localId: "slot-2", previewUrl: "blob:2", status: "ready" as const, sha256: shaB },
+      {
+        localId: "slot-0",
+        previewUrl: "blob:0",
+        status: "uploading" as const,
+        sha256: null,
+      },
+      {
+        localId: "slot-1",
+        previewUrl: "blob:1",
+        status: "uploading" as const,
+        sha256: null,
+      },
+      {
+        localId: "slot-2",
+        previewUrl: "blob:2",
+        status: "ready" as const,
+        sha256: shaB,
+      },
     ];
     const s1 = reconcileAttachmentSlotUpdate(initialSlots, "slot-1", {
       localId: "slot-1",

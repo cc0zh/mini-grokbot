@@ -1,4 +1,5 @@
-import type { AttentionItemType, WorkerState } from "../contracts/index.js";
+import type { AttentionItemType } from "../contracts/domain.js";
+import type { WorkerState } from "../contracts/session-state.js";
 import { AttentionPolicy } from "./execution-policies.js";
 
 export type AskRelayWorkerPhase =

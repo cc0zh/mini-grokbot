@@ -1,23 +1,21 @@
 import { randomUUID } from "node:crypto";
+import type { DeskTopicView, StageLoopView } from "../contracts/desk-views.js";
 import type {
-  Checkpoint,
   CreateTopicBody,
   DeskCreateSessionBody,
-  DeskTopicView,
   DeskUpdateTaskMetaBody,
+  deskRewindCheckpointPreviewSchema,
+  Topic,
+  WorkerSession,
+} from "../contracts/domain.js";
+import { CAPABILITY_PACK_IDS, MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
+import type {
+  Checkpoint,
   FileExplainEntry,
   RewindCheckpointMode,
   SessionHandoffResult,
-  StageLoopView,
   TaskMeta,
-  Topic,
-  WorkerSession,
-} from "../contracts/index.js";
-import {
-  CAPABILITY_PACK_IDS,
-  type deskRewindCheckpointPreviewSchema,
-  MAX_ACTIVE_COWORKERS,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import { RewindPolicy } from "../governance/content-policies.js";
 import {
   applyPreparedRewindFs,

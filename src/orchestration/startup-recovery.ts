@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import { type DeskQueuedUpdate, workerReceiptSchema } from "../contracts/index.js";
+import { type DeskQueuedUpdate, workerReceiptSchema } from "../contracts/domain.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";

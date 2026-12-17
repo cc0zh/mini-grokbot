@@ -1,53 +1,30 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-} from "../contracts/index.js";
+} from "../contracts/driver-port.js";
+import {
+  createDeterministicVirtualClock,
+  type DeterministicVirtualClock,
+} from "../contracts/virtual-clock.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
+import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 import { WORKER_LIFECYCLE_POLICIES } from "./worker-lifecycle.js";
 
-function makeInertDriver(): AgentTurnDriver {
-  return {
-    getPaidLlmCallCount: () => 0,
-    formatDeskUpdates: () => "<desk-updates></desk-updates>",
-    formatDeskDispatch: () => "",
-    distillTopicMemory: async () => ({
-      ok: true,
-      rawText: '{"noop":true,"candidates":[]}',
-      noop: true,
-      candidates: [],
-    }),
-    executeTurn: async () => ({
-      status: "completed",
-      finalTurnText: "ok",
-      lastAnyTurnText: "ok",
-      stopReason: "stop",
-      errorMessage: null,
-      blockedToolAttempts: [],
-      llmTurnCount: 1,
-      toolCallCount: 0,
-      historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
-      evidence: {
-        dispatchedWorkers: [],
-        changedFiles: [],
-        verificationNotes: [],
-        askRequest: null,
-      },
-    }),
-  };
-}
+const makeInertDriver = createInertTurnDriver;
 
 describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
   const tempDirs: string[] = [];
   const coordinators: DeskCoordinator[] = [];
   const dbs: Array<{ close(): void }> = [];
+  const clocks: DeterministicVirtualClock[] = [];
 
   const makeTempDir = (prefix: string): string => {
     const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -56,7 +33,9 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
   };
 
   afterEach(() => {
-    vi.useRealTimers();
+    while (clocks.length > 0) {
+      clocks.pop()?.uninstall();
+    }
     while (coordinators.length > 0) {
       coordinators.pop()?.stop();
     }
@@ -69,8 +48,10 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     }
   });
 
-  it("enforces RunWatchdog idle timeout, extendLease clamping, and chain_hard ceiling under fake timers", () => {
-    vi.useFakeTimers();
+  it("enforces RunWatchdog idle timeout, extendLease clamping, and chain_hard ceiling under deterministic virtual clock", () => {
+    const clock = createDeterministicVirtualClock(10_000);
+    clock.install();
+    clocks.push(clock);
     const causes: TimeoutCause[] = [];
     const now0 = performance.now();
     const dog = new RunWatchdog(
@@ -88,7 +69,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     );
 
     dog.setIdle("idle_model");
-    vi.advanceTimersByTime(500);
+    clock.advanceByMs(500);
     // Activity extends lease and clears idle cause
     dog.setIdle(undefined);
     const extended = dog.extendLease(performance.now());
@@ -96,7 +77,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     expect(extended).toBeLessThanOrEqual(now0 + 8_000);
 
     // Advance past maxRunTimeoutMs (8s) -> triggers run_hard
-    vi.advanceTimersByTime(8_500);
+    clock.advanceByMs(8_500);
     expect(causes).toEqual(["run_hard"]);
     dog.dispose();
 

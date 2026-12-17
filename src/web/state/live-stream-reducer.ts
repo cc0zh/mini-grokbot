@@ -27,7 +27,11 @@ export type LiveStreamAction =
   | { readonly type: "text_delta"; readonly evt: DeskSseTextDeltaData }
   | { readonly type: "thinking_delta"; readonly evt: DeskSseThinkingDeltaData }
   | { readonly type: "tool_activity"; readonly evt: DeskSseToolActivityData }
-  | { readonly type: "clear_settled"; readonly threadId: string; readonly runId?: string };
+  | {
+      readonly type: "clear_settled";
+      readonly threadId: string;
+      readonly runId?: string;
+    };
 
 export function reduceLiveStreams(
   state: Readonly<Record<string, LiveThreadStream>>,
@@ -50,7 +54,10 @@ export function reduceLiveStreams(
     prev?.runId === runId ? prev : { threadId, runId, text: "", thinking: "", activities: [] };
 
   if (action.type === "run_started") {
-    return { ...state, [threadId]: { threadId, runId, text: "", thinking: "", activities: [] } };
+    return {
+      ...state,
+      [threadId]: { threadId, runId, text: "", thinking: "", activities: [] },
+    };
   }
   if (action.type === "text_delta") {
     const nextText = action.evt.reset ? action.evt.delta : base.text + action.evt.delta;

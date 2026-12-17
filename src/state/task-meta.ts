@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { workerReceiptSchema } from "../contracts/domain.js";
 import {
   type TaskLifecycleMode,
   type TaskMeta,
@@ -6,8 +7,7 @@ import {
   type TaskStageVisit,
   type TaskTodo,
   taskMetaSchema,
-  workerReceiptSchema,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import {
   parseRawThreadMeta,
   parseTaskMetaFromThreadRow,

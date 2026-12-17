@@ -2,18 +2,18 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type {
-  AgentTurnDriver,
-  AgentTurnExecutionRequest,
-  AgentTurnExecutionResult,
-  EmpiricalTurnEvidence,
-} from "../contracts/index.js";
+import type { AgentTurnExecutionResult } from "../contracts/driver-port.js";
+import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import { DeskEventBus } from "./desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import {
+  createControlledTurnDriver,
+  type ControlledPendingTurn as PendingTurn,
+} from "./driver-test-fixture.js";
 import { LiveHandleRegistry } from "./live-handles.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import {
@@ -51,34 +51,7 @@ function makeTurnResult(params: {
   };
 }
 
-interface PendingTurn {
-  readonly request: AgentTurnExecutionRequest;
-  readonly resolve: (result: AgentTurnExecutionResult) => void;
-  readonly reject: (err: unknown) => void;
-}
-
-function createControlledDriver() {
-  const byRunId = new Map<string, PendingTurn>();
-  const ordered: PendingTurn[] = [];
-  const driver: AgentTurnDriver = {
-    getPaidLlmCallCount: () => ordered.length,
-    formatDeskUpdates: (updates) => updates.map((u) => `[${u.kind}:${u.summary}]`).join("\n"),
-    formatDeskDispatch: (info) => `[dispatch:${info.workerSessionId}:${info.brief}]`,
-    distillTopicMemory: async () => ({
-      ok: true,
-      rawText: '{"noop":true,"candidates":[]}',
-      noop: true,
-      candidates: [],
-    }),
-    executeTurn: (request) =>
-      new Promise<AgentTurnExecutionResult>((resolve, reject) => {
-        const entry: PendingTurn = { request, resolve, reject };
-        byRunId.set(request.runId, entry);
-        ordered.push(entry);
-      }),
-  };
-  return { driver, byRunId, ordered };
-}
+const createControlledDriver = createControlledTurnDriver;
 
 async function flushTurnLoop(ticks = 4): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {

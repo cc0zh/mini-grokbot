@@ -3,10 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
-import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { openDatabase } from "../state/db.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
+import { createInertTurnDriver } from "./driver-test-fixture.js";
 
 it.each([1, 2])(
   "promotes %i isolated branches with concurrent parent files and restores the entire checkpoint",
@@ -21,11 +20,7 @@ it.each([1, 2])(
       DESK_DISABLE_WATCHDOG: "1",
       DESK_DISABLE_MEMORY_COMPACTION: "1",
     };
-    const driver = createAgentTurnDriver({
-      env,
-      capabilityRegistry: createTopicCapabilityRegistry(() => ["project_fs"]),
-    });
-    const desk = new DeskCoordinator(db, driver, env);
+    const desk = new DeskCoordinator(db, createInertTurnDriver(), env);
     try {
       const topic = desk.createTopic({
         title: "Concurrent promotion",

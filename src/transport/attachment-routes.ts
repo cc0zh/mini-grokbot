@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Hono } from "hono";
-import {
-  type AttachmentCasPort,
-  httpEndpoints,
-  MAX_IMAGE_BASE64_CHARS,
-} from "../contracts/index.js";
+import type { z } from "zod";
+import type { AttachmentCasPort } from "../contracts/attachment-port.js";
+import { MAX_IMAGE_BASE64_CHARS } from "../contracts/attachment-schemas.js";
+import { httpEndpoints } from "../contracts/http.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import {
   previewWorkspaceFile,
@@ -12,22 +11,29 @@ import {
   readWorkspaceRawFile,
 } from "../state/workspace-fs.js";
 
-const canRoundTripText = (text: string | undefined) =>
-  text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
-
-export const canRoundTripJson = (value: unknown): boolean => {
-  if (typeof value === "string") return canRoundTripText(value);
-  if (Array.isArray(value)) return value.every(canRoundTripJson);
-  if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
-  return true;
-};
+type AttachmentBodyParser = <S extends z.ZodTypeAny>(
+  req: { json(): Promise<unknown> },
+  schema: S,
+  options?: {
+    readonly fallbackOnMalformedJson?: unknown;
+    readonly rejectRaw?: (rawJson: unknown) => boolean;
+  },
+) => Promise<
+  | { readonly ok: true; readonly data: z.output<S> }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid_request" | "precheck_rejected";
+    }
+>;
 
 const RASTER_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_SVG_PREVIEW_BYTES = 256 * 1024;
 const HEADER_PROBE_BYTES = 65_536;
 
 function readSvgTextPreview(wp: string, relPath: string): unknown {
-  const raw = readWorkspaceRawFile(wp, relPath, { maxBytes: MAX_SVG_PREVIEW_BYTES + 1 });
+  const raw = readWorkspaceRawFile(wp, relPath, {
+    maxBytes: MAX_SVG_PREVIEW_BYTES + 1,
+  });
   if (!raw.ok) return raw;
   const truncated = raw.size > MAX_SVG_PREVIEW_BYTES;
   const slice = truncated ? raw.bytes.subarray(0, MAX_SVG_PREVIEW_BYTES) : raw.bytes;
@@ -138,12 +144,21 @@ export function readProjectFileWithVision(params: {
 }): unknown {
   const { topicId, wp, relPath, env, attachmentCas, options } = params;
   if (!wp) return { ok: false, code: "workspace_not_bound" };
-  const head = readWorkspaceRawFile(wp, relPath, { maxBytes: HEADER_PROBE_BYTES });
+  const head = readWorkspaceRawFile(wp, relPath, {
+    maxBytes: HEADER_PROBE_BYTES,
+  });
   if (!head.ok) return head;
   const raster = ImagePolicy.inspectRasterImage(head.bytes, head.size);
   if (raster.matchedRasterHeader) {
     const supportsVision = options?.supportsVision ?? ImagePolicy.resolveVisionSupport(env);
-    return readRasterProjectImage({ wp, relPath, supportsVision, attachmentCas, head, raster });
+    return readRasterProjectImage({
+      wp,
+      relPath,
+      supportsVision,
+      attachmentCas,
+      head,
+      raster,
+    });
   }
   if (!raster.isSvgText && RASTER_IMAGE_EXTS.has(head.ext)) {
     return {
@@ -174,31 +189,50 @@ function isOversizedBase64Object(rawJson: unknown): boolean {
   return typeof b64 === "string" && b64.length > MAX_IMAGE_BASE64_CHARS + 65_536;
 }
 
-export function registerAttachmentRoutes(app: Hono, attachments: AttachmentCasPort): void {
+export function registerAttachmentRoutes(
+  app: Hono,
+  attachments: AttachmentCasPort,
+  parseJsonBody: AttachmentBodyParser,
+): void {
   const ep = httpEndpoints;
 
   app.post(ep.deskUploadAttachment.path, async (c) => {
     const declaredLen = Number(c.req.header("content-length") || "0");
     if (declaredLen > 6_000_000) {
       return c.json(
-        ep.deskUploadAttachment.json[413].parse({ error: { code: "image_too_large" } }),
+        ep.deskUploadAttachment.json[413].parse({
+          error: { code: "image_too_large" },
+        }),
         413,
       );
     }
     const isJson = (c.req.header("content-type") || "").toLowerCase().includes("application/json");
     let rawBytes: Uint8Array | null = null;
     if (isJson) {
-      const rawJson = await c.req.json().catch(() => undefined);
-      if (isOversizedBase64Object(rawJson)) {
+      const body = await parseJsonBody(c.req, ep.deskUploadAttachment.request.body, {
+        rejectRaw: isOversizedBase64Object,
+      });
+      if (!body.ok) {
+        if (body.reason === "precheck_rejected") {
+          return c.json(
+            ep.deskUploadAttachment.json[413].parse({
+              error: { code: "image_too_large" },
+            }),
+            413,
+          );
+        }
         return c.json(
-          ep.deskUploadAttachment.json[413].parse({ error: { code: "image_too_large" } }),
-          413,
+          ep.deskUploadAttachment.json[400].parse({
+            error: { code: "invalid_request" },
+          }),
+          400,
         );
       }
-      const body = ep.deskUploadAttachment.request.body.safeParse(rawJson);
-      if (!body.success || body.data === null || !canRoundTripJson(body.data)) {
+      if (body.data === null) {
         return c.json(
-          ep.deskUploadAttachment.json[400].parse({ error: { code: "invalid_request" } }),
+          ep.deskUploadAttachment.json[400].parse({
+            error: { code: "invalid_request" },
+          }),
           400,
         );
       }
@@ -209,7 +243,9 @@ export function registerAttachmentRoutes(app: Hono, attachments: AttachmentCasPo
     }
     if (!rawBytes || rawBytes.byteLength === 0) {
       return c.json(
-        ep.deskUploadAttachment.json[400].parse({ error: { code: "invalid_request" } }),
+        ep.deskUploadAttachment.json[400].parse({
+          error: { code: "invalid_request" },
+        }),
         400,
       );
     }
@@ -217,12 +253,16 @@ export function registerAttachmentRoutes(app: Hono, attachments: AttachmentCasPo
     if (!inspected.ok) {
       if (inspected.code === "image_too_large") {
         return c.json(
-          ep.deskUploadAttachment.json[413].parse({ error: { code: "image_too_large" } }),
+          ep.deskUploadAttachment.json[413].parse({
+            error: { code: "image_too_large" },
+          }),
           413,
         );
       }
       return c.json(
-        ep.deskUploadAttachment.json[400].parse({ error: { code: inspected.code } }),
+        ep.deskUploadAttachment.json[400].parse({
+          error: { code: inspected.code },
+        }),
         400,
       );
     }
@@ -239,14 +279,18 @@ export function registerAttachmentRoutes(app: Hono, attachments: AttachmentCasPo
     const params = ep.deskGetAttachment.request.params.safeParse(c.req.param());
     if (!params.success) {
       return c.json(
-        ep.deskGetAttachment.json[400].parse({ error: { code: "invalid_request" } }),
+        ep.deskGetAttachment.json[400].parse({
+          error: { code: "invalid_request" },
+        }),
         400,
       );
     }
     const record = attachments.get(params.data.sha256);
     if (!record) {
       return c.json(
-        ep.deskGetAttachment.json[404].parse({ error: { code: "attachment_not_found" } }),
+        ep.deskGetAttachment.json[404].parse({
+          error: { code: "attachment_not_found" },
+        }),
         404,
       );
     }

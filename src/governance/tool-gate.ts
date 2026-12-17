@@ -1,15 +1,15 @@
 import { createHash } from "node:crypto";
+import type { SessionKind } from "../contracts/session-state.js";
 import {
   type AgentType,
   type CapabilityPackId,
   getToolCatalogEntry,
   isToolAllowedAtDepth,
-  type SessionKind,
-  type SnapshotSandboxMode,
   TESTER_DEFAULT_WRITE_SCOPE,
   type ToolCatalogEntry,
   type ToolRiskKind,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
+import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
 
@@ -134,6 +134,7 @@ export interface ToolGateContext {
   sandboxMode?: SnapshotSandboxMode | undefined;
   callerDepth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
+  onDecisionLog?: ((jsonLine: string) => void) | undefined;
 }
 
 export interface RoleToolPolicyInput {
@@ -150,6 +151,7 @@ export interface RoleToolPolicyInput {
   sandboxMode?: SnapshotSandboxMode | undefined;
   callerDepth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
+  onDecisionLog?: ((jsonLine: string) => void) | undefined;
 }
 
 export type RoleToolPolicyDecision =
@@ -490,7 +492,8 @@ export function createToolGate(context: ToolGateContext): ToolGate {
     decision: "allow" | "deny",
     reason?: ToolGateDenialCode,
   ) => {
-    console.log(
+    if (!context.onDecisionLog) return;
+    context.onDecisionLog(
       JSON.stringify({
         type: "tool_gate",
         runId: context.runId,

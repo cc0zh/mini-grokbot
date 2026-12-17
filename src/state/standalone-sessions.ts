@@ -1,9 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  FrozenSessionL1Memory,
-  InheritedFileReadBaseline,
-  Message,
-} from "../contracts/index.js";
+import type { Message } from "../contracts/domain.js";
+import type { FrozenSessionL1Memory } from "../contracts/memory-schemas.js";
+import type { InheritedFileReadBaseline } from "../contracts/receipt-schemas.js";
 import {
   messageFromRow,
   parseRawThreadMeta,

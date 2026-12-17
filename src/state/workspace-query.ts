@@ -1,6 +1,9 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { TOOL_OUTPUT_SPILL_MAX_BYTES, TOOL_OUTPUT_SPILL_REL_DIR } from "../contracts/index.js";
+import {
+  TOOL_OUTPUT_SPILL_MAX_BYTES,
+  TOOL_OUTPUT_SPILL_REL_DIR,
+} from "../contracts/tool-output.js";
 import { isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 import { createWorkspaceIgnoreMatcher, isMandatoryWorkspaceIgnored } from "./workspace-ignore.js";
 

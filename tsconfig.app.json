@@ -1,0 +1,29 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": ".mgb-tmp/tsc-types",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.app.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./tsconfig.contracts.json"
+    },
+    {
+      "path": "./tsconfig.governance.json"
+    }
+  ],
+  "include": [
+    "src/state/**/*.ts",
+    "src/runtime/**/*.ts",
+    "src/orchestration/**/*.ts",
+    "src/transport/**/*.ts",
+    "src/web/**/*.ts",
+    "src/web/**/*.tsx",
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx",
+    "src/**/*.spec.ts",
+    "src/**/*.spec.tsx"
+  ]
+}

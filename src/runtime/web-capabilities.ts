@@ -1,4 +1,4 @@
-import { setTimeout as waitMs } from "node:timers/promises";
+import { startUnrefTimer } from "../contracts/timers.js";
 import { cancelResponseBodySafe } from "./schedule-probe-http.js";
 import {
   DEFAULT_WEB_USER_AGENT,
@@ -17,6 +17,7 @@ import {
   guardedWebFetch,
   isWebFetchDenied,
   type WebFetchDnsLookup,
+  type WebFetchFn,
   type WebFetchGuardOptions,
 } from "./web-fetch-guard.js";
 
@@ -58,7 +59,7 @@ export interface WebCapabilityProvider {
 }
 
 export interface WebCapabilityProviderOptions {
-  fetchImpl?: typeof fetch;
+  fetchImpl?: WebFetchFn;
   lookupImpl?: WebFetchDnsLookup;
   allowLoopbackForTesting?: boolean;
   allowedLoopbackOriginsForTesting?: ReadonlySet<string>;
@@ -75,7 +76,9 @@ const WEB_FETCH_FALLBACK_HINT =
 
 async function delayRetry(ms: number): Promise<void> {
   if (ms <= 0) return;
-  await waitMs(ms);
+  await new Promise<void>((resolve) => {
+    startUnrefTimer(resolve, ms);
+  });
 }
 
 function isDeepSeekHost(baseUrl?: string): boolean {

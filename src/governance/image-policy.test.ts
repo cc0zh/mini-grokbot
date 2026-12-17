@@ -4,7 +4,7 @@ import {
   MAX_IMAGE_PIXELS,
   MAX_IMAGE_RAW_BYTES,
   MAX_MESSAGE_ATTACHMENTS,
-} from "../contracts/index.js";
+} from "../contracts/attachment-schemas.js";
 import { ImagePolicy } from "./image-policy.js";
 
 function makeRng(seed: number): () => number {

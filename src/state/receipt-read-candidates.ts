@@ -1,15 +1,15 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
 import {
   FILE_READ_TOOL_SET,
   FILE_TARGET_TOOL_SET,
   MULTI_FILE_READ_TOOL_SET,
-  normalizeWorkspaceRelPath,
-  type ToolExecutionCapture,
   TREE_HASH_EXEC_TOOL_SET,
-  type WorkspaceManifest,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
+import type { WorkspaceManifest } from "../contracts/workspace-schemas.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 import type { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
 

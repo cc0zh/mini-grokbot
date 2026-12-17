@@ -1,20 +1,24 @@
+import { estimateTextTokens } from "../contracts/domain.js";
+import type {
+  CollectedSessionContextData,
+  RawDispatcherContextData,
+  RawSessionContextData,
+  RawWorkerContextData,
+} from "../contracts/driver-port.js";
+import type { MemoryItem } from "../contracts/memory-schemas.js";
 import {
   CAPABILITY_PACK_CATALOG,
-  type CollectedSessionContextData,
+  getToolCatalogEntry,
+  SECRETARY_TOOL_IDS,
+  type ToolId,
+} from "../contracts/tool-catalog.js";
+import {
   type ContextPeerSession,
   type ContextSegment,
   type ContextSegmentDetail,
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
-  estimateTextTokens,
-  getToolCatalogEntry,
-  type MemoryItem,
-  type RawDispatcherContextData,
-  type RawSessionContextData,
-  type RawWorkerContextData,
-  SECRETARY_TOOL_IDS,
-  type ToolId,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { assemblePromptEnvelope, SECRETARY_SYSTEM_PROMPT } from "./desk-context.js";

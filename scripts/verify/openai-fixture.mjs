@@ -226,7 +226,11 @@ export async function sseText(
     for (let i = 0; i < reasoning.length; i += chunkSize) {
       if (res.writableEnded || res.destroyed) return;
       if (delayMs > 0) await delay(delayMs);
-      res.write(makeChunk(model, { reasoning_content: reasoning.slice(i, i + chunkSize) }));
+      res.write(
+        makeChunk(model, {
+          reasoning_content: reasoning.slice(i, i + chunkSize),
+        }),
+      );
     }
   }
   for (let i = 0; i < text.length; i += chunkSize) {
@@ -314,7 +318,13 @@ export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE
     const chunkSize = Math.max(1, Math.ceil(reply.length / parts));
     const actualParts = Math.max(1, Math.ceil(reply.length / chunkSize));
     const perChunkDelay = Math.max(10, Math.round(slowMs / actualParts));
-    await sseText(res, reply, { delayMs: perChunkDelay, chunkSize, reasoning, model, usage });
+    await sseText(res, reply, {
+      delayMs: perChunkDelay,
+      chunkSize,
+      reasoning,
+      model,
+      usage,
+    });
     return;
   }
   await sseText(res, reply, { reasoning, model, usage });
@@ -356,7 +366,11 @@ export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 
       }
       if (req.method === "GET" && reqUrl === "/v1/models") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ data: [{ id: FIXTURE_MODEL, context_window: 128_000 }] }));
+        res.end(
+          JSON.stringify({
+            data: [{ id: FIXTURE_MODEL, context_window: 128_000 }],
+          }),
+        );
         return;
       }
       if (req.method === "GET" && reqUrl.startsWith("/search")) {
@@ -405,7 +419,9 @@ export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
-            error: { message: error instanceof Error ? error.message : String(error) },
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+            },
           }),
         );
       } else if (!res.writableEnded) {

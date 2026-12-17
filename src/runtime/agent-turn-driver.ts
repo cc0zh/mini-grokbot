@@ -2,26 +2,26 @@ import { createHash } from "node:crypto";
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import {
-  type AgentTurnDriver,
-  type AgentTurnExecutionRequest,
-  type AgentTurnExecutionResult,
-  type AttachmentCasPort,
-  type DeskQueuedUpdate,
-  type EmpiricalTurnEvidence,
-  type ExternalTapeResolver,
-  type MemoryCompactionDistillRequest,
-  type MemoryCompactionDistillResult,
-  type ObservedFileMutation,
-  type ObservedScriptRun,
-  SECRETARY_TOOL_SET,
-  type ToolExecutionCapture,
-  type TurnPromptContextSpec,
-  type TurnToolBindingSpec,
-  type TurnTraceCollector,
-  type VisionHydrationOptions,
-  type WorkspaceToolHooks,
-} from "../contracts/index.js";
+import type { AttachmentCasPort, VisionHydrationOptions } from "../contracts/attachment-port.js";
+import type { DeskQueuedUpdate } from "../contracts/domain.js";
+import type {
+  AgentTurnDriver,
+  AgentTurnExecutionRequest,
+  AgentTurnExecutionResult,
+  MemoryCompactionDistillRequest,
+  MemoryCompactionDistillResult,
+  TurnPromptContextSpec,
+  TurnToolBindingSpec,
+} from "../contracts/driver-port.js";
+import type {
+  EmpiricalTurnEvidence,
+  ObservedFileMutation,
+  ObservedScriptRun,
+  ToolExecutionCapture,
+} from "../contracts/receipt-schemas.js";
+import { SECRETARY_TOOL_SET } from "../contracts/tool-catalog.js";
+import type { ExternalTapeResolver, TurnTraceCollector } from "../contracts/trace-schemas.js";
+import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import type {
   TopicCapabilityRegistry,
   WorkerToolResolutionOptions,
@@ -304,6 +304,7 @@ function bindGatedTurnTools(params: {
       trustLevel: request.trustLevel,
       sessionKind: toolSpec.sessionKind,
       actorTopicId: toolSpec.actorTopicId,
+      onDecisionLog: (line) => console.log(line),
     });
     const bound = bindSecretaryTools({
       toolHandlers: toolSpec.toolHandlers,
@@ -336,21 +337,22 @@ function bindGatedTurnTools(params: {
     topicId: toolSpec.topic.id,
     capabilityRegistry,
     resolveTargetTopicId: toolSpec.resolveTargetTopicId,
+    onDecisionLog: (line) => console.log(line),
     ...toolOptions,
   });
   const dataContext: ToolContext = {
     toolHandlers: toolSpec.toolHandlers,
-    ...(toolSpec.handlers.listSnapshotFiles
-      ? { listSnapshotFiles: (sid: string) => toolSpec.handlers.listSnapshotFiles?.(sid) }
+    ...(toolSpec.listSnapshotFiles
+      ? { listSnapshotFiles: (sid: string) => toolSpec.listSnapshotFiles?.(sid) }
       : {}),
-    ...(toolSpec.handlers.readSnapshotFile
+    ...(toolSpec.readSnapshotFile
       ? {
           readSnapshotFile: (inp: {
             readonly snapshotId: string;
             readonly path: string;
             readonly offset?: number | undefined;
             readonly limit?: number | undefined;
-          }) => toolSpec.handlers.readSnapshotFile?.(inp),
+          }) => toolSpec.readSnapshotFile?.(inp),
         }
       : {}),
     webSearch: (query) =>
@@ -563,6 +565,7 @@ export function createAgentTurnDriver({
           threadId: compactionSessionId,
           trustLevel: "delegated",
           sessionKind: "coworker",
+          onDecisionLog: (line) => console.log(line),
         });
         const loopResult = await runSessionLoop({
           model,

@@ -149,7 +149,7 @@
 
 ## 5. 数据模型与契约演进（SQLite STRICT Schema & 门禁对齐）
 
-所有新增与扩展表均须严格定义为 SQLite `STRICT` 表，并在 [`scripts/audit-invariants.mjs`](../scripts/audit-invariants.mjs) 的 `ENCODED_COLUMNS` 与 `RAW_TEXT_COLUMNS` 中精确登记每一列：
+所有新增与扩展表均须严格定义为 SQLite `STRICT` 表，并确保用户/模型自由文本列统一经 `encodeText` / `decodeText` 读写：
 
 ### 5.1 新增与扩展表结构（`src/state/db.ts`）
 
@@ -205,10 +205,7 @@ CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created ON workflow_runs(topic
   - `threads` 表：新增 `depth INTEGER NOT NULL DEFAULT 1 CHECK (depth BETWEEN 0 AND 2)`（`secretary/standalone` 固定为 `0`，普通 `worker` 为 `1`，`sub-agent` 为 `2`）、`active_snapshot_id TEXT REFERENCES snapshots(id)`、`allowed_packs_json TEXT CHECK (allowed_packs_json IS NULL OR json_type(allowed_packs_json) = 'array')`。
   - `memory_items` 表：`status` 枚举扩展为 `'active' | 'staged' | 'superseded' | 'dropped'`，新增 `snapshot_id TEXT REFERENCES snapshots(id) ON DELETE SET NULL` 与延迟替代指针 `supersedes_target_id TEXT REFERENCES memory_items(id) ON DELETE SET NULL`；将既有表级状态 `CHECK` 更新为合法覆盖四态：`CHECK ((status = 'staged') = (snapshot_id IS NOT NULL))` 且 `CHECK ((status = 'superseded') = (superseded_by IS NOT NULL))`（保证所有暂存记忆必有归属快照，所有转正记忆 `snapshot_id` 归零清空，且未晋升前绝不改写主线旧记录的 `status / superseded_by`）。
   - `tool_receipts` 表：`run_project_script` 复用既有 `file_sha256` 列存储脚本跑完时刻的沙箱整树指纹 `postExecTreeSha256`（单文件读写工具保持存储单文件 SHA-256，供 `VerifyGate` 整树哈希比对判免重跑）。
-  - `SCHEMA_VERSION = 1` 同步：升级 `src/state/db.ts` 的 `isCurrentSchema` 表/列探测条件，并同步更新 `scripts/verify/cases/schema-version.mjs` 中的 `expectedStrictTables` 表清单断言。
-- **`scripts/audit-invariants.mjs` 必改登记项**：
-  - `ENCODED_COLUMNS`：`snapshots` 登记 `verify_summary`；`workflow_runs` 登记 `title`。
-  - `RAW_TEXT_COLUMNS`：`snapshots` 登记其余全部 `TEXT` 列（ID、枚举、JSON、相对路径、时间戳）；`workflow_runs` 登记其余全部 `TEXT` 列；`threads` 补充 `active_snapshot_id`、`allowed_packs_json`；`memory_items` 补充 `snapshot_id`、`supersedes_target_id`。
+  - `SCHEMA_VERSION = 1` 同步：`src/state/db.ts` 从 `SCHEMA_DDL` 自动自省校验 `STRICT` 表与列集合，并由 `src/state/db.test.ts` 与 `scripts/verify/cases/schema-version.mjs` 校验约束不变量。
 
 ---
 
@@ -237,12 +234,10 @@ CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created ON workflow_runs(topic
 
 任何 Slice 提交前，必须确保以下仓库自动化门禁一次全绿，严禁通过修改门禁阈值绕过：
 
-1. **单向依赖矩阵（`pnpm run arch:check`）**：
-   - `contracts` 零内部依赖；`governance` 仅依赖 `contracts`（**严禁任何 `node:fs` / `node:sqlite` / 网络 I/O**）；`state` 仅依赖 `contracts`；`runtime` 仅依赖 `contracts` + `governance`；`orchestration` 仅依赖 `contracts` + `governance` + `state`（且严禁直接引用 `DatabaseSync`，必须经 `DeskStore` 门面 `[STATE_ENCAPSULATION]`）；`web` 仅依赖 `contracts`。
-2. **文件体量、导出数与复杂度门禁（`scripts/arch-check.mjs`）**：
-   - 单文件行数建议 `< 950`（硬上限 `1100`）；
-   - **非 `contracts` 文件的顶层 `export` 数量硬上限 `<= 15`**（新增治理策略务必收敛为冻结命名空间对象，如 `export const SnapshotMergePolicy = Object.freeze({ ... })`、`export const WorkflowKernel = Object.freeze({ ... })`）；
-   - 单函数分支节点数 `<= 20`，单文件总分支数 `<= 120`；严禁新建 `< 40` 行的薄转发 Shim 文件。
+1. **单向依赖矩阵与零 Barrel 边界（`pnpm run check`：`tsconfig.*.json` + `biome.json`）**：
+   - `contracts` 保持窄叶子契约拆分、零外部 Plane 依赖与零 Node 内置依赖（严禁 `src/contracts/index.ts` Barrel `NO_CONTRACTS_BARREL`，内层禁用外层 `http*` 契约 `HTTP_CONTRACTS_ISOLATION`）；`governance` 仅依赖 `contracts`（**严禁任何 `node:fs` / `node:sqlite` / 网络 I/O**）；`state` 仅依赖 `contracts`；`runtime` 仅依赖 `contracts` + `governance`；`orchestration` 仅依赖 `contracts` + `governance` + `state`（且严禁直接引用 `DatabaseSync`，必须经 `DeskStore` 门面 `[STATE_ENCAPSULATION]`）；`web` 仅依赖 `contracts`。
+2. **模块内聚与命名空间收敛约定**：
+   - 新增治理策略优先收敛为冻结命名空间对象（如 `export const SnapshotMergePolicy = Object.freeze({ ... })`、`export const WorkflowKernel = Object.freeze({ ... })`），避免薄转发 Shim 或巨型耦合漏斗。
 3. **单表唯一写者与角色色盲引擎**：
    - `snapshots` 表一切 `INSERT / UPDATE / DELETE` 仅允许出现在 `src/state/snapshot-store.ts`；`workflow_runs` 表一切写入仅允许出现在 `src/state/workflow-store.ts`（`[SQL_WRITE_FANIN]`）。跨 `snapshots` / `memory_items` / `checkpoints` / `rewind_journal` / `threads` 的晋升、淘汰与回退原子事务，统一在 `src/state/desk-store.ts` 的 `transaction()` 门面内组合调用各单表 owner 模块的写函数完成。
    - `session-turn-engine.ts`、`session-mailbox.ts`、`session-handoff.ts` 内**严禁出现任何角色字符串字面量**（`"secretary"`, `"standalone"`, `"worker"`, `"scout"`, `"subworker"`），一切差异通过 `RoleCapabilities` 与 `RoleSpec` 注入（`[ROLE_COLORBLIND_ENGINE]`）。
@@ -250,9 +245,8 @@ CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created ON workflow_runs(topic
    - 新增工具（如控制面 `dispatch_workflow`、数据面 `spawn_subagent`）及调用深度策略（如 `maxCallerDepth: 1`）必须首先声明在 `src/contracts/tool-catalog.ts` 的 `TOOL_CATALOG` 中，自动派生角色绑定、深度裁剪与进度文案；严禁在 `tool-gate.ts` / `capabilities.ts` / `receipt-store.ts` 硬编码具体工具名（`[TOOL_CATALOG_SSOT]`）。
    - `SECRETARY_SYSTEM_PROMPT` 中的可用工具列表在模块加载期从 `SECRETARY_TOOL_IDS` 静态派生一次常量字符串（运行期 100% 字节不变、零 Prefix Cache 失效且永不与 `TOOL_CATALOG` 漂移）；严禁在 `SECRETARY_SYSTEM_PROMPT` 或 `WORKER_SYSTEM_PROMPT` 中拼入任何运行期动态变量；所有后台定时器必须调用 `.unref()`。
 5. **四层零 Mock 验证红线（0 付费 API 调用）**：
-   - 严禁在仓库任何位置创建 `*.test.ts`，严禁在 `src/` 或 `scripts/verify/pbt/*.mjs` 中出现 `mock*` / `faux*` 标识符。
-   - 黑盒契约测试（`scripts/verify/cases/*.mjs`）**仅允许导入** `dist/transport/service.js` 与 `dist/contracts/index.js`。
-   - 每次修改表/工具/路由/Plane 依赖后，同步更新 `scripts/verify/cases/schema-version.mjs` 表清单断言并运行 `pnpm run arch:accept` 同步 `arch.snapshot.json` 与文档生成块。
+   - 全仓测试严禁内部业务模块劫持与过程断言（`NO_MODULE_MOCKING` / `NO_PROCESS_ASSERTION`），优先编写紧邻子系统源码的同目录进程内场景测试（`src/**/*.test.ts`）与有界形式化验证（`scripts/verify/formal/*.formal.ts`）。
+   - 黑盒契约测试（`scripts/verify/cases/*.mjs`）**仅允许导入** `dist/transport/service.js` 与具体叶子契约 `dist/contracts/*.js`（`TEST_BOUNDARY`）。
 
 ---
 
@@ -264,12 +258,12 @@ CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created ON workflow_runs(topic
 
 - **目标**：打通 $\mathcal{I}_1$、$\mathcal{I}_3$、$\mathcal{I}_4$（底座部分）。实现 `snapshots` 表、同卷独立沙箱 `copyFileSync` 物化（含 `.venv` 忽略、`hashFileCached` 真实缓存、先拆 `junction/symlink` 再回收）、`memory_items` 的 `staged` 分支隔离 + `supersedes_target_id` 延迟替代与读视图遮蔽、基于 `TOOL_CATALOG` 元数据的 `depth <= 2` 与父子能力包子集校验，以及 `SnapshotMergePolicy` 纯函数读写集冲突检测（含 `grep` 读集）与同盘 `.rewind_stage_<uuid>` + `rewind_journal` WAL 原子晋升。
 - **主要涉及文件**：
-  - `src/contracts/workspace-schemas.ts`、`src/contracts/memory-schemas.ts`、`src/contracts/tool-catalog.ts`、`src/contracts/domain.ts`、`src/contracts/index.ts`
+  - `src/contracts/workspace-schemas.ts`、`src/contracts/memory-schemas.ts`、`src/contracts/tool-catalog.ts`、`src/contracts/domain.ts`
   - `src/governance/capabilities.ts`、`src/governance/tool-gate.ts`、`src/governance/snapshot-policy.ts`（新建，导出 `SnapshotMergePolicy`）
   - `src/state/db.ts`、`src/state/snapshot-store.ts`（新建）、`src/state/memory.ts`、`src/state/checkpoints.ts`、`src/state/workspace-fs.ts`、`src/state/workspace-query.ts`、`src/state/receipt-store.ts`、`src/state/desk-store.ts`
   - `src/runtime/project-tools.ts`、`src/runtime/project-exec.ts`（支持将操作根目录指向活跃快照沙箱并记录 `postExecTreeSha256`）
   - `src/orchestration/role-specs.ts`、`src/orchestration/desk-actions.ts`
-  - `scripts/audit-invariants.mjs`、`scripts/verify/cases/schema-version.mjs`、`arch.snapshot.json`
+  - `src/state/db.test.ts`、`scripts/verify/cases/schema-version.mjs`
 - **必交验证**：
   - `scripts/verify/pbt/fractal-snapshot-invariants.mjs`（零 Mock 属性测试：验证并行分支工具/脚本写文件绝不篡改 CAS Blob 与主目录、兄弟分支 `staged` 记忆物理不可见且分支内 `supersedes_target_id` 遮蔽生效、读写集交集冲突必被拦截、父快照淘汰级联清理子快照）；
   - `scripts/verify/cases/snapshot-isolation-and-merge.mjs`（经公开 Service API 验证非 Git 普通目录分叉、外部脚本实测与同卷 WAL 原子晋升）。

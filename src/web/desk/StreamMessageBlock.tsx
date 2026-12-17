@@ -4,7 +4,8 @@ import { type ComponentPropsWithoutRef, memo, useMemo, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type { RewindCheckpointMode, UserMessage } from "../../contracts/index.js";
+import type { UserMessage } from "../../contracts/domain.js";
+import type { RewindCheckpointMode } from "../../contracts/workspace-schemas.js";
 import type { DeskRewindPreview } from "../state/desk-api.js";
 import type { StreamBlock } from "../state/desk-view-model.js";
 import {

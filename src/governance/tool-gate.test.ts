@@ -3,7 +3,7 @@ import {
   CAPABILITY_PACK_IDS,
   getToolCatalogEntry,
   TESTER_DEFAULT_WRITE_SCOPE,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import {
   computeToolErrorFingerprint,
@@ -52,7 +52,7 @@ describe("tester writeScope & tdd-critic-loop co-located test alignment", () => 
     for (const forbiddenPath of [
       "src/state/receipt-read-seeding.ts",
       "src/runtime/web-capabilities.ts",
-      "scripts/arch-check.mjs",
+      "scripts/audit-agents.mjs",
       "package.json",
     ]) {
       const dec = RoleToolPolicy.evaluate({

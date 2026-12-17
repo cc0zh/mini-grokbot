@@ -49,7 +49,10 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         detail: "试图覆盖 owner rule",
         supersedesId: ruleRes.item.id,
       });
-      expect(overwriteRule).toEqual({ ok: false, code: "owner_rule_immutable" });
+      expect(overwriteRule).toEqual({
+        ok: false,
+        code: "owner_rule_immutable",
+      });
 
       const expA = store.memory.recordExperience({
         topicId: topicA.id,

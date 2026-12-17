@@ -1,10 +1,6 @@
-import {
-  type AgentType,
-  escapeXmlAttr,
-  type SnapshotSandboxMode,
-  type Topic,
-  type WorkerSession,
-} from "../contracts/index.js";
+import { escapeXmlAttr, type Topic, type WorkerSession } from "../contracts/domain.js";
+import type { AgentType } from "../contracts/tool-catalog.js";
+import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import type { InheritedReadSlice } from "../state/receipt-read-seeding.js";

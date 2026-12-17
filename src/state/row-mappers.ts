@@ -2,40 +2,43 @@ import type { SQLOutputValue } from "node:sqlite";
 import {
   type AttentionItem,
   attentionItemSchema,
-  type FrozenSessionL1Memory,
-  type MemoryDirtyReason,
-  type MemoryItem,
   type Message,
-  memoryItemSchema,
   messageSchema,
   type RawLlmUsage,
   type Run,
   runSchema,
   type Schedule,
   type SecretarySession,
-  type SnapshotRecord,
-  type StoredMemoryRecord,
   scheduleSchema,
   secretarySessionSchema,
+  type Topic,
+  topicSchema,
+  type WorkerSession,
+  workerReceiptSchema,
+  workerSessionSchema,
+} from "../contracts/domain.js";
+import {
+  type FrozenSessionL1Memory,
+  type MemoryDirtyReason,
+  type MemoryItem,
+  memoryItemSchema,
+  type StoredMemoryRecord,
+} from "../contracts/memory-schemas.js";
+import type { InheritedFileReadBaseline } from "../contracts/receipt-schemas.js";
+import {
+  type SnapshotRecord,
   snapshotRecordSchema,
   type TaskLifecycleMode,
   type TaskMeta,
   type TaskRewoundMessageGroup,
   type TaskStageVisit,
   type TaskTodo,
-  type Topic,
   taskMetaSchema,
-  topicSchema,
-  type WorkerSession,
-  workerReceiptSchema,
-  workerSessionSchema,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import { decodeText, nowIso } from "./sql-primitives.js";
 
 export type Row = Record<string, SQLOutputValue>;
 export { nowIso };
-
-import type { InheritedFileReadBaseline } from "../contracts/index.js";
 
 export interface StoredThreadMetaJson {
   initialized?: boolean;

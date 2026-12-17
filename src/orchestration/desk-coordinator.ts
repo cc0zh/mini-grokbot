@@ -1,38 +1,42 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AttachmentCasPort } from "../contracts/attachment-port.js";
 import type {
-  AgentTurnDriver,
-  AttachmentCasPort,
-  CreateTopicBody,
-  DeskCreateMemoryBody,
   DeskCreateScheduleBody,
+  DeskSessionSnapshot,
+  DeskSnapshot,
+  DeskTopicView,
+} from "../contracts/desk-views.js";
+import type {
+  CreateTopicBody,
   DeskCreateSessionBody,
-  DeskOpenMemoryMirrorBody,
   DeskQueuedUpdate,
-  DeskResolveAttentionDecision,
   DeskRuntimeInfo,
   DeskSendMessageBody,
-  DeskSessionSnapshot,
-  DeskSituationSnapshot,
-  DeskSnapshot,
   DeskSseEventName,
-  DeskTopicView,
-  DeskUpdateMemoryBody,
-  DeskUpdateReason,
   DeskUpdateTaskMetaBody,
   DeskWorkerSummary,
-  MemoryScope,
-  ScheduleExternalDigests,
-  ScheduleExternalProbePort,
   SecretarySession,
-  SkillRuntimePort,
-  SnapshotStatus,
   Topic,
   UpdateTopicBody,
-  WorkspaceToolHooks,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { AgentTurnDriver, DeskSituationSnapshot } from "../contracts/driver-port.js";
+import type {
+  DeskCreateMemoryBody,
+  DeskOpenMemoryMirrorBody,
+  DeskUpdateMemoryBody,
+  MemoryScope,
+} from "../contracts/memory-schemas.js";
+import type { DeskResolveAttentionDecision, DeskUpdateReason } from "../contracts/session-state.js";
+import type {
+  ScheduleExternalDigests,
+  ScheduleExternalProbePort,
+  SkillRuntimePort,
+} from "../contracts/skill-schedule-ports.js";
+import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
+import type { SnapshotStatus } from "../contracts/workspace-schemas.js";
 import type { ReceiptAttentionPayload } from "../governance/execution-policies.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
+import type { SqliteDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import {
@@ -137,7 +141,7 @@ export class DeskCoordinator {
   private readonly engine: SessionTurnEngine;
 
   constructor(
-    db: DatabaseSync,
+    db: SqliteDatabase,
     private readonly driver: AgentTurnDriver,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,

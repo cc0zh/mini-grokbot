@@ -31,13 +31,20 @@ async function api(app, method, path, body) {
 export default async function verifyDailyCrud() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-daily-crud-"));
   const dbPath = join(dir, "desk.sqlite");
-  let service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
+  let service = createService({
+    dbPath,
+    accessToken: TOKEN,
+    env: TEST_LIVE_ENV,
+  });
 
   try {
     // 1. Runtime badge metadata strips secrets & surfaces aiMode=live + modelId
     const snap0 = await api(service.app, "GET", "/api/v1/desk");
     assert.equal(snap0.status, 200);
-    assert.deepEqual(snap0.json.runtime, { aiMode: "live", modelId: TEST_LIVE_ENV.OPENAI_MODEL });
+    assert.deepEqual(snap0.json.runtime, {
+      aiMode: "live",
+      modelId: TEST_LIVE_ENV.OPENAI_MODEL,
+    });
     assert.equal("apiKey" in snap0.json.runtime, false);
     assert.equal("baseUrl" in snap0.json.runtime, false);
 
@@ -298,7 +305,10 @@ export default async function verifyDailyCrud() {
   try {
     const snap = await api(liveService.app, "GET", "/api/v1/desk");
     assert.equal(snap.status, 200);
-    assert.deepEqual(snap.json.runtime, { aiMode: "live", modelId: "gpt-showcase-test" });
+    assert.deepEqual(snap.json.runtime, {
+      aiMode: "live",
+      modelId: "gpt-showcase-test",
+    });
     assert.equal(JSON.stringify(snap.json).includes("secret-key-must-never-leak"), false);
   } finally {
     liveService.close();
@@ -357,5 +367,10 @@ export default async function verifyDailyCrud() {
     checkDb.close();
   }
 
-  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  await rm(dir, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  });
 }

@@ -1,8 +1,7 @@
+import { type CapabilityPackId, TESTER_DEFAULT_WRITE_SCOPE } from "../contracts/tool-catalog.js";
 import {
-  type CapabilityPackId,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
-  TESTER_DEFAULT_WRITE_SCOPE,
   type WorkflowBlueprint,
   type WorkflowBuiltinPresetId,
   type WorkflowEdge,
@@ -16,7 +15,7 @@ import {
   workflowBlueprintSchema,
   workflowBuiltinPresetIdSchema,
   workflowPresetIdSchema,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
 import { parseDeclarativeWorkflowDocument, substituteBlueprintArgs } from "./workflow-yaml.js";
 

@@ -1,14 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import {
-  type Checkpoint,
-  type CheckpointKind,
-  type EpochFenceToken,
-  mintEpochFenceToken,
-  type RunFailure,
-  type SessionKind,
-  type WorkerState,
-} from "../contracts/index.js";
+import { type EpochFenceToken, mintEpochFenceToken } from "../contracts/domain.js";
+import type { RunFailure, SessionKind, WorkerState } from "../contracts/session-state.js";
+import type { Checkpoint, CheckpointKind } from "../contracts/workspace-schemas.js";
 import {
   readCheckpointTreeManifest,
   resolveCheckpointKeptMessageIds,

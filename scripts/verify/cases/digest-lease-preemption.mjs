@@ -18,7 +18,10 @@ export default async function verifyDigestLeasePreemption() {
   });
 
   try {
-    const topicA = service.desk.createTopic({ title: "东京出差筹备", autoDispatch: false });
+    const topicA = service.desk.createTopic({
+      title: "东京出差筹备",
+      autoDispatch: false,
+    });
     const workerA = service.desk.store.createWorkerSession({
       topicId: topicA.id,
       name: "行程搭档",
@@ -115,7 +118,10 @@ export default async function verifyDigestLeasePreemption() {
     assert.equal(listAttn(topicA.id).length, countAfterFirstDigest + 1);
 
     // Single-turn human preemption (Q3=C): active owner_kind='human' run blocks secretary/schedule/stop, clears on run finish
-    const takeoverTopic = service.desk.createTopic({ title: "接管互斥主题", autoDispatch: false });
+    const takeoverTopic = service.desk.createTopic({
+      title: "接管互斥主题",
+      autoDispatch: false,
+    });
     const unapproved = service.desk.dispatchWorker({
       topicId: takeoverTopic.id,
       task: "巡检仓库变更",
@@ -195,6 +201,11 @@ export default async function verifyDigestLeasePreemption() {
     );
   } finally {
     service.close();
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
   }
 }

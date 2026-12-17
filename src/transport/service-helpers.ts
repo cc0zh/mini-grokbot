@@ -1,15 +1,12 @@
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { z } from "zod";
-import type {
-  AttachmentCasPort,
-  CowReadonlyMount,
-  EditProjectFileInput,
-  httpEndpoints,
-  ScheduleExternalProbePort,
-} from "../contracts/index.js";
+import type { AttachmentCasPort } from "../contracts/attachment-port.js";
+import type { httpEndpoints } from "../contracts/http.js";
+import type { ScheduleExternalProbePort } from "../contracts/skill-schedule-ports.js";
+import type { EditProjectFileInput } from "../contracts/workspace-edit-types.js";
+import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
 import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
-import { runProjectScript } from "../runtime/project-exec.js";
+import { runProjectScript, spawnSafeChild } from "../runtime/project-exec.js";
 import {
   createHttpScheduleExternalProbe,
   type HttpScheduleExternalProbeOptions,
@@ -26,9 +23,48 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { canRoundTripJson, readProjectFileWithVision } from "./attachment-routes.js";
+import { readProjectFileWithVision } from "./attachment-routes.js";
 
-export { canRoundTripJson };
+const canRoundTripText = (text: string | undefined): boolean =>
+  text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
+
+export const canRoundTripJson = (value: unknown): boolean => {
+  if (typeof value === "string") return canRoundTripText(value);
+  if (Array.isArray(value)) return value.every(canRoundTripJson);
+  if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
+  return true;
+};
+
+export type RoundTripJsonParseResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid_request" | "precheck_rejected";
+    };
+
+export async function parseRoundTripJsonBody<S extends z.ZodTypeAny>(
+  req: { json(): Promise<unknown> },
+  schema: S,
+  options?: {
+    readonly fallbackOnMalformedJson?: unknown;
+    readonly rejectRaw?: (rawJson: unknown) => boolean;
+  },
+): Promise<RoundTripJsonParseResult<z.output<S>>> {
+  const rawJson = await req.json().catch(() => options?.fallbackOnMalformedJson);
+  if (options?.rejectRaw?.(rawJson)) {
+    return { ok: false, reason: "precheck_rejected" };
+  }
+  if (!canRoundTripJson(rawJson)) {
+    return { ok: false, reason: "invalid_request" };
+  }
+  const parsed = schema.safeParse(rawJson);
+  if (!parsed.success || parsed.data === null || !canRoundTripJson(parsed.data)) {
+    return { ok: false, reason: "invalid_request" };
+  }
+  return { ok: true, data: parsed.data };
+}
+
+export type ParseRoundTripJsonBodyFn = typeof parseRoundTripJsonBody;
 
 export function resolveConfiguredExternalProbe(
   env: NodeJS.ProcessEnv,
@@ -55,7 +91,7 @@ export function resolveConfiguredExternalProbe(
 
 function openInOsApp(absPath: string): void {
   if (process.platform === "win32") {
-    spawn("cmd", ["/c", "start", "", absPath], {
+    spawnSafeChild("cmd", ["/c", "start", "", absPath], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -63,7 +99,7 @@ function openInOsApp(absPath: string): void {
     return;
   }
   const cmd = process.platform === "darwin" ? "open" : "xdg-open";
-  spawn(cmd, [absPath], { detached: true, stdio: "ignore" }).unref();
+  spawnSafeChild(cmd, [absPath], { detached: true, stdio: "ignore" }).unref();
 }
 
 export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: AttachmentCasPort) {
@@ -396,7 +432,10 @@ export function dispatchDeskAction(
     if (act.openExternal === true && env.DESK_OPEN_DRY_RUN !== "1") {
       openInOsApp(res.absPath);
     }
-    return { status: 200, body: { opened: true, path: res.absPath, content: res.content } };
+    return {
+      status: 200,
+      body: { opened: true, path: res.absPath, content: res.content },
+    };
   }
   if (isCheckpointForkAction(act)) {
     return handleCheckpointForkAction(desk, act);

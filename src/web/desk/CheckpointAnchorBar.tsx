@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useState } from "react";
-import type { RewindCheckpointMode } from "../../contracts/index.js";
+import type { RewindCheckpointMode } from "../../contracts/workspace-schemas.js";
 import type { DeskRewindPreview } from "../state/desk-api.js";
 import type { CheckpointAnchorView } from "../state/desk-view-model.js";
 import { formatTimeHMS } from "../state/parsers.js";

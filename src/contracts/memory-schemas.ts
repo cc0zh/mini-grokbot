@@ -71,7 +71,9 @@ export const memoryItemSchema = z
     (item) =>
       (item.scope === "global" && item.topicId === null) ||
       (item.scope === "topic" && item.topicId !== null),
-    { message: "global memory must have null topicId; topic memory requires topicId" },
+    {
+      message: "global memory must have null topicId; topic memory requires topicId",
+    },
   )
   .refine((item) => (item.status === "staged") === (item.snapshotId !== null), {
     message: "staged memory requires snapshotId; non-staged memory must have null snapshotId",

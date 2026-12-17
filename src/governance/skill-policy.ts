@@ -1,9 +1,8 @@
+import { escapePromptData, escapeXmlAttr, estimateTextTokens } from "../contracts/domain.js";
+import { tokenizeMemoryText } from "../contracts/memory-tokenizer.js";
 import {
   DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
   type DiscoveredSkillMeta,
-  escapePromptData,
-  escapeXmlAttr,
-  estimateTextTokens,
   MAX_NODE_SKILLS,
   MAX_SKILL_BODY_CHARS,
   MAX_SKILL_DESCRIPTION_CHARS,
@@ -11,8 +10,7 @@ import {
   type SkillDiscoveryDiagnostic,
   type SkillOrigin,
   skillNameSchema,
-  tokenizeMemoryText,
-} from "../contracts/index.js";
+} from "../contracts/skill-schemas.js";
 
 export type SkillFrontmatterParseResult =
   | {

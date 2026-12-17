@@ -11,7 +11,37 @@ export interface LiveHandleEntry {
  * Purely derived in-memory runtime handle registry.
  * Never authoritative for occupancy or state — SQLite `runs` + `threads` is the single source of truth.
  */
-export class LiveHandleRegistry {
+const LIFECYCLE_ABORT_CAP = Symbol("lifecycleAbortCap");
+
+/**
+ * Narrowed runtime handle view exposed on DeskRuntimeContext.
+ * Raw abort/abortAll methods are hidden so lifecycle fan-in goes exclusively through worker-lifecycle.ts.
+ */
+export interface ScopedLiveHandles {
+  register(entry: LiveHandleEntry): void;
+  get(threadId: string): LiveHandleEntry | undefined;
+  has(threadId: string): boolean;
+  setSteerHandler(
+    threadId: string,
+    runId: string,
+    steerFn: ((text: string) => boolean) | undefined,
+  ): void;
+  trySteer(threadId: string, text: string): boolean;
+  release(threadId: string, runId: string): void;
+  readonly [LIFECYCLE_ABORT_CAP]: (threadId: string, reason?: unknown) => boolean;
+}
+
+export function abortLiveHandleFromLifecycle(
+  handles: ScopedLiveHandles,
+  threadId: string,
+  reason?: unknown,
+): boolean {
+  return handles[LIFECYCLE_ABORT_CAP](threadId, reason);
+}
+
+export class LiveHandleRegistry implements ScopedLiveHandles {
+  readonly [LIFECYCLE_ABORT_CAP] = (threadId: string, reason?: unknown): boolean =>
+    this.abort(threadId, reason);
   private readonly entries = new Map<string, LiveHandleEntry>();
 
   register(entry: LiveHandleEntry): void {

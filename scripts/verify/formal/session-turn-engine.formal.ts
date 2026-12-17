@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { DeskQueuedUpdate } from "../../../src/contracts/domain.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-  DeskQueuedUpdate,
-  EmpiricalTurnEvidence,
-} from "../../../src/contracts/index.js";
+} from "../../../src/contracts/driver-port.js";
+import type { EmpiricalTurnEvidence } from "../../../src/contracts/receipt-schemas.js";
 import type { DeskCoordinator as DeskCoordinatorType } from "../../../src/orchestration/desk-coordinator.js";
 import type {
   applyWorkerLifecycleInTx as applyWorkerLifecycleInTxType,

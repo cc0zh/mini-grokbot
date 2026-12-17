@@ -4,11 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import {
-  CAPABILITY_PACK_IDS,
-  deskContextTelemetrySchema,
-  deskSessionSnapshotSchema,
-} from "../../../dist/contracts/index.js";
+import { deskSessionSnapshotSchema } from "../../../dist/contracts/desk-views.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
+import { deskContextTelemetrySchema } from "../../../dist/contracts/workspace-schemas.js";
 import { createService } from "../../../dist/transport/service.js";
 import {
   isSecretaryRequest,

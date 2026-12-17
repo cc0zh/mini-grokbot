@@ -5,13 +5,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import {
-  CAPABILITY_PACK_IDS,
-  estimateTextTokens,
-  MAX_SKILL_BODY_CHARS,
-  SECRETARY_TOOL_IDS,
-  tokenizeMemoryText,
-} from "../../../dist/contracts/index.js";
+import { estimateTextTokens } from "../../../dist/contracts/domain.js";
+import { tokenizeMemoryText } from "../../../dist/contracts/memory-tokenizer.js";
+import { MAX_SKILL_BODY_CHARS } from "../../../dist/contracts/skill-schemas.js";
+import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 import {
   extractLastUserText,

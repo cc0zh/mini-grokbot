@@ -1,7 +1,8 @@
 ---
+
 name: formal-session-turn-engine
 description: >
-  有界穷举验证 SessionTurnEngine 与 DeskCoordinator 并发编排状态机：单线程最多 1 个活跃运行、旧 Epoch 僵尸完成绝不污染当前会话状态、父级取消级联暂停子代理、队列与虚拟时钟排空后必收敛至合法终态。改动 src/orchestration/session-turn-engine.ts、src/orchestration/worker-lifecycle.ts、src/orchestration/subagent-operations.ts、src/orchestration/subagent-settlement.ts、src/orchestration/control-role-spec.ts 或排查“取消后幽灵消息写回”“子代理未随父级停止”“回合卡死在 running”时使用。
+有界穷举验证 SessionTurnEngine 与 DeskCoordinator 并发编排状态机：单线程最多 1 个活跃运行、旧 Epoch 僵尸完成绝不污染当前会话状态、父级取消级联暂停子代理、队列与虚拟时钟排空后必收敛至合法终态。改动 src/orchestration/session-turn-engine.ts、src/orchestration/worker-lifecycle.ts、src/orchestration/subagent-operations.ts、src/orchestration/subagent-settlement.ts、src/orchestration/control-role-spec.ts 或排查“取消后幽灵消息写回”“子代理未随父级停止”“回合卡死在 running”时使用。
 ---
 
 # SessionTurnEngine 与 DeskCoordinator 的形式化验证

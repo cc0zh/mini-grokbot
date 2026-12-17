@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { WORKER_RECEIPT_STATUSES } from "../contracts/session-state.js";
 import {
   createInitialAskRelayState,
   projectLiveAskRelayState,
   transitionAskRelay,
 } from "./ask-relay-kernel.js";
 import { DispatchPolicy } from "./execution-policies.js";
-import { TurnKernel } from "./turn-kernel.js";
+import { RECEIPT_OUTCOME_TABLE, TurnKernel } from "./turn-kernel.js";
 
 describe("governance/turn-kernel & ask-relay-kernel invariants", () => {
   it("decides human turn admission idempotently, steers/queues live runs, and preempts background secretary runs", () => {
@@ -373,5 +374,14 @@ describe("governance/turn-kernel & ask-relay-kernel invariants", () => {
     });
     expect(projected.workerPhase).toBe("waiting_secretary");
     expect(projected.openAttention).toBe(false);
+  });
+
+  it("maps every WORKER_RECEIPT_STATUSES key exhaustively through RECEIPT_OUTCOME_TABLE", () => {
+    expect(Object.keys(RECEIPT_OUTCOME_TABLE).sort()).toEqual([...WORKER_RECEIPT_STATUSES].sort());
+    expect(RECEIPT_OUTCOME_TABLE.done).toEqual({
+      workerState: "done",
+      noticeKind: "worker_done",
+      sseFinishStatus: "completed",
+    });
   });
 });

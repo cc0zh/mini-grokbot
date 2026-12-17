@@ -1,109 +1,8 @@
-import { z } from "zod";
-import {
-  type CowReadonlyMount,
-  type EditProjectFileInput,
-  TOOL_OUTPUT_MAX_LINES,
-  type ToolHandlerMap,
-} from "../contracts/index.js";
+import { MAX_PROJECT_FILE_EDITS, TOOL_PARAM_SCHEMAS } from "../contracts/tool-handler-ports.js";
+import type { EditProjectFileInput } from "../contracts/workspace-edit-types.js";
+import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
 
-export const MAX_PROJECT_FILE_EDITS = 24;
-
-const listProjectFilesArgs = z.strictObject({
-  snapshotId: z.string().trim().min(1).max(128).optional(),
-});
-
-const readProjectFileArgs = z.strictObject({
-  path: z.string().trim().min(1),
-  offset: z.number().int().min(1).optional(),
-  limit: z.number().int().min(1).max(TOOL_OUTPUT_MAX_LINES).optional(),
-  snapshotId: z.string().trim().min(1).max(128).optional(),
-});
-
-const writeProjectFileArgs = z.strictObject({
-  path: z.string().trim().min(1),
-  content: z.string(),
-});
-
-const editProjectFileHunkArgs = z.strictObject({
-  oldText: z.string().min(1),
-  newText: z.string(),
-  replaceAll: z.boolean().optional(),
-});
-
-const editProjectFileBaseArgs = z.strictObject({
-  path: z.string().trim().min(1),
-  oldText: z.string().min(1).optional(),
-  newText: z.string().optional(),
-  replaceAll: z.boolean().optional(),
-  edits: z
-    .array(editProjectFileHunkArgs)
-    .min(1)
-    .max(MAX_PROJECT_FILE_EDITS)
-    .describe(
-      "同文件多处顺序原子替换块列表（与顶层 oldText/newText 二选一，最多 24 块；任一块失配整文件零落盘）",
-    )
-    .optional(),
-});
-
-const editProjectFileArgs = editProjectFileBaseArgs.superRefine((val, ctx) => {
-  const hasSingle =
-    val.oldText !== undefined || val.newText !== undefined || val.replaceAll !== undefined;
-  const hasEdits = val.edits !== undefined;
-  if (hasSingle && hasEdits) {
-    ctx.addIssue({
-      code: "custom",
-      message: "Provide either top-level oldText/newText or edits[], not both.",
-    });
-    return;
-  }
-  if (!hasEdits && (val.oldText === undefined || val.newText === undefined)) {
-    ctx.addIssue({
-      code: "custom",
-      message: "Provide either top-level oldText + newText or a non-empty edits[] array.",
-    });
-  }
-});
-
-const grepProjectFilesArgs = z.strictObject({
-  pattern: z.string().min(1).max(200),
-  path: z.string().trim().min(1).optional(),
-  glob: z.string().trim().min(1).max(120).optional(),
-  caseSensitive: z.boolean().optional(),
-  maxResults: z.number().int().min(1).max(100).optional(),
-});
-
-const findProjectFilesArgs = z.strictObject({
-  pattern: z.string().trim().min(1).max(120).optional(),
-  path: z.string().trim().min(1).optional(),
-  maxResults: z.number().int().min(1).max(200).optional(),
-});
-
-const runProjectScriptArgs = z.strictObject({
-  command: z.string().trim().min(1).max(500),
-  args: z.array(z.string().max(4096)).max(24).optional(),
-  cwd: z.string().trim().min(1).max(260).optional(),
-  timeoutMs: z.number().int().min(1_000).max(180_000).optional(),
-});
-
-export const PROJECT_TOOL_SCHEMAS = {
-  listProjectFiles: z.toJSONSchema(listProjectFilesArgs, { io: "input" }),
-  readProjectFile: z.toJSONSchema(readProjectFileArgs, { io: "input" }),
-  writeProjectFile: z.toJSONSchema(writeProjectFileArgs, { io: "input" }),
-  editProjectFile: z.toJSONSchema(editProjectFileBaseArgs, { io: "input" }),
-  grepProjectFiles: z.toJSONSchema(grepProjectFilesArgs, { io: "input" }),
-  findProjectFiles: z.toJSONSchema(findProjectFilesArgs, { io: "input" }),
-  runProjectScript: z.toJSONSchema(runProjectScriptArgs, { io: "input" }),
-};
-
-export const PROJECT_TOOL_PARSERS = {
-  listProjectFiles: (args: unknown) => listProjectFilesArgs.parse(args),
-  readProjectFile: (args: unknown) => readProjectFileArgs.parse(args),
-  writeProjectFile: (args: unknown) => writeProjectFileArgs.parse(args),
-  editProjectFile: (args: unknown) => editProjectFileArgs.parse(args),
-  grepProjectFiles: (args: unknown) => grepProjectFilesArgs.parse(args),
-  findProjectFiles: (args: unknown) => findProjectFilesArgs.parse(args),
-  runProjectScript: (args: unknown) => runProjectScriptArgs.parse(args),
-};
+export { MAX_PROJECT_FILE_EDITS };
 
 export interface DeskToolImageEnvelope {
   readonly __deskToolImage: {
@@ -123,7 +22,6 @@ function isDeskToolImageEnvelope(val: unknown): val is DeskToolImageEnvelope {
 }
 
 export interface ProjectToolRuntimeContext {
-  toolHandlers?: ToolHandlerMap;
   executionRootDir?: string | null;
   readonlyMounts?: readonly CowReadonlyMount[];
   supportsVision?: boolean;
@@ -166,7 +64,7 @@ export interface ProjectToolRuntimeContext {
 
 export async function runListProjectFilesTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("list_project_files");
-  const { snapshotId } = listProjectFilesArgs.parse(args ?? {});
+  const { snapshotId } = TOOL_PARAM_SCHEMAS.list_project_files.parse(args ?? {});
   const result = snapshotId
     ? context.listSnapshotFiles
       ? context.listSnapshotFiles(snapshotId)
@@ -183,7 +81,7 @@ export async function runListProjectFilesTool(context: ProjectToolRuntimeContext
 
 export async function runReadProjectFileTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("read_project_file");
-  const { path, offset, limit, snapshotId } = readProjectFileArgs.parse(args);
+  const { path, offset, limit, snapshotId } = TOOL_PARAM_SCHEMAS.read_project_file.parse(args);
   if (snapshotId) {
     const snapRes = context.readSnapshotFile
       ? context.readSnapshotFile({
@@ -234,7 +132,7 @@ export async function runReadProjectFileTool(context: ProjectToolRuntimeContext,
 
 export async function runWriteProjectFileTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("write_project_file");
-  const { path, content } = writeProjectFileArgs.parse(args);
+  const { path, content } = TOOL_PARAM_SCHEMAS.write_project_file.parse(args);
   const result = context.writeProjectFile
     ? context.writeProjectFile(path, content)
     : { ok: false, code: "workspace_not_bound" };
@@ -247,7 +145,7 @@ export async function runWriteProjectFileTool(context: ProjectToolRuntimeContext
 
 export async function runEditProjectFileTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("edit_project_file");
-  const parsed = editProjectFileArgs.parse(args);
+  const parsed = TOOL_PARAM_SCHEMAS.edit_project_file.parse(args);
   const editInput: EditProjectFileInput = parsed.edits
     ? {
         path: parsed.path,
@@ -275,7 +173,7 @@ export async function runEditProjectFileTool(context: ProjectToolRuntimeContext,
 
 export async function runGrepProjectFilesTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("grep_project_files");
-  const parsed = grepProjectFilesArgs.parse(args);
+  const parsed = TOOL_PARAM_SCHEMAS.grep_project_files.parse(args);
   const result = context.grepProjectFiles
     ? context.grepProjectFiles({
         pattern: parsed.pattern,
@@ -294,7 +192,7 @@ export async function runGrepProjectFilesTool(context: ProjectToolRuntimeContext
 
 export async function runFindProjectFilesTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("find_project_files");
-  const parsed = findProjectFilesArgs.parse(args);
+  const parsed = TOOL_PARAM_SCHEMAS.find_project_files.parse(args);
   const result = context.findProjectFiles
     ? context.findProjectFiles({
         ...(parsed.pattern !== undefined ? { pattern: parsed.pattern } : {}),
@@ -311,7 +209,7 @@ export async function runFindProjectFilesTool(context: ProjectToolRuntimeContext
 
 export async function runProjectScriptTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("run_project_script");
-  const parsed = runProjectScriptArgs.parse(args);
+  const parsed = TOOL_PARAM_SCHEMAS.run_project_script.parse(args);
   if (!context.runProjectScript) {
     const result = { ok: false, code: "workspace_not_bound" };
     return {

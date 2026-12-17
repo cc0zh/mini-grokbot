@@ -2,17 +2,20 @@ import { createHash } from "node:crypto";
 import type {
   DeskBlockedToolAttempt,
   DeskQueuedUpdate,
-  DeskQueuedUpdateKind,
   DeskSseEventName,
+  WorkerReceipt,
+} from "../contracts/domain.js";
+import type { ObservedFileMutation, ObservedScriptRun } from "../contracts/receipt-schemas.js";
+import type {
+  DeskQueuedUpdateKind,
+  DeskRunFinishedStatus,
   DeskUpdateReason,
-  ObservedFileMutation,
-  ObservedScriptRun,
   RunFailure,
   RunOwnerKind,
   SessionKind,
-  WorkerReceipt,
+  WorkerReceiptStatus,
   WorkerState,
-} from "../contracts/index.js";
+} from "../contracts/session-state.js";
 import {
   type AttentionMutationPlan,
   AttentionPolicy,
@@ -210,51 +213,55 @@ function decideHumanAdmission(
 /* 3. Turn Outcome & Failure State Machine Reducer (Role-Colorblind)          */
 /* -------------------------------------------------------------------------- */
 
-const WORKER_STATE_BY_RECEIPT: Readonly<Record<WorkerReceipt["status"], WorkerState>> =
-  Object.freeze({
-    done: "done",
-    waiting_user: "waiting_user",
-    stalled: "stalled",
-    error: "stalled",
-    interrupted: "stalled",
-  });
-
-const NOTICE_KIND_BY_RECEIPT: Readonly<Record<WorkerReceipt["status"], DeskQueuedUpdateKind>> =
-  Object.freeze({
-    done: "worker_done",
-    waiting_user: "worker_waiting_user",
-    stalled: "worker_stalled",
-    interrupted: "worker_interrupted",
-    error: "worker_error",
-  });
-
-const SSE_FINISH_BY_RECEIPT: Readonly<
-  Record<
-    WorkerReceipt["status"],
-    "completed" | "waiting_user" | "stalled" | "error" | "interrupted"
-  >
-> = Object.freeze({
-  done: "completed",
-  waiting_user: "waiting_user",
-  stalled: "stalled",
-  interrupted: "interrupted",
-  error: "error",
-});
-
-function mapReceiptToWorkerState(status: WorkerReceipt["status"]): WorkerState {
-  return WORKER_STATE_BY_RECEIPT[status];
+export interface ReceiptOutcomeMapping {
+  readonly workerState: WorkerState;
+  readonly noticeKind: DeskQueuedUpdateKind;
+  readonly sseFinishStatus: DeskRunFinishedStatus;
 }
 
-function mapReceiptToNoticeKind(status: WorkerReceipt["status"]): DeskQueuedUpdateKind {
-  return NOTICE_KIND_BY_RECEIPT[status];
+export const RECEIPT_OUTCOME_TABLE: Readonly<Record<WorkerReceiptStatus, ReceiptOutcomeMapping>> =
+  Object.freeze({
+    done: Object.freeze({
+      workerState: "done",
+      noticeKind: "worker_done",
+      sseFinishStatus: "completed",
+    }),
+    waiting_user: Object.freeze({
+      workerState: "waiting_user",
+      noticeKind: "worker_waiting_user",
+      sseFinishStatus: "waiting_user",
+    }),
+    stalled: Object.freeze({
+      workerState: "stalled",
+      noticeKind: "worker_stalled",
+      sseFinishStatus: "stalled",
+    }),
+    error: Object.freeze({
+      workerState: "stalled",
+      noticeKind: "worker_error",
+      sseFinishStatus: "error",
+    }),
+    interrupted: Object.freeze({
+      workerState: "stalled",
+      noticeKind: "worker_interrupted",
+      sseFinishStatus: "interrupted",
+    }),
+  });
+
+function mapReceiptToWorkerState(status: WorkerReceiptStatus): WorkerState {
+  return RECEIPT_OUTCOME_TABLE[status].workerState;
+}
+
+function mapReceiptToNoticeKind(status: WorkerReceiptStatus): DeskQueuedUpdateKind {
+  return RECEIPT_OUTCOME_TABLE[status].noticeKind;
 }
 
 function mapReceiptToSseFinishStatus(
-  status: WorkerReceipt["status"] | undefined,
+  status: WorkerReceiptStatus | undefined,
   aborted: boolean,
-): "completed" | "waiting_user" | "stalled" | "error" | "interrupted" {
+): DeskRunFinishedStatus {
   if (aborted) return "interrupted";
-  return status ? SSE_FINISH_BY_RECEIPT[status] : "completed";
+  return status ? RECEIPT_OUTCOME_TABLE[status].sseFinishStatus : "completed";
 }
 
 export interface TurnCompletionReductionInput {

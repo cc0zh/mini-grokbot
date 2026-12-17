@@ -1,7 +1,7 @@
+import type { DeskBlockedToolAttempt, WorkerReceipt } from "../contracts/domain.js";
+import type { AgentTurnExecutionResult } from "../contracts/driver-port.js";
+import type { RunFailure } from "../contracts/session-state.js";
 import type {
-  AgentTurnExecutionResult,
-  DeskBlockedToolAttempt,
-  RunFailure,
   TraceExternalTape,
   TraceLlmFrame,
   TraceOutcomeStatus,
@@ -9,10 +9,14 @@ import type {
   TraceSeedState,
   TurnTraceBundle,
   TurnTraceCollector,
-  WorkerReceipt,
-} from "../contracts/index.js";
+} from "../contracts/trace-schemas.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import type { EngineTurnDescriptor, PreparedRoleTurn, TranslatedRoleTurn } from "./role-specs.js";
+import {
+  type EngineTurnDescriptor,
+  type PreparedRoleTurn,
+  type TranslatedRoleTurn,
+  unsealRoleKind,
+} from "./role-specs.js";
 
 export interface TurnTraceSession {
   readonly collector: TurnTraceCollector | undefined;
@@ -130,7 +134,7 @@ export function createTurnTraceSession(
         traceVersion: 1,
         runId: turn.runId,
         threadId: turn.threadId,
-        sessionKind: turn.sessionKind,
+        sessionKind: unsealRoleKind(turn.roleKind),
         topicId: prepared.topicId ?? turn.preferredTopicId ?? null,
         epoch: turn.epoch,
         ownerKind: turn.ownerKind,

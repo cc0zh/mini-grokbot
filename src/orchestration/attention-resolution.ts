@@ -1,10 +1,10 @@
 import type {
   ApprovalDispatchPayload,
   AttentionItem,
-  DeskResolveAttentionDecision,
   DeskResolveAttentionResponse,
-  DispatchWorkerResult,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { DeskResolveAttentionDecision } from "../contracts/session-state.js";
+import type { DispatchWorkerResult } from "../contracts/tool-handler-ports.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { canResumeHumanDecisionInTx } from "./receipt-and-ask-ops.js";

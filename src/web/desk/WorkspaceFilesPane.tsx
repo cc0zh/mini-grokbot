@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { DeskTopicView, WorkspaceEntry, WorkspacePreview } from "../../contracts/index.js";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { WorkspaceEntry, WorkspacePreview } from "../../contracts/workspace-schemas.js";
 import type { DeskApi } from "../state/desk-api.js";
 import type { FileTouchEntry } from "../state/desk-update-router.js";
 import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../state/parsers.js";

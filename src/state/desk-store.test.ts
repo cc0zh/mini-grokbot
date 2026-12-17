@@ -112,7 +112,10 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
         capabilityPackIds: ["project_fs", "project_exec"],
         autoDispatch: true,
       });
-      const source = store.createWorkerSession({ topicId: topic.id, name: "Source" });
+      const source = store.createWorkerSession({
+        topicId: topic.id,
+        name: "Source",
+      });
       const run1 = store.startRun({
         threadId: source.id,
         submissionId: "sub-1",
@@ -168,7 +171,10 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
       expect(Object.keys(readSet)).toEqual(["src/a.ts"]);
 
       // Fork clone copies history slice & remaps receipt IDs cleanly without mutating source
-      const forked = store.createWorkerSession({ topicId: topic.id, name: "Forked" });
+      const forked = store.createWorkerSession({
+        topicId: topic.id,
+        name: "Forked",
+      });
       const sourceMsgs = store.listMessages(source.id);
       const clonedSlice = store.cloneThreadHistorySlice(
         source.id,
@@ -242,7 +248,10 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
         capabilityPackIds: ["project_fs"],
         autoDispatch: true,
       });
-      const worker = store.createWorkerSession({ topicId: topic.id, name: "Worker" });
+      const worker = store.createWorkerSession({
+        topicId: topic.id,
+        name: "Worker",
+      });
       const run = store.startRun({
         threadId: worker.id,
         submissionId: "sub-stats",

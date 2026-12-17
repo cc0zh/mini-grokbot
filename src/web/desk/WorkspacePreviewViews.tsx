@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type { WorkspacePreview } from "../../contracts/index.js";
+import type { WorkspacePreview } from "../../contracts/workspace-schemas.js";
 import { parseUnifiedDiffLines } from "../state/parsers.js";
 import type { BranchDiffPreview } from "../state/use-desk-store.js";
 import { Badge } from "../ui/badge.js";

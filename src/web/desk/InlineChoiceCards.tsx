@@ -1,11 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
-  DeskTopicView,
-} from "../../contracts/index.js";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { AttentionItem } from "../../contracts/domain.js";
+import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
 import { resolveChoiceShortcutAction } from "../state/desk-update-router.js";
 import type { SettledChoiceRecord } from "../state/desk-view-model.js";
 import {
@@ -70,7 +68,10 @@ function NeedDecisionCard({
     note?: string,
   ) => void;
 }) {
-  const payload = item.payload as { options?: unknown; suggestedAction?: unknown };
+  const payload = item.payload as {
+    options?: unknown;
+    suggestedAction?: unknown;
+  };
   const rawOptions: string[] = Array.isArray(payload.options)
     ? payload.options.filter(
         (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
@@ -230,7 +231,11 @@ function ApprovalDispatchBar({
     note?: string,
   ) => void;
 }) {
-  const p = item.payload as { task?: string; prompt?: string; summary?: string };
+  const p = item.payload as {
+    task?: string;
+    prompt?: string;
+    summary?: string;
+  };
   const taskText = p.task || p.prompt || p.summary || "确认执行本次后台任务";
   return (
     <div
@@ -281,7 +286,10 @@ export function SettledChoiceRow({ record }: { readonly record: SettledChoiceRec
 }
 
 function resolveDefaultNeedDecisionOption(item: AttentionItem): string {
-  const payload = item.payload as { options?: unknown; suggestedAction?: unknown };
+  const payload = item.payload as {
+    options?: unknown;
+    suggestedAction?: unknown;
+  };
   const rawOptions: string[] = Array.isArray(payload.options)
     ? payload.options.filter(
         (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,

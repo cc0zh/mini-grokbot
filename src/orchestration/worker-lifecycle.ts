@@ -2,15 +2,18 @@ import {
   type AttentionItem,
   type AttentionItemType,
   attentionItemTypeSchema,
-  type DeskResolveAttentionDecision,
   type EpochFenceToken,
-  type RunFailure,
   type WorkerSession,
-  type WorkerState,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type {
+  DeskResolveAttentionDecision,
+  RunFailure,
+  WorkerState,
+} from "../contracts/session-state.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { abortLiveHandleFromLifecycle } from "./live-handles.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
 
 export type WorkerLifecycleReason =
@@ -376,7 +379,7 @@ export function flushWorkerLifecyclePostCommit(
 ): void {
   ctx.store.afterCommit(() => {
     for (const target of effects.abortTargets) {
-      ctx.liveHandles.abort(target.threadId, new Error(target.reason));
+      abortLiveHandleFromLifecycle(ctx.liveHandles, target.threadId, new Error(target.reason));
     }
     if (effects.sandboxDirsToCleanup.length > 0) {
       teardownSandboxDirsSafe(effects.sandboxDirsToCleanup);

@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
-import {
-  type AttachmentCasPort,
-  CAPABILITY_PACK_IDS,
-  type DeskSituationSnapshot,
-  type Message,
-} from "../contracts/index.js";
+import type { AttachmentCasPort } from "../contracts/attachment-port.js";
+import type { Message } from "../contracts/domain.js";
+import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import {

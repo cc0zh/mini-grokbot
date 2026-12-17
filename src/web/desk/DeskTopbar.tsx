@@ -1,6 +1,7 @@
 "use client";
 
-import type { DeskTopicView, DeskWorkerSummary } from "../../contracts/index.js";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { DeskWorkerSummary } from "../../contracts/domain.js";
 import type { InspectorTab } from "../state/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";

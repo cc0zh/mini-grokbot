@@ -1,17 +1,18 @@
 import { randomUUID } from "node:crypto";
+import type {
+  DeskQueuedUpdate,
+  EpochFenceToken,
+  Topic,
+  WorkerSession,
+} from "../contracts/domain.js";
+import type { SpawnSubagentInput, SpawnSubagentResult } from "../contracts/receipt-schemas.js";
 import {
   type AgentType,
   type CapabilityPackId,
-  type DeskQueuedUpdate,
-  type EpochFenceToken,
-  type SnapshotRecord,
-  type SpawnSubagentInput,
-  type SpawnSubagentResult,
   TESTER_DEFAULT_WRITE_SCOPE,
-  type Topic,
-  type WorkerSession,
-  type WorkflowVerifyGatePredicate,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
+import type { WorkflowVerifyGatePredicate } from "../contracts/workflow-schemas.js";
+import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-argv.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";

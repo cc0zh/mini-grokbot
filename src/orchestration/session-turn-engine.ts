@@ -5,14 +5,12 @@ import type {
   DeskSendMessageBody,
   DeskSendMessageResponse,
   DeskToolActivityEvent,
-  EmpiricalTurnEvidence,
   RawLlmUsage,
-  RunFailure,
-  RunOwnerKind,
   SessionActivityEvent,
-  ToolExecutionCapture,
   WorkerReceipt,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { EmpiricalTurnEvidence, ToolExecutionCapture } from "../contracts/receipt-schemas.js";
+import type { RunFailure, RunOwnerKind } from "../contracts/session-state.js";
 import type { AttentionMutationPlan } from "../governance/execution-policies.js";
 import { type LivenessEvent, LivenessPolicy } from "../governance/execution-policies.js";
 import { type KernelEffect, TurnKernel } from "../governance/turn-kernel.js";
@@ -28,6 +26,7 @@ import {
   noticeSenderKind,
   type PreparedRoleTurn,
   type RoleSpec,
+  resolveOpaqueThreadRole,
   resolveRoleSpec,
   resolveTurnFence,
   type TranslatedRoleTurn,
@@ -109,9 +108,8 @@ function createUniversalTurnMonitor(
   const maxLlmTurns = parsePositiveIntEnv(ctx.env.DESK_MAX_LLM_TURNS) ?? defaults.maxLlmTurns;
   const maxToolCalls = parsePositiveIntEnv(ctx.env.DESK_MAX_TOOL_CALLS) ?? defaults.maxToolCalls;
 
-  let livenessState = LivenessPolicy.createState({
+  let livenessState = roleSpec.createLivenessState({
     threadId: turn.threadId,
-    sessionKind: turn.sessionKind,
     nowMs: performance.now(),
     limits: { ...ctx.readWatchdogLimits(), maxLlmTurns, maxToolCalls },
   });
@@ -249,10 +247,9 @@ function commitFencedTurnFailure(params: {
       evidence: resolvedEvidence,
     });
     const usedRetries = ctx.store.mailbox.getAutoRetryCount(turn.threadId);
-    const reduced = TurnKernel.reduceTurnFailure(
+    const reduced = roleSpec.reduceTurnFailure(
       {
         threadId: turn.threadId,
-        sessionKind: turn.sessionKind,
         runId: turn.runId,
         currentEpoch: turn.epoch,
         ownerKind: turn.ownerKind,
@@ -341,10 +338,9 @@ function commitFencedTurnCompletion(params: {
       toolExecutions: params.toolExecutions,
     });
     const artifacts = prepared.commitArtifactsInTx(translated);
-    const reduction = TurnKernel.reduceTurnCompletion(
+    const reduction = roleSpec.reduceTurnCompletion(
       {
         threadId: turn.threadId,
-        sessionKind: turn.sessionKind,
         runId: turn.runId,
         currentEpoch: turn.epoch,
         ownerKind: turn.ownerKind,
@@ -439,7 +435,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
 
   async function executeTurn(turn: EngineTurnDescriptor): Promise<void> {
     if (ctx.isClosed()) return;
-    const roleSpec = resolveRoleSpec(turn.sessionKind);
+    const roleSpec = resolveRoleSpec(turn.roleKind);
     const controller = new AbortController();
     const monitor = createUniversalTurnMonitor(ctx, turn, roleSpec, controller);
     ctx.liveHandles.register({
@@ -475,19 +471,17 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         onActivity: monitor.onActivity,
         onTextDelta: (delta, meta) => {
           monitor.onFallbackText();
-          ctx.emitStreamEvent("desk.text_delta", {
+          roleSpec.emitStreamEvent(ctx, "desk.text_delta", {
             threadId: turn.threadId,
             runId: turn.runId,
-            role: turn.sessionKind,
             delta,
             reset: meta?.reset,
           });
         },
         onThinkingDelta: (delta, meta) => {
-          ctx.emitStreamEvent("desk.thinking_delta", {
+          roleSpec.emitStreamEvent(ctx, "desk.thinking_delta", {
             threadId: turn.threadId,
             runId: turn.runId,
-            role: turn.sessionKind,
             delta,
             reset: meta?.reset,
           });
@@ -495,10 +489,9 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         onToolActivity: (evt) => {
           monitor.onFallbackTool(evt);
           prepared?.onToolActivityHook?.(evt);
-          ctx.emitStreamEvent("desk.tool_activity", {
+          roleSpec.emitStreamEvent(ctx, "desk.tool_activity", {
             threadId: turn.threadId,
             runId: turn.runId,
-            role: turn.sessionKind,
             topicId: prepared?.topicId ?? turn.preferredTopicId ?? null,
             ...evt,
           });
@@ -613,9 +606,9 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     return ctx.store.transaction(() => {
       if (ctx.isClosed() || ctx.store.getActiveRunId(targetThreadId)) return null;
       const nextHuman = ctx.store.mailbox.shiftHumanTurn(targetThreadId);
-      const sessionKind = nextHuman ? ctx.store.getThreadKind(targetThreadId) : null;
-      if (!nextHuman || !sessionKind) return null;
-      if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+      const roleKind = nextHuman ? resolveOpaqueThreadRole(ctx.store, targetThreadId) : null;
+      if (!nextHuman || !roleKind) return null;
+      if (resolveRoleSpec(roleKind).capabilities.recordStructuredReceipt) {
         ctx.store.updateWorkerState(targetThreadId, "running");
         ctx.store.tasks.touchHeartbeat(targetThreadId);
       }
@@ -628,7 +621,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       });
       return {
         threadId: targetThreadId,
-        sessionKind,
+        roleKind,
         runId: started.runId,
         epoch: fence.expectedEpoch,
         fence,
@@ -656,9 +649,9 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       if (!wakeCandidate) return null;
 
       const claimTarget = wakeCandidate.resolvedTarget;
-      const sessionKind = ctx.store.getThreadKind(claimTarget);
-      if (!sessionKind) return null;
-      if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+      const roleKind = resolveOpaqueThreadRole(ctx.store, claimTarget);
+      if (!roleKind) return null;
+      if (resolveRoleSpec(roleKind).capabilities.recordStructuredReceipt) {
         ctx.store.updateWorkerState(claimTarget, "running");
         ctx.store.tasks.touchHeartbeat(claimTarget);
       }
@@ -681,7 +674,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       });
       return {
         threadId: claimTarget,
-        sessionKind,
+        roleKind,
         runId: started.runId,
         epoch: fence.expectedEpoch,
         fence,
@@ -701,10 +694,9 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       threadId: turn.threadId,
       topicId: turn.preferredTopicId ?? null,
     });
-    ctx.emitStreamEvent("desk.run_started", {
+    resolveRoleSpec(turn.roleKind).emitStreamEvent(ctx, "desk.run_started", {
       threadId: turn.threadId,
       runId: turn.runId,
-      role: turn.sessionKind,
       topicId: turn.preferredTopicId ?? null,
     });
     setImmediate(() => ctx.runGuarded("engine_turn", () => executeTurn(turn)));
@@ -741,10 +733,10 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
   ): Promise<void> {
     if (ctx.isClosed()) return;
     const claimed = ctx.store.transaction(() => {
-      const sessionKind = ctx.store.getThreadKind(threadId);
-      if (!sessionKind || ctx.store.getActiveRunId(threadId)) return null;
+      const roleKind = resolveOpaqueThreadRole(ctx.store, threadId);
+      if (!roleKind || ctx.store.getActiveRunId(threadId)) return null;
       let topicId: string | null = null;
-      if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+      if (resolveRoleSpec(roleKind).capabilities.recordStructuredReceipt) {
         const current = ctx.store.getWorkerSession(threadId);
         if (current?.workerState !== "running") return null;
         topicId = current.topicId;
@@ -759,7 +751,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       });
       return {
         threadId,
-        sessionKind,
+        roleKind,
         runId: started.runId,
         epoch: fence.expectedEpoch,
         fence,
@@ -773,10 +765,9 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       } satisfies EngineTurnDescriptor;
     });
     if (!claimed) return;
-    ctx.emitStreamEvent("desk.run_started", {
+    resolveRoleSpec(claimed.roleKind).emitStreamEvent(ctx, "desk.run_started", {
       threadId: claimed.threadId,
       runId: claimed.runId,
-      role: claimed.sessionKind,
       topicId: claimed.preferredTopicId ?? null,
     });
     await executeTurn(claimed);
@@ -800,15 +791,14 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           threadId,
           ...(admitted.topic ? { topicId: admitted.topic.id, workerSessionId: threadId } : {}),
         });
-        ctx.emitStreamEvent("desk.run_started", {
+        resolveRoleSpec(admitted.roleKind).emitStreamEvent(ctx, "desk.run_started", {
           threadId,
           runId: admitted.runId,
-          role: admitted.sessionKind,
           topicId,
         });
         const descriptor: EngineTurnDescriptor = {
           threadId,
-          sessionKind: admitted.sessionKind,
+          roleKind: admitted.roleKind,
           runId: admitted.runId,
           epoch: admitted.epoch,
           fence: admitted.fence,

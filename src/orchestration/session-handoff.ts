@@ -2,13 +2,12 @@ import {
   type AttentionItem,
   estimateMessageListTokens,
   estimateTextTokens,
-  FILE_TARGET_TOOL_SET,
   type Message,
-  type SessionHandoffResult,
-  type SessionKind,
-  type ToolReceiptReplayRow,
-  TREE_HASH_EXEC_TOOL_SET,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { ToolReceiptReplayRow } from "../contracts/receipt-schemas.js";
+import type { SessionKind } from "../contracts/session-state.js";
+import { FILE_TARGET_TOOL_SET, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import type { SessionHandoffResult } from "../contracts/workspace-schemas.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";

@@ -2,12 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import type {
   AttentionItem,
   AttentionItemType,
-  CapabilityPackId,
   EpochFenceToken,
   Schedule,
   ScheduleStatus,
   Topic,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { CapabilityPackId } from "../contracts/tool-catalog.js";
 import { RunStore } from "./run-store.js";
 import { stmt } from "./sql-primitives.js";
 import { ThreadStore } from "./thread-store.js";

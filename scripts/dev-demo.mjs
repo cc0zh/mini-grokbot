@@ -44,7 +44,7 @@ if (resetDb) {
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { SessionStore } = await import("../dist/state/session-store.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/tool-catalog.js");
 
 const db = openDatabase(dbPath);
 try {

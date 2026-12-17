@@ -3,7 +3,6 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  canonicalTombstoneSeed,
   type MemoryCompactionBatchRecord,
   type MemoryCompactionDeadLetterRecord,
   type MemoryCompactionPriorRecord,
@@ -15,7 +14,8 @@ import {
   memoryCompactionDeadLetterSchema,
   memoryCompactionPriorRecordSchema,
   type SettledMainlineTurnSlice,
-} from "../contracts/index.js";
+} from "../contracts/memory-schemas.js";
+import { canonicalTombstoneSeed } from "../contracts/memory-tokenizer.js";
 import { parseTaskMetaFromThreadRow, type Row } from "./row-mappers.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";

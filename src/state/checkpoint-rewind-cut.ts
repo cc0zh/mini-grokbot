@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import type { Checkpoint, RewindThreadCut } from "../contracts/index.js";
+import type { Checkpoint, RewindThreadCut } from "../contracts/workspace-schemas.js";
 import { listWorkerThreadIdsByTopic } from "./mailbox-store.js";
 import { decodeText, stmt } from "./sql-primitives.js";
 import { getTaskMeta, isMessageExcludedByRewind } from "./task-meta.js";

@@ -47,6 +47,7 @@ export interface DnsResolvedAddress {
 }
 
 export type WebFetchDnsLookup = (hostname: string) => Promise<readonly DnsResolvedAddress[]>;
+export type WebFetchFn = typeof fetch;
 
 export interface WebFetchValidateOptions {
   readonly lookupImpl?: WebFetchDnsLookup | undefined;
@@ -55,7 +56,7 @@ export interface WebFetchValidateOptions {
 }
 
 export interface WebFetchGuardOptions extends WebFetchValidateOptions {
-  readonly fetchImpl?: typeof fetch | undefined;
+  readonly fetchImpl?: WebFetchFn | undefined;
   readonly maxRedirects?: number | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;

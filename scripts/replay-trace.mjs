@@ -119,7 +119,11 @@ async function cmdReplay(filePath, flags) {
     ".bin",
     process.platform === "win32" ? "tsc.cmd" : "tsc",
   );
-  execFileSync(tscBin, { cwd: ROOT_DIR, stdio: "inherit", shell: process.platform === "win32" });
+  execFileSync(tscBin, {
+    cwd: ROOT_DIR,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
 
   const bundle = JSON.parse(readFileSync(filePath, "utf8"));
   const { diff, replayed } = await replayTraceBundle(bundle, {
@@ -187,7 +191,12 @@ function parseCliArgs(argv) {
   const args = argv[0] === "--" ? argv.slice(1) : argv;
   const sub = args[0];
   const rest = args.slice(1);
-  const flags = { dir: undefined, name: undefined, realTiming: false, realExec: false };
+  const flags = {
+    dir: undefined,
+    name: undefined,
+    realTiming: false,
+    realExec: false,
+  };
   const positional = [];
   for (let i = 0; i < rest.length; i += 1) {
     const tok = rest[i];

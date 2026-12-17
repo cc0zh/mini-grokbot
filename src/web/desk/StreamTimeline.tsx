@@ -4,12 +4,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
-  DeskTopicView,
-  WorkflowRunSummary,
-} from "../../contracts/index.js";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { AttentionItem } from "../../contracts/domain.js";
+import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
+import type { WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
 import type { LiveThreadStream, StreamBlock } from "../state/desk-view-model.js";
 import { normalizeMarkdownTables, stripProtocolIds } from "../state/message-formatters.js";
 import { parseMessageAttachments, stripInternalTaskJargon } from "../state/parsers.js";

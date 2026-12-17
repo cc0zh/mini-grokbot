@@ -1,19 +1,19 @@
-import {
-  normalizeWorkspaceRelPath,
-  TREE_HASH_EXEC_TOOL_SET,
-  type WorkflowAdvanceInput,
-  type WorkflowAdvanceResult,
-  type WorkflowEffect,
-  type WorkflowEvaluateJoinInput,
-  type WorkflowEvaluateJoinResult,
-  type WorkflowForkBranch,
-  type WorkflowNode,
-  type WorkflowNodeRuntimeState,
-  type WorkflowVerifyGateEvalInput,
-  type WorkflowVerifyGateEvalResult,
-  type WorkflowVerifyGatePredicate,
-  type WorkflowVerifyGateReceiptInput,
-} from "../contracts/index.js";
+import { TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import type {
+  WorkflowAdvanceInput,
+  WorkflowAdvanceResult,
+  WorkflowEffect,
+  WorkflowEvaluateJoinInput,
+  WorkflowEvaluateJoinResult,
+  WorkflowForkBranch,
+  WorkflowNode,
+  WorkflowNodeRuntimeState,
+  WorkflowVerifyGateEvalInput,
+  WorkflowVerifyGateEvalResult,
+  WorkflowVerifyGatePredicate,
+  WorkflowVerifyGateReceiptInput,
+} from "../contracts/workflow-schemas.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import { canonicalizeExecArgv } from "./exec-argv.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
 import {

@@ -1,9 +1,6 @@
-import type {
-  DiscoveredSkillMeta,
-  FrozenSkillCatalog,
-  SkillRuntimePort,
-  Topic,
-} from "../contracts/index.js";
+import type { Topic } from "../contracts/domain.js";
+import type { SkillRuntimePort } from "../contracts/skill-schedule-ports.js";
+import type { DiscoveredSkillMeta, FrozenSkillCatalog } from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 
 export const EMPTY_SKILL_CATALOG: FrozenSkillCatalog = Object.freeze({

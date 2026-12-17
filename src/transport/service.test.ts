@@ -69,7 +69,13 @@ function writeOpenAiTextSse(res: import("node:http").ServerResponse, text: strin
     `data: ${JSON.stringify({
       id: "chatcmpl-text",
       object: "chat.completion.chunk",
-      choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: "stop" }],
+      choices: [
+        {
+          index: 0,
+          delta: { role: "assistant", content: text },
+          finish_reason: "stop",
+        },
+      ],
       usage: { prompt_tokens: 30, completion_tokens: 12 },
     })}\n\ndata: [DONE]\n\n`,
   );
@@ -157,7 +163,11 @@ describe("transport createService end-to-end orchestration invariants", () => {
         }
         if (workerCallNum === 2) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: { message: "400 synthetic mid-run model failure" } }));
+          res.end(
+            JSON.stringify({
+              error: { message: "400 synthetic mid-run model failure" },
+            }),
+          );
           return;
         }
         if (bodyRaw.includes("write_project_file") && bodyRaw.includes("note.txt")) {
@@ -377,10 +387,94 @@ describe("transport createService end-to-end orchestration invariants", () => {
       );
 
       expect(ssrfFetchHits).toBe(0);
-      expect(observedToolPayloads[1]).toEqual({ ok: false, code: "blocked_ip" });
+      expect(observedToolPayloads[1]).toEqual({
+        ok: false,
+        code: "blocked_ip",
+      });
       await new Promise<void>((resolve) => setImmediate(resolve));
     } finally {
       await closeServer(llmServer);
+    }
+  });
+
+  it("rejects JSON payloads containing NUL (\\u0000) or lone UTF-16 surrogates (\\ud800) with HTTP 400 across mutation endpoints", async () => {
+    const token = "roundtrip-guard-token";
+    const svc = createService({
+      dbPath: ":memory:",
+      accessToken: token,
+      env: {
+        AI_MODE: "disabled",
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
+      },
+    });
+    services.push(svc);
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    const topicOk = svc.desk.createTopic({ title: "Clean Topic" });
+
+    const malformedBodies: Array<{
+      method: string;
+      path: string;
+      rawBody: string;
+    }> = [
+      {
+        method: "POST",
+        path: "/api/v1/desk/topics",
+        rawBody: '{"title":"nul\\u0000topic"}',
+      },
+      {
+        method: "POST",
+        path: "/api/v1/desk/topics",
+        rawBody: '{"title":"surrogate\\ud800topic"}',
+      },
+      {
+        method: "PATCH",
+        path: `/api/v1/desk/topics/${topicOk.id}`,
+        rawBody: '{"title":"patch\\ud800bad"}',
+      },
+      {
+        method: "POST",
+        path: "/api/v1/desk/sessions",
+        rawBody: `{"topicId":"${topicOk.id}","name":"worker\\u0000bad"}`,
+      },
+      {
+        method: "POST",
+        path: "/api/v1/desk/sessions/secretary/messages",
+        rawBody: '{"submissionId":"sub-bad-1","text":"hello\\ud800world"}',
+      },
+      {
+        method: "POST",
+        path: "/api/v1/desk/sessions/secretary/messages",
+        rawBody: '{"submissionId":"sub-bad-2","text":"hello\\u0000world"}',
+      },
+      {
+        method: "POST",
+        path: "/api/v1/desk/memory",
+        rawBody:
+          '{"action":"create","scope":"global","kind":"rule","summary":"bad\\ud800rule","detail":"ok"}',
+      },
+      {
+        method: "POST",
+        path: "/api/v1/desk/schedules",
+        rawBody: `{"action":"create","topicId":"${topicOk.id}","name":"sched\\u0000bad","kind":"periodic","intervalMinutes":15,"taskPrompt":"check"}`,
+      },
+    ];
+
+    for (const item of malformedBodies) {
+      const res = await svc.app.request(item.path, {
+        method: item.method,
+        headers,
+        body: item.rawBody,
+      });
+      expect(res.status, `${item.method} ${item.path} with ${item.rawBody}`).toBe(400);
+      const body = (await res.json()) as { error?: { code?: string } };
+      expect(body.error?.code).toBe("invalid_request");
     }
   });
 });

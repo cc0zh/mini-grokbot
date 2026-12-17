@@ -1,14 +1,13 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import {
-  type ExternalTapeResolver,
-  type RawLlmUsage,
-  type SessionActivityEvent,
-  type ToolExecutionCapture,
-  TREE_HASH_EXEC_TOOL_SET,
-  type TraceRawToolCall,
-  type TurnTraceCollector,
-} from "../contracts/index.js";
+import type { RawLlmUsage, SessionActivityEvent } from "../contracts/domain.js";
+import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
+import { TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import type {
+  ExternalTapeResolver,
+  TraceRawToolCall,
+  TurnTraceCollector,
+} from "../contracts/trace-schemas.js";
 
 export const DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS = 5_000;
 

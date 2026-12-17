@@ -2,16 +2,15 @@ import {
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
   type DeskQueuedUpdate,
-  type DeskSituationSnapshot,
   escapePromptData,
   escapeXmlAttr,
-  MAX_ACTIVE_COWORKERS,
-  type MemoryItem,
-  type MemorySummaryItem,
   type Message,
-  type StaleReadNotice,
   wrapUntrustedContent,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
+import type { MemoryItem, MemorySummaryItem } from "../contracts/memory-schemas.js";
+import type { StaleReadNotice } from "../contracts/receipt-schemas.js";
+import { MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
 
 export { escapeXmlAttr, wrapUntrustedContent };

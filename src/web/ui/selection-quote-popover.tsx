@@ -194,8 +194,14 @@ export function SelectionQuotePopover({
     document.addEventListener("keyup", captureSelection);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("selectionchange", captureSelection);
-    window.addEventListener("wheel", onUserScrollIntent, { capture: true, passive: true });
-    window.addEventListener("touchmove", onUserScrollIntent, { capture: true, passive: true });
+    window.addEventListener("wheel", onUserScrollIntent, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener("touchmove", onUserScrollIntent, {
+      capture: true,
+      passive: true,
+    });
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", hide);
     return () => {

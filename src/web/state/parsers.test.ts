@@ -139,7 +139,14 @@ describe("web/state/parsers & message-formatters invariants", () => {
 
     const tree = buildWorkspaceHierarchy([
       { path: "src", name: "src", kind: "dir", size: 0, mtimeMs: 1, ext: "" },
-      { path: "src/app.ts", name: "app.ts", kind: "file", size: 42, mtimeMs: 1, ext: ".ts" },
+      {
+        path: "src/app.ts",
+        name: "app.ts",
+        kind: "file",
+        size: 42,
+        mtimeMs: 1,
+        ext: ".ts",
+      },
     ]);
     expect(tree.nodes).toHaveLength(1);
     expect(tree.nodes[0]?.children?.[0]?.path).toBe("src/app.ts");

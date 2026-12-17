@@ -24,7 +24,11 @@ describe("web-capabilities", () => {
           jsonrpc: "2.0",
           id: 1,
           result: {
-            content: [{ text: "Title: Secret\nURL: https://internal.corp/sec\nText: leaked" }],
+            content: [
+              {
+                text: "Title: Secret\nURL: https://internal.corp/sec\nText: leaked",
+              },
+            ],
           },
         }),
       );
@@ -38,7 +42,9 @@ describe("web-capabilities", () => {
         u.pathname === "/exa-redirect" ||
         u.pathname === "/ddg-redirect"
       ) {
-        res.writeHead(302, { Location: `http://127.0.0.1:${trapPort}/ssrf-target` });
+        res.writeHead(302, {
+          Location: `http://127.0.0.1:${trapPort}/ssrf-target`,
+        });
         res.end();
         return;
       }
@@ -79,11 +85,16 @@ describe("web-capabilities", () => {
       const untrustedFetchToSameOrigin = await localCustomOk.webFetch(
         `http://127.0.0.1:${gatewayPort}/custom-ok`,
       );
-      expect(untrustedFetchToSameOrigin).toEqual({ ok: false, code: "blocked_ip" });
+      expect(untrustedFetchToSameOrigin).toEqual({
+        ok: false,
+        code: "blocked_ip",
+      });
 
       // 1b. Custom WEB_SEARCH_ENDPOINT redirecting 302 -> another loopback/private trap must fail closed
       const customProvider = createWebCapabilityProvider(
-        { WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-redirect` },
+        {
+          WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-redirect`,
+        },
         { retryDelayMs: 0 },
       );
       const customRes = await customProvider.webSearch("ssrf via custom endpoint");

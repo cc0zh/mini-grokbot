@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
-  buildFtsMatchQuery,
   type DirtyMemoryReauditDecision,
   MAX_LSM_EXPERIENCE_DETAIL_CHARS,
   MAX_MEMORY_DETAIL_CHARS,
@@ -18,9 +17,12 @@ import {
   memorySummaryItemSchema,
   type SanitizedCompactionCandidate,
   type StoredMemoryRecord,
+} from "../contracts/memory-schemas.js";
+import {
+  buildFtsMatchQuery,
   tokenizeMemoryText,
   tokenizeToFtsColumn,
-} from "../contracts/index.js";
+} from "../contracts/memory-tokenizer.js";
 import {
   clearMemoryTombstone,
   incrementMemoryFunnelStats,

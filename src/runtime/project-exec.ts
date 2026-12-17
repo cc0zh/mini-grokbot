@@ -1,7 +1,9 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { type CowReadonlyMount, normalizeWorkspaceRelPath } from "../contracts/index.js";
+import { startUnrefTimer, type UnrefTimer } from "../contracts/timers.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
+import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
 import {
   canonicalizeExecArgv,
   isForbiddenShellBinary,
@@ -15,6 +17,8 @@ import {
   type ProjectExecErrorCode,
   resolveExecutionCwd,
   resolveMaxConcurrentExecs,
+  type SafeSpawnOptions,
+  spawnSafeChild,
   terminateProcessTree,
   validateCommandPreCheck,
   validateTokenSafety,
@@ -38,6 +42,8 @@ export {
   canonicalizeExecArgv,
   parseShellFreeArgv,
   resolveWindowsNodeCliShim,
+  type SafeSpawnOptions,
+  spawnSafeChild,
   unwrapWindowsCmdShim,
 };
 
@@ -313,9 +319,8 @@ export async function runProjectScript(input: {
           ? `${resolved.extraNodePath}${path.delimiter}${childEnv.NODE_PATH}`
           : resolved.extraNodePath;
       }
-      child = spawn(resolved.execBin, resolved.execArgs, {
+      child = spawnSafeChild(resolved.execBin, resolved.execArgs, {
         cwd: execCwd,
-        shell: false,
         detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
@@ -338,13 +343,13 @@ export async function runProjectScript(input: {
     let settled = false;
     let childExited = false;
     let exitCodeAtExit: number | null = null;
-    let exitGraceTimer: NodeJS.Timeout | undefined;
-    let abortForceTimer: NodeJS.Timeout | undefined;
+    let exitGraceTimer: UnrefTimer | undefined;
+    let abortForceTimer: UnrefTimer | undefined;
 
     const cleanup = () => {
-      clearTimeout(timer);
-      if (exitGraceTimer) clearTimeout(exitGraceTimer);
-      if (abortForceTimer) clearTimeout(abortForceTimer);
+      timer.clear();
+      exitGraceTimer?.clear();
+      abortForceTimer?.clear();
       input.signal?.removeEventListener("abort", onAbort);
       permit.release();
     };
@@ -378,8 +383,8 @@ export async function runProjectScript(input: {
 
     const armExitGraceTimer = () => {
       if (settled || !childExited || timedOut || aborted) return;
-      if (exitGraceTimer) clearTimeout(exitGraceTimer);
-      exitGraceTimer = setTimeout(() => {
+      exitGraceTimer?.clear();
+      exitGraceTimer = startUnrefTimer(() => {
         if (settled) return;
         try {
           child.unref();
@@ -388,7 +393,7 @@ export async function runProjectScript(input: {
         }
         destroyChildStreams(child);
         finish(child.exitCode ?? exitCodeAtExit);
-      }, EXIT_STDIO_GRACE_MS).unref();
+      }, EXIT_STDIO_GRACE_MS);
     };
 
     const forceStop = (reason: "timeout" | "abort") => {
@@ -399,7 +404,7 @@ export async function runProjectScript(input: {
         aborted = true;
       }
       if (exitGraceTimer) {
-        clearTimeout(exitGraceTimer);
+        exitGraceTimer.clear();
         exitGraceTimer = undefined;
       }
       terminateProcessTree(child);
@@ -414,9 +419,9 @@ export async function runProjectScript(input: {
         return;
       }
       if (!abortForceTimer) {
-        abortForceTimer = setTimeout(() => {
+        abortForceTimer = startUnrefTimer(() => {
           finish(child.exitCode ?? exitCodeAtExit);
-        }, ABORT_EXIT_GRACE_MS).unref();
+        }, ABORT_EXIT_GRACE_MS);
       }
     };
 
@@ -438,7 +443,7 @@ export async function runProjectScript(input: {
     const onAbort = () => forceStop("abort");
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const timer = setTimeout(() => forceStop("timeout"), timeoutMs).unref();
+    const timer = startUnrefTimer(() => forceStop("timeout"), timeoutMs);
 
     child.once("error", (err) => {
       if (settled) return;

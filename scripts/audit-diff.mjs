@@ -1,49 +1,91 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { auditGitSourceTestCoverage } from "./lib/source-test-coverage-guard.mjs";
 
-const excluded = (path) =>
-  path.startsWith(".github/workflows/") ||
-  path === "scripts/audit-diff.mjs" ||
-  path === "pnpm-lock.yaml" ||
-  /\.(?:png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|gz|sqlite|wasm)$/i.test(path);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/;
+const FOCUSED_OR_SKIPPED_TEST_RE =
+  /(?:\.(?:skip|only)\s*\(|\b(?:describe|it|test)\s*\.\s*(?:skip|only)\b)/;
+const SUPPRESSION_LINE_RE =
+  /@ts-(?:ignore|expect-error|nocheck)\b|eslint-disable(?:-next-line|-line)?\b|biome-ignore(?:-all)?\b|(?:v8|c8|istanbul)\s+ignore\b/;
 
-const diff = (base, ...options) =>
-  execFileSync("git", ["diff", "--no-ext-diff", "--no-color", ...options, `${base}...HEAD`], {
+export function hasSuppressionLine(line) {
+  return SUPPRESSION_LINE_RE.test(line);
+}
+
+const excluded = (relPath) =>
+  relPath.startsWith(".github/workflows/") ||
+  relPath === "scripts/audit-diff.mjs" ||
+  relPath === "pnpm-lock.yaml" ||
+  /\.(?:png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|gz|sqlite|wasm)$/i.test(relPath);
+
+const resolveMergeBase = (base) =>
+  execFileSync("git", ["merge-base", base, "HEAD"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+
+const diffAgainstWorktree = (baseSha, ...options) =>
+  execFileSync("git", ["diff", "--no-ext-diff", "--no-color", ...options, baseSha], {
+    cwd: REPO_ROOT,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-function auditPatch(patch) {
+function auditUntrackedWorktreeFiles() {
+  const raw = execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   const violations = [];
-  let path = "";
+  for (const rawRel of raw.split("\0")) {
+    const relPath = rawRel.replaceAll("\\", "/").trim();
+    const absPath = path.join(REPO_ROOT, relPath);
+    if (!relPath || excluded(relPath) || !CODE_FILE_RE.test(relPath) || !existsSync(absPath)) {
+      continue;
+    }
+    for (const content of readFileSync(absPath, "utf8").split(/\r?\n/)) {
+      if (FOCUSED_OR_SKIPPED_TEST_RE.test(content)) {
+        violations.push(`${relPath}: added focused/skipped test`);
+      }
+      if (hasSuppressionLine(content)) {
+        violations.push(`${relPath}: added lint/type suppression`);
+      }
+    }
+  }
+  return violations;
+}
+
+export function auditPatch(patch) {
+  const violations = [];
+  let relPath = "";
   for (const line of patch.split(/\r?\n/)) {
     if (line.startsWith("--- a/")) {
       continue;
     }
     if (line.startsWith("+++ b/")) {
-      path = line.slice(6);
+      relPath = line.slice(6);
       continue;
     }
     if (line === "+++ /dev/null") {
-      path = "";
+      relPath = "";
       continue;
     }
-    if (!path || excluded(path)) continue;
+    if (!relPath || excluded(relPath)) continue;
     if (!line.startsWith("+")) continue;
     const content = line.slice(1);
-    if (/\.(?:[cm]?[jt]sx?)$/.test(path)) {
-      if (/(?:\.(?:skip|only)\s*\(|\b(?:describe|it|test)\s*\.\s*(?:skip|only)\b)/.test(content)) {
-        violations.push(`${path}: added focused/skipped test`);
+    if (CODE_FILE_RE.test(relPath)) {
+      if (FOCUSED_OR_SKIPPED_TEST_RE.test(content)) {
+        violations.push(`${relPath}: added focused/skipped test`);
       }
-      if (
-        /@ts-ignore\b|@ts-expect-error\b|eslint-disable(?:-next-line|-line)?\b|biome-ignore\b/.test(
-          content,
-        )
-      ) {
-        violations.push(`${path}: added lint/type suppression`);
+      if (hasSuppressionLine(content)) {
+        violations.push(`${relPath}: added lint/type suppression`);
       }
     }
   }
@@ -130,7 +172,7 @@ function auditPrBody(body, checkCommitFile, currentRepo) {
   return violations;
 }
 
-if (process.argv.includes("--self-test")) {
+function runSelfTest() {
   const assertClean = (label, patch) => assert.deepEqual(auditPatch(patch), [], label);
   const assertFlagged = (label, patch, expected) => {
     const result = auditPatch(patch);
@@ -151,7 +193,14 @@ if (process.argv.includes("--self-test")) {
   );
   assertFlagged("new ts suppression", "+++ b/src/a.ts\n+// @ts-expect-error", "suppression");
   assertFlagged("new ts-ignore", "+++ b/src/a.ts\n+// @ts-ignore", "suppression");
+  assertFlagged("new ts-nocheck", "+++ b/src/a.ts\n+// @ts-nocheck", "suppression");
   assertFlagged("new biome-ignore", "+++ b/src/a.ts\n+// biome-ignore lint: reason", "suppression");
+  assertFlagged(
+    "new biome-ignore-all",
+    "+++ b/src/a.ts\n+// biome-ignore-all lint: reason",
+    "suppression",
+  );
+  assertFlagged("new v8 ignore", "+++ b/src/a.ts\n+/* v8 ignore next */", "suppression");
   assertClean(
     "workflow exempt",
     "+++ b/.github/workflows/ci.yml\n+steps: [{ run: 'it.skip(x)' }]\n+// @ts-ignore",
@@ -235,7 +284,13 @@ if (process.argv.includes("--self-test")) {
     "PR body malformed percent encoding flagged cleanly",
   );
   console.log("Diff audit self-test: 20 positive/negative policy cases passed");
-} else {
+}
+
+function runCli() {
+  if (process.argv.includes("--self-test")) {
+    runSelfTest();
+    return;
+  }
   const args = process.argv.slice(2);
   let base = "origin/main";
   let prBodyFile = "";
@@ -250,19 +305,29 @@ if (process.argv.includes("--self-test")) {
   const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
   try {
     const currentRepo = detectCurrentRepo();
+    const baseSha = resolveMergeBase(base);
     const violations = [
-      ...auditPatch(diff(base, "--unified=0")),
-      ...auditGitSourceTestCoverage(base),
+      ...auditPatch(diffAgainstWorktree(baseSha, "--unified=0")),
+      ...auditUntrackedWorktreeFiles(),
+      ...auditGitSourceTestCoverage(base, { cwd: REPO_ROOT }),
       ...(prBody ? auditPrBody(prBody, commitHasFile, currentRepo) : []),
     ];
     if (violations.length) {
       console.error(violations.join("\n"));
       process.exitCode = 1;
     } else {
-      console.log(`Diff policy audit passed (${base}...HEAD)`);
+      console.log(`Diff policy audit passed (${base}...WORKTREE)`);
     }
   } catch (error) {
     console.error("Diff policy audit failed:", error.message);
     process.exitCode = 1;
   }
+}
+
+const isDirectCli =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+
+if (isDirectCli) {
+  runCli();
 }

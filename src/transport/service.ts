@@ -2,14 +2,10 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import {
-  type ExternalTapeResolver,
-  httpEndpoints,
-  type MemoryKind,
-  type MemoryScope,
-  type MemoryStatus,
-  type ScheduleExternalProbePort,
-} from "../contracts/index.js";
+import { httpEndpoints } from "../contracts/http.js";
+import type { MemoryKind, MemoryScope, MemoryStatus } from "../contracts/memory-schemas.js";
+import type { ScheduleExternalProbePort } from "../contracts/skill-schedule-ports.js";
+import type { ExternalTapeResolver } from "../contracts/trace-schemas.js";
 import {
   createTopicCapabilityRegistry,
   type TopicCapabilityRegistry,
@@ -36,9 +32,9 @@ import {
 } from "../state/workspace-fs.js";
 import { registerAttachmentRoutes } from "./attachment-routes.js";
 import {
-  canRoundTripJson,
   createWorkspaceHooks,
   dispatchDeskAction,
+  parseRoundTripJsonBody,
   resolveConfiguredExternalProbe,
   resolveSnapshotDiffProjectView,
   resolveWorkflowsProjectView,
@@ -77,7 +73,9 @@ export function createService({
 }) {
   const ep = httpEndpoints;
   if (
-    !ep.deskSnapshot.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success
+    !ep.deskSnapshot.request.headers.safeParse({
+      authorization: `Bearer ${accessToken}`,
+    }).success
   ) {
     throw new Error("ACCESS_TOKEN must be nonempty and contain no whitespace");
   }
@@ -160,7 +158,9 @@ export function createService({
     const headers = ep.deskEvents.request.headers.safeParse(c.req.header());
     if (!headers.success) {
       return c.json(
-        ep.deskEvents.json[400].parse({ error: { code: "invalid_event_cursor" } }),
+        ep.deskEvents.json[400].parse({
+          error: { code: "invalid_event_cursor" },
+        }),
         400,
       );
     }
@@ -168,14 +168,21 @@ export function createService({
     const match = lastEventId?.match(/^(?:([^:]+):)?(\d+)$/);
     if (lastEventId !== undefined && !match) {
       return c.json(
-        ep.deskEvents.json[400].parse({ error: { code: "invalid_event_cursor" } }),
+        ep.deskEvents.json[400].parse({
+          error: { code: "invalid_event_cursor" },
+        }),
         400,
       );
     }
     const epoch = match?.[1];
     const cursor = match ? Number(match[2]) : 0;
     if (!Number.isSafeInteger(cursor) || !desk.events.accepts(epoch, cursor)) {
-      return c.json(ep.deskEvents.json[409].parse({ error: { code: "event_cursor_reset" } }), 409);
+      return c.json(
+        ep.deskEvents.json[409].parse({
+          error: { code: "event_cursor_reset" },
+        }),
+        409,
+      );
     }
     const response = streamSSE(c, async (stream) => {
       const disconnected = new AbortController();
@@ -210,10 +217,9 @@ export function createService({
 
   // 3. POST /api/v1/desk/topics
   app.post(ep.createTopic.path, async (c) => {
-    const body = ep.createTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
+    const body = await parseRoundTripJsonBody(c.req, ep.createTopic.request.body);
     if (
-      !body.success ||
-      !canRoundTripJson(body.data) ||
+      !body.ok ||
       (body.data.workspacePath?.trim() && !isSafeWorkspaceRootPath(body.data.workspacePath))
     ) {
       return c.json(ep.createTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
@@ -227,10 +233,9 @@ export function createService({
     if (!params.success) {
       return c.json(ep.updateTopic.json[404].parse({ error: { code: "topic_not_found" } }), 404);
     }
-    const body = ep.updateTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
+    const body = await parseRoundTripJsonBody(c.req, ep.updateTopic.request.body);
     if (
-      !body.success ||
-      !canRoundTripJson(body.data) ||
+      !body.ok ||
       (typeof body.data.workspacePath === "string" &&
         body.data.workspacePath.trim() &&
         !isSafeWorkspaceRootPath(body.data.workspacePath))
@@ -248,7 +253,9 @@ export function createService({
     const params = ep.deskProjectView.request.params.safeParse(c.req.param());
     if (!params.success) {
       return c.json(
-        ep.deskProjectView.json[404].parse({ error: { code: "topic_not_found" } }),
+        ep.deskProjectView.json[404].parse({
+          error: { code: "topic_not_found" },
+        }),
         404,
       );
     }
@@ -258,13 +265,18 @@ export function createService({
       const topic = desk.getTopicById(topicId);
       if (!topic) {
         return c.json(
-          ep.deskProjectView.json[404].parse({ error: { code: "topic_not_found" } }),
+          ep.deskProjectView.json[404].parse({
+            error: { code: "topic_not_found" },
+          }),
           404,
         );
       }
       const entries = topic.workspacePath ? listWorkspaceTree(topic.workspacePath) : [];
       return c.json(
-        ep.deskProjectView.json[200].parse({ workspacePath: topic.workspacePath, entries }),
+        ep.deskProjectView.json[200].parse({
+          workspacePath: topic.workspacePath,
+          entries,
+        }),
         200,
       );
     }
@@ -285,7 +297,9 @@ export function createService({
       return res.status === 200
         ? c.json(ep.deskProjectView.json[200].parse(res.data), 200)
         : c.json(
-            ep.deskProjectView.json[res.status].parse({ error: { code: res.code } }),
+            ep.deskProjectView.json[res.status].parse({
+              error: { code: res.code },
+            }),
             res.status,
           );
     }
@@ -307,7 +321,12 @@ export function createService({
         ? c.json(ep.deskProjectView.json[200].parse(res.body), 200)
         : c.json(ep.deskProjectView.json[res.status].parse(res.body), res.status);
     }
-    return c.json(ep.deskProjectView.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    return c.json(
+      ep.deskProjectView.json[400].parse({
+        error: { code: "invalid_request" },
+      }),
+      400,
+    );
   });
 
   // 6. GET /api/v1/desk/projects/:topicId/file (?path=...&raw=1)
@@ -316,13 +335,17 @@ export function createService({
     const topic = params.success ? desk.getTopicById(params.data.topicId) : null;
     if (!topic) {
       return c.json(
-        ep.deskWorkspaceFile.json[404].parse({ error: { code: "topic_not_found" } }),
+        ep.deskWorkspaceFile.json[404].parse({
+          error: { code: "topic_not_found" },
+        }),
         404,
       );
     }
     if (!topic.workspacePath) {
       return c.json(
-        ep.deskWorkspaceFile.json[404].parse({ error: { code: "workspace_not_bound" } }),
+        ep.deskWorkspaceFile.json[404].parse({
+          error: { code: "workspace_not_bound" },
+        }),
         404,
       );
     }
@@ -336,7 +359,10 @@ export function createService({
       }
       return new Response(new Uint8Array(raw.bytes), {
         status: 200,
-        headers: { "Content-Type": raw.contentType, "Cache-Control": "no-store" },
+        headers: {
+          "Content-Type": raw.contentType,
+          "Cache-Control": "no-store",
+        },
       });
     }
     const res = previewWorkspaceFile(topic.workspacePath, topic.id, relPath);
@@ -355,10 +381,14 @@ export function createService({
 
   // 7. POST /api/v1/desk/sessions
   app.post(ep.deskCreateSession.path, async (c) => {
-    const body = ep.deskCreateSession.request.body.safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success || !canRoundTripJson(body.data)) {
+    const body = await parseRoundTripJsonBody(c.req, ep.deskCreateSession.request.body, {
+      fallbackOnMalformedJson: {},
+    });
+    if (!body.ok) {
       return c.json(
-        ep.deskCreateSession.json[400].parse({ error: { code: "invalid_request" } }),
+        ep.deskCreateSession.json[400].parse({
+          error: { code: "invalid_request" },
+        }),
         400,
       );
     }
@@ -400,23 +430,25 @@ export function createService({
   });
 
   // 8b & 8c. POST /api/v1/desk/attachments & GET /api/v1/desk/attachments/:sha256
-  registerAttachmentRoutes(app, attachments);
+  registerAttachmentRoutes(app, attachments, parseRoundTripJsonBody);
 
   // 9. POST /api/v1/desk/sessions/:threadId/messages
   app.post(ep.deskSendMessage.path, async (c) => {
     const params = ep.deskSendMessage.request.params.safeParse(c.req.param());
     if (!params.success) {
       return c.json(
-        ep.deskSendMessage.json[404].parse({ error: { code: "thread_not_found" } }),
+        ep.deskSendMessage.json[404].parse({
+          error: { code: "thread_not_found" },
+        }),
         404,
       );
     }
-    const body = ep.deskSendMessage.request.body.safeParse(
-      await c.req.json().catch(() => undefined),
-    );
-    if (!body.success || !canRoundTripJson(body.data)) {
+    const body = await parseRoundTripJsonBody(c.req, ep.deskSendMessage.request.body);
+    if (!body.ok) {
       return c.json(
-        ep.deskSendMessage.json[400].parse({ error: { code: "invalid_request" } }),
+        ep.deskSendMessage.json[400].parse({
+          error: { code: "invalid_request" },
+        }),
         400,
       );
     }
@@ -424,15 +456,17 @@ export function createService({
     return res.status === 200
       ? c.json(ep.deskSendMessage.json[200].parse(res.data), 200)
       : c.json(
-          ep.deskSendMessage.json[res.status].parse({ error: { code: res.code } }),
+          ep.deskSendMessage.json[res.status].parse({
+            error: { code: res.code },
+          }),
           res.status,
         );
   });
 
   // 10. POST /api/v1/desk/actions
   app.post(ep.deskAction.path, async (c) => {
-    const body = ep.deskAction.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripJson(body.data)) {
+    const body = await parseRoundTripJsonBody(c.req, ep.deskAction.request.body);
+    if (!body.ok) {
       return c.json(ep.deskAction.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     const reply = dispatchDeskAction(desk, env, body.data);
@@ -461,12 +495,12 @@ export function createService({
 
   // 12. POST /api/v1/desk/memory (create / update / delete)
   app.post(ep.deskMutateMemory.path, async (c) => {
-    const body = ep.deskMutateMemory.request.body.safeParse(
-      await c.req.json().catch(() => undefined),
-    );
-    if (!body.success || !canRoundTripJson(body.data)) {
+    const body = await parseRoundTripJsonBody(c.req, ep.deskMutateMemory.request.body);
+    if (!body.ok) {
       return c.json(
-        ep.deskMutateMemory.json[400].parse({ error: { code: "invalid_request" } }),
+        ep.deskMutateMemory.json[400].parse({
+          error: { code: "invalid_request" },
+        }),
         400,
       );
     }
@@ -495,19 +529,21 @@ export function createService({
   app.get(ep.deskListSchedules.path, (c) => {
     const topicId = c.req.query("topicId") || undefined;
     return c.json(
-      ep.deskListSchedules.json[200].parse({ schedules: desk.listSchedules(topicId) }),
+      ep.deskListSchedules.json[200].parse({
+        schedules: desk.listSchedules(topicId),
+      }),
       200,
     );
   });
 
   // 14. POST /api/v1/desk/schedules (create / pause / resume / delete / run)
   app.post(ep.deskMutateSchedule.path, async (c) => {
-    const body = ep.deskMutateSchedule.request.body.safeParse(
-      await c.req.json().catch(() => undefined),
-    );
-    if (!body.success || !canRoundTripJson(body.data)) {
+    const body = await parseRoundTripJsonBody(c.req, ep.deskMutateSchedule.request.body);
+    if (!body.ok) {
       return c.json(
-        ep.deskMutateSchedule.json[400].parse({ error: { code: "invalid_request" } }),
+        ep.deskMutateSchedule.json[400].parse({
+          error: { code: "invalid_request" },
+        }),
         400,
       );
     }
@@ -518,7 +554,9 @@ export function createService({
       return res.status === 201
         ? c.json(ep.deskMutateSchedule.json[201].parse(res.data), 201)
         : c.json(
-            ep.deskMutateSchedule.json[res.status].parse({ error: { code: res.code } }),
+            ep.deskMutateSchedule.json[res.status].parse({
+              error: { code: res.code },
+            }),
             res.status,
           );
     }
@@ -527,7 +565,9 @@ export function createService({
       return res.status === 200
         ? c.json(ep.deskMutateSchedule.json[200].parse(res.data), 200)
         : c.json(
-            ep.deskMutateSchedule.json[res.status].parse({ error: { code: res.code } }),
+            ep.deskMutateSchedule.json[res.status].parse({
+              error: { code: res.code },
+            }),
             res.status,
           );
     }
@@ -535,7 +575,12 @@ export function createService({
       const res = desk.deleteSchedule(act.scheduleId);
       return res.status === 200
         ? c.json(ep.deskMutateSchedule.json[200].parse(res.data), 200)
-        : c.json(ep.deskMutateSchedule.json[404].parse({ error: { code: res.code } }), 404);
+        : c.json(
+            ep.deskMutateSchedule.json[404].parse({
+              error: { code: res.code },
+            }),
+            404,
+          );
     }
     const res = await desk.runScheduleNow(act.scheduleId, {
       ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),

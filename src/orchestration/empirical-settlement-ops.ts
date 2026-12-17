@@ -1,19 +1,22 @@
 import {
-  type AgentTurnExecutionResult,
-  diffManifests,
-  type EmpiricalTurnEvidence,
-  FILE_WRITE_TOOL_SET,
-  type ObservedScriptRun,
-  TOOL_CATALOG,
-  type ToolExecutionCapture,
-  type ToolReceiptReplayRow,
   type Topic,
-  TREE_HASH_EXEC_TOOL_SET,
-  type TurnToolBindingSpec,
   type WorkerReceipt,
   type WorkerSession,
   workerReceiptSchema,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { AgentTurnExecutionResult, TurnToolBindingSpec } from "../contracts/driver-port.js";
+import type {
+  EmpiricalTurnEvidence,
+  ObservedScriptRun,
+  ToolExecutionCapture,
+  ToolReceiptReplayRow,
+} from "../contracts/receipt-schemas.js";
+import {
+  FILE_WRITE_TOOL_SET,
+  TOOL_CATALOG,
+  TREE_HASH_EXEC_TOOL_SET,
+} from "../contracts/tool-catalog.js";
+import { diffManifests } from "../contracts/workspace-schemas.js";
 import { FailurePolicy, type RoleCapabilities } from "../governance/execution-policies.js";
 import { SettlementPolicy } from "../governance/settlement-policy.js";
 import {

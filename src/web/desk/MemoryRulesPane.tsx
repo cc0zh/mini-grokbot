@@ -1,16 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
 import type {
   DeskCreateMemoryBody,
   DeskOpenMemoryMirrorBody,
   DeskOpenMemoryMirrorResponse,
-  DeskTopicView,
   DeskUpdateMemoryBody,
   MemoryItem,
   MemoryKind,
   MemoryScope,
-} from "../../contracts/index.js";
+} from "../../contracts/memory-schemas.js";
 import { Button } from "../ui/button.js";
 import { Checkbox } from "../ui/checkbox.js";
 import { TextField } from "../ui/text-field.js";
@@ -169,13 +169,21 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
             id: "open-topic-rules-mirror",
             label: "项目 RULES.md",
             relHint: ".desk/memory/RULES.md",
-            body: { scope: "topic" as const, topicId: currentTopicId, file: "RULES.md" as const },
+            body: {
+              scope: "topic" as const,
+              topicId: currentTopicId,
+              file: "RULES.md" as const,
+            },
           },
           {
             id: "open-topic-memory-mirror",
             label: "项目 MEMORY.md",
             relHint: ".desk/memory/MEMORY.md",
-            body: { scope: "topic" as const, topicId: currentTopicId, file: "MEMORY.md" as const },
+            body: {
+              scope: "topic" as const,
+              topicId: currentTopicId,
+              file: "MEMORY.md" as const,
+            },
           },
         ]
       : []),

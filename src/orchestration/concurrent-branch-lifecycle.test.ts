@@ -7,9 +7,9 @@ import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-  WorkflowRunSummary,
-  WorkspaceToolHooks,
-} from "../contracts/index.js";
+} from "../contracts/driver-port.js";
+import type { WorkflowRunSummary } from "../contracts/workflow-schemas.js";
+import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { buildSituationXml } from "../runtime/desk-prompt-parts.js";
 import {
@@ -453,7 +453,6 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
         // Main-workspace coworker cross-branch read test ("B + D 融合")
         if (promptText.startsWith("FUSE_FROM:")) {
           const snapBId = promptText.slice("FUSE_FROM:".length).trim();
-          const dataHandlers = toolSpec.handlers;
           const topicId = toolSpec.topic.id;
           const toolCtx: ProjectToolRuntimeContext = {
             executionRootDir: execRoot,
@@ -461,11 +460,11 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
             readProjectFile: (p, opts) => hooks.readProjectFile(topicId, execRoot, p, opts),
             writeProjectFile: (p, c) => hooks.writeProjectFile(topicId, execRoot, p, c),
             editProjectFile: (inp) => hooks.editProjectFile?.(topicId, execRoot, inp),
-            ...(dataHandlers.listSnapshotFiles
-              ? { listSnapshotFiles: (sid: string) => dataHandlers.listSnapshotFiles?.(sid) }
+            ...(toolSpec.listSnapshotFiles
+              ? { listSnapshotFiles: (sid: string) => toolSpec.listSnapshotFiles?.(sid) }
               : {}),
-            ...(dataHandlers.readSnapshotFile
-              ? { readSnapshotFile: (inp) => dataHandlers.readSnapshotFile?.(inp) }
+            ...(toolSpec.readSnapshotFile
+              ? { readSnapshotFile: (inp) => toolSpec.readSnapshotFile?.(inp) }
               : {}),
           };
 
@@ -523,7 +522,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
 
           try {
             // Freshness check on main-workspace doc.md MUST remain ok (not poisoned by snapshot B's read)!
-            expect(dataHandlers.checkFileWriteFreshness?.("doc.md")).toEqual({ ok: true });
+            expect(toolSpec.checkFileWriteFreshness?.("doc.md")).toEqual({ ok: true });
             const editRes = await runEditProjectFileTool(toolCtx, {
               path: "doc.md",
               oldText: "base-v0",

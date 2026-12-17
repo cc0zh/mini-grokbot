@@ -1,10 +1,9 @@
+import { utf8ByteLength } from "./domain.js";
+
 export const TOOL_OUTPUT_MAX_LINES = 2_000;
 export const TOOL_OUTPUT_MAX_BYTES = 51_200;
 export const TOOL_OUTPUT_SPILL_MAX_BYTES = 2 * 1024 * 1024;
 export const TOOL_OUTPUT_SPILL_REL_DIR = ".mgb-tmp/tool-outputs";
-
-const utf8Encoder = new TextEncoder();
-const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).length;
 
 function sliceUtf8PrefixByCodePoints(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || text.length === 0) return "";

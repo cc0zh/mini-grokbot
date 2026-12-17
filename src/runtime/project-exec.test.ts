@@ -14,6 +14,7 @@ import {
   buildSanitizedExecEnv,
   resolveWindowsNodeCliShim,
   runProjectScript,
+  spawnSafeChild,
   unwrapWindowsCmdShim,
 } from "./project-exec.js";
 import {
@@ -42,11 +43,17 @@ describe("project-exec", () => {
     const ws = makeTempDir("mgb-exec-guard-");
     writeFileSync(path.join(ws, "ok.mjs"), 'console.log("SAFE_OK");\n', "utf8");
 
-    const shellRes = await runProjectScript({ rootDir: ws, command: "bash -c echo" });
+    const shellRes = await runProjectScript({
+      rootDir: ws,
+      command: "bash -c echo",
+    });
     expect(shellRes.ok).toBe(false);
     expect(shellRes.code).toBe("invalid_command");
 
-    const metaRes = await runProjectScript({ rootDir: ws, command: "node ok.mjs && node ok.mjs" });
+    const metaRes = await runProjectScript({
+      rootDir: ws,
+      command: "node ok.mjs && node ok.mjs",
+    });
     expect(metaRes.ok).toBe(false);
     expect(metaRes.code).toBe("invalid_command");
 
@@ -253,5 +260,28 @@ describe("project-exec", () => {
     expect(p4.acquired).toBe(true);
     if (p2.acquired) p2.release();
     if (p4.acquired) p4.release();
+  });
+
+  it("enforces shell:false in spawnSafeChild even when passed shell metacharacters or untyped options", async () => {
+    const rawArg = "literal && echo PWNED | cat";
+    const untypedOpts = {
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: true,
+    } as unknown as Parameters<typeof spawnSafeChild>[2];
+    const out = await new Promise<string>((resolve, reject) => {
+      const child = spawnSafeChild(
+        process.execPath,
+        ["-e", "process.stdout.write(process.argv[1])", rawArg],
+        untypedOpts,
+      );
+      const chunks: Buffer[] = [];
+      child.stdout?.on("data", (c: Buffer) => chunks.push(c));
+      child.once("error", reject);
+      child.once("close", (code) => {
+        if (code === 0) resolve(Buffer.concat(chunks).toString("utf8"));
+        else reject(new Error(`exit ${code}`));
+      });
+    });
+    expect(out).toBe(rawArg);
   });
 });

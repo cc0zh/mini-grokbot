@@ -7,11 +7,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import {
-  CAPABILITY_PACK_IDS,
-  SECRETARY_TOOL_IDS,
-  workerReceiptSchema,
-} from "../../../dist/contracts/index.js";
+import { workerReceiptSchema } from "../../../dist/contracts/domain.js";
+import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 
 const MODEL = "fixture-hardening-model";

@@ -53,6 +53,60 @@ export interface InheritedFileReadBaseline {
   readonly updatedAt: string;
 }
 
+export type FileWriteFreshnessCheckResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: "stale_file_write_blocked";
+      readonly path: string;
+      readonly reason: "modified" | "deleted";
+      readonly receiptId: string;
+      readonly message: string;
+    };
+
+export interface DispatchedWorkerRecord {
+  topicId: string;
+  workerSessionId?: string;
+  attentionItemId?: string;
+  brief?: string;
+  prompt: string;
+  dispatchedPrompt?: string;
+}
+
+export interface ObservedFileMutation {
+  readonly path: string;
+  readonly seq: number;
+}
+
+export interface ObservedScriptRun {
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly ok: boolean;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly blockedCode?: string;
+  readonly seq?: number;
+  readonly postExecTreeSha256?: string;
+}
+
+export interface EmpiricalTurnEvidence {
+  readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
+  readonly changedFiles: readonly string[];
+  readonly fileMutations?: readonly ObservedFileMutation[];
+  readonly verificationNotes: readonly string[];
+  readonly scriptRuns?: readonly ObservedScriptRun[];
+  readonly currentTreeSha256?: string | null;
+  readonly askRequest: {
+    readonly question: string;
+    readonly options: readonly string[];
+    readonly receiptIds: readonly string[];
+    readonly mustAskHuman: boolean;
+    readonly recommendedIndex?: number | null;
+    readonly askId?: string;
+    readonly route?: "secretary_relay" | "human_attention";
+  } | null;
+}
+
 export interface InspectReceiptInput {
   readonly receiptId: string;
   readonly offsetLine?: number;

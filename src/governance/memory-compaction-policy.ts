@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-  canonicalTombstoneSeed,
   type DirtyMemoryReauditDecision,
   MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
   MAX_LSM_EXPERIENCE_DETAIL_CHARS,
@@ -10,8 +9,8 @@ import {
   type RejectedCompactionCandidate,
   type SanitizedCompactionCandidate,
   type StoredMemoryRecord,
-  tokenizeMemoryText,
-} from "../contracts/index.js";
+} from "../contracts/memory-schemas.js";
+import { canonicalTombstoneSeed, tokenizeMemoryText } from "../contracts/memory-tokenizer.js";
 import {
   containsMemoryPromptInjection,
   isEphemeralProgressLog,

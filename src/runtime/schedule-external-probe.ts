@@ -3,7 +3,7 @@ import type {
   ScheduleExternalDigests,
   ScheduleExternalProbeInput,
   ScheduleExternalProbePort,
-} from "../contracts/index.js";
+} from "../contracts/skill-schedule-ports.js";
 import {
   cancelResponseBodySafe,
   computeBoundedResponseBodySha256,
@@ -13,6 +13,7 @@ import {
 import {
   guardedWebFetch,
   isWebFetchDenied,
+  type WebFetchFn,
   type WebFetchValidateOptions,
 } from "./web-fetch-guard.js";
 
@@ -29,11 +30,11 @@ export interface HttpScheduleExternalProbeOptions extends WebFetchValidateOption
   readonly timeoutMs?: number;
   readonly maxBodyBytes?: number;
   readonly now?: () => number;
-  readonly fetchImpl?: typeof fetch;
+  readonly fetchImpl?: WebFetchFn;
 }
 
 interface ProbeGuardForwardOptions extends WebFetchValidateOptions {
-  readonly fetchImpl?: typeof fetch | undefined;
+  readonly fetchImpl?: WebFetchFn | undefined;
 }
 
 interface CachedEndpointState {

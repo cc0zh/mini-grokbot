@@ -9,16 +9,12 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "arch:check": "node scripts/arch-check.mjs",
-    "arch:show": "node scripts/arch-check.mjs --show",
-    "check": "pnpm run arch:check && pnpm run audit:invariants && pnpm run audit:test-hygiene && pnpm run lint && pnpm run audit:agents && pnpm run typecheck",
-    "audit:invariants": "node scripts/audit-invariants.mjs --self-test && node scripts/audit-invariants.mjs",
-    "audit:test-hygiene": "node scripts/audit-test-hygiene.mjs",
+    "check": "pnpm run lint && pnpm run audit:agents && pnpm run typecheck",
     "audit:agents": "node scripts/audit-agents.mjs",
     "audit:diff": "node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main",
     "verify:ci": "pnpm run check && pnpm run test:unit && pnpm run build && pnpm run verify:formal && pnpm run verify:pbt && node scripts/verify-desk.mjs && pnpm run audit:diff",
     "lint": "node node_modules/@biomejs/biome/bin/biome check .",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -b tsconfig.typecheck.json",
     "build:server": "tsc -p tsconfig.build.json",
     "build": "tsc -p tsconfig.build.json && vite build",
     "start": "node --env-file-if-exists=.env dist/transport/server.js",

@@ -1,7 +1,2444 @@
 {
-  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "formatter": { "indentStyle": "space", "lineWidth": 100 },
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  },
   "files": {
     "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"]
-  }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "suspicious": {
+        "noImportCycles": "error",
+        "noFocusedTests": "error",
+        "noSkippedTests": "error",
+        "noTsIgnore": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error"
+      },
+      "style": {
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "patterns": [
+              {
+                "group": ["@earendil-works/pi-*"],
+                "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+              },
+              {
+                "group": [
+                  "./index",
+                  "./index.js",
+                  "./index.ts",
+                  "../contracts/index",
+                  "../contracts/index.js",
+                  "../contracts/index.ts",
+                  "../../contracts/index",
+                  "../../contracts/index.js",
+                  "../../contracts/index.ts",
+                  "../../../contracts/index",
+                  "../../../contracts/index.js",
+                  "../../../contracts/index.ts",
+                  "**/contracts/index",
+                  "**/contracts/index.js",
+                  "**/contracts/index.ts",
+                  "../dist/contracts/index",
+                  "../dist/contracts/index.js",
+                  "../../dist/contracts/index",
+                  "../../dist/contracts/index.js",
+                  "../../../dist/contracts/index",
+                  "../../../dist/contracts/index.js",
+                  "**/dist/contracts/index",
+                  "**/dist/contracts/index.js"
+                ],
+                "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "src/contracts/**/*.ts",
+        "!src/contracts/**/*.test.ts",
+        "!src/contracts/**/*.spec.ts",
+        "!src/contracts/timers.ts",
+        "!src/contracts/virtual-clock.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../governance",
+                      "../governance/**",
+                      "../../governance",
+                      "../../governance/**",
+                      "../../../governance",
+                      "../../../governance/**",
+                      "**/src/governance/**",
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/contracts is forbidden from importing governance, state, runtime, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "node:*",
+                      "fs",
+                      "path",
+                      "crypto",
+                      "os",
+                      "http",
+                      "https",
+                      "net",
+                      "tls",
+                      "dns",
+                      "stream",
+                      "zlib",
+                      "worker_threads"
+                    ],
+                    "message": "CONTRACTS_BROWSER_SAFE: src/contracts must remain browser-safe with zero Node built-in imports."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "Buffer": "CONTRACTS_BROWSER_SAFE: Buffer is forbidden in src/contracts; use Uint8Array or utf8ByteLength.",
+                  "process": "CONTRACTS_BROWSER_SAFE: process is forbidden in src/contracts.",
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/contracts/timers.ts", "src/contracts/virtual-clock.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../governance",
+                      "../governance/**",
+                      "../../governance",
+                      "../../governance/**",
+                      "../../../governance",
+                      "../../../governance/**",
+                      "**/src/governance/**",
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/contracts is forbidden from importing governance, state, runtime, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "node:*",
+                      "fs",
+                      "path",
+                      "crypto",
+                      "os",
+                      "http",
+                      "https",
+                      "net",
+                      "tls",
+                      "dns",
+                      "stream",
+                      "zlib",
+                      "worker_threads"
+                    ],
+                    "message": "CONTRACTS_BROWSER_SAFE: src/contracts must remain browser-safe with zero Node built-in imports."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "Buffer": "CONTRACTS_BROWSER_SAFE: Buffer is forbidden in src/contracts; use Uint8Array.",
+                  "process": "CONTRACTS_BROWSER_SAFE: process is forbidden in src/contracts.",
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/governance/**/*.ts",
+        "!src/governance/**/*.test.ts",
+        "!src/governance/**/*.spec.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/governance is forbidden from importing state, runtime, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "node:*",
+                      "!node:crypto",
+                      "fs",
+                      "path",
+                      "os",
+                      "http",
+                      "https",
+                      "net",
+                      "tls",
+                      "dns",
+                      "stream",
+                      "zlib",
+                      "worker_threads"
+                    ],
+                    "message": "GOVERNANCE_ZERO_IO: src/governance must remain pure zero-I/O (only node:crypto is permitted)."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "Buffer": "GOVERNANCE_ZERO_IO: Buffer is forbidden in src/governance; use Uint8Array.",
+                  "process": "GOVERNANCE_ZERO_IO: process is forbidden in src/governance; pass env/inputs explicitly.",
+                  "WebSocket": "GOVERNANCE_ZERO_IO: WebSocket is forbidden in src/governance.",
+                  "XMLHttpRequest": "GOVERNANCE_ZERO_IO: XMLHttpRequest is forbidden in src/governance.",
+                  "window": "GOVERNANCE_ZERO_IO: DOM window is forbidden in src/governance.",
+                  "document": "GOVERNANCE_ZERO_IO: DOM document is forbidden in src/governance.",
+                  "localStorage": "GOVERNANCE_ZERO_IO: localStorage is forbidden in src/governance.",
+                  "sessionStorage": "GOVERNANCE_ZERO_IO: sessionStorage is forbidden in src/governance.",
+                  "navigator": "GOVERNANCE_ZERO_IO: navigator is forbidden in src/governance.",
+                  "setImmediate": "GOVERNANCE_ZERO_IO: timers/scheduling are forbidden in src/governance.",
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/state/**/*.ts", "!src/state/**/*.test.ts", "!src/state/**/*.spec.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../governance",
+                      "../governance/**",
+                      "../../governance",
+                      "../../governance/**",
+                      "../../../governance",
+                      "../../../governance/**",
+                      "**/src/governance/**",
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/state is forbidden from importing governance, runtime, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/runtime/**/*.ts",
+        "!src/runtime/**/*.test.ts",
+        "!src/runtime/**/*.spec.ts",
+        "!src/runtime/project-exec*.ts",
+        "!src/runtime/web-fetch-guard.ts",
+        "!src/runtime/trace-tap.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/runtime is forbidden from importing state, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/runtime/project-exec*.ts",
+        "!src/runtime/project-exec*.test.ts",
+        "!src/runtime/project-exec*.spec.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/runtime is forbidden from importing state, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/runtime/web-fetch-guard.ts", "src/runtime/trace-tap.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/runtime is forbidden from importing state, orchestration, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/orchestration/**/*.ts",
+        "!src/orchestration/**/*.test.ts",
+        "!src/orchestration/**/*.spec.ts",
+        "!src/orchestration/worker-lifecycle.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/orchestration is forbidden from importing runtime, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "./live-handles.js",
+                      "./live-handles",
+                      "../orchestration/live-handles.js"
+                    ],
+                    "importNamePattern": "abortLiveHandleFromLifecycle",
+                    "message": "WORKER_LIFECYCLE_FANIN: only src/orchestration/worker-lifecycle.ts may call abortLiveHandleFromLifecycle."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "property": "resetWorkerExecutionInTx",
+                    "message": "WORKER_LIFECYCLE_FANIN: route worker execution resets exclusively through worker-lifecycle.ts."
+                  },
+                  {
+                    "property": "failAllRunningRuns",
+                    "message": "WORKER_LIFECYCLE_FANIN: route running-run interruption exclusively through worker-lifecycle.ts."
+                  },
+                  {
+                    "property": "cancelPendingWorkerAskRelays",
+                    "message": "WORKER_LIFECYCLE_FANIN: route ask-relay cancellation exclusively through worker-lifecycle.ts."
+                  },
+                  {
+                    "property": "settleWorkerAskRelayByAttentionItem",
+                    "message": "WORKER_LIFECYCLE_FANIN: route ask-relay settlement exclusively through worker-lifecycle.ts."
+                  },
+                  {
+                    "property": "clearHumanTurns",
+                    "message": "WORKER_LIFECYCLE_FANIN: route queued human-turn clearing exclusively through worker-lifecycle.ts."
+                  },
+                  {
+                    "object": "store",
+                    "property": "dismissCoworker",
+                    "message": "WORKER_LIFECYCLE_FANIN: route coworker dismissal exclusively through worker-lifecycle.ts."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/orchestration/worker-lifecycle.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**",
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/orchestration is forbidden from importing runtime, transport, web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  },
+                  {
+                    "group": [
+                      "../contracts/http",
+                      "../contracts/http.js",
+                      "../contracts/http.ts",
+                      "../contracts/http-schemas",
+                      "../contracts/http-schemas.js",
+                      "../contracts/http-schemas.ts",
+                      "../contracts/http-types",
+                      "../contracts/http-types.js",
+                      "../contracts/http-types.ts",
+                      "../../contracts/http*",
+                      "**/contracts/http.js",
+                      "**/contracts/http.ts",
+                      "**/contracts/http-schemas.*",
+                      "**/contracts/http-types.*"
+                    ],
+                    "message": "HTTP_CONTRACTS_ISOLATION: http.ts, http-schemas.ts, and http-types.ts are outer HTTP transport contracts; inner planes must use domain/desk-views/session-state leaf contracts."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/transport/**/*.ts",
+        "!src/transport/**/*.test.ts",
+        "!src/transport/**/*.spec.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild.",
+                  "node:timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "node:timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers.",
+                  "timers/promises": "TIMER_UNREF: use startUnrefTimer / startUnrefInterval from src/contracts/timers.ts instead of raw timers."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../web",
+                      "../web/**",
+                      "../../web",
+                      "../../web/**",
+                      "../../../web",
+                      "../../../web/**",
+                      "**/src/web/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/transport is forbidden from importing web (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH: server planes must route outbound HTTP through guardedWebFetch in src/runtime/web-fetch-guard.ts.",
+                  "setTimeout": "TIMER_UNREF: use startUnrefTimer from src/contracts/timers.ts so server timers never block process exit.",
+                  "setInterval": "TIMER_UNREF: use startUnrefInterval from src/contracts/timers.ts so server intervals never block process exit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/web/**"],
+      "linter": {
+        "rules": {
+          "a11y": {
+            "noSvgWithoutTitle": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/web/*.ts",
+        "src/web/*.tsx",
+        "!src/web/*.test.ts",
+        "!src/web/*.test.tsx",
+        "!src/web/*.spec.ts",
+        "!src/web/*.spec.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../governance",
+                      "../governance/**",
+                      "../../governance",
+                      "../../governance/**",
+                      "../../../governance",
+                      "../../../governance/**",
+                      "**/src/governance/**",
+                      "../state",
+                      "../state/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../orchestration",
+                      "../orchestration/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../transport",
+                      "../transport/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/web is forbidden from importing governance, state, runtime, orchestration, transport (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "node:*",
+                      "fs",
+                      "path",
+                      "crypto",
+                      "os",
+                      "http",
+                      "https",
+                      "net",
+                      "tls",
+                      "dns",
+                      "stream",
+                      "zlib",
+                      "worker_threads"
+                    ],
+                    "message": "WEB_BROWSER_SAFE: src/web must remain browser-safe with zero Node built-in imports."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/web/*/**/*.ts",
+        "src/web/*/**/*.tsx",
+        "!src/web/*/**/*.test.ts",
+        "!src/web/*/**/*.test.tsx",
+        "!src/web/*/**/*.spec.ts",
+        "!src/web/*/**/*.spec.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": "SRC_NO_TEST_IMPORT: production source files must not import vitest.",
+                  "node:test": "SRC_NO_TEST_IMPORT: production source files must not import node:test.",
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import node:child_process; use spawnSafeChild.",
+                  "child_process": "FAIL_SAFE_EXEC: only src/runtime/project-exec*.ts may import child_process; use spawnSafeChild."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../../governance",
+                      "../../governance/**",
+                      "../../../governance",
+                      "../../../governance/**",
+                      "**/src/governance/**",
+                      "../../state",
+                      "../../state/**",
+                      "../../../state",
+                      "../../../state/**",
+                      "**/src/state/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "**/src/runtime/**",
+                      "../../orchestration",
+                      "../../orchestration/**",
+                      "../../../orchestration",
+                      "../../../orchestration/**",
+                      "**/src/orchestration/**",
+                      "../../transport",
+                      "../../transport/**",
+                      "../../../transport",
+                      "../../../transport/**",
+                      "**/src/transport/**"
+                    ],
+                    "message": "ARCH_7_PLANE: src/web is forbidden from importing governance, state, runtime, orchestration, transport (including type-only imports)."
+                  },
+                  {
+                    "group": [
+                      "@vitest/*",
+                      "**/*.test",
+                      "**/*.test.*",
+                      "**/*.spec",
+                      "**/*.spec.*",
+                      "../scripts/**",
+                      "../../scripts/**",
+                      "../../../scripts/**",
+                      "**/scripts/**",
+                      "./driver-test-fixture*",
+                      "../orchestration/driver-test-fixture*",
+                      "**/driver-test-fixture*"
+                    ],
+                    "message": "SRC_NO_TEST_IMPORT: production source files under src/ must not import test modules, vitest, or scripts/**."
+                  },
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "node:*",
+                      "fs",
+                      "path",
+                      "crypto",
+                      "os",
+                      "http",
+                      "https",
+                      "net",
+                      "tls",
+                      "dns",
+                      "stream",
+                      "zlib",
+                      "worker_threads"
+                    ],
+                    "message": "WEB_BROWSER_SAFE: src/web must remain browser-safe with zero Node built-in imports."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/**/*.test.ts",
+        "src/**/*.test.tsx",
+        "src/**/*.spec.ts",
+        "src/**/*.spec.tsx",
+        "!src/**/*.isolated.test.ts",
+        "!src/**/*.isolated.spec.ts",
+        "!src/runtime/**",
+        "!src/state/**"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: use createDeterministicVirtualClock instead of timers/promises in fast tests.",
+                  "timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: use createDeterministicVirtualClock instead of timers/promises in fast tests."
+                },
+                "patterns": [
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vi",
+                    "message": "NO_MODULE_MOCKING: importing vi from vitest is forbidden; use real modules and createDeterministicVirtualClock."
+                  },
+                  {
+                    "group": ["node:test"],
+                    "importNamePattern": "mock",
+                    "message": "NO_MODULE_MOCKING: importing mock from node:test is forbidden."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setTimeout is forbidden in fast src/ unit tests; use createDeterministicVirtualClock.",
+                  "setInterval": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setInterval is forbidden in fast src/ unit tests; use createDeterministicVirtualClock."
+                }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenLastCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenNthCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test skipping (.skipIf) is forbidden."
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test gating (.runIf) is forbidden."
+                  },
+                  {
+                    "object": "it",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "test",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "describe",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder suites are forbidden."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/state/**/*.test.ts",
+        "src/state/**/*.spec.ts",
+        "!src/state/**/*.isolated.test.ts",
+        "!src/state/**/*.isolated.spec.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "node:timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: use createDeterministicVirtualClock instead of timers/promises in fast tests.",
+                  "timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: use createDeterministicVirtualClock instead of timers/promises in fast tests."
+                },
+                "patterns": [
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vi",
+                    "message": "NO_MODULE_MOCKING: importing vi from vitest is forbidden; use real modules and createDeterministicVirtualClock."
+                  },
+                  {
+                    "group": ["node:test"],
+                    "importNamePattern": "mock",
+                    "message": "NO_MODULE_MOCKING: importing mock from node:test is forbidden."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setTimeout is forbidden in fast src/ unit tests; use createDeterministicVirtualClock.",
+                  "setInterval": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setInterval is forbidden in fast src/ unit tests; use createDeterministicVirtualClock."
+                }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenLastCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenNthCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test skipping (.skipIf) is forbidden."
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test gating (.runIf) is forbidden."
+                  },
+                  {
+                    "object": "it",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "test",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "describe",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder suites are forbidden."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/runtime/**/*.test.ts",
+        "src/runtime/**/*.spec.ts",
+        "!src/runtime/**/*.isolated.test.ts",
+        "!src/runtime/**/*.isolated.spec.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "node:sqlite": "STATE_ENCAPSULATION: only src/state/** may import node:sqlite.",
+                  "sqlite": "STATE_ENCAPSULATION: only src/state/** may import sqlite.",
+                  "node:timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: use createDeterministicVirtualClock instead of timers/promises in fast tests.",
+                  "timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: use createDeterministicVirtualClock instead of timers/promises in fast tests."
+                },
+                "patterns": [
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vi",
+                    "message": "NO_MODULE_MOCKING: importing vi from vitest is forbidden; use real modules and createDeterministicVirtualClock."
+                  },
+                  {
+                    "group": ["node:test"],
+                    "importNamePattern": "mock",
+                    "message": "NO_MODULE_MOCKING: importing mock from node:test is forbidden."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setTimeout is forbidden in fast src/ unit tests; use createDeterministicVirtualClock.",
+                  "setInterval": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setInterval is forbidden in fast src/ unit tests; use createDeterministicVirtualClock."
+                }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenLastCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenNthCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test skipping (.skipIf) is forbidden."
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test gating (.runIf) is forbidden."
+                  },
+                  {
+                    "object": "it",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "test",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "describe",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder suites are forbidden."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/**/*.isolated.test.ts",
+        "src/**/*.isolated.spec.ts",
+        "scripts/**/*.test.ts",
+        "scripts/**/*.test.mjs",
+        "scripts/**/*.spec.ts",
+        "scripts/**/*.spec.mjs"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vi",
+                    "message": "NO_MODULE_MOCKING: importing vi from vitest is forbidden; use real modules and createDeterministicVirtualClock."
+                  },
+                  {
+                    "group": ["node:test"],
+                    "importNamePattern": "mock",
+                    "message": "NO_MODULE_MOCKING: importing mock from node:test is forbidden."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy call counts."
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenLastCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "toHaveBeenNthCalledWith",
+                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs instead of spy arguments."
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test skipping (.skipIf) is forbidden."
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: conditional test gating (.runIf) is forbidden."
+                  },
+                  {
+                    "object": "it",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "test",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder tests are forbidden."
+                  },
+                  {
+                    "object": "describe",
+                    "property": "todo",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .todo placeholder suites are forbidden."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["scripts/verify/formal/**/*.formal.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "node:timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: timers/promises is forbidden in formal state-space checks.",
+                  "timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: timers/promises is forbidden in formal state-space checks."
+                },
+                "patterns": [
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setTimeout is forbidden in formal state-space checks.",
+                  "setInterval": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setInterval is forbidden in formal state-space checks."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["scripts/verify/cases/**", "scripts/verify-e2e*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["@earendil-works/pi-*"],
+                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
+                  },
+                  {
+                    "group": [
+                      "**/src/**",
+                      "../src/**",
+                      "../../src/**",
+                      "../../../src/**",
+                      "**/dist/**",
+                      "../dist/**",
+                      "../../dist/**",
+                      "../../../dist/**",
+                      "!**/dist/transport/service.js",
+                      "!../dist/transport/service.js",
+                      "!../../dist/transport/service.js",
+                      "!../../../dist/transport/service.js",
+                      "!**/dist/contracts/*",
+                      "!../dist/contracts/*",
+                      "!../../dist/contracts/*",
+                      "!../../../dist/contracts/*"
+                    ],
+                    "message": "TEST_BOUNDARY: black-box cases & E2E suites may only import public dist/transport/service.js or leaf dist/contracts/*.js modules."
+                  },
+                  {
+                    "group": [
+                      "./index",
+                      "./index.js",
+                      "./index.ts",
+                      "../contracts/index",
+                      "../contracts/index.js",
+                      "../contracts/index.ts",
+                      "../../contracts/index",
+                      "../../contracts/index.js",
+                      "../../contracts/index.ts",
+                      "../../../contracts/index",
+                      "../../../contracts/index.js",
+                      "../../../contracts/index.ts",
+                      "**/contracts/index",
+                      "**/contracts/index.js",
+                      "**/contracts/index.ts",
+                      "../dist/contracts/index",
+                      "../dist/contracts/index.js",
+                      "../../dist/contracts/index",
+                      "../../dist/contracts/index.js",
+                      "../../../dist/contracts/index",
+                      "../../../dist/contracts/index.js",
+                      "**/dist/contracts/index",
+                      "**/dist/contracts/index.js"
+                    ],
+                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

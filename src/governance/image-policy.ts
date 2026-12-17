@@ -6,7 +6,7 @@ import {
   MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
-} from "../contracts/index.js";
+} from "../contracts/attachment-schemas.js";
 
 export interface ParsedRasterHeader {
   readonly mimeType: RasterImageMimeType;
@@ -205,11 +205,9 @@ function looksLikeSvgText(bytes: Uint8Array): boolean {
   for (let i = 0; i < probeLen; i += 1) {
     if (bytes[i] === 0) return false;
   }
-  const head = new TextDecoder("utf-8", { fatal: false })
-    .decode(bytes.subarray(0, probeLen))
-    .replace(/^\uFEFF/, "")
-    .trimStart()
-    .toLowerCase();
+  const start =
+    probeLen >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  const head = readAscii(bytes, start, probeLen).trimStart().toLowerCase();
   return head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"));
 }
 
@@ -312,6 +310,15 @@ function inspectRasterImage(
   };
 }
 
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
 function decodeBase64Payload(raw: string): Uint8Array | null {
   const trimmed = raw.trim();
   const commaIdx = trimmed.startsWith("data:") ? trimmed.indexOf(",") : -1;
@@ -319,7 +326,20 @@ function decodeBase64Payload(raw: string): Uint8Array | null {
   if (body.length === 0 || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) {
     return null;
   }
-  return new Uint8Array(Buffer.from(body, "base64"));
+  const pad = body.endsWith("==") ? 2 : body.endsWith("=") ? 1 : 0;
+  const out = new Uint8Array((body.length / 4) * 3 - pad);
+  let outIdx = 0;
+  for (let i = 0; i < body.length; i += 4) {
+    const a = BASE64_LOOKUP[body.charCodeAt(i)] ?? 0;
+    const b = BASE64_LOOKUP[body.charCodeAt(i + 1)] ?? 0;
+    const c = body.charCodeAt(i + 2) === 61 ? 0 : (BASE64_LOOKUP[body.charCodeAt(i + 2)] ?? 0);
+    const d = body.charCodeAt(i + 3) === 61 ? 0 : (BASE64_LOOKUP[body.charCodeAt(i + 3)] ?? 0);
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    out[outIdx++] = (triple >> 16) & 0xff;
+    if (outIdx < out.length) out[outIdx++] = (triple >> 8) & 0xff;
+    if (outIdx < out.length) out[outIdx++] = triple & 0xff;
+  }
+  return out;
 }
 
 function resolveVisionSupport(env: {

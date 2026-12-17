@@ -1,16 +1,14 @@
 import type {
+  DeskBlockedToolAttempt,
+  DeskQueuedUpdate,
   Message,
   RawLlmUsage,
-  RunFailure,
-  RunOwnerKind,
-  SessionKind,
   Topic,
   WorkerReceipt,
-  WorkerState,
 } from "./domain.js";
-import type { DeskBlockedToolAttempt } from "./http-types.js";
 import type { MemoryItem } from "./memory-schemas.js";
-import type { DeskQueuedUpdate } from "./ports.js";
+import type { RunFailure, RunOwnerKind, SessionKind, WorkerState } from "./session-state.js";
+import type { AgentType } from "./tool-catalog.js";
 import type { TaskMeta } from "./workspace-schemas.js";
 
 export interface TraceWorkspaceManifestEntry {
@@ -59,7 +57,7 @@ export interface TraceSeedThread {
   id: string;
   name: string;
   sessionKind: SessionKind;
-  agentType?: import("./domain.js").AgentType;
+  agentType?: AgentType;
   workflowRunId?: string | null;
   workflowNodeId?: string | null;
   dismissedAt?: number | null;

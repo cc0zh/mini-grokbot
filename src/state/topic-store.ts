@@ -6,15 +6,14 @@ import {
   type AttentionItemStatus,
   type AttentionItemType,
   attentionItemSchema,
-  CAPABILITY_PACK_IDS,
-  type CapabilityPackId,
   type Schedule,
   type ScheduleKind,
   type ScheduleStatus,
   scheduleSchema,
   type Topic,
   topicSchema,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import { CAPABILITY_PACK_IDS, type CapabilityPackId } from "../contracts/tool-catalog.js";
 import { seedInitialTopicMemory } from "./memory.js";
 import { attentionFromRow, nowIso, scheduleFromRow, topicFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";

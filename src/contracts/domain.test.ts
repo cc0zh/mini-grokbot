@@ -1,17 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   attentionItemSchema,
-  diffManifests,
   estimateMessageListTokens,
   estimateTextTokens,
   mintEpochFenceToken,
-  normalizeWorkspaceRelPath,
+  utf8ByteLength,
+  wrapUntrustedContent,
+} from "./domain.js";
+import {
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
   truncateToolOutputText,
-  type WorkspaceManifest,
-  wrapUntrustedContent,
-} from "./index.js";
+} from "./tool-output.js";
+import { normalizeWorkspaceRelPath } from "./workspace-path.js";
+import { diffManifests, type WorkspaceManifest } from "./workspace-schemas.js";
 
 const utf8Encoder = new TextEncoder();
 const byteLen = (s: string): number => utf8Encoder.encode(s).length;
@@ -130,6 +132,9 @@ describe("contracts/domain & tool-output & manifest diff invariants", () => {
     }
     expect(TOOL_OUTPUT_MAX_LINES).toBe(2000);
     expect(TOOL_OUTPUT_MAX_BYTES).toBe(51200);
+    for (const sample of ["", "ascii", "中文🚀𐍈", "lone-\ud800-\udfff-end\ud800"]) {
+      expect(utf8ByteLength(sample)).toBe(byteLen(sample));
+    }
   });
 
   it("estimates message-list tokens monotonically and excludes thinkingText", () => {

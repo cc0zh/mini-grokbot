@@ -1,26 +1,25 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent, UserMessage } from "@earendil-works/pi-ai";
+import type { VisionHydrationOptions } from "../contracts/attachment-port.js";
+import { ATTACHMENT_TAG_SOURCE, MAX_MESSAGE_ATTACHMENTS } from "../contracts/attachment-schemas.js";
 import {
-  ATTACHMENT_TAG_SOURCE,
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
   type DeskQueuedUpdate,
-  type DeskSituationSnapshot,
-  type DiscoveredSkillMeta,
   escapePromptData,
   estimateTextTokens,
-  MAX_MESSAGE_ATTACHMENTS,
-  type MemoryCompactionDistillRequest,
-  type MemoryItem,
-  type MemorySummaryItem,
   type Message,
-  SECRETARY_TOOL_IDS,
-  type StaleReadNotice,
-  type ToolReceiptReplayRow,
-  type VisionHydrationOptions,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type {
+  DeskSituationSnapshot,
+  MemoryCompactionDistillRequest,
+} from "../contracts/driver-port.js";
+import type { MemoryItem, MemorySummaryItem } from "../contracts/memory-schemas.js";
+import type { StaleReadNotice, ToolReceiptReplayRow } from "../contracts/receipt-schemas.js";
+import type { DiscoveredSkillMeta } from "../contracts/skill-schemas.js";
+import { SECRETARY_TOOL_IDS } from "../contracts/tool-catalog.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";

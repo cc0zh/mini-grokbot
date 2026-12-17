@@ -12,7 +12,7 @@ import {
   type DeskAttachmentMeta,
   MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
-} from "../../contracts/index.js";
+} from "../../contracts/attachment-schemas.js";
 import {
   computeBufferSha256Hex,
   isRasterCandidateFile,
@@ -214,7 +214,10 @@ export function useComposerAttachments({
           return;
         }
 
-        const meta = await onUploadAttachment({ bytes: norm.bytes, mimeType: norm.mimeType });
+        const meta = await onUploadAttachment({
+          bytes: norm.bytes,
+          mimeType: norm.mimeType,
+        });
         if (epochRef.current !== myEpoch || !itemsRef.current.some((s) => s.localId === localId)) {
           return;
         }
@@ -481,9 +484,10 @@ export function MessageAttachmentGallery({
   readonly attachments: readonly string[];
   readonly fetchAttachmentBlob?: ((sha256: string) => Promise<Blob>) | undefined;
 }) {
-  const [zoomed, setZoomed] = useState<{ readonly url: string; readonly sha256: string } | null>(
-    null,
-  );
+  const [zoomed, setZoomed] = useState<{
+    readonly url: string;
+    readonly sha256: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!zoomed) return;

@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AttentionItem, DeskTopicView, PublicSkillMeta } from "../contracts/index.js";
+import type { DeskTopicView } from "../contracts/desk-views.js";
+import type { AttentionItem } from "../contracts/domain.js";
+import type { PublicSkillMeta } from "../contracts/skill-schemas.js";
 import { ContextInspector } from "./desk/ContextInspector.js";
 import { DeskComposer } from "./desk/DeskComposer.js";
 import { DeskTopbar } from "./desk/DeskTopbar.js";
