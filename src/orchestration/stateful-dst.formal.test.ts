@@ -225,10 +225,16 @@ function assertStepSafetyInvariants(params: {
   }
   const leakedTopics = store.listTopics().filter((t) => t.title.includes("ZOMBIE_"));
   assert.equal(leakedTopics.length, 0, `[S3] zombie topic mutation leaked after ${stepLabel}`);
-  const leakedMem = store.memory
-    .list({ scope: "all" })
-    .filter((m) => m.summary.includes("ZOMBIE_"));
-  assert.equal(leakedMem.length, 0, `[S3] zombie memory mutation leaked after ${stepLabel}`);
+  for (const topic of store.listTopics()) {
+    for (const w of store.listWorkerSessions(topic.id)) {
+      const todos = store.tasks.get(w.id)?.todos ?? [];
+      assert.equal(
+        todos.some((t) => t.text.includes("ZOMBIE_")),
+        false,
+        `[S3] zombie todo mutation leaked on ${w.id} after ${stepLabel}`,
+      );
+    }
+  }
 
   for (const topic of store.listTopics()) {
     for (const w of store.listWorkerSessions(topic.id)) {
@@ -715,15 +721,21 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                     assert.equal(runExec, fiber.execDepth);
                     assert.equal(metaExec, fiber.execDepth);
                   } else {
-                    const searched = (await Promise.resolve(
-                      fiber.toolHandlers.memory_search?.({
-                        query: `progress-${step.nonce}`,
+                    const updatedTodo = (await Promise.resolve(
+                      fiber.toolHandlers.todo_write?.({
+                        todos: [
+                          {
+                            id: "dst-step",
+                            text: `progress-${step.nonce}`,
+                            status: "in_progress",
+                          },
+                        ],
                       }),
                     )) as { ok?: boolean } | undefined;
                     assert.equal(
-                      searched?.ok,
+                      updatedTodo?.ok,
                       true,
-                      `memory_search failed: ${JSON.stringify(searched)}`,
+                      `todo_write failed: ${JSON.stringify(updatedTodo)}`,
                     );
                   }
                 } else {
@@ -751,6 +763,13 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                     },
                   );
                   assert.equal("memory_upsert" in z.toolHandlers, false);
+                  const zombieTodo = (await Promise.resolve(
+                    z.toolHandlers.todo_write?.({
+                      todos: [{ id: "z", text: `ZOMBIE_TODO_${step.nonce}`, status: "pending" }],
+                    }),
+                  )) as { ok?: boolean; code?: string } | undefined;
+                  assert.equal(zombieTodo?.ok, false);
+                  assert.equal(zombieTodo?.code, "stale_epoch");
                   assert.deepEqual(
                     await Promise.resolve(
                       z.toolHandlers.ask?.({

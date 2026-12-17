@@ -714,9 +714,9 @@ function seedDatabaseInstance(db, bundle, workspaceDir) {
   for (const mem of memories) {
     db.prepare(
       `INSERT OR REPLACE INTO memory_items
-         (id, scope, topic_id, kind, summary, detail, source, checkpoint_id, origin_message_id,
+         (id, scope, topic_id, kind, summary, detail, source, origin_message_id,
           status, superseded_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
     ).run(
       mem.id,
       mem.scope,

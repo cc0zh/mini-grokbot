@@ -9,7 +9,12 @@ import {
 } from "../contracts/domain.js";
 import type { Row } from "./row-mappers.js";
 import { decodeText, encodeText, nowIso, sqlEnumList, stmt } from "./sql-primitives.js";
-import { registerSchemaDdl, type SqliteExecutor } from "./sqlite-executor.js";
+import {
+  getSqliteExecutor,
+  registerSchemaDdl,
+  type SqliteExecutor,
+  type SqliteExecutorTarget,
+} from "./sqlite-executor.js";
 
 const scheduleKinds = sqlEnumList(scheduleKindSchema.options);
 const scheduleStatuses = sqlEnumList(scheduleStatusSchema.options);
@@ -206,11 +211,12 @@ export class ScheduleStore {
   }
 }
 
-export function getScheduleStore(target: { readonly executor: SqliteExecutor }): ScheduleStore {
-  let store = storeByExecutor.get(target.executor);
+export function getScheduleStore(target: SqliteExecutorTarget): ScheduleStore {
+  const executor = getSqliteExecutor(target);
+  let store = storeByExecutor.get(executor);
   if (!store) {
-    store = new ScheduleStore(target.executor);
-    storeByExecutor.set(target.executor, store);
+    store = new ScheduleStore(executor);
+    storeByExecutor.set(executor, store);
   }
   return store;
 }

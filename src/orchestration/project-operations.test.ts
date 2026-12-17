@@ -21,7 +21,6 @@ import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../state/workspace-fs.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorker, recordWorkerReceipt } from "./desk-actions.js";
-import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import {
   createCoworkerSessionOp,
@@ -222,24 +221,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     const earlierCp = cps[0];
     if (!earlierCp) return;
 
-    const ownerRule = createMemoryOp(fx.ctx, {
-      scope: "topic",
-      topicId: "proj-a",
-      kind: "rule",
-      summary: "禁止编造压测数据",
-      detail: "所有指标必须有实测来源",
-    });
-    expect(ownerRule.status).toBe(201);
-    const seededExp = fx.store.transaction(() =>
-      fx.store.memory.recordExperience({
-        topicId: "proj-a",
-        summary: "压测指标必须标注 P99 基线",
-        detail: "打回重做后补充的 P99 < 15ms 压测经验",
-      }),
-    );
-    expect(seededExp.ok).toBe(true);
-    if (!seededExp.ok || ownerRule.status !== 201) return;
-
     const preview = rewindCheckpointOp(fx.ctx, earlierCp.id, { dryRun: true });
     expect(preview.status).toBe(200);
     if (preview.status === 200 && "dryRun" in preview.data) {
@@ -264,16 +245,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     if (loop4.status === 200) {
       expect(loop4.data.items[0]?.bounceCount).toBe(2);
     }
-
-    const memAfter = listMemoryOp(fx.ctx, {
-      scope: "topic",
-      topicId: "proj-a",
-      status: "all",
-    }).items;
-    expect(memAfter.some((m) => m.id === ownerRule.data.id && m.status === "active")).toBe(true);
-    const keptExp = memAfter.find((m) => m.id === seededExp.item.id);
-    expect(keptExp?.status).toBe("active");
-    expect(keptExp?.checkpointId).toBeNull();
 
     // Undo rewind via backupCheckpoint restores files and clears rewoundMessageGroups
     const undoRw = rewindCheckpointOp(fx.ctx, rw.data.backupCheckpoint.id, {

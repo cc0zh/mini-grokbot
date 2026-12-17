@@ -29,28 +29,6 @@ import {
   resetAllAutoRetryCounts,
   setAutoRetryCount,
 } from "./mailbox-store.js";
-import {
-  createOwnerMemoryItem,
-  deleteOwnerMemoryItem,
-  getMemoryItemById,
-  listActiveRulesForPrompt,
-  listMemoryItems,
-  MemoryRecordOps,
-  readMemoryItemForActor,
-  recordCommittedExperienceItem,
-  searchMemoryItems,
-  updateOwnerMemoryItem,
-} from "./memory.js";
-import {
-  clearMemoryTombstone,
-  getMemoryFunnelStats,
-  incrementMemoryFunnelStats,
-  isMemoryTombstoned,
-  listMemoryTombstones,
-  MemoryCompactionLedger,
-  recordMemoryTombstone,
-} from "./memory-ledger.js";
-import { syncGlobalMemoryMirrors, syncTopicMemoryMirrors } from "./memory-mirror.js";
 import { collectInheritedReadSlices } from "./receipt-read-seeding.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
@@ -124,46 +102,6 @@ const THREAD_SESSION_METHODS = Object.freeze({
   resolveLiveTargetSessionId,
   listMessagesSinceHandoffBoundary,
   getTraceSeedThread,
-});
-
-const MEMORY_METHODS = Object.freeze({
-  getById: getMemoryItemById,
-  getRecordById: MemoryRecordOps.getRecordById,
-  list: listMemoryItems,
-  queryFtsCandidates: MemoryRecordOps.queryFtsCandidates,
-  search: searchMemoryItems,
-  readForActor: readMemoryItemForActor,
-  createOwner: createOwnerMemoryItem,
-  recordExperience: recordCommittedExperienceItem,
-  updateOwner: updateOwnerMemoryItem,
-  deleteOwner: deleteOwnerMemoryItem,
-  setDirtyReason: MemoryRecordOps.setDirtyReason,
-  incrementAppearances: MemoryRecordOps.incrementAppearances,
-  incrementHitCount: MemoryRecordOps.incrementHitCount,
-  listActiveRulesForPrompt,
-  listActiveTopicExperiences: MemoryRecordOps.listActiveTopicExperiences,
-  listAllActiveForCompaction: MemoryRecordOps.listAllActiveForCompaction,
-  countDirtyTopicExperiences: MemoryRecordOps.countDirtyTopicExperiences,
-  applyCompactionBatchMutations: MemoryRecordOps.applyCompactionBatchMutations,
-  rollbackCompactionBatchMutations: MemoryRecordOps.rollbackCompactionBatchMutations,
-  recordTombstone: recordMemoryTombstone,
-  clearTombstone: clearMemoryTombstone,
-  isTombstoned: isMemoryTombstoned,
-  listTombstones: listMemoryTombstones,
-  incrementFunnel: incrementMemoryFunnelStats,
-  getFunnelStats: getMemoryFunnelStats,
-  getFunnelReport: MemoryCompactionLedger.getFunnelReport,
-  getWatermark: MemoryCompactionLedger.getWatermark,
-  saveWatermark: MemoryCompactionLedger.saveWatermark,
-  collectSettledMainlineTurns: MemoryCompactionLedger.collectSettledMainlineTurns,
-  recordCompactionBatch: MemoryCompactionLedger.recordBatch,
-  getCompactionBatchById: MemoryCompactionLedger.getBatchById,
-  listCompactionBatches: MemoryCompactionLedger.listBatches,
-  markCompactionBatchRolledBack: MemoryCompactionLedger.markBatchRolledBack,
-  recordCompactionDeadLetter: MemoryCompactionLedger.recordDeadLetter,
-  listCompactionDeadLetters: MemoryCompactionLedger.listDeadLetters,
-  syncGlobalMirrors: syncGlobalMemoryMirrors,
-  syncTopicMirrors: syncTopicMemoryMirrors,
 });
 
 const CHECKPOINT_METHODS = Object.freeze({
@@ -241,7 +179,6 @@ export class DeskStore extends SessionStore {
   readonly mailbox;
   readonly tasks;
   readonly sessions;
-  readonly memory;
   readonly checkpoints;
   readonly snapshots;
   readonly workflows;
@@ -270,7 +207,6 @@ export class DeskStore extends SessionStore {
 
     this.tasks = bindDbMethods(db, TASK_META_METHODS);
     this.sessions = bindDbMethods(db, THREAD_SESSION_METHODS);
-    this.memory = bindDbMethods(db, MEMORY_METHODS);
     const baseCheckpoints = bindDbMethods(db, CHECKPOINT_METHODS);
     this.checkpoints = Object.freeze({
       ...baseCheckpoints,

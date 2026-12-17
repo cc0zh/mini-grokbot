@@ -97,7 +97,7 @@ export function createTurnTraceSession(
   try {
     seedState = traces.buildSeedState({
       thread: ctx.store.sessions.getTraceSeedThread(turn.threadId),
-      activeMemories: ctx.store.memory.list({ status: "active" }),
+      activeMemories: ctx.memory?.list({ status: "active" }) ?? [],
       topic: prepared.internalState.topic,
       history: prepared.history,
       handoffSummary: prepared.handoffSummary,

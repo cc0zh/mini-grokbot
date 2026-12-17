@@ -15,7 +15,6 @@ import {
   promoteForkOp,
   settleForkedCoworkerTurnOp,
 } from "./checkpoint-fork-operations.js";
-import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import {
   createCoworkerSessionOp,
@@ -261,16 +260,7 @@ describe("checkpoint-fork-operations mid-timeline history clone, CoW sandbox dif
       }),
     ).toEqual({ status: 409, code: "live_workspace_drift" });
 
-    // 7. Default adopt_branch_tree backs up v2 mainline, promotes v3, preserves .env & dist/, keeps V0 memory orthogonal
-    const seededOwnerMem = createMemoryOp(fx.ctx, {
-      scope: "topic",
-      topicId: topic.id,
-      kind: "experience",
-      summary: "分叉实验保持记忆与文件回滚物理正交",
-      detail: "V0 记忆不再随沙箱分叉或存档点回退。",
-    });
-    expect(seededOwnerMem.status).toBe(201);
-
+    // 7. Default adopt_branch_tree backs up v2 mainline, promotes v3, preserves .env & dist/
     const promoted = promoteForkOp(fx.ctx, {
       workerId: forkWorkerId,
       note: "采纳 O(1) 高斯公式实现",
@@ -288,13 +278,6 @@ describe("checkpoint-fork-operations mid-timeline history clone, CoW sandbox dif
     expect(readFileSync(join(ws, "dist", "bundle.js"), "utf8")).toBe(
       "console.log('compiled-after-v2');\n",
     );
-    if (seededOwnerMem.status === 201) {
-      expect(
-        listMemoryOp(fx.ctx, { topicId: topic.id }).items.some(
-          (m) => m.id === seededOwnerMem.data.id && m.snapshotId === null,
-        ),
-      ).toBe(true);
-    }
 
     // 8. One-click rewind to backupCheckpoint restores mainline v2 while keeping .env & dist/ intact
     const backupId = promoted.data.backupCheckpoint?.id ?? "";

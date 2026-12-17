@@ -5,9 +5,11 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { ScheduleExternalProbePort } from "../contracts/schedule-probe-port.js";
 import { startUnrefTimer } from "../contracts/timers.js";
 import { createDeterministicVirtualClock } from "../contracts/virtual-clock.js";
+import { SchedulePolicy } from "../governance/execution-policies.js";
 import { createHttpScheduleExternalProbe } from "../runtime/schedule-external-probe.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { getScheduleStore } from "../state/schedule-store.js";
@@ -18,8 +20,9 @@ import {
   recordWorkerReceipt,
   stopWorkerOp,
 } from "./desk-actions.js";
+import { createInertTurnDriver, makeCompletedTurnResult } from "./driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createCoworkerSessionOp } from "./project-operations.js";
+import { createCoworkerSessionOp, getDeskSnapshotOp } from "./project-operations.js";
 import {
   buildScheduleDigestInput,
   createScheduleOp,
@@ -29,10 +32,12 @@ import {
   manageSchedule,
   probeScheduleExternalDigestsSafe,
   runScheduleNowOp,
+  runScheduleWithContextOp,
   type ScheduleEvaluationResult,
   ScheduleRunner,
   updateScheduleOp,
 } from "./schedule-runner.js";
+import { createSessionTurnEngine } from "./session-turn-engine.js";
 import {
   dispatchWorkflowOp,
   handleWorkerTurnSettledOp,
@@ -124,13 +129,6 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       const workerA = fx1.store.createWorkerSession({
         topicId: topicAId,
         name: "行程搭档",
-      });
-      fx1.store.memory.createOwner({
-        scope: "topic",
-        topicId: topicAId,
-        kind: "experience",
-        summary: "预算上限调整为 2 万人民币，优先住新宿附近",
-        detail: "预算上限调整为 2 万人民币，优先住新宿附近",
       });
       recordWorkerReceipt(
         fx1.store,
@@ -483,18 +481,37 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect(r2.data).toMatchObject({ executed: true, changed: false, attentionCreated: false });
     }
 
-    fx.store.memory.createOwner({
-      scope: "topic",
-      topicId: topic.id,
-      kind: "experience",
-      summary: "更新后的记忆 v2",
-      detail: "更新后的记忆 v2",
+    // Verify SchedulePolicy.serializeDigestInput reacts to owner memories while ignoring agent_inferred
+    const digestBase = SchedulePolicy.serializeDigestInput({
+      schedule: recCreated.data,
+      topicTitle: topic.title,
+      rules: [],
+      experiences: [{ source: "agent_inferred", summary: "上轮巡检自动压缩经验" }],
+      workers: [],
     });
+    const digestWithoutInferred = SchedulePolicy.serializeDigestInput({
+      schedule: recCreated.data,
+      topicTitle: topic.title,
+      rules: [],
+      experiences: [],
+      workers: [],
+    });
+    expect(digestBase).toBe(digestWithoutInferred);
+    const digestWithOwner = SchedulePolicy.serializeDigestInput({
+      schedule: recCreated.data,
+      topicTitle: topic.title,
+      rules: [],
+      experiences: [{ source: "owner", summary: "更新后的记忆 v2" }],
+      workers: [],
+    });
+    expect(digestWithOwner).not.toBe(digestBase);
+
     const r3 = runScheduleNowOp(
       fx.store,
       emit,
       (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
       recId,
+      { digestInput: digestWithOwner },
     );
     if (r3.status === 200) {
       expect(r3.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
@@ -640,13 +657,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     expect(boundWorkerId).toBeTruthy();
     expect(patrolWorkerLaunches).toBe(1);
 
-    // Inferred memory + gitignored file + read-only mirror file -> changed=false, +0 LLM launches
-    fx.store.memory.recordExperience({
-      topicId: patrolTopic.id,
-      summary: "上轮巡检自动压缩经验",
-      detail: "自动提炼经验详情",
-      keywords: "巡检",
-    });
+    // Gitignored file + read-only mirror file -> changed=false, +0 LLM launches
     writeFileSync(path.join(wsPatrol, "ignored.tmp"), "noise-1\n", "utf8");
     writeFileSync(path.join(wsPatrol, "RULES.md"), "mirror-noise\n", "utf8");
     writeFileSync(path.join(wsPatrol, "MEMORY.md"), "mirror-noise\n", "utf8");
@@ -897,5 +908,56 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     } finally {
       await closeServer(feedServer);
     }
+  });
+
+  it("covers runScheduleWithContextOp auto-dispatch leaving exactly 1 open READY_FOR_REVIEW card", async () => {
+    const ws = makeTempDir("mgb-sched-c2-");
+    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
+    let engine!: ReturnType<typeof createSessionTurnEngine>;
+    const driver = {
+      ...createInertTurnDriver(),
+      executeTurn: async () => makeCompletedTurnResult("定时巡检完成，一切正常。"),
+    };
+    fx = createNarrowRuntimeContextFixture({
+      driver,
+      onDrainMailbox: (target) => engine.drainMailbox(target),
+      onSpawnDelegatedTurn: (wId, task, owner, opts) =>
+        engine.spawnDelegatedTurn(wId, task, owner, opts),
+    });
+    cleanups.push(() => fx.close());
+    engine = createSessionTurnEngine(fx.ctx);
+
+    const schedTopic = fx.ctx.createTopic({
+      title: "定时巡检主题",
+      workspacePath: ws,
+      autoDispatch: true,
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    });
+    const schedCreated = createScheduleOp(fx.store, (r, refs) => fx.ctx.emitUpdate(r, refs), {
+      topicId: schedTopic.id,
+      kind: "once",
+      runAt: new Date(Date.now() + 60_000).toISOString(),
+      taskPrompt: "执行定时巡检并汇报状态",
+    });
+    expect(schedCreated.status).toBe(201);
+    if (schedCreated.status !== 201) return;
+
+    const schedRun = await runScheduleWithContextOp(fx.ctx, schedCreated.data.id, {
+      digestInput: "empirical-schedule-tick-1",
+    });
+    expect(schedRun.status).toBe(200);
+    if (schedRun.status === 200) expect(schedRun.data.executed).toBe(true);
+
+    for (let i = 0; i < 12; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await fx.flushBackground();
+      const w = getDeskSnapshotOp(fx.ctx).topics.find((t) => t.id === schedTopic.id)?.workers[0];
+      if (w?.workerState === "done" && fx.store.getActiveRunId("secretary") === null) break;
+    }
+
+    const openSchedReady = getDeskSnapshotOp(fx.ctx).attentionItems.filter(
+      (i) => i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
+    );
+    expect(openSchedReady).toHaveLength(1);
   });
 });

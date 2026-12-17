@@ -18,6 +18,8 @@ const MEMORY_POLICY_VIEW = createToolPolicyRegistryView([
 
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../runtime/desk-context.js";
+import { openDatabase } from "../state/db.js";
+import { getMemoryStore } from "../state/memory.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";
 import {
   createMemoryOp,
@@ -69,7 +71,13 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     const wsB = makeTempDir("mgb-topic-b-");
     writeFileSync(path.join(wsA, "tracked.ts"), "export const x = 1;\n", "utf8");
 
-    const fx = createNarrowRuntimeContextFixture({ globalMemoryDir: globalMemDir });
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const fx = createNarrowRuntimeContextFixture({
+      db,
+      globalMemoryDir: globalMemDir,
+      memory: getMemoryStore(db),
+    });
     cleanups.push(() => fx.close());
 
     // 1. Role tool surface isolation: secretary never gets memory_read or memory_upsert; coworker gets memory_search + memory_read + memory_rule_write
@@ -209,7 +217,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     // 3. Cross-topic denial & file liveness soft-mark / hard-skip
     const initialSha = createHash("sha256").update("export const x = 1;\n").digest("hex");
     const trackedExp = fx.store.transaction(() =>
-      fx.store.memory.recordExperience({
+      getMemoryStore(fx.store).recordExperience({
         topicId: topicA.id,
         summary: "Tracked module invariant",
         detail: "tracked.ts exports x constant.",
@@ -259,7 +267,13 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
   it("covers owner memory CRUD/tombstones, memory_rule_write idempotent secret redaction, Position-2 zero-byte drift across mid-session additions, handoffSession pending items pinned on top, and 4-stage funnel counts", () => {
     const globalMemDir = makeTempDir("mgb-dual-global-");
     const wsA = makeTempDir("mgb-dual-ws-");
-    const fx = createNarrowRuntimeContextFixture({ globalMemoryDir: globalMemDir });
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const fx = createNarrowRuntimeContextFixture({
+      db,
+      globalMemoryDir: globalMemDir,
+      memory: getMemoryStore(db),
+    });
     cleanups.push(() => fx.close());
 
     const topicA = fx.ctx.createTopic({
@@ -293,9 +307,9 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     });
     expect(expCreate.status).toBe(201);
     if (expCreate.status !== 201) return;
-    expect(expCreate.data.snapshotId).toBeNull();
-    expect(expCreate.data.checkpointId).toBeNull();
-    expect(expCreate.data.supersedesTargetId).toBeNull();
+    expect("snapshotId" in expCreate.data).toBe(false);
+    expect("checkpointId" in expCreate.data).toBe(false);
+    expect("supersedesTargetId" in expCreate.data).toBe(false);
 
     const patchedExp = updateMemoryOp(fx.ctx, expCreate.data.id, {
       summary: "算法按目标公司高频真题冲刺",
@@ -318,7 +332,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     }
 
     const blockedByTombstone = fx.store.transaction(() =>
-      fx.store.memory.recordExperience({
+      getMemoryStore(fx.store).recordExperience({
         topicId: topicA.id,
         summary: "算法按目标公司高频真题冲刺",
         detail: "先刷滑动窗口与二叉树高频题目_TEMP_DEL。",
@@ -361,13 +375,13 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
 
     // 3. Seed 2 committed experiences prior to Coworker Turn-1 -> verify Position-2 freeze & 0-byte drift across mid-session experience insertion
     fx.store.transaction(() => {
-      const r1 = fx.store.memory.recordExperience({
+      const r1 = getMemoryStore(fx.store).recordExperience({
         topicId: topicA.id,
         summary: "高并发题目需量化 QPS 与 P99",
         detail: "回答 Kubernetes 与限流方案时必须附上压测 QPS 与 P99 延迟数据。",
         keywords: "高并发 QPS P99 限流",
       });
-      const r2 = fx.store.memory.recordExperience({
+      const r2 = getMemoryStore(fx.store).recordExperience({
         topicId: topicA.id,
         summary: "简历描述禁用空洞形容词",
         detail: "所有简历项目统一采用 STAR 结构，严禁出现精通或熟练等空话。",
@@ -375,7 +389,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
       });
       expect(r1.ok && r2.ok).toBe(true);
     });
-    fx.store.memory.syncTopicMirrors(topicA.id, topicA.title, wsA);
+    getMemoryStore(fx.store).syncTopicMirrors(topicA.id, topicA.title, wsA);
 
     const workerRes = createCoworkerSessionOp(fx.ctx, {
       topicId: topicA.id,
@@ -387,7 +401,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     const worker = workerRes.data;
 
     const l1Turn1 = fx.store.transaction(() =>
-      resolveWorkerL1MemoryInTx(fx.store, {
+      resolveWorkerL1MemoryInTx(fx.store, getMemoryStore(fx.store), {
         threadId: worker.id,
         topicId: topicA.id,
         workspacePath: wsA,
@@ -434,7 +448,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
 
     // Insert a 3rd LSM experience mid-session -> Turn-2 Position-2 leading prefix has 0-byte drift!
     fx.store.transaction(() => {
-      const r3 = fx.store.memory.recordExperience({
+      const r3 = getMemoryStore(fx.store).recordExperience({
         topicId: topicA.id,
         summary: "中途新增经验不应污染当前已冻结会话前缀",
         detail: "仅新会话挂载更新后的 L1 目录。",
@@ -443,7 +457,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     });
 
     const l1Turn2 = fx.store.transaction(() =>
-      resolveWorkerL1MemoryInTx(fx.store, {
+      resolveWorkerL1MemoryInTx(fx.store, getMemoryStore(fx.store), {
         threadId: worker.id,
         topicId: topicA.id,
         workspacePath: wsA,
@@ -523,7 +537,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     }
 
     // 5. Verify 4-stage funnel counts, inferred item list, MEMORY.md mirror, and persisted tombstones
-    const funnelStats = fx.store.memory.getFunnelStats({
+    const funnelStats = getMemoryStore(fx.store).getFunnelStats({
       scope: "topic",
       topicId: topicA.id,
     });
@@ -536,7 +550,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
       (item) => item.source === "agent_inferred",
     );
     expect(inferred).toHaveLength(3);
-    expect(inferred.every((item) => item.checkpointId === null && item.snapshotId === null)).toBe(
+    expect(inferred.every((item) => !("checkpointId" in item) && !("snapshotId" in item))).toBe(
       true,
     );
 
@@ -547,7 +561,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     const delInferred = deleteMemoryOp(fx.ctx, inferred[1]?.id ?? "");
     expect(delInferred.status).toBe(200);
     expect(
-      fx.store.memory.listTombstones({ scope: "topic", topicId: topicA.id }).length,
+      getMemoryStore(fx.store).listTombstones({ scope: "topic", topicId: topicA.id }).length,
     ).toBeGreaterThanOrEqual(2);
   });
 });

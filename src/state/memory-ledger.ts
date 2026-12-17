@@ -1,13 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, realpathSync, statSync } from "node:fs";
-import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type MemoryCompactionBatchRecord,
   type MemoryCompactionDeadLetterRecord,
   type MemoryCompactionPriorRecord,
   type MemoryCompactionWatermark,
-  type MemoryFileState,
   type MemoryFunnelReport,
   type MemoryFunnelStats,
   type MemoryScope,
@@ -18,7 +15,6 @@ import {
 import { canonicalTombstoneSeed } from "../contracts/memory-tokenizer.js";
 import { parseTaskMetaFromThreadRow, type Row } from "./row-mappers.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
-import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
 export function hashMemoryTombstoneFingerprint(summary: string, detail = ""): string {
   return createHash("sha256")
@@ -185,57 +181,19 @@ export function getMemoryFunnelStats(
 ): MemoryFunnelStats {
   const { scopeKey, normalizedTopicId } = resolveFunnelScopeKey(input.scope, input.topicId);
   const row = stmt(db, "SELECT * FROM memory_funnel_stats WHERE scope_key = ?").get(scopeKey);
-  if (!row) {
-    return {
-      scopeKey,
-      topicId: normalizedTopicId,
-      compactionWrites: 0,
-      compactionNoops: 0,
-      fileHardSkips: 0,
-      fileSoftMarks: 0,
-      l1Exposures: 0,
-      searchExposures: 0,
-      readHits: 0,
-      tombstoneBlocks: 0,
-      updatedAt: new Date(0).toISOString(),
-    };
-  }
   return {
-    scopeKey: String(row.scope_key),
-    topicId: row.topic_id ? String(row.topic_id) : null,
-    compactionWrites: Number(row.compaction_writes ?? 0),
-    compactionNoops: Number(row.compaction_noops ?? 0),
-    fileHardSkips: Number(row.file_hard_skips ?? 0),
-    fileSoftMarks: Number(row.file_soft_marks ?? 0),
-    l1Exposures: Number(row.l1_exposures ?? 0),
-    searchExposures: Number(row.search_exposures ?? 0),
-    readHits: Number(row.read_hits ?? 0),
-    tombstoneBlocks: Number(row.tombstone_blocks ?? 0),
-    updatedAt: String(row.updated_at),
+    scopeKey: row ? String(row.scope_key) : scopeKey,
+    topicId: row ? (row.topic_id ? String(row.topic_id) : null) : normalizedTopicId,
+    compactionWrites: Number(row?.compaction_writes ?? 0),
+    compactionNoops: Number(row?.compaction_noops ?? 0),
+    fileHardSkips: Number(row?.file_hard_skips ?? 0),
+    fileSoftMarks: Number(row?.file_soft_marks ?? 0),
+    l1Exposures: Number(row?.l1_exposures ?? 0),
+    searchExposures: Number(row?.search_exposures ?? 0),
+    readHits: Number(row?.read_hits ?? 0),
+    tombstoneBlocks: Number(row?.tombstone_blocks ?? 0),
+    updatedAt: row ? String(row.updated_at) : new Date(0).toISOString(),
   };
-}
-
-export function inspectWorkspaceMemoryFileState(
-  rootDir: string | null | undefined,
-  rawRelPath: string,
-): MemoryFileState {
-  if (!isBoundWorkspaceDir(rootDir)) return { state: "unbound" };
-  const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
-  if (!resolved.ok) return { state: "unsafe" };
-  if (!existsSync(resolved.absPath)) return { state: "missing" };
-  try {
-    const realTarget = realpathSync(resolved.absPath);
-    const rel = path.relative(resolved.rootRealPath, realTarget);
-    if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
-      return { state: "unsafe" };
-    }
-    const st = statSync(realTarget);
-    if (!st.isFile()) return { state: "unsafe" };
-    const sha256 = hashFileCached(realTarget, st.size, st.mtimeMs, { racySafe: true });
-    return { state: "present", sha256 };
-  } catch {
-    return { state: "missing" };
-  }
 }
 
 function watermarkFromRow(row: Row): MemoryCompactionWatermark {
@@ -254,16 +212,17 @@ function getTopicWatermark(db: DatabaseSync, topicId: string): MemoryCompactionW
   const row = stmt(db, "SELECT * FROM memory_compaction_watermarks WHERE topic_id = ?").get(
     topicId,
   ) as Row | undefined;
-  if (row) return watermarkFromRow(row);
-  return {
-    topicId,
-    settledSeq: 0,
-    compactedSeq: 0,
-    unmergedTurns: 0,
-    lastMessageRowid: 0,
-    compactedMessageRowid: 0,
-    updatedAt: new Date(0).toISOString(),
-  };
+  return row
+    ? watermarkFromRow(row)
+    : {
+        topicId,
+        settledSeq: 0,
+        compactedSeq: 0,
+        unmergedTurns: 0,
+        lastMessageRowid: 0,
+        compactedMessageRowid: 0,
+        updatedAt: new Date(0).toISOString(),
+      };
 }
 
 function saveTopicWatermark(
@@ -455,18 +414,6 @@ function getCompactionBatchById(
   return row ? batchFromRow(row) : null;
 }
 
-function listCompactionBatches(
-  db: DatabaseSync,
-  topicId: string,
-  limit = 50,
-): MemoryCompactionBatchRecord[] {
-  const rows = stmt(
-    db,
-    "SELECT * FROM memory_compaction_batches WHERE topic_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-  ).all(topicId, Math.min(200, Math.max(1, limit))) as Row[];
-  return rows.map(batchFromRow);
-}
-
 function markCompactionBatchRolledBack(
   db: DatabaseSync,
   batchId: string,
@@ -488,35 +435,19 @@ function buildFunnelReport(
 ): MemoryFunnelReport {
   const stats = getMemoryFunnelStats(db, input);
   const cleanTopic = input.scope === "topic" && input.topicId ? input.topicId.trim() : null;
-  const itemRow = (
-    cleanTopic
-      ? stmt(
-          db,
-          `SELECT
-             SUM(CASE WHEN kind = 'rule' AND status = 'active' THEN 1 ELSE 0 END) AS active_rules,
-             SUM(CASE WHEN kind = 'experience' AND status = 'active' THEN 1 ELSE 0 END) AS active_exp,
-             SUM(CASE WHEN kind = 'experience' AND status = 'superseded' THEN 1 ELSE 0 END) AS sup_exp,
-             SUM(CASE WHEN status = 'active' AND dirty_reason IS NOT NULL THEN 1 ELSE 0 END) AS dirty_cnt,
-             SUM(appearances) AS total_app,
-             SUM(CASE WHEN appearances > 0 THEN 1 ELSE 0 END) AS exposed_cnt,
-             SUM(hit_count) AS total_hits,
-             SUM(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS adopted_cnt
-           FROM memory_items WHERE scope = 'topic' AND topic_id = ?`,
-        ).get(cleanTopic)
-      : stmt(
-          db,
-          `SELECT
-             SUM(CASE WHEN kind = 'rule' AND status = 'active' THEN 1 ELSE 0 END) AS active_rules,
-             SUM(CASE WHEN kind = 'experience' AND status = 'active' THEN 1 ELSE 0 END) AS active_exp,
-             SUM(CASE WHEN kind = 'experience' AND status = 'superseded' THEN 1 ELSE 0 END) AS sup_exp,
-             SUM(CASE WHEN status = 'active' AND dirty_reason IS NOT NULL THEN 1 ELSE 0 END) AS dirty_cnt,
-             SUM(appearances) AS total_app,
-             SUM(CASE WHEN appearances > 0 THEN 1 ELSE 0 END) AS exposed_cnt,
-             SUM(hit_count) AS total_hits,
-             SUM(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS adopted_cnt
-           FROM memory_items WHERE scope = 'global'`,
-        ).get()
-  ) as Row | undefined;
+  const aggSql = `SELECT
+    SUM(CASE WHEN kind = 'rule' AND status = 'active' THEN 1 ELSE 0 END) AS active_rules,
+    SUM(CASE WHEN kind = 'experience' AND status = 'active' THEN 1 ELSE 0 END) AS active_exp,
+    SUM(CASE WHEN kind = 'experience' AND status = 'superseded' THEN 1 ELSE 0 END) AS sup_exp,
+    SUM(CASE WHEN status = 'active' AND dirty_reason IS NOT NULL THEN 1 ELSE 0 END) AS dirty_cnt,
+    SUM(appearances) AS total_app,
+    SUM(CASE WHEN appearances > 0 THEN 1 ELSE 0 END) AS exposed_cnt,
+    SUM(hit_count) AS total_hits,
+    SUM(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS adopted_cnt
+    FROM memory_items WHERE ${cleanTopic ? "scope = 'topic' AND topic_id = ?" : "scope = 'global'"}`;
+  const itemRow = (cleanTopic ? stmt(db, aggSql).get(cleanTopic) : stmt(db, aggSql).get()) as
+    | Row
+    | undefined;
 
   const batchRow = cleanTopic
     ? (stmt(
@@ -645,7 +576,6 @@ export const MemoryCompactionLedger = Object.freeze({
   collectSettledMainlineTurns,
   recordBatch: recordCompactionBatch,
   getBatchById: getCompactionBatchById,
-  listBatches: listCompactionBatches,
   markBatchRolledBack: markCompactionBatchRolledBack,
   recordDeadLetter: recordCompactionDeadLetter,
   listDeadLetters: listCompactionDeadLetters,

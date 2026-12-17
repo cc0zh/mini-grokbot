@@ -11,6 +11,7 @@ import type { SessionHandoffResult } from "../contracts/workspace-schemas.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
+import type { MemoryStore } from "../state/memory.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { buildCompactHandoffSummary } from "./handoff-summary.js";
@@ -137,7 +138,12 @@ function computePerMessageTokens(
 export function evaluateSessionCompaction(
   store: DeskStore,
   threadId: string,
-  options: { thresholdTokens: number; force?: boolean; reason?: string },
+  options: {
+    thresholdTokens: number;
+    force?: boolean;
+    reason?: string;
+    memory?: MemoryStore | undefined;
+  },
 ): CompactionEvaluation | null {
   const kind = store.getThreadKind(threadId);
   if (!kind) return null;
@@ -216,24 +222,8 @@ export function evaluateSessionCompaction(
       (w) =>
         `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
     );
-  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
-  const activeTopicIds = new Set(
-    store
-      .listTopics()
-      .filter((topic) => !topic.archivedAt)
-      .map((topic) => topic.id),
-  );
-  const topicRules = scopedTopicId
-    ? rules.topicRules
-    : store.memory
-        .list({
-          scope: "topic",
-          kind: "rule",
-          status: "active",
-          limit: 12,
-        })
-        .filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
-  const hardRules = [...rules.globalRules, ...topicRules]
+  const rules = options.memory?.listActiveRulesForPrompt(scopedTopicId);
+  const hardRules = [...(rules?.globalRules ?? []), ...(rules?.topicRules ?? []).slice(0, 12)]
     .map((item) => item.summary.replace(/\s+/g, " ").trim())
     .filter(Boolean);
   const workspaceAnchors = caps.recordStructuredReceipt
@@ -272,7 +262,12 @@ export function evaluateSessionCompaction(
 export function rollSessionIfNeeded(
   store: DeskStore,
   threadId: string,
-  options: { thresholdTokens: number; force?: boolean; reason?: string },
+  options: {
+    thresholdTokens: number;
+    force?: boolean;
+    reason?: string;
+    memory?: MemoryStore | undefined;
+  },
 ): SessionHandoffResult | null {
   return store.transaction(() => {
     const evaluated = evaluateSessionCompaction(store, threadId, options);
@@ -315,6 +310,7 @@ export function applySessionCompactionRoll(
     const decision = evaluateSessionCompaction(ctx.store, threadId, {
       thresholdTokens: resolveSessionRollThreshold(ctx.env),
       ...(forceOverflow ? { force: true, reason: "上下文达到窗口上限自动滚动" } : {}),
+      ...(ctx.memory ? { memory: ctx.memory } : {}),
     });
     if (!decision?.shouldRoll) return null;
     const caps = DispatchPolicy.resolveCapabilities(decision.kind);

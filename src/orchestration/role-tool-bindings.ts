@@ -1,9 +1,4 @@
-import {
-  type EpochFenceToken,
-  mintEpochFenceToken,
-  type Topic,
-  type WorkerSession,
-} from "../contracts/domain.js";
+import { mintEpochFenceToken, type Topic, type WorkerSession } from "../contracts/domain.js";
 import type {
   DataTurnRuntimeHooks,
   NormalizedDispatchWorkerInput,
@@ -24,14 +19,14 @@ import {
   getWorkerReceipt,
   isTurnLive,
   listTopicsSummary,
+  manageScheduleWithStore,
   stopWorkerOp,
   withFencedTurn,
 } from "./desk-actions.js";
-import type { DeskRuntimeContext } from "./desk-types.js";
+import type { DeskRuntimeContext, TurnToolBindingTurnMeta } from "./desk-types.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import {
   readAgentMemoryOp,
-  resolveMemoryTargetTopicId,
   searchAgentMemoryOp,
   writeTopicRuleForWorkerOp,
 } from "./memory-operations.js";
@@ -43,7 +38,6 @@ import {
   sessionReadOp,
   sessionStatsOp,
 } from "./receipt-and-ask-ops.js";
-import { manageSchedule } from "./schedule-runner.js";
 import {
   consumeCallbackHandoffInTx,
   evaluateControlCallbackDispatchInTx,
@@ -53,14 +47,7 @@ import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
 import { cancelWorkflowOp, dispatchWorkflowOp, resumeWorkflowOp } from "./workflow-runner.js";
 
-export interface TurnToolBindingTurnMeta {
-  readonly threadId: string;
-  readonly runId: string;
-  readonly epoch: number;
-  readonly turnFence: EpochFenceToken;
-  readonly inputText: string;
-  readonly inputMessageId: string | null;
-}
+export type { TurnToolBindingTurnMeta };
 
 type ToolBindingContext = DeskRuntimeContext & {
   readonly attachments?: { has(sha256: string): boolean } | undefined;
@@ -129,6 +116,24 @@ export function buildControlPlaneToolBindings(
       : null;
   const fence = <T, R>(onCommit: () => T, onStale: R) =>
     withFencedTurn(ctx, turnFence, onCommit, onStale);
+  const disallowedInCallbackTurn =
+    allowedCallbackWorkerIds !== null || allowedHandoffTopics !== null;
+  const runWorkflowMutation =
+    (op: typeof cancelWorkflowOp | typeof resumeWorkflowOp) => (args: { workflowRunId: string }) =>
+      fence(
+        () => {
+          const res = op(ctx, { workflowRunId: args.workflowRunId });
+          return res.status === 200
+            ? {
+                ok: true,
+                accepted: true,
+                workflowRunId: res.data.workflowRun.id,
+                workflowRun: res.data.workflowRun,
+              }
+            : { ok: false, accepted: false, code: res.code };
+        },
+        { ok: false, accepted: false, code: "stale_epoch" },
+      );
 
   return Object.freeze({
     create_topic: (args) => {
@@ -293,60 +298,12 @@ export function buildControlPlaneToolBindings(
         input: args,
       }),
     reply_worker_ask: (args) => handleReplyWorkerAskOp(ctx, { fence: turnFence, input: args }),
-    manage_schedule: (args) => {
-      if (args.action === "list") {
-        return manageSchedule(ctx.store, {
-          action: "list",
-          ...(args.topicId ? { topicId: args.topicId } : {}),
-        });
-      }
-      if (args.action === "create") {
-        if (!args.topicId || !args.kind || (!args.taskPrompt && !args.workflowPresetId)) {
-          return { ok: false, code: "invalid_request" };
-        }
-        const topicId = args.topicId;
-        const kind = args.kind;
-        const taskPrompt =
-          args.taskPrompt ?? `定时触发工作流：${args.workflowPresetId ?? "workflow"}`;
-        return fence(
-          () =>
-            manageSchedule(ctx.store, {
-              action: "create",
-              topicId,
-              kind,
-              taskPrompt,
-              ...(args.cronExpr ? { cronExpr: args.cronExpr } : {}),
-              ...(args.runAt ? { runAt: args.runAt } : {}),
-              ...(args.workflowPresetId ? { workflowPresetId: args.workflowPresetId } : {}),
-              ...(args.workflowArgs ? { workflowArgs: args.workflowArgs } : {}),
-            }),
-          { ok: false, code: "stale_epoch" },
-        );
-      }
-      if (!args.scheduleId) return { ok: false, code: "invalid_request" };
-      const action = args.action;
-      const scheduleId = args.scheduleId;
-      return fence(() => manageSchedule(ctx.store, { action, scheduleId }), {
-        ok: false,
-        code: "stale_epoch",
-      });
-    },
     list_topics: () => listTopicsSummary(ctx.store),
-    memory_search: (args) =>
-      searchAgentMemoryOp(ctx, {
-        ...args,
-        actorRole: sessionKind,
-        ...(actorTopicId ? { actorTopicId } : {}),
-      }),
     dispatch_workflow: (args) => {
       if (!allowDispatch) {
-        return {
-          ok: false as const,
-          accepted: false as const,
-          code: "worker_running" as const,
-        };
+        return { ok: false as const, accepted: false as const, code: "worker_running" as const };
       }
-      if (allowedCallbackWorkerIds !== null || allowedHandoffTopics !== null) {
+      if (disallowedInCallbackTurn) {
         return {
           ok: false as const,
           accepted: false as const,
@@ -383,29 +340,54 @@ export function buildControlPlaneToolBindings(
         { ok: false, accepted: false, code: "stale_epoch" },
       );
     },
-    ...(() => {
-      const runWfMut =
-        (op: typeof cancelWorkflowOp | typeof resumeWorkflowOp) =>
-        (args: { workflowRunId: string }) =>
-          fence(
-            () => {
-              const res = op(ctx, { workflowRunId: args.workflowRunId });
-              return res.status === 200
-                ? {
-                    ok: true,
-                    accepted: true,
-                    workflowRunId: res.data.workflowRun.id,
-                    workflowRun: res.data.workflowRun,
-                  }
-                : { ok: false, accepted: false, code: res.code };
-            },
-            { ok: false, accepted: false, code: "stale_epoch" },
-          );
-      return {
-        cancel_workflow: runWfMut(cancelWorkflowOp),
-        resume_workflow: runWfMut(resumeWorkflowOp),
-      };
-    })(),
+    cancel_workflow: runWorkflowMutation(cancelWorkflowOp),
+    resume_workflow: runWorkflowMutation(resumeWorkflowOp),
+    manage_schedule: (args) => {
+      const schedules = ctx.schedules;
+      if (!schedules) return { ok: false, code: "unavailable" };
+      if (args.action === "list") {
+        return manageScheduleWithStore(ctx.store, schedules, {
+          action: "list",
+          ...(args.topicId ? { topicId: args.topicId } : {}),
+        });
+      }
+      if (args.action === "create") {
+        if (!args.topicId || !args.kind || (!args.taskPrompt && !args.workflowPresetId)) {
+          return { ok: false, code: "invalid_request" };
+        }
+        const topicId = args.topicId;
+        const kind = args.kind;
+        const taskPrompt =
+          args.taskPrompt ?? `定时触发工作流：${args.workflowPresetId ?? "workflow"}`;
+        return fence(
+          () =>
+            manageScheduleWithStore(ctx.store, schedules, {
+              action: "create",
+              topicId,
+              kind,
+              taskPrompt,
+              ...(args.cronExpr ? { cronExpr: args.cronExpr } : {}),
+              ...(args.runAt ? { runAt: args.runAt } : {}),
+              ...(args.workflowPresetId ? { workflowPresetId: args.workflowPresetId } : {}),
+              ...(args.workflowArgs ? { workflowArgs: args.workflowArgs } : {}),
+            }),
+          { ok: false, code: "stale_epoch" },
+        );
+      }
+      if (!args.scheduleId) return { ok: false, code: "invalid_request" };
+      const action = args.action;
+      const scheduleId = args.scheduleId;
+      return fence(() => manageScheduleWithStore(ctx.store, schedules, { action, scheduleId }), {
+        ok: false,
+        code: "stale_epoch",
+      });
+    },
+    memory_search: (args) =>
+      searchAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: sessionKind,
+        ...(actorTopicId ? { actorTopicId } : {}),
+      }),
   } satisfies TypedToolHandlerMap);
 }
 
@@ -470,7 +452,11 @@ export function buildDataPlaneToolBindings(
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
       if (toolName === "memory_read" && typeof record.id === "string" && record.id.length > 0) {
-        return resolveMemoryTargetTopicId(ctx, record.id);
+        const id = record.id;
+        const item = ctx.memory
+          ? ctx.store.transaction(() => ctx.memory?.getById(id) ?? null, "BEGIN")
+          : null;
+        return item?.scope === "topic" ? (item.topicId ?? undefined) : undefined;
       }
       if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
       if (typeof record.topic_id === "string" && record.topic_id.length > 0) {

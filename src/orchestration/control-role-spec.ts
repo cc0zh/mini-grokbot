@@ -13,7 +13,6 @@ import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policie
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { resolveCallbackDispatchAllowancesInTx } from "./empirical-settlement-ops.js";
-import { recallControlRulesForPromptInTx } from "./memory-operations.js";
 import type { EngineTurnDescriptor, RoleSpecCore } from "./role-specs.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
@@ -114,7 +113,10 @@ export function createControlPlaneRoleSpec(): RoleSpecCore {
           .filter((msg) => msg.id !== turn.inputMessageId);
         const handoff = ctx.store.sessions.getHandoffContext(turn.threadId);
         const focusTopicId = turn.preferredTopicId ?? null;
-        const recalled = recallControlRulesForPromptInTx(ctx.store, focusTopicId);
+        const rules = ctx.memory?.listActiveRulesForPrompt(focusTopicId);
+        const recalled = {
+          hardRules: { global: rules?.globalRules ?? [], topic: rules?.topicRules ?? [] },
+        };
         const callbackAllowances = resolveCallbackDispatchAllowancesInTx(
           ctx.store,
           isUpdatesTurn,

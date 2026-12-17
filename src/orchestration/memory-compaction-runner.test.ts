@@ -16,6 +16,8 @@ import {
 } from "../contracts/memory-schemas.js";
 import { startUnrefTimer } from "../contracts/timers.js";
 import { MemoryCompactionPrompt } from "../runtime/desk-context.js";
+import { openDatabase } from "../state/db.js";
+import { getMemoryStore } from "../state/memory.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
 import {
@@ -134,10 +136,14 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       },
     });
 
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
     const fx = createNarrowRuntimeContextFixture({
+      db,
       driver,
       globalMemoryDir: globalMemDir,
       defaultWorkspacesDir: root,
+      memory: getMemoryStore(db),
       env: {
         DESK_MEMORY_COMPACTION_TURNS: "2",
       },
@@ -266,7 +272,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
     // 1. Chitchat turns do NOT advance settledSeq
     appendSettledWorkerTurn(proseWorker.id, "你好", "你好！在的。");
     appendSettledWorkerTurn(proseWorker.id, "收到", "不客气！");
-    const wmChitchat = fx.store.memory.getWatermark(topicProse.id);
+    const wmChitchat = getMemoryStore(fx.store).getWatermark(topicProse.id);
     expect(wmChitchat.settledSeq).toBe(0);
     expect(wmChitchat.unmergedTurns).toBe(0);
 
@@ -296,7 +302,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       "请梳理政企大客户年度订阅定制报价的折扣底线与双签审批边界，供后续所有商务方案复用。",
       substantiveReply,
     );
-    const wmProse1 = fx.store.memory.getWatermark(topicProse.id);
+    const wmProse1 = getMemoryStore(fx.store).getWatermark(topicProse.id);
     expect(wmProse1.settledSeq).toBe(1);
     expect(wmProse1.unmergedTurns).toBe(1);
 
@@ -306,6 +312,8 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
         '<hard-rules count="1">ECHO_ROM_SECRET_MARKER</hard-rules>',
         '<memory-index hint="echo">ECHO_INDEX_MARKER</memory-index>',
         '<l2-stock remaining="9" hint="echo" />',
+        '<available_skills><skill name="echo">SECRET_INDEX_ECHO</skill></available_skills>',
+        '<skill name="a" origin="repo">SECRET_SKILL_BODY</skill>',
         MEMORY_FILE_SOFT_DIRTY_NOTICE,
         "补充确认政企商务合同的付款账期上限与逾期滞纳金违约金标准条款口径。",
       ].join("\n"),
@@ -317,9 +325,9 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       await waitTicksMs(15);
       await compactor.drainInFlight();
       await fx.flushBackground();
-      if (fx.store.memory.getWatermark(topicProse.id).compactedSeq === 2) break;
+      if (getMemoryStore(fx.store).getWatermark(topicProse.id).compactedSeq === 2) break;
     }
-    const wmAfterAuto = fx.store.memory.getWatermark(topicProse.id);
+    const wmAfterAuto = getMemoryStore(fx.store).getWatermark(topicProse.id);
     expect(wmAfterAuto.compactedSeq).toBe(2);
     expect(wmAfterAuto.unmergedTurns).toBe(0);
 
@@ -327,6 +335,8 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
     const firstDistillPrompt = capturedDistillPrompts[0] ?? "";
     expect(firstDistillPrompt).not.toContain("ECHO_ROM_SECRET_MARKER");
     expect(firstDistillPrompt).not.toContain("ECHO_INDEX_MARKER");
+    expect(firstDistillPrompt).not.toContain("SECRET_INDEX_ECHO");
+    expect(firstDistillPrompt).not.toContain("SECRET_SKILL_BODY");
     expect(firstDistillPrompt).not.toContain(MEMORY_FILE_SOFT_DIRTY_NOTICE);
 
     expect(
@@ -396,14 +406,16 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
     const anchorCp = cps[0];
     expect(anchorCp).toBeDefined();
     if (!anchorCp) return;
-    const wmAtAnchor = fx.store.memory.getWatermark(topicCode.id);
+    const wmAtAnchor = getMemoryStore(fx.store).getWatermark(topicCode.id);
 
     appendSettledWorkerTurn(
       codeWorker.id,
       "探索废弃方案 REWOUND_PHANTOM_TOKEN：尝试把回执改成明文拼接看是否可行。",
       substantiveReply,
     );
-    expect(fx.store.memory.getWatermark(topicCode.id).settledSeq).toBe(wmAtAnchor.settledSeq + 1);
+    expect(getMemoryStore(fx.store).getWatermark(topicCode.id).settledSeq).toBe(
+      wmAtAnchor.settledSeq + 1,
+    );
 
     const rewindRes = rewindCheckpointOp(fx.ctx, anchorCp.id, {
       mode: "files_and_context",
@@ -672,7 +684,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       name: "验活巡检同事",
     });
     fx.store.transaction(() =>
-      resolveWorkerL1MemoryInTx(fx.store, {
+      resolveWorkerL1MemoryInTx(fx.store, getMemoryStore(fx.store), {
         threadId: verifierWorker.id,
         topicId: topicCode.id,
         workspacePath: wsCode,
@@ -690,7 +702,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       actorTopicId: topicCode.id,
     });
 
-    const funnelWhileDirty = fx.store.memory.getFunnelReport({
+    const funnelWhileDirty = getMemoryStore(fx.store).getFunnelReport({
       scope: "topic",
       topicId: topicCode.id,
     });
@@ -716,7 +728,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       nextSha256: null,
     });
 
-    const codeFunnelFinal = fx.store.memory.getFunnelReport({
+    const codeFunnelFinal = getMemoryStore(fx.store).getFunnelReport({
       scope: "topic",
       topicId: topicCode.id,
     });
@@ -733,7 +745,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
     expect(codeFunnelFinal.stage4Adoption.totalItemHitCount).toBeGreaterThanOrEqual(1);
     expect(codeFunnelFinal.stage4Adoption.adoptedItemsCount).toBe(1);
 
-    const proseFunnelFinal = fx.store.memory.getFunnelReport({
+    const proseFunnelFinal = getMemoryStore(fx.store).getFunnelReport({
       scope: "topic",
       topicId: topicProse.id,
     });
@@ -806,8 +818,12 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       },
     });
 
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
     const fx = createNarrowRuntimeContextFixture({
+      db,
       driver,
+      memory: getMemoryStore(db),
       env: { DESK_DISABLE_MEMORY_COMPACTION: "1" },
     });
     const compactor = new MemoryCompactionRunner(fx.ctx, {
@@ -898,7 +914,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
     // 1) A09-01 across success, noop, and DLQ: rewind + new post-rewind turn -> watermark_shifted
     for (const mode of ["success", "noop", "dlq"] as const) {
       addSubstantiveTurn(`即将被回退的误导方案 STALE_REWOUND_${mode}：采用明文口令直连。`);
-      const wmBeforeRace = fx.store.memory.getWatermark(topicRace.id);
+      const wmBeforeRace = getMemoryStore(fx.store).getWatermark(topicRace.id);
       const gate = holdNextCompaction();
       if (mode === "success") {
         replyQueue.push({
@@ -926,13 +942,13 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       });
       expect(rw.status).toBe(200);
       addSubstantiveTurn(`回退后新主线回合 POST_REWIND_VALID_${mode}：严格校验双因子鉴权边界。`);
-      const wmAfterNewTurn = fx.store.memory.getWatermark(topicRace.id);
+      const wmAfterNewTurn = getMemoryStore(fx.store).getWatermark(topicRace.id);
       expect(wmAfterNewTurn.lastMessageRowid).toBeGreaterThan(wmBeforeRace.lastMessageRowid);
 
       gate.release();
       const raceOutcome = await inFlight;
       expect(raceOutcome).toEqual({ executed: false, reason: "watermark_shifted" });
-      expect(fx.store.memory.getWatermark(topicRace.id).compactedMessageRowid).toBe(
+      expect(getMemoryStore(fx.store).getWatermark(topicRace.id).compactedMessageRowid).toBe(
         wmBeforeRace.compactedMessageRowid,
       );
       expect(
@@ -940,13 +956,13 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
           (it) => it.summary.includes(`STALE_REWOUND_${mode}`),
         ),
       ).toBe(false);
-      expect(fx.store.memory.listCompactionDeadLetters(topicRace.id)).toHaveLength(0);
+      expect(getMemoryStore(fx.store).listCompactionDeadLetters(topicRace.id)).toHaveLength(0);
     }
 
     // 2) A09-02a: Workspace switched while compaction is in flight (write & DLQ) -> workspace_changed
     for (const [idx, mode] of (["write", "dlq"] as const).entries()) {
       const targetWs = idx === 0 ? wsRaceB : wsRaceA;
-      const wmBeforeWs = fx.store.memory.getWatermark(topicRace.id);
+      const wmBeforeWs = getMemoryStore(fx.store).getWatermark(topicRace.id);
       const gate = holdNextCompaction();
       if (mode === "write") {
         replyQueue.push({
@@ -971,14 +987,14 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
 
       const wsOutcome = await inFlight;
       expect(wsOutcome).toEqual({ executed: false, reason: "workspace_changed" });
-      expect(fx.store.memory.getWatermark(topicRace.id).compactedMessageRowid).toBe(
+      expect(getMemoryStore(fx.store).getWatermark(topicRace.id).compactedMessageRowid).toBe(
         wmBeforeWs.compactedMessageRowid,
       );
-      expect(fx.store.memory.listCompactionDeadLetters(topicRace.id)).toHaveLength(0);
+      expect(getMemoryStore(fx.store).listCompactionDeadLetters(topicRace.id)).toHaveLength(0);
     }
 
     // 3) A09-02b: Topic archived while compaction is in flight -> topic_archived
-    const wmBeforeArchive = fx.store.memory.getWatermark(topicRace.id);
+    const wmBeforeArchive = getMemoryStore(fx.store).getWatermark(topicRace.id);
     const gateArchive = holdNextCompaction();
     replyQueue.push({
       noop: false,
@@ -997,7 +1013,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
 
     const archiveOutcome = await inFlightArchive;
     expect(archiveOutcome).toEqual({ executed: false, reason: "topic_archived" });
-    expect(fx.store.memory.getWatermark(topicRace.id).compactedMessageRowid).toBe(
+    expect(getMemoryStore(fx.store).getWatermark(topicRace.id).compactedMessageRowid).toBe(
       wmBeforeArchive.compactedMessageRowid,
     );
     expect(
@@ -1055,8 +1071,12 @@ describe("memory-compaction-runner transient 429 backoff + 1+2=3 parse-failure d
       },
     });
 
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
     const fx = createNarrowRuntimeContextFixture({
+      db,
       driver,
+      memory: getMemoryStore(db),
       env: {
         DESK_MEMORY_COMPACTION_TURNS: "2",
         DESK_COMPACTION_TRANSIENT_BACKOFF_MS: "1",
@@ -1099,7 +1119,7 @@ describe("memory-compaction-runner transient 429 backoff + 1+2=3 parse-failure d
       compactor.onMainlineTurnFinishedSync(workerId);
     }
 
-    const wmBefore = fx.store.memory.getWatermark(topic.id);
+    const wmBefore = getMemoryStore(fx.store).getWatermark(topic.id);
     expect(wmBefore.unmergedTurns).toBeGreaterThanOrEqual(2);
 
     const compactOut = await compactor.compactTopic(topic.id, { force: true });
@@ -1107,11 +1127,11 @@ describe("memory-compaction-runner transient 429 backoff + 1+2=3 parse-failure d
     expect(compactionCalls).toBe(4);
     expect(compactionRetryFeedbacks).toBe(2);
 
-    const dlqs = fx.store.memory.listCompactionDeadLetters(topic.id);
+    const dlqs = getMemoryStore(fx.store).listCompactionDeadLetters(topic.id);
     expect(dlqs).toHaveLength(1);
     expect(dlqs[0]?.attempts).toBe(3);
 
-    const wmAfter = fx.store.memory.getWatermark(topic.id);
+    const wmAfter = getMemoryStore(fx.store).getWatermark(topic.id);
     expect(wmAfter.compactedMessageRowid).toBeGreaterThan(wmBefore.compactedMessageRowid);
     expect(wmAfter.unmergedTurns).toBe(0);
   });

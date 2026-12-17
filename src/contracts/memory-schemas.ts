@@ -58,12 +58,9 @@ export const memoryItemSchema = z
     summary: memorySummaryTextSchema,
     detail: memoryDetailTextSchema,
     source: memorySourceSchema,
-    checkpointId: id.nullable(),
     originMessageId: id.nullable(),
     status: memoryStatusSchema,
     supersededBy: id.nullable(),
-    snapshotId: id.nullable().default(null),
-    supersedesTargetId: id.nullable().default(null),
     createdAt: timestamp,
     updatedAt: timestamp,
   })
@@ -74,13 +71,7 @@ export const memoryItemSchema = z
     {
       message: "global memory must have null topicId; topic memory requires topicId",
     },
-  )
-  .refine((item) => (item.status === "staged") === (item.snapshotId !== null), {
-    message: "staged memory requires snapshotId; non-staged memory must have null snapshotId",
-  })
-  .refine((item) => item.supersedesTargetId === null || item.supersedesTargetId !== item.id, {
-    message: "supersedesTargetId cannot reference the memory item itself",
-  });
+  );
 
 export const memorySummaryItemSchema = z.strictObject({
   id,
@@ -90,7 +81,6 @@ export const memorySummaryItemSchema = z.strictObject({
   summary: memorySummaryTextSchema,
   source: memorySourceSchema,
   status: memoryStatusSchema,
-  checkpointId: id.nullable(),
   updatedAt: timestamp,
   relPath: z.string().nullable().optional(),
   livenessNotice: z.string().nullable().optional(),
@@ -107,7 +97,6 @@ export const deskCreateMemoryBodySchema = z
     kind: memoryKindSchema.default("rule"),
     summary: memorySummaryTextSchema,
     detail: memoryDetailTextSchema,
-    checkpointId: id.nullable().optional(),
     originMessageId: id.nullable().optional(),
   })
   .refine(
@@ -193,6 +182,25 @@ export interface StoredMemoryRecord {
   readonly dirtyReason: MemoryDirtyReason | null;
   readonly appearances: number;
   readonly hitCount: number;
+}
+
+export function toMemorySummaryItem(
+  record: StoredMemoryRecord,
+  livenessNotice?: string | null,
+): MemorySummaryItem {
+  const { id, scope, topicId, kind, summary, source, status, updatedAt } = record.item;
+  return memorySummaryItemSchema.parse({
+    id,
+    scope,
+    topicId,
+    kind,
+    summary,
+    source,
+    status,
+    updatedAt,
+    ...(record.relPath ? { relPath: record.relPath } : {}),
+    ...(livenessNotice ? { livenessNotice } : {}),
+  });
 }
 
 export interface FrozenSessionL1Memory {

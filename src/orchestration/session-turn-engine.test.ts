@@ -24,7 +24,6 @@ import {
   listCheckpointsOp,
   updateTopicOp,
 } from "./project-operations.js";
-import { createScheduleOp, runScheduleWithContextOp } from "./schedule-runner.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import {
   applyWorkerLifecycleInTx,
@@ -1934,36 +1933,5 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     }
     await waitForDeskPredicate(desk, () => desk.store.getActiveRunId(targetWorkerId) === null);
     expect(existsSync(path.join(ws, "notes", "zombie-after-stop.md"))).toBe(false);
-
-    // Scenario C2 (#21): Schedule auto-dispatch leaves exactly 1 open READY_FOR_REVIEW card
-    const schedTopic = desk.createTopic({
-      title: "定时巡检主题",
-      workspacePath: ws,
-      autoDispatch: true,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    });
-    const schedCreated = createScheduleOp(desk.store, (r, refs) => desk.ctx.emitUpdate(r, refs), {
-      topicId: schedTopic.id,
-      kind: "once",
-      runAt: new Date(Date.now() + 60_000).toISOString(),
-      taskPrompt: "执行定时巡检并汇报状态",
-    });
-    expect(schedCreated.status).toBe(201);
-    if (schedCreated.status === 201) {
-      const schedRun = await runScheduleWithContextOp(desk.ctx, schedCreated.data.id, {
-        digestInput: "empirical-schedule-tick-1",
-      });
-      expect(schedRun.status).toBe(200);
-      if (schedRun.status === 200) expect(schedRun.data.executed).toBe(true);
-      await waitForDeskPredicate(desk, () => {
-        const w = getDeskSnapshotOp(desk.ctx).topics.find((t) => t.id === schedTopic.id)
-          ?.workers[0];
-        return w?.workerState === "done" && desk.store.getActiveRunId("secretary") === null;
-      });
-      const openSchedReady = getDeskSnapshotOp(desk.ctx).attentionItems.filter(
-        (i) => i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
-      );
-      expect(openSchedReady).toHaveLength(1);
-    }
   });
 });

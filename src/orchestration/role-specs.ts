@@ -57,7 +57,7 @@ import {
   resolveEmpiricalSettlementOutcome,
   resolveInitialUnfinishedTodosSig,
 } from "./empirical-settlement-ops.js";
-import { resolveWorkerL1MemoryInTx } from "./memory-operations.js";
+import { resolveWorkerL1FromMemoryInTx } from "./memory-operations.js";
 import {
   extractAskRelayFromEvidence,
   extractHumanAskEscalationFromEvidence,
@@ -355,13 +355,19 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         const history = excludeCurrentTurnInputMessage(rawMsgs, turn);
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
         const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
-        const recalled = resolveWorkerL1MemoryInTx(ctx.store, {
-          threadId: worker.id,
-          topicId: topic.id,
-          workspacePath: snapshotExec.executionRootDir ?? topic.workspacePath,
-          taskText: turn.inputText,
-          freeze: true,
-        });
+        const recalled = ctx.memory
+          ? resolveWorkerL1FromMemoryInTx(ctx.store, ctx.memory, {
+              threadId: worker.id,
+              topicId: topic.id,
+              workspacePath: snapshotExec.executionRootDir ?? topic.workspacePath,
+              taskText: turn.inputText,
+              freeze: true,
+            })
+          : {
+              hardRules: { global: [], topic: [] },
+              memoryIndex: [],
+              l2RemainingCount: 0,
+            };
         const replayReceipts = ctx.store.receipts.listReplayReceipts(worker.id);
         const staleReads = ctx.store.receipts.detectStaleReads(
           worker.id,

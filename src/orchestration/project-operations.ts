@@ -12,6 +12,7 @@ import type {
   DeskUpdateTaskMetaBody,
   DeskWorkerSummary,
   deskRewindCheckpointPreviewSchema,
+  Schedule,
   SecretarySession,
   Topic,
   UpdateTopicBody,
@@ -33,12 +34,10 @@ import {
   prepareCheckpointRewind,
 } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
-import { getScheduleStore } from "../state/schedule-store.js";
 import { isMessageExcludedByRewind, validateTaskStage } from "../state/task-meta.js";
 import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { reconcileTopicMemoryWatermarkInTx } from "./memory-compaction-runner.js";
-import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
+import { reconcileTopicWatermarkFromMemoryInTx, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
 import { applyWorkerLifecycleInTx, flushWorkerLifecyclePostCommit } from "./worker-lifecycle.js";
@@ -78,9 +77,16 @@ export function createTopicOp(ctx: DeskRuntimeContext, input: CreateTopicBody): 
       memoryDoc: input.memoryDoc ?? "",
       workspacePath: resolvedWorkspace,
     });
+    if (input.memoryDoc?.trim()) {
+      ctx.memory?.seedInitialTopicMemory({
+        topicId: topic.id,
+        memoryDoc: input.memoryDoc,
+        createdAt: topic.createdAt,
+      });
+    }
     return buildTopicView(ctx.store, topic);
   });
-  if (view.workspacePath) syncAllMirrorsForTopicOp(ctx, view.id);
+  if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
   ctx.emitUpdate("topic_created", { topicId: view.id });
   return view;
 }
@@ -145,6 +151,7 @@ export function handoffSessionOp(
     thresholdTokens: resolveSessionRollThreshold(ctx.env),
     force: true,
     ...(reason ? { reason } : {}),
+    ...(ctx.memory ? { memory: ctx.memory } : {}),
   });
   if (!rolled) return { status: 404, code: "thread_not_found" };
   if (rolled.rolled) {
@@ -648,7 +655,7 @@ export function rewindCheckpointOp(
     affectedWorkerIds.push(...droppedSnapshots.pausedThreadIds);
     const orphanWorkflows = reconcileOrphanWaitingWorkflowsInTx(ctx.store, cp.topicId);
     dismissedReviews += orphanWorkflows.resolvedAttentionCount;
-    reconcileTopicMemoryWatermarkInTx(ctx.store, cp.topicId);
+    if (ctx.memory) reconcileTopicWatermarkFromMemoryInTx(ctx.memory, cp.topicId);
 
     return {
       ok: true as const,
@@ -736,25 +743,34 @@ export function updateTopicOp(
       ...(body.workspacePath !== undefined ? { workspacePath: body.workspacePath } : {}),
       ...(body.archived !== undefined ? { archived: body.archived } : {}),
     });
+    if (updated && body.memoryDoc?.trim()) {
+      ctx.memory?.seedInitialTopicMemory({
+        topicId: updated.id,
+        memoryDoc: body.memoryDoc,
+        createdAt: updated.updatedAt,
+      });
+    }
     return updated ? buildTopicView(ctx.store, updated) : null;
   });
   if (!view) return { status: 404, code: "topic_not_found" };
-  if (view.workspacePath) syncAllMirrorsForTopicOp(ctx, view.id);
+  if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
   ctx.emitUpdate("topic_updated", { topicId: view.id });
   return { status: 200, data: view };
 }
 
-export function getDeskSnapshotOp(ctx: DeskRuntimeContext): DeskSnapshot {
+export function getDeskSnapshotOp(
+  ctx: DeskRuntimeContext,
+  schedules?: readonly Schedule[],
+): DeskSnapshot {
   return ctx.store.transaction(() => {
     const secretary: SecretarySession = ctx.store.ensureSecretarySession();
     const topics = ctx.store.listTopics().map((topic) => buildTopicView(ctx.store, topic));
     const attentionItems = ctx.store.listAttentionItems({ status: "open" });
-    const schedules = getScheduleStore(ctx.store).list();
     return {
       secretary,
       topics,
       attentionItems,
-      schedules,
+      schedules: schedules ? [...schedules] : (ctx.schedules?.list() ?? []),
       runtime: { aiMode: "live", modelId: ctx.env.OPENAI_MODEL?.trim() || null },
       supportsVision: ImagePolicy.resolveVisionSupport(ctx.env),
       eventCursor: ctx.events.cursor(),

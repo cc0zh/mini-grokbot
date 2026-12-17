@@ -65,17 +65,31 @@ describe("context-telemetry additive budget & role breakdown invariants", () => 
         workspacePath: null,
       });
       const ruleSummary = "所有接口必须严格保留 UTF-8 文本";
-      store.memory.createOwner({
-        scope: "topic",
+      const nowIso = new Date().toISOString();
+      const ruleItem = {
+        id: "rule-utf8-1",
+        scope: "topic" as const,
         topicId: topic.id,
-        kind: "rule",
+        kind: "rule" as const,
         summary: ruleSummary,
         detail: `${ruleSummary}并验证往返一致`,
-      });
-
-      const collectedWithTopic = collectSessionContextData(store, env, "secretary", topic.id);
-      expect(collectedWithTopic).not.toBeNull();
-      if (!collectedWithTopic) return;
+        source: "owner" as const,
+        originMessageId: null,
+        status: "active" as const,
+        supersededBy: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const baseWithTopic = collectSessionContextData(store, env, "secretary", topic.id);
+      expect(baseWithTopic).not.toBeNull();
+      if (!baseWithTopic) return;
+      const collectedWithTopic = {
+        ...baseWithTopic,
+        current: {
+          ...baseWithTopic.current,
+          hardRules: { global: [], topic: [ruleItem] },
+        },
+      };
       const telWithTopic = deskContextTelemetrySchema.parse(
         buildContextWindowTelemetry({ collected: collectedWithTopic, env, capabilityRegistry }),
       );

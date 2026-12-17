@@ -7,6 +7,8 @@ import type { DeskUpdateReason, RunOwnerKind } from "../contracts/session-state.
 import { TurnKernel } from "../governance/turn-kernel.js";
 import { openDatabase, type SqliteDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
+import type { MemoryStore } from "../state/memory.js";
+import type { ScheduleStore } from "../state/schedule-store.js";
 import { provisionManagedWorkspaceDir } from "../state/workspace-fs.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
@@ -27,6 +29,8 @@ export interface NarrowRuntimeFixtureOptions {
   readonly defaultWorkspacesDir?: string | null;
   readonly traceDir?: string | null;
   readonly skillSessions?: SkillAssignmentTracker;
+  readonly memory?: MemoryStore;
+  readonly schedules?: ScheduleStore;
   readonly workspaceHooks?: unknown;
   readonly attachments?: { has(sha256: string): boolean };
   readonly onDrainMailbox?: (targetThreadId?: string) => void;
@@ -36,7 +40,6 @@ export interface NarrowRuntimeFixtureOptions {
     ownerKind?: RunOwnerKind,
     options?: Parameters<DeskRuntimeContext["spawnDelegatedTurn"]>[3],
   ) => Promise<void>;
-  readonly onTurnFinishedSync?: (threadId: string, status: string) => void;
   readonly onTurnSettled?: (threadId: string, status: string) => Promise<void> | void;
 }
 
@@ -67,7 +70,8 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     return { ...topic, workers, workflowRuns };
   };
 
-  const ctx: DeskRuntimeContext = {
+  let ctx!: DeskRuntimeContext;
+  ctx = {
     store,
     driver,
     events,
@@ -77,6 +81,8 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     traceDir: options.traceDir ?? null,
     liveHandles,
     ...(options.skillSessions ? { skillSessions: options.skillSessions } : {}),
+    ...(options.memory ? { memory: options.memory } : {}),
+    ...(options.schedules ? { schedules: options.schedules } : {}),
     ...(options.workspaceHooks ? { workspaceHooks: options.workspaceHooks } : {}),
     ...(options.attachments ? { attachments: options.attachments } : {}),
     createTopic: (input: CreateTopicBody) => {
@@ -97,10 +103,16 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
           memoryDoc: input.memoryDoc ?? "",
           workspacePath: resolvedWs,
         });
+        if (input.memoryDoc?.trim()) {
+          ctx.memory?.seedInitialTopicMemory({
+            topicId: topic.id,
+            memoryDoc: input.memoryDoc,
+            createdAt: topic.createdAt,
+          });
+        }
         return buildTopicView(topic.id);
       });
-      if (view.workspacePath)
-        store.memory.syncTopicMirrors(view.id, view.title, view.workspacePath);
+      if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
       ctx.emitUpdate("topic_created", { topicId: view.id });
       return view;
     },
@@ -158,7 +170,6 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
         await options.onSpawnDelegatedTurn(workerSessionId, task, ownerKind, spawnOptions);
       }
     },
-    ...(options.onTurnFinishedSync ? { onTurnFinishedSync: options.onTurnFinishedSync } : {}),
     ...(options.onTurnSettled ? { onTurnSettled: options.onTurnSettled } : {}),
   };
 

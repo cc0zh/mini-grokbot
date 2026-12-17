@@ -29,7 +29,6 @@ import {
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
 import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
 import { dismissCoworkerOp } from "./desk-actions.js";
-import { listMemoryOp } from "./memory-operations.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { getStageLoopViewOp, listCheckpointsOp, rewindCheckpointOp } from "./project-operations.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
@@ -716,38 +715,6 @@ describe("subagent-operations scout/subworker isolation, verifyCommand gate, Sta
     expect(sub2.snap?.status).toBe("promoted");
     expect(sub2.snap?.sandboxRelDir).toBeNull();
 
-    const mainlineCommitted = fx.store.transaction(() =>
-      fx.store.memory.recordExperience({
-        topicId: topic.id,
-        summary: "Mainline V0 experience decoupled from subagent snapshots",
-        detail: "Remains active across subagent merges and cascading checkpoint rewinds.",
-      }),
-    );
-    expect(mainlineCommitted.ok).toBe(true);
-    const coupledSnapCount = Number(
-      (
-        fx.db
-          .prepare(
-            "SELECT COUNT(*) AS cnt FROM memory_items WHERE topic_id = ? AND snapshot_id IS NOT NULL",
-          )
-          .get(topic.id) as { cnt?: number } | undefined
-      )?.cnt ?? 0,
-    );
-    expect(coupledSnapCount).toBe(0);
-    const mainlineMemList = listMemoryOp(fx.ctx, {
-      scope: "topic",
-      topicId: topic.id,
-      status: "all",
-    });
-    if (mainlineCommitted.ok) {
-      expect(
-        mainlineMemList.items.some(
-          (m) =>
-            m.id === mainlineCommitted.item.id && m.snapshotId === null && m.checkpointId === null,
-        ),
-      ).toBe(true);
-    }
-
     // Phase 2C: Subworker 3 concurrent edit on src/shared.txt -> snapshot_conflict
     await sendAndWait(parentThreadId, "TAG_PARENT_SPAWN_SUB3_CONFLICT");
     await waitForPredicate(
@@ -835,15 +802,6 @@ describe("subagent-operations scout/subworker isolation, verifyCommand gate, Sta
     for (const sub of subagentsAfterRewind) {
       expect(sub.workerState).toBe("paused");
       expect(sub.activeSnapshotId).toBeNull();
-    }
-
-    if (mainlineCommitted.ok) {
-      const memRowAfter = fx.db
-        .prepare("SELECT status, snapshot_id, checkpoint_id FROM memory_items WHERE id = ?")
-        .get(mainlineCommitted.item.id) as
-        | { status?: string; snapshot_id?: string | null; checkpoint_id?: string | null }
-        | undefined;
-      expect(memRowAfter).toEqual({ status: "active", snapshot_id: null, checkpoint_id: null });
     }
 
     expect(existsSync(parentSandboxDir)).toBe(false);

@@ -8,7 +8,7 @@ import type {
 } from "../contracts/domain.js";
 import { RunStore } from "./run-store.js";
 import { stmt } from "./sql-primitives.js";
-import { SqliteExecutor } from "./sqlite-executor.js";
+import { getSqliteExecutor, type SqliteExecutor } from "./sqlite-executor.js";
 import { ThreadStore } from "./thread-store.js";
 import { TopicStore } from "./topic-store.js";
 
@@ -59,7 +59,7 @@ export class SessionStore {
   readonly appendUserMessage;
 
   constructor(private readonly db: DatabaseSync) {
-    this.executor = new SqliteExecutor(db);
+    this.executor = getSqliteExecutor(db);
     this.topics = new TopicStore(db);
 
     const threads = new ThreadStore(db);

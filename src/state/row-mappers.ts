@@ -15,13 +15,7 @@ import {
   workerReceiptSchema,
   workerSessionSchema,
 } from "../contracts/domain.js";
-import {
-  type FrozenSessionL1Memory,
-  type MemoryDirtyReason,
-  type MemoryItem,
-  memoryItemSchema,
-  type StoredMemoryRecord,
-} from "../contracts/memory-schemas.js";
+import type { FrozenSessionL1Memory } from "../contracts/memory-schemas.js";
 import type { InheritedFileReadBaseline } from "../contracts/receipt-schemas.js";
 import {
   type SnapshotRecord,
@@ -188,38 +182,6 @@ export const attentionFromRow = (row: Row): AttentionItem =>
     updatedAt: row.updated_at,
     resolvedAt: row.resolved_at ?? null,
   });
-
-export const memoryItemFromRow = (row: Row): MemoryItem =>
-  memoryItemSchema.parse({
-    id: row.id,
-    scope: row.scope,
-    topicId: row.topic_id ?? null,
-    kind: row.kind,
-    summary: decodeText(row.summary),
-    detail: decodeText(row.detail),
-    source: row.source,
-    checkpointId: null,
-    originMessageId: row.origin_message_id ?? null,
-    status: row.status,
-    supersededBy: row.superseded_by ?? null,
-    snapshotId: null,
-    supersedesTargetId: null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  });
-
-export const storedMemoryRecordFromRow = (row: Row): StoredMemoryRecord => ({
-  item: memoryItemFromRow(row),
-  keywords: row.keywords ? decodeText(row.keywords) : "",
-  relPath: row.rel_path ? String(row.rel_path) : null,
-  fileSha256: row.file_sha256 ? String(row.file_sha256) : null,
-  dirtyReason:
-    row.dirty_reason === "file_missing" || row.dirty_reason === "file_modified"
-      ? (row.dirty_reason as MemoryDirtyReason)
-      : null,
-  appearances: Math.max(0, Number(row.appearances ?? 0)),
-  hitCount: Math.max(0, Number(row.hit_count ?? 0)),
-});
 
 export const snapshotFromRow = (row: Row): SnapshotRecord =>
   snapshotRecordSchema.parse({

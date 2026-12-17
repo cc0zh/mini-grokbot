@@ -10,7 +10,6 @@ import {
   type Topic,
   topicSchema,
 } from "../contracts/domain.js";
-import { seedInitialTopicMemory } from "./memory.js";
 import { attentionFromRow, nowIso, topicFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";
 
@@ -50,13 +49,6 @@ export class TopicStore {
       topic.createdAt,
       topic.updatedAt,
     );
-    if (input.memoryDoc?.trim()) {
-      seedInitialTopicMemory(this.db, {
-        topicId: topic.id,
-        memoryDoc: input.memoryDoc,
-        createdAt: topic.createdAt,
-      });
-    }
     return topic;
   }
 
@@ -93,13 +85,6 @@ export class TopicStore {
     const nextCapabilityPackIds = patch.capabilityPackIds
       ? [...patch.capabilityPackIds]
       : existing.capabilityPackIds;
-    if (patch.memoryDoc?.trim()) {
-      seedInitialTopicMemory(this.db, {
-        topicId,
-        memoryDoc: patch.memoryDoc,
-        createdAt: ts,
-      });
-    }
     const row = stmt(
       this.db,
       `UPDATE topics

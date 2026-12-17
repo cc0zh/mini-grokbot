@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DeskCreateScheduleBody, DeskRunScheduleResponse } from "../contracts/desk-views.js";
-import type { AttentionItemType, Schedule, ScheduleKind, Topic } from "../contracts/domain.js";
+import type { AttentionItemType, Schedule, Topic } from "../contracts/domain.js";
 import type { DeskUpdateReason } from "../contracts/session-state.js";
 import { startUnrefInterval, type UnrefTimer } from "../contracts/timers.js";
 import type { WorkflowPresetId } from "../contracts/workflow-schemas.js";
@@ -10,6 +10,7 @@ import {
   SchedulePolicy,
 } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
+import type { MemoryStore } from "../state/memory.js";
 import { getScheduleStore } from "../state/schedule-store.js";
 import type { SessionStore } from "../state/session-store.js";
 import {
@@ -18,8 +19,16 @@ import {
   scanWorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../state/workspace-fs.js";
-import { dispatchWorker, isTopicFocusLeaseActive } from "./desk-actions.js";
+import {
+  dispatchWorker,
+  isTopicFocusLeaseActive,
+  type ManageScheduleCommand,
+  manageScheduleWithStore,
+} from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+
+export type { ManageScheduleCommand };
+
 import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 export type ScheduleDigestMap = Readonly<Record<string, string | null | undefined>>;
@@ -71,24 +80,6 @@ export type ScheduleEvaluationResult =
       workerSessionId?: string;
     };
 
-export type ManageScheduleCommand =
-  | {
-      action: "create";
-      topicId: string;
-      workerSessionId?: string | null;
-      kind: ScheduleKind;
-      cronExpr?: string | null;
-      runAt?: string | null;
-      taskPrompt: string;
-      workflowPresetId?: WorkflowPresetId | null;
-      workflowArgs?: Record<string, unknown> | null;
-      nextRunAt?: string | null;
-    }
-  | { action: "pause"; scheduleId: string }
-  | { action: "resume"; scheduleId: string }
-  | { action: "delete"; scheduleId: string }
-  | { action: "list"; topicId?: string };
-
 export interface EvaluateScheduleInput {
   scheduleId: string;
   digestInput: string;
@@ -119,25 +110,32 @@ export function buildScheduleDigestInput(
   store: DeskStore,
   schedule: Schedule,
   externalDigests?: ScheduleDigestMap | null,
+  memory?: MemoryStore,
 ): string {
   const { topic, workers, rules, experiences } = store.transaction(() => {
     const t = store.getTopic(schedule.topicId);
     const w = store.listWorkerSessions(schedule.topicId);
-    const r = store.memory.listActiveRulesForPrompt(schedule.topicId);
-    const exp = store.memory.list({
-      scope: "topic",
-      topicId: schedule.topicId,
-      kind: "experience",
-      status: "active",
-      limit: 200,
-    });
-    return { topic: t, workers: w, rules: r, experiences: exp };
+    const r = memory?.listActiveRulesForPrompt(schedule.topicId);
+    const exp =
+      memory?.list({
+        scope: "topic",
+        topicId: schedule.topicId,
+        kind: "experience",
+        status: "active",
+        limit: 200,
+      }) ?? [];
+    return {
+      topic: t,
+      workers: w,
+      rules: { global: r?.globalRules ?? [], topic: r?.topicRules ?? [] },
+      experiences: exp,
+    };
   }, "BEGIN");
   const workspaceDigest = computeScheduleWorkspaceDigest(topic?.workspacePath);
   return SchedulePolicy.serializeDigestInput({
     schedule,
     topicTitle: topic?.title ?? "",
-    rules: [...rules.globalRules, ...rules.topicRules],
+    rules: [...rules.global, ...rules.topic],
     experiences,
     workers,
     workspaceDigest,
@@ -220,60 +218,8 @@ export type ScheduleEmitFn = (
   },
 ) => void;
 
-export function manageSchedule(
-  store: SessionStore,
-  command: ManageScheduleCommand,
-):
-  | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
-  | {
-      ok: false;
-      code:
-        | "schedule_not_found"
-        | "topic_not_found"
-        | "cross_topic_denied"
-        | "schedule_already_completed";
-    } {
-  return store.transaction(() => {
-    if (command.action === "list") {
-      return { ok: true, schedules: getScheduleStore(store).list(command.topicId) };
-    }
-    if (command.action === "create") {
-      const topic = store.getTopic(command.topicId);
-      if (!topic) return { ok: false, code: "topic_not_found" };
-      if (command.workerSessionId) {
-        const worker = store.getWorkerSession(command.workerSessionId);
-        if (!worker || worker.topicId !== command.topicId) {
-          return { ok: false, code: "cross_topic_denied" };
-        }
-      }
-      const nextRunAt = command.nextRunAt ?? computeNextRunAt(command);
-      const schedule = getScheduleStore(store).create({
-        ...command,
-        ...(nextRunAt !== null ? { nextRunAt } : {}),
-      });
-      return { ok: true, schedule };
-    }
-    if (command.action === "delete") {
-      const deleted = getScheduleStore(store).delete(command.scheduleId);
-      return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
-    }
-    if (command.action === "pause") {
-      const updated = getScheduleStore(store).updateStatus(command.scheduleId, "paused");
-      return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
-    }
-    const existing = getScheduleStore(store).getById(command.scheduleId);
-    if (!existing) return { ok: false, code: "schedule_not_found" };
-    if (existing.status === "completed") {
-      return { ok: false, code: "schedule_already_completed" };
-    }
-    const nowIso = new Date().toISOString();
-    const nextRunAt =
-      existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= nowIso)
-        ? computeNextRunAt(existing)
-        : existing.nextRunAt;
-    const updated = getScheduleStore(store).updateStatus(command.scheduleId, "active", nextRunAt);
-    return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
-  });
+export function manageSchedule(store: SessionStore, command: ManageScheduleCommand) {
+  return manageScheduleWithStore(store, getScheduleStore(store), command);
 }
 
 export function evaluateSchedule(
@@ -533,6 +479,7 @@ export function runScheduleNowOp(
   options: {
     digestInput?: string;
     externalDigests?: ScheduleDigestMap | null;
+    memory?: MemoryStore | undefined;
     nowMs?: number;
     onLaunchWorker?: (workerSessionId: string, taskPrompt: string) => void;
     onLaunchWorkflow?: (launch: {
@@ -548,7 +495,8 @@ export function runScheduleNowOp(
   if (!schedule) return { status: 404, code: "schedule_not_found" };
   const nowMs = options.nowMs ?? Date.now();
   const digestInput =
-    options.digestInput ?? buildScheduleDigestInput(store, schedule, options.externalDigests);
+    options.digestInput ??
+    buildScheduleDigestInput(store, schedule, options.externalDigests, options.memory);
   const nextRunAt = schedule.kind === "once" ? null : computeNextRunAt(schedule, nowMs);
   const evalRes = evaluateWithLease(
     {
@@ -640,6 +588,7 @@ export async function runScheduleWithContextOp(
       ...(options?.digestInput !== undefined ? { digestInput: options.digestInput } : {}),
       ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
       ...(externalDigests ? { externalDigests } : {}),
+      ...(ctx.memory ? { memory: ctx.memory } : {}),
       onLaunchWorker: (workerSessionId, taskPrompt) => {
         setImmediate(() =>
           ctx.runGuarded("schedule_worker_dispatch", () =>

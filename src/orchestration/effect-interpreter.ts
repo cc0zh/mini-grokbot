@@ -2,7 +2,6 @@ import type { DeskSseEventName } from "../contracts/domain.js";
 import type { KernelEffect } from "../governance/turn-kernel.js";
 import type { DeskSseDataMap } from "./desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { syncMirrorsForScope } from "./memory-operations.js";
 import { applySessionCompactionRoll } from "./session-handoff.js";
 
 function dispatchSpawnTurnEffect(
@@ -38,7 +37,6 @@ function dispatchEmitSseEffect(
     ) {
       const settledThreadId = data.threadId;
       const settledStatus = typeof data.status === "string" ? data.status : "completed";
-      ctx.onTurnFinishedSync?.(settledThreadId, settledStatus);
       ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
       if (ctx.onTurnSettled) {
         setImmediate(() =>
@@ -82,7 +80,15 @@ export function interpretKernelEffects(
         break;
       }
       case "sync_memory_mirror": {
-        syncMirrorsForScope(ctx, effect.scope, effect.topicId ?? null);
+        if (ctx.memory) {
+          if (effect.scope === "global") {
+            ctx.memory.syncGlobalMirrors(ctx.globalMemoryDir);
+          } else if (effect.topicId) {
+            const topicId = effect.topicId;
+            const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
+            if (topic) ctx.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+          }
+        }
         break;
       }
       case "roll_compaction": {

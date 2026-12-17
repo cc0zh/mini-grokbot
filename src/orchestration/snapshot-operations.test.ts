@@ -14,7 +14,6 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { listCheckpointsOp, rewindCheckpointOp } from "./project-operations.js";
 import {
@@ -187,28 +186,13 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       });
     };
 
-    // 1. Create topic + seed baseline mainline memory & mirror
+    // 1. Create topic
     const topic = fx.ctx.createTopic({
       title: "Non-Git Snapshot Project",
       workspacePath: workspaceDir,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
       autoDispatch: true,
     });
-    const baseMemRes = createMemoryOp(fx.ctx, {
-      scope: "topic",
-      topicId: topic.id,
-      kind: "experience",
-      summary: "Baseline mainline finding v0",
-      detail: "Original mainline experience before isolated branching.",
-    });
-    expect(baseMemRes.status).toBe(201);
-    if (baseMemRes.status !== 201) return;
-    const baseMem = baseMemRes.data;
-
-    const memoryMirrorPath = join(workspaceDir, ".desk", "memory", "MEMORY.md");
-    expect(existsSync(memoryMirrorPath)).toBe(true);
-    const baselineMirrorText = readFileSync(memoryMirrorPath, "utf8");
-    expect(baselineMirrorText).toContain("Baseline mainline finding v0");
 
     // 2. Fork two cow_isolated branches (A and B) with dedicated workers
     const branchA = forkSnapshotOp(fx.ctx, {
@@ -233,7 +217,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     // 3. Branch A writes src/app.txt + executes real runProjectScript inside sandbox -> records postExecTreeSha256
     const branchAAppContent = "v1-branch-a-app\nTOKEN_SHARED_A\n";
     const branchAScriptPayload = "branch-a-script-artifact-ok";
-    const branchAMemSummary = "Mainline V0 finding v1";
 
     const writeARes = writeWorkspaceFile(branchA.sandboxDir, "src/app.txt", branchAAppContent);
     expect(writeARes.ok).toBe(true);
@@ -269,12 +252,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     );
     expect(readFileSync(join(workspaceDir, "src", "app.txt"), "utf8")).toBe(initialAppText);
     expect(existsSync(join(workspaceDir, "src", "a-script-out.txt"))).toBe(false);
-    expect(
-      listMemoryOp(fx.ctx, { topicId: topic.id, status: "all" }).items.some(
-        (m) => m.summary === branchAMemSummary,
-      ),
-    ).toBe(false);
-    expect(readFileSync(memoryMirrorPath, "utf8")).toBe(baselineMirrorText);
 
     const execReceipt = branchAReceipts.find((r) => r.toolName === "run_project_script");
     expect(execReceipt?.fileSha256).toMatch(/^[0-9a-f]{64}$/);
@@ -414,27 +391,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     }
     expect(promo.promotedMemoryIds).toEqual([]);
 
-    const committedAfterPromo = fx.store.transaction(() =>
-      fx.store.memory.recordExperience({
-        topicId: topic.id,
-        summary: branchAMemSummary,
-        detail: "Committed to mainline V0 LSM store decoupled from snapshot promotion.",
-        supersedesId: baseMem.id,
-      }),
-    );
-    expect(committedAfterPromo.ok).toBe(true);
-    fx.store.memory.syncTopicMirrors(topic.id, topic.title, workspaceDir);
-
-    const memAfterPromo = listMemoryOp(fx.ctx, { topicId: topic.id, status: "all" }).items;
-    const promotedMem = memAfterPromo.find((m) => m.summary === branchAMemSummary);
-    expect(promotedMem?.status).toBe("active");
-    expect(promotedMem?.snapshotId).toBeNull();
-    expect(promotedMem?.checkpointId).toBeNull();
-    const oldMainMem = memAfterPromo.find((m) => m.id === baseMem.id);
-    expect(oldMainMem?.status).toBe("superseded");
-    expect(oldMainMem?.supersededBy).toBe(promotedMem?.id);
-    expect(readFileSync(memoryMirrorPath, "utf8")).toContain(branchAMemSummary);
-
     expect(existsSync(branchA.sandboxDir)).toBe(false);
     expect(readFileSync(join(workspaceDir, ".venv", "lib", "sentinel.txt"), "utf8")).toBe(
       venvSentinelText,
@@ -443,7 +399,7 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       nmSentinelText,
     );
 
-    // 9. Drop Branch B -> 0 dropped memories, sandbox deleted, sentinels & V0 memory intact
+    // 9. Drop Branch B -> 0 dropped memories, sandbox deleted, sentinels intact
     const dropB = dropSnapshotSubtreeOp(fx.ctx, branchB.snapshot.id);
     expect(dropB.ok).toBe(true);
     if (dropB.ok) {
@@ -451,10 +407,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       expect(dropB.droppedMemories).toBe(0);
     }
     expect(existsSync(branchB.sandboxDir)).toBe(false);
-    const activeV0AfterDrop = fx.store.memory.getById(promotedMem?.id ?? "");
-    expect(activeV0AfterDrop?.status).toBe("active");
-    expect(activeV0AfterDrop?.snapshotId).toBeNull();
-    expect(activeV0AfterDrop?.checkpointId).toBeNull();
     expect(readFileSync(join(workspaceDir, ".venv", "lib", "sentinel.txt"), "utf8")).toBe(
       venvSentinelText,
     );

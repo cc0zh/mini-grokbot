@@ -7,14 +7,6 @@ export type SqliteDatabase = DatabaseSync;
 import { AGENT_TYPE_IDS } from "../contracts/agent-primitives.js";
 import { attentionItemStatusSchema, attentionItemTypeSchema } from "../contracts/domain.js";
 import {
-  mainlineMemoryStatusSchema,
-  memoryCompactionBatchStatusSchema,
-  memoryDirtyReasonSchema,
-  memoryKindSchema,
-  memoryScopeSchema,
-  memorySourceSchema,
-} from "../contracts/memory-schemas.js";
-import {
   MAILBOX_SIGNAL_KINDS,
   MESSAGE_SENDER_KINDS,
   RUN_FAILURES,
@@ -49,12 +41,6 @@ const messageSenderKinds = sqlEnumList(MESSAGE_SENDER_KINDS);
 const workerStates = sqlEnumList(WORKER_STATES);
 const attentionTypes = sqlEnumList(attentionItemTypeSchema.options);
 const attentionStatuses = sqlEnumList(attentionItemStatusSchema.options);
-const memoryScopes = sqlEnumList(memoryScopeSchema.options);
-const memoryKinds = sqlEnumList(memoryKindSchema.options);
-const memorySources = sqlEnumList(memorySourceSchema.options);
-const memoryStatuses = sqlEnumList(mainlineMemoryStatusSchema.options);
-const memoryDirtyReasons = sqlEnumList(memoryDirtyReasonSchema.options);
-const memoryCompactionBatchStatuses = sqlEnumList(memoryCompactionBatchStatusSchema.options);
 const mailboxKinds = sqlEnumList(MAILBOX_SIGNAL_KINDS);
 const askRelayStatuses = sqlEnumList(WORKER_ASK_RELAY_STATUSES);
 const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
@@ -307,118 +293,6 @@ const schema = `
 
   CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created
     ON workflow_runs(topic_id, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS memory_items (
-    id TEXT PRIMARY KEY NOT NULL,
-    scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
-    topic_id TEXT REFERENCES topics(id),
-    kind TEXT NOT NULL CHECK (kind IN (${memoryKinds})),
-    summary TEXT NOT NULL CHECK (length(trim(summary)) > 0 AND instr(summary, char(0)) = 0),
-    detail TEXT NOT NULL CHECK (instr(detail, char(0)) = 0),
-    keywords TEXT NOT NULL DEFAULT '',
-    rel_path TEXT CHECK (rel_path IS NULL OR (length(trim(rel_path)) > 0 AND instr(rel_path, char(0)) = 0)),
-    file_sha256 TEXT CHECK (file_sha256 IS NULL OR length(file_sha256) = 64),
-    dirty_reason TEXT CHECK (dirty_reason IS NULL OR dirty_reason IN (${memoryDirtyReasons})),
-    appearances INTEGER NOT NULL DEFAULT 0 CHECK (appearances >= 0),
-    hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
-    source TEXT NOT NULL CHECK (source IN (${memorySources})),
-    checkpoint_id TEXT REFERENCES checkpoints(id) ON DELETE SET NULL,
-    origin_message_id TEXT,
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${memoryStatuses})),
-    superseded_by TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
-    snapshot_id TEXT REFERENCES snapshots(id) ON DELETE SET NULL,
-    supersedes_target_id TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    CHECK (
-      (scope = 'global' AND topic_id IS NULL)
-      OR (scope = 'topic' AND topic_id IS NOT NULL)
-    ),
-    CHECK (superseded_by IS NULL OR superseded_by <> id),
-    CHECK (snapshot_id IS NULL AND checkpoint_id IS NULL AND supersedes_target_id IS NULL),
-    CHECK (superseded_by IS NULL OR status = 'superseded')
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS memory_items_by_scope_topic_status
-    ON memory_items(scope, topic_id, status, kind, hit_count DESC, updated_at DESC);
-
-  CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
-    memory_id UNINDEXED,
-    keywords_tokens,
-    summary_tokens,
-    detail_tokens,
-    tokenize="unicode61 tokenchars '_'"
-  );
-
-  CREATE TABLE IF NOT EXISTS memory_tombstones (
-    fingerprint TEXT NOT NULL,
-    scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
-    topic_id TEXT NOT NULL DEFAULT '',
-    summary_excerpt TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (scope, topic_id, fingerprint)
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS memory_funnel_stats (
-    scope_key TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT,
-    compaction_writes INTEGER NOT NULL DEFAULT 0 CHECK (compaction_writes >= 0),
-    compaction_noops INTEGER NOT NULL DEFAULT 0 CHECK (compaction_noops >= 0),
-    file_hard_skips INTEGER NOT NULL DEFAULT 0 CHECK (file_hard_skips >= 0),
-    file_soft_marks INTEGER NOT NULL DEFAULT 0 CHECK (file_soft_marks >= 0),
-    l1_exposures INTEGER NOT NULL DEFAULT 0 CHECK (l1_exposures >= 0),
-    search_exposures INTEGER NOT NULL DEFAULT 0 CHECK (search_exposures >= 0),
-    read_hits INTEGER NOT NULL DEFAULT 0 CHECK (read_hits >= 0),
-    tombstone_blocks INTEGER NOT NULL DEFAULT 0 CHECK (tombstone_blocks >= 0),
-    updated_at TEXT NOT NULL
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS memory_compaction_watermarks (
-    topic_id TEXT PRIMARY KEY NOT NULL REFERENCES topics(id),
-    settled_seq INTEGER NOT NULL DEFAULT 0 CHECK (settled_seq >= 0),
-    compacted_seq INTEGER NOT NULL DEFAULT 0 CHECK (compacted_seq >= 0),
-    unmerged_turns INTEGER NOT NULL DEFAULT 0 CHECK (unmerged_turns >= 0),
-    last_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (last_message_rowid >= 0),
-    compacted_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (compacted_message_rowid >= 0),
-    updated_at TEXT NOT NULL,
-    CHECK (compacted_seq <= settled_seq),
-    CHECK (compacted_message_rowid <= last_message_rowid)
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS memory_compaction_batches (
-    id TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT NOT NULL REFERENCES topics(id),
-    watermark_from_seq INTEGER NOT NULL CHECK (watermark_from_seq >= 0),
-    watermark_to_seq INTEGER NOT NULL CHECK (watermark_to_seq >= watermark_from_seq),
-    from_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (from_message_rowid >= 0),
-    to_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (to_message_rowid >= from_message_rowid),
-    created_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(created_ids_json) = 'array'),
-    prior_records_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(prior_records_json) = 'array'),
-    status TEXT NOT NULL DEFAULT 'committed' CHECK (status IN (${memoryCompactionBatchStatuses})),
-    created_at TEXT NOT NULL,
-    rolled_back_at TEXT,
-    CHECK (
-      (status = 'committed' AND rolled_back_at IS NULL)
-      OR (status = 'rolled_back' AND rolled_back_at IS NOT NULL)
-    )
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS memory_compaction_batches_by_topic
-    ON memory_compaction_batches(topic_id, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS memory_compaction_dead_letters (
-    id TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
-    from_rowid INTEGER NOT NULL CHECK (from_rowid >= 0),
-    to_rowid INTEGER NOT NULL CHECK (to_rowid >= from_rowid),
-    error_summary TEXT NOT NULL CHECK (length(trim(error_summary)) > 0),
-    raw_output_sha256 TEXT NOT NULL CHECK (length(raw_output_sha256) = 64),
-    attempts INTEGER NOT NULL CHECK (attempts >= 1),
-    created_at TEXT NOT NULL
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS idx_mem_compaction_dlq_topic
-    ON memory_compaction_dead_letters(topic_id, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS tool_receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,

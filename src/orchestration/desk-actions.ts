@@ -8,6 +8,8 @@ import {
   type AttentionItem,
   type EpochFenceToken,
   mintEpochFenceToken,
+  type Schedule,
+  type ScheduleKind,
   type Topic,
   type TopicWorkflowSummaryItem,
   type WorkerReceipt,
@@ -16,14 +18,20 @@ import {
 } from "../contracts/domain.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "../contracts/driver-port.js";
 import type { MessageSenderKind, WorkerState } from "../contracts/session-state.js";
-import type { WorkflowRunRecord, WorkflowRunSummary } from "../contracts/workflow-schemas.js";
+import type {
+  WorkflowPresetId,
+  WorkflowRunRecord,
+  WorkflowRunSummary,
+} from "../contracts/workflow-schemas.js";
 import type { TaskLifecycleMode } from "../contracts/workspace-schemas.js";
 import {
   AttentionPolicy,
   DispatchPolicy,
   type ReceiptAttentionPayload,
+  SchedulePolicy,
 } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
+import type { ScheduleStore } from "../state/schedule-store.js";
 import type { SessionStore } from "../state/session-store.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
@@ -653,4 +661,79 @@ export function dispatchWorkerOp(
     ctx.skillSessions?.assignSkills(res.workerSessionId, input.skills);
   }
   return res;
+}
+
+export type ManageScheduleCommand =
+  | {
+      action: "create";
+      topicId: string;
+      workerSessionId?: string | null;
+      kind: ScheduleKind;
+      cronExpr?: string | null;
+      runAt?: string | null;
+      taskPrompt: string;
+      workflowPresetId?: WorkflowPresetId | null;
+      workflowArgs?: Record<string, unknown> | null;
+      nextRunAt?: string | null;
+    }
+  | { action: "pause"; scheduleId: string }
+  | { action: "resume"; scheduleId: string }
+  | { action: "delete"; scheduleId: string }
+  | { action: "list"; topicId?: string };
+
+export function manageScheduleWithStore(
+  store: SessionStore,
+  schedules: ScheduleStore,
+  command: ManageScheduleCommand,
+):
+  | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
+  | {
+      ok: false;
+      code:
+        | "schedule_not_found"
+        | "topic_not_found"
+        | "cross_topic_denied"
+        | "schedule_already_completed";
+    } {
+  return store.transaction(() => {
+    if (command.action === "list") {
+      return { ok: true, schedules: schedules.list(command.topicId) };
+    }
+    if (command.action === "create") {
+      const topic = store.getTopic(command.topicId);
+      if (!topic) return { ok: false, code: "topic_not_found" };
+      if (command.workerSessionId) {
+        const worker = store.getWorkerSession(command.workerSessionId);
+        if (!worker || worker.topicId !== command.topicId) {
+          return { ok: false, code: "cross_topic_denied" };
+        }
+      }
+      const nextRunAt = command.nextRunAt ?? SchedulePolicy.computeNextRunAt(command);
+      const schedule = schedules.create({
+        ...command,
+        ...(nextRunAt !== null ? { nextRunAt } : {}),
+      });
+      return { ok: true, schedule };
+    }
+    if (command.action === "delete") {
+      const deleted = schedules.delete(command.scheduleId);
+      return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
+    }
+    if (command.action === "pause") {
+      const updated = schedules.updateStatus(command.scheduleId, "paused");
+      return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+    }
+    const existing = schedules.getById(command.scheduleId);
+    if (!existing) return { ok: false, code: "schedule_not_found" };
+    if (existing.status === "completed") {
+      return { ok: false, code: "schedule_already_completed" };
+    }
+    const nowIso = new Date().toISOString();
+    const nextRunAt =
+      existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= nowIso)
+        ? SchedulePolicy.computeNextRunAt(existing)
+        : existing.nextRunAt;
+    const updated = schedules.updateStatus(command.scheduleId, "active", nextRunAt);
+    return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+  });
 }

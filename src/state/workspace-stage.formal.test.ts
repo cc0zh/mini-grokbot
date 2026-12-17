@@ -29,13 +29,6 @@ import {
 } from "./checkpoints.js";
 import { openDatabase } from "./db.js";
 import { DeskStore } from "./desk-store.js";
-import {
-  createOwnerMemoryItem,
-  getMemoryItemById,
-  listMemoryItems,
-  readMemoryItemForActor,
-  recordCommittedExperienceItem,
-} from "./memory.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import {
   computeManifestTreeSha256,
@@ -246,16 +239,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             baseManifest: baseline,
           });
 
-          const mainMemRes = recordCommittedExperienceItem(db, {
-            topicId: topic.id,
-            summary: `Mainline rule ${s.seedToken}`,
-            detail: `Baseline mainline memory detail ${s.seedToken}`,
-            keywords: `baseline ${s.seedToken}`,
-          });
-          assert.equal(mainMemRes.ok, true);
-          if (!mainMemRes.ok) throw new Error("expected mainMemRes.ok");
-          const mainMem = mainMemRes.item;
-
           const branches: Array<{ snap: SnapshotRecord; sandboxDir: string }> = [];
           for (let b = 0; b < s.branchCount; b += 1) {
             const snapId = randomUUID();
@@ -362,130 +345,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           assert.equal(child0.parentSnapshotId, b0.id);
           assert.equal(child0.sandboxMode, "readonly_shared");
           assert.notEqual(b0.id, b1.id);
-
-          const ownerRule = createOwnerMemoryItem(db, {
-            scope: "topic",
-            topicId: topic.id,
-            kind: "rule",
-            summary: `ROM rule ${s.seedToken}`,
-            detail: "Owner ROM rule stays active across all isolated sandboxes",
-          });
-          assert.equal(ownerRule.ok, true);
-          if (!ownerRule.ok) throw new Error("expected ownerRule.ok");
-          assert.equal(ownerRule.item.status, "active");
-          assert.equal(ownerRule.item.kind, "rule");
-          assert.equal(ownerRule.item.source, "owner");
-          assert.equal(ownerRule.item.snapshotId, null);
-          assert.equal(ownerRule.item.checkpointId, null);
-          assert.equal(ownerRule.item.supersedesTargetId, null);
-
-          const mainReloaded = getMemoryItemById(db, mainMem.id);
-          assert.equal(mainReloaded?.status, "active");
-          assert.equal(mainReloaded?.supersededBy, null);
-          assert.equal(mainReloaded?.snapshotId, null);
-          assert.equal(mainReloaded?.checkpointId, null);
-          assert.equal(mainReloaded?.supersedesTargetId, null);
-
-          const badInsert = db.prepare(
-            `INSERT INTO memory_items (
-               id, scope, topic_id, kind, summary, detail, keywords, source,
-               checkpoint_id, status, snapshot_id, supersedes_target_id, created_at, updated_at
-             ) VALUES (?, 'topic', ?, 'experience', '"s"', '"d"', '""', 'agent_inferred', ?, ?, ?, ?, ?, ?)`,
-          );
-          const nowTs = new Date().toISOString();
-          assert.throws(() =>
-            badInsert.run(
-              `bad-staged-${s.idx}`,
-              topic.id,
-              null,
-              "staged",
-              null,
-              null,
-              nowTs,
-              nowTs,
-            ),
-          );
-          assert.throws(() =>
-            badInsert.run(
-              `bad-dropped-${s.idx}`,
-              topic.id,
-              null,
-              "dropped",
-              null,
-              null,
-              nowTs,
-              nowTs,
-            ),
-          );
-          assert.throws(() =>
-            badInsert.run(`bad-snap-${s.idx}`, topic.id, null, "active", b0.id, null, nowTs, nowTs),
-          );
-          assert.throws(() =>
-            badInsert.run(`bad-cp-${s.idx}`, topic.id, "cp-1", "active", null, null, nowTs, nowTs),
-          );
-          assert.throws(() =>
-            badInsert.run(
-              `bad-target-${s.idx}`,
-              topic.id,
-              null,
-              "active",
-              null,
-              mainMem.id,
-              nowTs,
-              nowTs,
-            ),
-          );
-
-          const ruleOverwrite = recordCommittedExperienceItem(db, {
-            topicId: topic.id,
-            summary: "attempt rule overwrite",
-            detail: "blocked",
-            supersedesId: ownerRule.item.id,
-          });
-          assert.equal(ruleOverwrite.ok, false);
-          if (!ruleOverwrite.ok) {
-            assert.equal(ruleOverwrite.code, "owner_rule_immutable");
-          }
-
-          const v2Mem = recordCommittedExperienceItem(db, {
-            topicId: topic.id,
-            summary: `Updated mainline finding ${s.seedToken}`,
-            detail: "V2 detail replacing baseline finding",
-            supersedesId: mainMem.id,
-          });
-          assert.equal(v2Mem.ok, true);
-          if (!v2Mem.ok) throw new Error("expected v2Mem.ok");
-          assert.equal(v2Mem.item.status, "active");
-          assert.equal(v2Mem.item.snapshotId, null);
-          assert.equal(v2Mem.item.checkpointId, null);
-          assert.equal(v2Mem.item.supersedesTargetId, null);
-          assert.equal(v2Mem.supersededItem?.status, "superseded");
-          assert.equal(getMemoryItemById(db, mainMem.id)?.status, "superseded");
-          assert.equal(getMemoryItemById(db, mainMem.id)?.supersededBy, v2Mem.item.id);
-
-          const activeMainline = listMemoryItems(db, { topicId: topic.id, status: "active" });
-          const activeIds = new Set(activeMainline.map((m) => m.id));
-          assert.equal(activeIds.has(ownerRule.item.id), true);
-          assert.equal(activeIds.has(v2Mem.item.id), true);
-          assert.equal(activeIds.has(mainMem.id), false);
-
-          const allMainline = listMemoryItems(db, { topicId: topic.id, status: "all" });
-          assert.equal(
-            allMainline.some((m) => m.id === mainMem.id),
-            true,
-          );
-          assert.equal(
-            readMemoryItemForActor(db, { id: v2Mem.item.id, actorTopicId: topic.id }).ok,
-            true,
-          );
-          assert.equal(
-            readMemoryItemForActor(db, { id: ownerRule.item.id, actorTopicId: topic.id }).ok,
-            true,
-          );
-          assert.equal(
-            readMemoryItemForActor(db, { id: v2Mem.item.id, actorTopicId: "other-topic" }).ok,
-            false,
-          );
           assert.equal("reparentSnapshotMemoryInTx" in store, false);
 
           const defaultSandboxRoot = resolveSandboxRoot(ws, {});
@@ -762,14 +621,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             baseManifest,
           });
 
-          const baseMem = recordCommittedExperienceItem(db, {
-            topicId: topic.id,
-            summary: `Base exp ${s.tok}`,
-            detail: "Initial experience",
-          });
-          assert.equal(baseMem.ok, true);
-          if (!baseMem.ok) throw new Error("expected baseMem.ok");
-
           const idA = randomUUID();
           const idB = randomUUID();
           const matA = materializeCowSandbox({
@@ -812,21 +663,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           writeFileSync(join(matB.sandboxDir, "src", "b.txt"), `promoted-b-${s.tok}`, "utf8");
           if (s.deleteOld) rmSync(join(matB.sandboxDir, "src", "obsolete.txt"), { force: true });
 
-          const memA = recordCommittedExperienceItem(db, {
-            topicId: topic.id,
-            summary: `Committed finding A ${s.tok}`,
-            detail: "A detail",
-          });
-          const memB = recordCommittedExperienceItem(db, {
-            topicId: topic.id,
-            summary: `Committed supersedes B ${s.tok}`,
-            detail: "B detail",
-            supersedesId: baseMem.item.id,
-          });
-          assert.equal(memA.ok, true);
-          assert.equal(memB.ok, true);
-          if (!memA.ok || !memB.ok) throw new Error("expected memA/memB.ok");
-
           const headA = scanWorkspaceManifest(matA.sandboxDir);
           const headB = scanWorkspaceManifest(matB.sandboxDir);
           const mergedManifest = mergeDisjointManifestOverlays(baseManifest, [headA, headB]);
@@ -850,12 +686,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           assert.equal(SnapshotStore.getById(db, snapA.id)?.status, "promoted");
           assert.equal(SnapshotStore.getById(db, snapB.id)?.status, "promoted");
           assert.deepEqual(promo.promotedMemoryIds, []);
-          assert.equal(getMemoryItemById(db, memA.item.id)?.status, "active");
-          assert.equal(getMemoryItemById(db, memA.item.id)?.snapshotId, null);
-          assert.equal(getMemoryItemById(db, memA.item.id)?.checkpointId, null);
-          assert.equal(getMemoryItemById(db, memB.item.id)?.status, "active");
-          assert.equal(getMemoryItemById(db, baseMem.item.id)?.status, "superseded");
-          assert.equal(getMemoryItemById(db, baseMem.item.id)?.supersededBy, memB.item.id);
 
           const postManifest = scanWorkspaceManifest(ws);
           const idC = randomUUID();
@@ -967,7 +797,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
 
           const nodes: Array<{
             snap: SnapshotRecord;
-            memIds: [string, string];
             workerId: string;
           }> = [];
           for (let i = 0; i < s.parentIndices.length; i += 1) {
@@ -994,26 +823,13 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
               sandboxRelDir: sandboxDir,
               baseManifest,
             });
-            const mem1 = recordCommittedExperienceItem(db, {
-              topicId: topic.id,
-              summary: `Node ${i} mem A`,
-              detail: `detail-${i}-a`,
-            });
-            const mem2 = recordCommittedExperienceItem(db, {
-              topicId: topic.id,
-              summary: `Node ${i} mem B`,
-              detail: `detail-${i}-b`,
-            });
-            assert.equal(mem1.ok, true);
-            assert.equal(mem2.ok, true);
-            if (!mem1.ok || !mem2.ok) throw new Error("expected mem1/mem2.ok");
             const worker = store.createWorkerSession({
               topicId: topic.id,
               name: `worker-${i}`,
               depth: 1,
               activeSnapshotId: snap.id,
             });
-            nodes.push({ snap, memIds: [mem1.item.id, mem2.item.id], workerId: worker.id });
+            nodes.push({ snap, workerId: worker.id });
           }
 
           const allSnaps = SnapshotStore.listByTopic(db, topic.id, { limit: 200 });
@@ -1038,19 +854,9 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
               assert.equal(snapNow?.status, "dropped");
               assert.equal(snapNow?.sandboxRelDir, null);
               assert.equal(workerNow?.activeSnapshotId, null);
-              for (const mId of node.memIds) {
-                const m = getMemoryItemById(db, mId);
-                assert.equal(m?.status, "active");
-                assert.equal(m?.snapshotId, null);
-              }
             } else {
               assert.equal(snapNow?.status, "active");
               assert.equal(workerNow?.activeSnapshotId, node.snap.id);
-              for (const mId of node.memIds) {
-                const m = getMemoryItemById(db, mId);
-                assert.equal(m?.status, "active");
-                assert.equal(m?.snapshotId, null);
-              }
             }
           }
           assert.equal(SnapshotStore.getById(db, rootSnap.id)?.status, "active");

@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 const registeredDdls = new Map<string, string>();
 const appliedModulesByDb = new WeakMap<DatabaseSync, Set<string>>();
+const executorByDb = new WeakMap<DatabaseSync, SqliteExecutor>();
 
 export function registerSchemaDdl(moduleId: string, ddl: string): void {
   registeredDdls.set(moduleId, ddl);
@@ -26,7 +27,11 @@ export class SqliteExecutor {
   private txDepth = 0;
   private readonly pendingEffects: Array<() => void> = [];
 
-  constructor(readonly db: DatabaseSync) {}
+  constructor(readonly db: DatabaseSync) {
+    if (!executorByDb.has(db)) {
+      executorByDb.set(db, this);
+    }
+  }
 
   ensureModuleDdl(moduleId: string, ddl: string): void {
     let applied = appliedModulesByDb.get(this.db);
@@ -77,4 +82,21 @@ export class SqliteExecutor {
     }
     return value;
   }
+}
+
+export type SqliteExecutorTarget =
+  | DatabaseSync
+  | SqliteExecutor
+  | { readonly executor: SqliteExecutor };
+
+export function getSqliteExecutor(target: SqliteExecutorTarget): SqliteExecutor {
+  if (target instanceof SqliteExecutor) return target;
+  if ("executor" in target && target.executor instanceof SqliteExecutor) return target.executor;
+  const db = target as DatabaseSync;
+  let executor = executorByDb.get(db);
+  if (!executor) {
+    executor = new SqliteExecutor(db);
+    executorByDb.set(db, executor);
+  }
+  return executor;
 }

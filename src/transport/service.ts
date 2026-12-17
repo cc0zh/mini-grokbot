@@ -27,8 +27,9 @@ import {
 } from "../orchestration/checkpoint-fork-operations.js";
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { dismissCoworkerOp, stopWorkerOp } from "../orchestration/desk-actions.js";
-import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
+import { DeskCoordinator, parsePositiveIntEnv } from "../orchestration/desk-coordinator.js";
 import { EventCursorResetError } from "../orchestration/desk-events.js";
+import { MemoryCompactionRunner } from "../orchestration/memory-compaction-runner.js";
 import {
   createMemoryOp,
   deleteMemoryOp,
@@ -51,7 +52,9 @@ import {
 import {
   createScheduleOp,
   deleteScheduleOp,
+  runDueSchedulesOp,
   runScheduleWithContextOp,
+  ScheduleRunner,
   updateScheduleOp,
 } from "../orchestration/schedule-runner.js";
 import { SkillSessionManager } from "../orchestration/skill-sessions.js";
@@ -74,6 +77,7 @@ import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../runtime/tools/regist
 import type { WebCapabilityProviderOptions } from "../runtime/web-capabilities.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase, type SqliteDatabase } from "../state/db.js";
+import { getMemoryStore } from "../state/memory.js";
 import { getScheduleStore } from "../state/schedule-store.js";
 import { resolveTraceDir } from "../state/trace-store.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
@@ -154,6 +158,9 @@ export function createService({
     }
   }
   let desk: DeskCoordinator;
+  let scheduleRunner: ScheduleRunner;
+  let memoryCompactor: MemoryCompactionRunner;
+  let effectiveExternalProbe: ScheduleExternalProbePort | undefined;
   let capabilityRegistry: TopicCapabilityRegistry;
   let attachments: ReturnType<typeof createAttachmentCasStore>;
   try {
@@ -185,11 +192,13 @@ export function createService({
       env.DESK_WORKSPACES_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
     const effectiveTraceDir = traceDir !== undefined ? traceDir : resolveTraceDir(dbPath, env);
-    const effectiveExternalProbe = resolveConfiguredExternalProbe(
+    effectiveExternalProbe = resolveConfiguredExternalProbe(
       env,
       externalProbe,
       externalProbeOptions,
     );
+    const memory = getMemoryStore(db);
+    const schedules = getScheduleStore(db);
     desk = new DeskCoordinator(
       db,
       turnDriver,
@@ -200,8 +209,21 @@ export function createService({
       workspaceHooks,
       new SkillSessionManager(skillRuntime),
       attachmentCas,
-      effectiveExternalProbe,
+      { memory, schedules },
     );
+    scheduleRunner = new ScheduleRunner({
+      pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
+      onTick: () => runDueSchedulesOp(desk.ctx, { externalProbe: effectiveExternalProbe }),
+    });
+    memoryCompactor = new MemoryCompactionRunner(
+      { ...desk.ctx, workspaceHooks },
+      {
+        idleDebounceMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
+        pollIntervalMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_POLL_MS) ?? 30_000,
+      },
+    );
+    if (env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") scheduleRunner.start();
+    if (env.DESK_DISABLE_MEMORY_COMPACTION !== "1") memoryCompactor.start();
   } catch (error) {
     db.close();
     throw error;
@@ -294,7 +316,15 @@ export function createService({
   });
 
   app.get(ep.deskSnapshot.path, (c) =>
-    c.json(ep.deskSnapshot.json[200].parse(getDeskSnapshotOp(desk.ctx)), 200),
+    c.json(
+      ep.deskSnapshot.json[200].parse(
+        getDeskSnapshotOp(
+          desk.ctx,
+          desk.store.transaction(() => getScheduleStore(desk.store).list(), "BEGIN"),
+        ),
+      ),
+      200,
+    ),
   );
 
   app.get(ep.deskEvents.path, (c) => {
@@ -528,7 +558,7 @@ export function createService({
       env,
       params.data.threadId,
       preferredTopicId,
-      { includePeers },
+      { includePeers, memory: desk.ctx.memory },
     );
     const contextTelemetry = collected
       ? buildContextWindowTelemetry({
@@ -683,7 +713,7 @@ export function createService({
     }
     const res = await runScheduleWithContextOp(desk.ctx, act.scheduleId, {
       ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
-      externalProbe: desk.externalProbe,
+      externalProbe: effectiveExternalProbe,
     });
     return res.status === 200
       ? c.json(deskScheduleActions.run.responseSchema.parse(res.data), 200)
@@ -697,6 +727,8 @@ export function createService({
       if (shutdown.signal.aborted) return;
       shutdown.abort();
       try {
+        scheduleRunner.stop();
+        memoryCompactor.stop();
         desk.stop();
       } finally {
         db.close();

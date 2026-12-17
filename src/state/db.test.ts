@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import "./memory.js";
 import "./schedule-store.js";
 import { EXPECTED_SCHEMA_TABLES, openDatabase, SCHEMA_VERSION } from "./db.js";
 import { DeskStore } from "./desk-store.js";
@@ -200,8 +201,8 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           .prepare("PRAGMA table_info(memory_items)")
           .all()
           .map((r) => String(r.name));
-        for (const col of ["snapshot_id", "supersedes_target_id"]) {
-          expect(memoryCols).toContain(col);
+        for (const retiredCol of ["snapshot_id", "checkpoint_id", "supersedes_target_id"]) {
+          expect(memoryCols).not.toContain(retiredCol);
         }
 
         const runCols = invDb
@@ -374,111 +375,30 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         const insertMem = invDb.prepare(
           `INSERT INTO memory_items (
              id, scope, topic_id, kind, summary, detail, keywords, dirty_reason,
-             appearances, hit_count, source, checkpoint_id,
-             status, superseded_by, snapshot_id, supersedes_target_id, created_at, updated_at
-           ) VALUES (?, 'topic', 't1', 'experience', '"摘要"', '"详情"', '""', ?, ?, ?, 'agent_inferred', ?, ?, ?, ?, ?, ?, ?)`,
+             appearances, hit_count, source,
+             status, superseded_by, created_at, updated_at
+           ) VALUES (?, 'topic', 't1', 'experience', '"摘要"', '"详情"', '""', ?, ?, ?, 'agent_inferred', ?, ?, ?, ?)`,
         );
-        insertMem.run("m-active", null, 0, 0, null, "active", null, null, null, ts, ts);
-        insertMem.run(
-          "m-soft-dirty",
-          "file_modified",
-          2,
-          1,
-          null,
-          "active",
-          null,
-          null,
-          null,
-          ts,
-          ts,
-        );
-        insertMem.run(
-          "m-superseded-null",
-          "file_missing",
-          1,
-          0,
-          null,
-          "superseded",
-          null,
-          null,
-          null,
-          ts,
-          ts,
-        );
-        insertMem.run(
-          "m-superseded-by",
-          null,
-          0,
-          0,
-          null,
-          "superseded",
-          "m-active",
-          null,
-          null,
-          ts,
-          ts,
-        );
+        insertMem.run("m-active", null, 0, 0, "active", null, ts, ts);
+        insertMem.run("m-soft-dirty", "file_modified", 2, 1, "active", null, ts, ts);
+        insertMem.run("m-superseded-null", "file_missing", 1, 0, "superseded", null, ts, ts);
+        insertMem.run("m-superseded-by", null, 0, 0, "superseded", "m-active", ts, ts);
 
+        expect(() => insertMem.run("m-bad-staged", null, 0, 0, "staged", null, ts, ts)).toThrow(
+          /CHECK constraint failed/,
+        );
+        expect(() => insertMem.run("m-bad-dropped", null, 0, 0, "dropped", null, ts, ts)).toThrow(
+          /CHECK constraint failed/,
+        );
         expect(() =>
-          insertMem.run("m-bad-staged", null, 0, 0, null, "staged", null, null, null, ts, ts),
+          insertMem.run("m-bad-active-sup", null, 0, 0, "active", "m-active", ts, ts),
         ).toThrow(/CHECK constraint failed/);
         expect(() =>
-          insertMem.run("m-bad-dropped", null, 0, 0, null, "dropped", null, null, null, ts, ts),
+          insertMem.run("m-bad-dirty", "bogus_reason", 0, 0, "active", null, ts, ts),
         ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run(
-            "m-bad-active-snap",
-            null,
-            0,
-            0,
-            null,
-            "active",
-            null,
-            "snap-1",
-            null,
-            ts,
-            ts,
-          ),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-active-cp", null, 0, 0, "cp-1", "active", null, null, null, ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run(
-            "m-bad-active-sup",
-            null,
-            0,
-            0,
-            null,
-            "active",
-            "m-active",
-            null,
-            null,
-            ts,
-            ts,
-          ),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-target", null, 0, 0, null, "active", null, null, "m-active", ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run(
-            "m-bad-dirty",
-            "bogus_reason",
-            0,
-            0,
-            null,
-            "active",
-            null,
-            null,
-            null,
-            ts,
-            ts,
-          ),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-neg", null, -1, 0, null, "active", null, null, null, ts, ts),
-        ).toThrow(/CHECK constraint failed/);
+        expect(() => insertMem.run("m-bad-neg", null, -1, 0, "active", null, ts, ts)).toThrow(
+          /CHECK constraint failed/,
+        );
 
         expect(invDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(invDb.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
