@@ -48,9 +48,11 @@ describe("governance/content-policies invariants", () => {
     expect(CompactionPolicy.DEFAULT_KEEP_RECENT_TOKENS).toBe(20_000);
 
     expect(CompactionPolicy.resolveEffectiveRollThreshold({ contextWindow: 64_000 })).toBe(51_200);
-    expect(CompactionPolicy.resolveEffectiveRollThreshold({ contextWindow: 200_000 })).toBe(
-      120_000,
-    );
+    expect(
+      CompactionPolicy.resolveEffectiveRollThreshold({
+        contextWindow: 200_000,
+      }),
+    ).toBe(120_000);
     expect(
       CompactionPolicy.resolveEffectiveRollThreshold({
         configuredThreshold: 80_000,
@@ -61,7 +63,10 @@ describe("governance/content-policies invariants", () => {
     expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 119_999 })).toBe(false);
     expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 120_000 })).toBe(true);
     expect(
-      CompactionPolicy.shouldRollHandoff({ estimatedTokens: 100, contextOverflow: true }),
+      CompactionPolicy.shouldRollHandoff({
+        estimatedTokens: 100,
+        contextOverflow: true,
+      }),
     ).toBe(true);
 
     // Randomized handoff cut index must always cut on a user message boundary (or 0/total)

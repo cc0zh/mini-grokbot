@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import type { Topic } from "../contracts/index.js";
+import type { Topic } from "../contracts/domain.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import {
@@ -273,7 +273,6 @@ describe("llm-stream-retry & trace-tap", () => {
           topic,
           executionRootDir: null,
           toolHandlers: {},
-          handlers: {} as never,
         },
       });
 
@@ -316,7 +315,6 @@ describe("llm-stream-retry & trace-tap", () => {
           topic,
           executionRootDir: null,
           toolHandlers: {},
-          handlers: {} as never,
         },
       });
       expect(attempt).toBe(1);

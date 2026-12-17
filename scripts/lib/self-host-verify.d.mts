@@ -1,5 +1,11 @@
 import type { ChildProcess } from "node:child_process";
-import type { HygieneViolation } from "../audit-test-hygiene.mjs";
+
+export interface HygieneViolation {
+  readonly rule: string;
+  readonly file: string;
+  readonly line: number;
+  readonly message: string;
+}
 
 export interface HostManifestEntry {
   readonly sha256: string;

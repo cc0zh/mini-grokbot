@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { MemoryItem, MemoryMirrorFile, MemoryScope } from "../contracts/index.js";
+import type { MemoryItem, MemoryMirrorFile, MemoryScope } from "../contracts/memory-schemas.js";
 import { listMemoryItems } from "./memory.js";
 
 export const READONLY_MIRROR_BANNER =

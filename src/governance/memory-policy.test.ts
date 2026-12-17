@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { StoredMemoryRecord } from "../contracts/index.js";
+import type { StoredMemoryRecord } from "../contracts/memory-schemas.js";
 import { MemoryPolicy } from "./memory-policy.js";
 
 function makeActiveExperience(overrides?: Partial<StoredMemoryRecord>): StoredMemoryRecord {

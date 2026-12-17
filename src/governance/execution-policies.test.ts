@@ -134,10 +134,17 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
       type: "tick",
       nowMs: start + 900_000,
     });
-    expect(hardWall.decision).toEqual({ action: "abort", reason: "watchdog_run_hard" });
+    expect(hardWall.decision).toEqual({
+      action: "abort",
+      reason: "watchdog_run_hard",
+    });
 
     // Parallel tool failures in the SAME LLM turn coalesce to +1 failureStreak, while 3rd turn warns and 4th aborts
-    let fst = LivenessPolicy.createState({ threadId: "w-fail", sessionKind: "coworker", nowMs: 0 });
+    let fst = LivenessPolicy.createState({
+      threadId: "w-fail",
+      sessionKind: "coworker",
+      nowMs: 0,
+    });
     for (let turn = 1; turn <= 3; turn += 1) {
       fst = LivenessPolicy.reduce(fst, {
         type: "turn_start",
@@ -154,7 +161,10 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
       if (turn < 3) {
         expect(e1.decision).toBe("continue");
       } else {
-        expect(e1.decision).toEqual({ action: "warn", reason: "repeated_failure_streak_warning" });
+        expect(e1.decision).toEqual({
+          action: "warn",
+          reason: "repeated_failure_streak_warning",
+        });
       }
       // Second parallel error in same turn must NOT bump streak further
       const e2 = LivenessPolicy.reduce(e1.state, {
@@ -171,7 +181,11 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
         nowMs: turn * 100 + 30,
       }).state;
     }
-    fst = LivenessPolicy.reduce(fst, { type: "turn_start", cause: "model", nowMs: 500 }).state;
+    fst = LivenessPolicy.reduce(fst, {
+      type: "turn_start",
+      cause: "model",
+      nowMs: 500,
+    }).state;
     const fourthFail = LivenessPolicy.reduce(fst, {
       type: "tool_execution_end",
       cause: "model",
@@ -179,7 +193,10 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
       targetKey: "a-4",
       nowMs: 510,
     });
-    expect(fourthFail.decision).toEqual({ action: "abort", reason: "repeated_failure_streak" });
+    expect(fourthFail.decision).toEqual({
+      action: "abort",
+      reason: "repeated_failure_streak",
+    });
 
     // 4 identical (action, observationHash) triggers no_progress_loop
     let loopSt = LivenessPolicy.createState({
@@ -207,12 +224,19 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
       observationHash: "same-obs",
       nowMs: 40,
     });
-    expect(fourthSameObs.decision).toEqual({ action: "abort", reason: "no_progress_loop" });
+    expect(fourthSameObs.decision).toEqual({
+      action: "abort",
+      reason: "no_progress_loop",
+    });
   });
 
   it("evaluates AttentionPolicy, DispatchPolicy, and SchedulePolicy digest permutation invariance", () => {
     expect(
-      AttentionPolicy.isBlocking({ status: "open", type: "READY_FOR_REVIEW", payload: {} }),
+      AttentionPolicy.isBlocking({
+        status: "open",
+        type: "READY_FOR_REVIEW",
+        payload: {},
+      }),
     ).toBe(false);
     expect(
       AttentionPolicy.isBlocking({
@@ -221,9 +245,13 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
         payload: { workflowRunId: "wf-1" },
       }),
     ).toBe(true);
-    expect(AttentionPolicy.isBlocking({ status: "open", type: "NEED_DECISION", payload: {} })).toBe(
-      true,
-    );
+    expect(
+      AttentionPolicy.isBlocking({
+        status: "open",
+        type: "NEED_DECISION",
+        payload: {},
+      }),
+    ).toBe(true);
 
     expect(
       DispatchPolicy.evaluateApproval({
@@ -289,8 +317,16 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
         { source: "agent", summary: "ignored agent exp" },
       ],
       workers: [
-        { id: "w-patrol", workerState: "done", lastReceipt: { summary: "self patrol receipt" } },
-        { id: "w-peer", workerState: "done", lastReceipt: { summary: "peer receipt" } },
+        {
+          id: "w-patrol",
+          workerState: "done",
+          lastReceipt: { summary: "self patrol receipt" },
+        },
+        {
+          id: "w-peer",
+          workerState: "done",
+          lastReceipt: { summary: "peer receipt" },
+        },
       ],
       externalDigests: Object.fromEntries(baseEntries),
     });
@@ -324,7 +360,11 @@ describe("governance/execution-policies & liveness-policy invariants", () => {
             workerState: "done",
             lastReceipt: { summary: `changed-self-${trial}` },
           },
-          { id: "w-peer", workerState: "done", lastReceipt: { summary: "peer receipt" } },
+          {
+            id: "w-peer",
+            workerState: "done",
+            lastReceipt: { summary: "peer receipt" },
+          },
         ],
         externalDigests: Object.fromEntries(perm),
       });

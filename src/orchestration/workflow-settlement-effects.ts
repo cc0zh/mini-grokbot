@@ -1,11 +1,11 @@
 import type {
-  SnapshotRecord,
   WorkflowEffect,
   WorkflowEvaluateJoinResult,
   WorkflowJoinNode,
   WorkflowNodeRuntimeState,
   WorkflowRunRecord,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
+import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";

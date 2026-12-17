@@ -1,12 +1,11 @@
+import type { Topic, WorkerSession } from "../contracts/domain.js";
 import type {
   CollectedSessionContextData,
   DeskSituationSnapshot,
   RawDispatcherContextData,
   RawSessionContextData,
   RawWorkerContextData,
-  Topic,
-  WorkerSession,
-} from "../contracts/index.js";
+} from "../contracts/driver-port.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { resolveWorkerL1MemoryInTx } from "./memory-operations.js";

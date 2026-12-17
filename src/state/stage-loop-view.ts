@@ -1,20 +1,18 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { StageLoopView } from "../contracts/desk-views.js";
+import { type Topic, workerReceiptSchema } from "../contracts/domain.js";
+import { type AgentType, agentTypeSchema } from "../contracts/tool-catalog.js";
 import {
-  type AgentType,
-  agentTypeSchema,
   type Checkpoint,
   checkpointSchema,
   type StageLoopCounts,
   type StageLoopItem,
   type StageLoopNode,
   type StageLoopStatusBucket,
-  type StageLoopView,
   type StageSubagentMode,
   type StageSubagentSummary,
   type TaskMeta,
-  type Topic,
-  workerReceiptSchema,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { parseRawThreadMeta, parseTaskMetaFromThreadRow, topicFromRow } from "./row-mappers.js";
 import { decodeText, stmt } from "./sql-primitives.js";

@@ -3,24 +3,28 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import type { InheritedFileReadBaseline } from "../contracts/index.js";
+import type {
+  InheritedFileReadBaseline,
+  InspectReceiptInput,
+  InspectReceiptResult,
+  SessionActivityItem,
+  SessionActivityResult,
+  SessionStatsResult,
+  ToolExecutionCapture,
+  ToolReceiptRecord,
+  ToolReceiptReplayRow,
+} from "../contracts/receipt-schemas.js";
 import {
-  type DeskTurnToolReceipt,
   FILE_READ_TOOL_SET,
   FILE_TARGET_TOOL_SET,
-  type InspectReceiptInput,
-  type InspectReceiptResult,
   MULTI_FILE_READ_TOOL_SET,
-  normalizeWorkspaceRelPath,
-  type SessionActivityItem,
-  type SessionActivityResult,
-  type SessionStatsResult,
-  type SnapshotReadSet,
-  type ToolExecutionCapture,
-  type ToolReceiptRecord,
-  type ToolReceiptReplayRow,
-  type WorkspaceManifest,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
+import type {
+  DeskTurnToolReceipt,
+  SnapshotReadSet,
+  WorkspaceManifest,
+} from "../contracts/workspace-schemas.js";
 import {
   detectAnomalies,
   extractInspectableText,

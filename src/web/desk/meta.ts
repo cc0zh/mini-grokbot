@@ -1,12 +1,10 @@
+import type { MessageSenderKind, WorkerState } from "../../contracts/session-state.js";
 import {
   type AgentType,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
-  type MessageSenderKind,
-  type WorkerState,
-  type WorkflowNodeStatus,
-  type WorkflowRunStatus,
-} from "../../contracts/index.js";
+} from "../../contracts/tool-catalog.js";
+import type { WorkflowNodeStatus, WorkflowRunStatus } from "../../contracts/workflow-schemas.js";
 import type { BadgeTone } from "../ui/badge.js";
 
 export { CAPABILITY_PACK_IDS };

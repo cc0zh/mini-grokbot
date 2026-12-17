@@ -1,28 +1,31 @@
 import { z } from "zod";
-import { skillNameListSchema } from "./skill-schemas.js";
+import { MAX_MESSAGE_ATTACHMENTS, sha256HexSchema } from "./attachment-schemas.js";
 import {
-  AGENT_TYPE_IDS,
-  type AgentType,
-  agentTypeSchema,
-  CAPABILITY_PACK_IDS,
-  type CapabilityPackId,
-  capabilityPackIdSchema,
-  MAX_ACTIVE_COWORKERS,
-  SECRETARY_CONTROL_TOOL_IDS,
-  SECRETARY_CONTROL_TOOL_SET,
-  SECRETARY_TOOL_IDS,
-  SECRETARY_TOOL_SET,
-  type SecretaryControlToolId,
-  type SecretaryToolId,
-  secretaryControlToolIdSchema,
-  secretaryToolIdSchema,
-  TESTER_DEFAULT_WRITE_SCOPE,
-  type ToolId,
-  WORKER_TOOL_IDS,
-  type WorkerToolId,
-  workerToolIdSchema,
-} from "./tool-catalog.js";
-import { taskLifecycleModeSchema, taskMetaSchema } from "./workspace-schemas.js";
+  type DeskQueuedUpdateKind,
+  deskResolveAttentionDecisionSchema,
+  deskRunFinishedStatusSchema,
+  deskUpdateReasonSchema,
+  messageSenderKindSchema,
+  runFailureSchema,
+  runOwnerKindSchema,
+  runStatusSchema,
+  sessionKindSchema,
+  type VerificationStatus,
+  verificationStatusSchema,
+  workerReceiptStatusSchema,
+  workerStateSchema,
+} from "./session-state.js";
+import { skillNameListSchema } from "./skill-schemas.js";
+import { agentTypeSchema, capabilityPackIdSchema } from "./tool-catalog.js";
+import {
+  checkpointFileChangeSchema,
+  checkpointSchema,
+  rewindCheckpointModeSchema,
+  rewindThreadCutSchema,
+  taskLifecycleModeSchema,
+  taskMetaSchema,
+  taskTodoSchema,
+} from "./workspace-schemas.js";
 
 declare const EPOCH_FENCE_BRAND: unique symbol;
 
@@ -62,25 +65,6 @@ export const DESK_UPDATES_CLOSE_TAG = "</desk-updates>";
 export const DESK_STEER_OPEN_TAG = "<steer>";
 export const DESK_STEER_CLOSE_TAG = "</steer>";
 
-export const runOwnerKindSchema = z.enum(["human", "secretary", "schedule", "system"]);
-export type RunOwnerKind = z.infer<typeof runOwnerKindSchema>;
-
-export const mailboxSignalKindSchema = z.enum([
-  "human_turn",
-  "steered_receipt",
-  "parent_notice",
-  "worker_dispatch",
-]);
-export type MailboxSignalKind = z.infer<typeof mailboxSignalKindSchema>;
-
-export const workerAskRelayStatusSchema = z.enum([
-  "pending_secretary",
-  "escalated_human",
-  "answered",
-  "canceled",
-]);
-export type WorkerAskRelayStatus = z.infer<typeof workerAskRelayStatusSchema>;
-
 export const contractId = z.string().min(1);
 export const contractTimestamp = z.iso.datetime();
 export const contractNonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -91,8 +75,40 @@ const id = contractId;
 const timestamp = contractTimestamp;
 const nonblankText = contractNonblankText;
 
-const utf8Encoder = new TextEncoder();
-export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
+export function escapePromptData(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export function escapeXmlAttr(value: string): string {
+  return escapePromptData(value).replaceAll('"', "&quot;");
+}
+
+export function wrapUntrustedContent(source: string, content: string): string {
+  return `<untrusted-content source="${escapeXmlAttr(source)}">${escapePromptData(content)}</untrusted-content>`;
+}
+
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 /** Heuristic inspired by rakazo's weighted text estimate; not a provider tokenizer. */
 export function estimateTextTokens(text: string): number {
@@ -116,24 +132,6 @@ export function estimateMessageListTokens(messages: readonly { readonly text: st
   }
   return total;
 }
-
-export const sessionKindSchema = z.enum(["secretary", "coworker", "subagent"]);
-export const messageSenderKindSchema = z.enum([
-  "user",
-  "secretary",
-  "coworker",
-  "workflow",
-  "subagent",
-]);
-export type MessageSenderKind = z.infer<typeof messageSenderKindSchema>;
-
-export const sessionLoopTerminalStatusSchema = z.enum([
-  "completed",
-  "truncated",
-  "aborted",
-  "error",
-]);
-export type SessionLoopTerminalStatus = z.infer<typeof sessionLoopTerminalStatusSchema>;
 
 export type SessionActivityKind =
   | "turn_start"
@@ -162,14 +160,73 @@ export interface SessionActivityEvent {
   at: number;
 }
 
-export const workerStateSchema = z.enum([
-  "idle",
-  "running",
-  "waiting_user",
-  "paused",
-  "done",
-  "stalled",
-]);
+export interface DeskToolActivityEvent {
+  phase: "started" | "finished";
+  toolName: string;
+  phrase: string;
+  detail: string | null;
+  isError?: boolean;
+  durationMs?: number;
+}
+
+export interface TopicWorkflowBranchBrief {
+  readonly branchKey: string;
+  readonly label: string;
+  readonly snapshotId: string;
+  readonly status: string;
+  readonly changedFiles: readonly string[];
+}
+
+export interface TopicWorkflowSummaryItem {
+  workflowRunId: string;
+  title: string;
+  presetId: string | null;
+  status: string;
+  stoppedByUser?: boolean | undefined;
+  derivedFromSnapshotId?: string | null | undefined;
+  derivedFromBranchKey?: string | null | undefined;
+  branches?: readonly TopicWorkflowBranchBrief[] | undefined;
+}
+
+export interface DeskQueuedUpdate {
+  kind: DeskQueuedUpdateKind;
+  wakeSecretary: boolean;
+  targetSessionId?: string | null;
+  topicId: string;
+  topicTitle: string;
+  workerSessionId: string | null;
+  workerName: string | null;
+  workflowRunId?: string | null;
+  summary: string;
+  report?: string;
+  blocker: string | null;
+  reason?: string | null;
+  needsUserInput?: string | null;
+  decisionOptions?: readonly string[];
+  recommendedIndex?: number | null;
+  askId?: string | null;
+  receiptIds?: readonly string[];
+  retryBudget?: number;
+  checkpointId?: string | null;
+  originalTask?: string;
+  changedFiles?: readonly string[];
+  verification?: string | null;
+  verificationStatus?: VerificationStatus;
+  treeVerified?: boolean;
+  verifiedTreeSha256?: string | null;
+  unverified?: string | null;
+  timestamp: string;
+}
+
+export interface RawCheckpointRelay {
+  id: string;
+  stage: string | null;
+  kind: string;
+  intentSummary: string;
+  decisionNotes: string;
+  files: string[];
+  createdAt: string;
+}
 
 export const attentionItemTypeSchema = z.enum([
   "APPROVAL_DISPATCH",
@@ -180,34 +237,6 @@ export const attentionItemTypeSchema = z.enum([
 export const attentionItemStatusSchema = z.enum(["open", "resolved", "dismissed"]);
 export const scheduleKindSchema = z.enum(["once", "recurring"]);
 export const scheduleStatusSchema = z.enum(["active", "paused", "completed"]);
-
-export {
-  AGENT_TYPE_IDS,
-  agentTypeSchema,
-  CAPABILITY_PACK_IDS,
-  capabilityPackIdSchema,
-  MAX_ACTIVE_COWORKERS,
-  SECRETARY_CONTROL_TOOL_IDS,
-  SECRETARY_CONTROL_TOOL_SET,
-  SECRETARY_TOOL_IDS,
-  SECRETARY_TOOL_SET,
-  secretaryControlToolIdSchema,
-  secretaryToolIdSchema,
-  TESTER_DEFAULT_WRITE_SCOPE,
-  WORKER_TOOL_IDS,
-  workerToolIdSchema,
-};
-
-export const workerReceiptStatusSchema = z.enum([
-  "done",
-  "waiting_user",
-  "stalled",
-  "error",
-  "interrupted",
-]);
-
-export const verificationStatusSchema = z.enum(["passed", "failed", "unverified"]);
-export type VerificationStatus = z.infer<typeof verificationStatusSchema>;
 
 const receiptPlainText = nonblankText.refine(
   (text) =>
@@ -259,17 +288,6 @@ export const messageSchema = z.discriminatedUnion("author", [
   userMessageSchema,
   assistantMessageSchema,
 ]);
-
-export const runFailureSchema = z.enum([
-  "timeout",
-  "model_error",
-  "model_config",
-  "model_output_truncated",
-  "interrupted",
-  "internal_error",
-  "context_overflow",
-]);
-export const runStatusSchema = z.enum(["running", "completed", "failed"]);
 
 export const rawLlmUsageSchema = z.strictObject({
   inputTokens: z.int().nonnegative(),
@@ -536,6 +554,265 @@ export const scheduleSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
+export const deskWorkerSummarySchema = workerSessionSchema.extend({
+  activeRunId: id.nullable(),
+});
+
+export const deskRuntimeInfoSchema = z.strictObject({
+  aiMode: z.literal("live"),
+  modelId: z.string().nullable(),
+});
+
+export const createTopicBodySchema = z.strictObject({
+  title: nonblankText.refine((text) => !text.includes("\0")),
+  capabilityPackIds: z
+    .array(capabilityPackIdSchema)
+    .refine((ids) => new Set(ids).size === ids.length)
+    .optional(),
+  autoDispatch: z.boolean().optional(),
+  memoryDoc: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+  workspacePath: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .nullable()
+    .optional(),
+});
+
+export const updateTopicBodySchema = z
+  .strictObject({
+    title: nonblankText.refine((text) => !text.includes("\0")).optional(),
+    autoDispatch: z.boolean().optional(),
+    capabilityPackIds: z
+      .array(capabilityPackIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length)
+      .optional(),
+    memoryDoc: z
+      .string()
+      .refine((text) => !text.includes("\0"))
+      .optional(),
+    workspacePath: z
+      .string()
+      .refine((text) => !text.includes("\0"))
+      .nullable()
+      .optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine(
+    (value) =>
+      value.title !== undefined ||
+      value.autoDispatch !== undefined ||
+      value.capabilityPackIds !== undefined ||
+      value.memoryDoc !== undefined ||
+      value.workspacePath !== undefined ||
+      value.archived !== undefined,
+    { message: "at least one field is required" },
+  );
+
+export const deskCreateSessionBodySchema = z.strictObject({
+  topicId: id,
+  name: nonblankText
+    .refine((text) => !text.includes("\0"))
+    .max(80)
+    .optional(),
+  agentType: agentTypeSchema.optional(),
+});
+
+export const deskHandoffSessionBodySchema = z.strictObject({
+  reason: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+});
+
+export const deskRewindCheckpointBodySchema = z.strictObject({
+  note: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+});
+
+export const deskRewindCheckpointResponseSchema = z.strictObject({
+  rewoundTo: checkpointSchema,
+  backupCheckpoint: checkpointSchema,
+  rewindCheckpoint: checkpointSchema,
+  restoredFiles: z.array(z.string()),
+  mode: rewindCheckpointModeSchema.optional(),
+  excludedMessageCount: z.int().nonnegative().optional(),
+  revertedMemoryIds: z.array(id).optional(),
+});
+
+export const deskRewindCheckpointPreviewSchema = z.strictObject({
+  dryRun: z.literal(true),
+  targetCheckpoint: checkpointSchema,
+  fileChanges: z.array(
+    z.strictObject({
+      path: nonblankText,
+      change: z.enum(["added", "modified", "deleted"]),
+    }),
+  ),
+  excludedMessageCount: z.int().nonnegative(),
+  excludedMessageSnippets: z.array(z.string()),
+  perThreadCuts: z.array(rewindThreadCutSchema).optional(),
+  agentMemoriesToRevert: z.array(
+    z.strictObject({
+      id,
+      summary: z.string(),
+      createdAt: timestamp,
+    }),
+  ),
+});
+
+export const deskUpdateTaskMetaBodySchema = z
+  .strictObject({
+    stage: nonblankText
+      .refine((text) => !text.includes("\0"))
+      .nullable()
+      .optional(),
+    bounce: z.boolean().optional(),
+    note: z
+      .string()
+      .trim()
+      .max(300)
+      .refine((text) => !text.includes("\0"))
+      .optional(),
+    todos: z.array(taskTodoSchema).optional(),
+    lifecycleMode: taskLifecycleModeSchema.optional(),
+  })
+  .refine(
+    (value) =>
+      value.stage !== undefined ||
+      value.bounce !== undefined ||
+      value.note !== undefined ||
+      value.todos !== undefined ||
+      value.lifecycleMode !== undefined,
+    { message: "at least one field is required" },
+  );
+
+export const deskSendMessageBodySchema = z
+  .strictObject({
+    submissionId: id,
+    text: z.string().refine((text) => !text.includes("\0")),
+    attachments: z.array(sha256HexSchema).max(MAX_MESSAGE_ATTACHMENTS).optional(),
+    topicId: id.optional(),
+    mode: z.enum(["steer"]).optional(),
+  })
+  .refine(
+    (body) =>
+      body.text.trim().length > 0 ||
+      (body.attachments !== undefined && body.attachments.length > 0),
+    { message: "Either non-blank text or at least one attachment is required" },
+  );
+
+export const deskBlockedToolAttemptSchema = z.strictObject({
+  toolName: id,
+  code: id,
+});
+
+export const deskSendMessageResponseSchema = z.strictObject({
+  userMessage: userMessageSchema,
+  assistantMessage: assistantMessageSchema.nullable(),
+  workerSession: workerSessionSchema.nullable(),
+  attentionItem: attentionItemSchema.nullable(),
+  blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
+});
+
+export const deskResolveAttentionBodySchema = z.strictObject({
+  decision: deskResolveAttentionDecisionSchema,
+  note: z.string().trim().max(500).optional(),
+});
+
+export const deskResolveAttentionResponseSchema = z.strictObject({
+  attentionItem: attentionItemSchema,
+  workerSession: workerSessionSchema.nullable(),
+});
+
+export const deskWorkerActionResponseSchema = z.strictObject({
+  workerSession: workerSessionSchema,
+});
+
+export const deskForkCheckpointResponseSchema = z.strictObject({
+  forkedFromCheckpointId: id,
+  snapshotId: id,
+  workerSession: workerSessionSchema,
+  clonedMessageCount: z.int().nonnegative(),
+  promptDispatched: z.boolean(),
+});
+
+export const deskPromoteForkResponseSchema = z.strictObject({
+  workerSession: workerSessionSchema,
+  checkpoint: checkpointSchema,
+  backupCheckpoint: checkpointSchema.nullable(),
+  restoredFiles: z.array(z.string()),
+  promotedMemoryIds: z.array(id),
+  writeSet: z.array(checkpointFileChangeSchema),
+});
+
+export const deskDiscardForkResponseSchema = z.strictObject({
+  discarded: z.literal(true),
+  workerSession: workerSessionSchema,
+  droppedSnapshotIds: z.array(id),
+  droppedMemories: z.int().nonnegative(),
+});
+
+export const deskSseEvents = {
+  "desk.updated": z.strictObject({
+    reason: deskUpdateReasonSchema,
+    topicId: id.nullable(),
+    threadId: id.nullable(),
+    workerSessionId: id.nullable(),
+    attentionItemId: id.nullable(),
+  }),
+  "desk.run_started": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    topicId: id.nullable(),
+  }),
+  "desk.thinking_delta": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    delta: z.string().min(1),
+    reset: z.boolean().optional(),
+  }),
+  "desk.text_delta": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    delta: z.string().min(1),
+    reset: z.boolean().optional(),
+  }),
+  "desk.tool_activity": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    topicId: id.nullable(),
+    phase: z.enum(["started", "finished"]),
+    toolName: id,
+    phrase: z.string().min(1),
+    detail: z.string().nullable(),
+    isError: z.boolean().optional(),
+    durationMs: z.number().int().nonnegative().optional(),
+  }),
+  "desk.run_finished": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    topicId: id.nullable(),
+    status: deskRunFinishedStatusSchema,
+    failureReason: runFailureSchema.optional(),
+    failureDetail: z.string().max(400).optional(),
+    blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
+  }),
+} as const;
+
 export type UserMessage = z.infer<typeof userMessageSchema>;
 export type AssistantMessage = z.infer<typeof assistantMessageSchema>;
 export type Message = z.infer<typeof messageSchema>;
@@ -543,22 +820,10 @@ export type Run = z.infer<typeof runSchema>;
 export type RunningRun = z.infer<typeof runningRunSchema>;
 export type CompletedRun = z.infer<typeof completedRunSchema>;
 export type FailedRun = z.infer<typeof failedRunSchema>;
-export type RunFailure = z.infer<typeof runFailureSchema>;
-export type SessionKind = z.infer<typeof sessionKindSchema>;
-export type WorkerState = z.infer<typeof workerStateSchema>;
 export type AttentionItemType = z.infer<typeof attentionItemTypeSchema>;
 export type AttentionItemStatus = z.infer<typeof attentionItemStatusSchema>;
 export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
 export type ScheduleStatus = z.infer<typeof scheduleStatusSchema>;
-export type {
-  AgentType,
-  CapabilityPackId,
-  SecretaryControlToolId,
-  SecretaryToolId,
-  ToolId,
-  WorkerToolId,
-};
-export type WorkerReceiptStatus = z.infer<typeof workerReceiptStatusSchema>;
 export type WorkerReceipt = z.infer<typeof workerReceiptSchema>;
 export type Topic = z.infer<typeof topicSchema>;
 export type CoworkerSession = z.infer<typeof coworkerSessionSchema>;
@@ -585,3 +850,29 @@ export type AttentionCreateInput = {
 }[AttentionItemType];
 export type AttentionItem = z.infer<typeof attentionItemSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;
+export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
+export type DeskRuntimeInfo = z.infer<typeof deskRuntimeInfoSchema>;
+export type CreateTopicBody = z.infer<typeof createTopicBodySchema>;
+export type UpdateTopicBody = z.infer<typeof updateTopicBodySchema>;
+export type DeskCreateSessionBody = z.infer<typeof deskCreateSessionBodySchema>;
+export type DeskHandoffSessionBody = z.infer<typeof deskHandoffSessionBodySchema>;
+export type DeskRewindCheckpointBody = z.infer<typeof deskRewindCheckpointBodySchema>;
+export type DeskRewindCheckpointResponse = z.infer<typeof deskRewindCheckpointResponseSchema>;
+export type DeskUpdateTaskMetaBody = z.infer<typeof deskUpdateTaskMetaBodySchema>;
+export type DeskSendMessageBody = z.infer<typeof deskSendMessageBodySchema>;
+export type DeskBlockedToolAttempt = z.infer<typeof deskBlockedToolAttemptSchema>;
+export type DeskSendMessageResponse = z.infer<typeof deskSendMessageResponseSchema>;
+export type DeskResolveAttentionBody = z.infer<typeof deskResolveAttentionBodySchema>;
+export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
+export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
+export type DeskForkCheckpointResponse = z.infer<typeof deskForkCheckpointResponseSchema>;
+export type DeskPromoteForkResponse = z.infer<typeof deskPromoteForkResponseSchema>;
+export type DeskDiscardForkResponse = z.infer<typeof deskDiscardForkResponseSchema>;
+export type DeskSseEventName = keyof typeof deskSseEvents;
+export type DeskSseEvent = {
+  [Name in DeskSseEventName]: {
+    id: number;
+    event: Name;
+    data: z.infer<(typeof deskSseEvents)[Name]>;
+  };
+}[DeskSseEventName];

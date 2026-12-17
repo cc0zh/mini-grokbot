@@ -5,7 +5,7 @@ import {
   MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
-} from "../../contracts/index.js";
+} from "../../contracts/attachment-schemas.js";
 
 export interface NormalizedBrowserImage {
   readonly bytes: Uint8Array;
@@ -92,7 +92,10 @@ function exportCanvasBlob(
 async function exportCompressedCandidate(
   canvas: HTMLCanvasElement,
   preferAlphaSafe: boolean,
-): Promise<{ readonly blob: Blob; readonly mimeType: RasterImageMimeType } | null> {
+): Promise<{
+  readonly blob: Blob;
+  readonly mimeType: RasterImageMimeType;
+} | null> {
   const qualities = [0.86, 0.74, 0.58];
   for (const q of qualities) {
     const webp = await exportCanvasBlob(canvas, "image/webp", q);

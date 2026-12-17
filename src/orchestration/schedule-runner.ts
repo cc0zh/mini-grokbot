@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
+import type { DeskCreateScheduleBody, DeskRunScheduleResponse } from "../contracts/desk-views.js";
+import type { AttentionItemType, Schedule, ScheduleKind } from "../contracts/domain.js";
+import type { DeskUpdateReason } from "../contracts/session-state.js";
 import type {
-  AttentionItemType,
-  DeskCreateScheduleBody,
-  DeskRunScheduleResponse,
-  DeskUpdateReason,
-  Schedule,
   ScheduleExternalDigests,
   ScheduleExternalProbePort,
-  ScheduleKind,
-  WorkflowPresetId,
-} from "../contracts/index.js";
+} from "../contracts/skill-schedule-ports.js";
+import { startUnrefInterval, type UnrefTimer } from "../contracts/timers.js";
+import type { WorkflowPresetId } from "../contracts/workflow-schemas.js";
 import {
   AttentionPolicy,
   type ScheduleAttentionPayload,
@@ -162,7 +160,7 @@ export async function probeScheduleExternalDigestsSafe(
 }
 
 export class ScheduleRunner {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: UnrefTimer | null = null;
   private running = false;
   private closed = false;
 
@@ -175,12 +173,12 @@ export class ScheduleRunner {
 
   start(): void {
     if (this.closed || this.timer) return;
-    this.timer = setInterval(() => {
+    this.timer = startUnrefInterval(() => {
       this.tick().catch((error: unknown) => {
         const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
         console.error(JSON.stringify({ type: "schedule_runner_error", message }));
       });
-    }, this.options.pollIntervalMs).unref();
+    }, this.options.pollIntervalMs);
   }
 
   async tick(): Promise<void> {
@@ -199,7 +197,7 @@ export class ScheduleRunner {
   stop(): void {
     this.closed = true;
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer.clear();
       this.timer = null;
     }
   }

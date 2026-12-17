@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
+import { type CapabilityPackId, MAX_CALLER_DEPTH } from "../contracts/tool-catalog.js";
 import {
-  type CapabilityPackId,
   type CheckpointFileChange,
   type ChildCapabilityValidationResult,
   diffManifests,
-  MAX_CALLER_DEPTH,
   type SnapshotConflictEntry,
   type SnapshotConflictReason,
   type SnapshotDisjointMergeResult,
@@ -12,7 +11,7 @@ import {
   type SnapshotPromotionCheckResult,
   type SnapshotReadSet,
   type WorkspaceManifest,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 
 function cloneManifest(manifest: Readonly<WorkspaceManifest>): WorkspaceManifest {
   const copy: WorkspaceManifest = {};

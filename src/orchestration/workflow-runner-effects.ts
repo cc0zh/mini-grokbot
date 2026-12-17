@@ -1,16 +1,15 @@
-import {
-  type CapabilityPackId,
-  escapeXmlAttr,
-  type SnapshotRecord,
-  type WorkflowEffect,
-  type WorkflowJoinBranchResult,
-  type WorkflowJoinNode,
-  type WorkflowNodeRuntimeState,
-  type WorkflowRunRecord,
-  type WorkflowTaskNode,
-  type WorkflowVerifyGateNode,
-  type WorkspaceManifest,
-} from "../contracts/index.js";
+import { escapeXmlAttr } from "../contracts/domain.js";
+import type { CapabilityPackId } from "../contracts/tool-catalog.js";
+import type {
+  WorkflowEffect,
+  WorkflowJoinBranchResult,
+  WorkflowJoinNode,
+  WorkflowNodeRuntimeState,
+  WorkflowRunRecord,
+  WorkflowTaskNode,
+  WorkflowVerifyGateNode,
+} from "../contracts/workflow-schemas.js";
+import type { SnapshotRecord, WorkspaceManifest } from "../contracts/workspace-schemas.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import type {
   ResolvedWorkflowTaskPredecessor,

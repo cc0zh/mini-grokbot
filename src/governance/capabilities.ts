@@ -1,16 +1,16 @@
+import type { SessionKind } from "../contracts/session-state.js";
 import {
   type AgentType,
   CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
   isToolAllowedAtDepth,
-  type SessionKind,
-  type SnapshotSandboxMode,
   TOOL_CATALOG,
   type ToolCatalogEntry,
   WORKER_BUILTIN_TOOL_IDS,
   type WorkerToolId,
-} from "../contracts/index.js";
+} from "../contracts/tool-catalog.js";
+import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 
 export interface CapabilityPackDefinition {
   readonly id: CapabilityPackId;

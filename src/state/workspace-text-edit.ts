@@ -1,4 +1,7 @@
-import type { EditProjectFileInput, ProjectFileEditHunk } from "../contracts/index.js";
+import type {
+  EditProjectFileInput,
+  ProjectFileEditHunk,
+} from "../contracts/workspace-edit-types.js";
 
 const MAX_WORKSPACE_FILE_EDITS = 24;
 

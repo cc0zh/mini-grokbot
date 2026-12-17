@@ -3,12 +3,12 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
 import {
-  CAPABILITY_PACK_IDS,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   workflowBlueprintSchema,
-} from "../../../dist/contracts/index.js";
+} from "../../../dist/contracts/workflow-schemas.js";
 import { canonicalizeExecArgv } from "../../../dist/governance/exec-argv.js";
 import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js";
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";

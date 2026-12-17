@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  type AgentType,
-  type CapabilityPackId,
   type SecretarySession,
-  type SessionKind,
   secretarySessionSchema,
-  sessionKindSchema,
   type WorkerReceipt,
   type WorkerSession,
-  type WorkerState,
   workerReceiptSchema,
   workerSessionSchema,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import {
+  type SessionKind,
+  sessionKindSchema,
+  type WorkerState,
+} from "../contracts/session-state.js";
+import type { AgentType, CapabilityPackId } from "../contracts/tool-catalog.js";
 import { nowIso, secretaryFromRow, workerFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";
 

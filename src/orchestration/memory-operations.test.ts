@@ -3,37 +3,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentTurnDriver, MemoryCompactionDistillResult } from "../contracts/index.js";
+import type { AgentTurnDriver, MemoryCompactionDistillResult } from "../contracts/driver-port.js";
 import { openDatabase } from "../state/db.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
+import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { searchAgentMemoryOp } from "./memory-operations.js";
 
 function makeCompactionDriver(
   onDistill: () => Promise<MemoryCompactionDistillResult>,
 ): AgentTurnDriver {
-  return {
-    getPaidLlmCallCount: () => 1,
-    formatDeskUpdates: () => "<desk-updates></desk-updates>",
-    formatDeskDispatch: () => "",
-    distillTopicMemory: () => onDistill(),
-    executeTurn: async () => ({
-      status: "completed",
-      finalTurnText: "ok",
-      lastAnyTurnText: "ok",
-      stopReason: "stop",
-      errorMessage: null,
-      blockedToolAttempts: [],
-      llmTurnCount: 1,
-      toolCallCount: 0,
-      historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
-      evidence: {
-        dispatchedWorkers: [],
-        changedFiles: [],
-        verificationNotes: [],
-        askRequest: null,
-      },
-    }),
-  };
+  return createInertTurnDriver({ paidLlmCallCount: 1, distillTopicMemory: () => onDistill() });
 }
 
 describe("memory-operations & background compaction rollback", () => {

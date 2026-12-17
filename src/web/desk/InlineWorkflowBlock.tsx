@@ -1,11 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type {
-  RewindCheckpointMode,
-  WorkflowNode,
-  WorkflowRunSummary,
-} from "../../contracts/index.js";
+import type { WorkflowNode, WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
+import type { RewindCheckpointMode } from "../../contracts/workspace-schemas.js";
 import type { DeskRewindPreview } from "../state/desk-api.js";
 import type { CheckpointAnchorView } from "../state/desk-view-model.js";
 import { stripInternalTaskJargon } from "../state/parsers.js";
@@ -57,7 +54,10 @@ export interface InlineWorkflowBlockProps {
   ) => Promise<DeskRewindPreview>;
   readonly onConfirmRewind: (
     checkpointId: string,
-    options?: { mode?: RewindCheckpointMode; revertMemoryIds?: readonly string[] },
+    options?: {
+      mode?: RewindCheckpointMode;
+      revertMemoryIds?: readonly string[];
+    },
   ) => Promise<void>;
 }
 

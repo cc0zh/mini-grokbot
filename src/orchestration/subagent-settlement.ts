@@ -1,10 +1,6 @@
-import type {
-  AwaitedSubagentStatus,
-  DeskQueuedUpdate,
-  SnapshotRecord,
-  SpawnSubagentResult,
-  WorkerSession,
-} from "../contracts/index.js";
+import type { DeskQueuedUpdate, WorkerSession } from "../contracts/domain.js";
+import type { AwaitedSubagentStatus, SpawnSubagentResult } from "../contracts/receipt-schemas.js";
+import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {

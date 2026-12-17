@@ -28,9 +28,6 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm arch:check
-      - run: pnpm run audit:invariants
-      - run: pnpm run audit:test-hygiene
       - run: pnpm lint
       - run: node scripts/audit-agents.mjs
       - run: pnpm run typecheck

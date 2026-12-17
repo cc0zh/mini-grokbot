@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
+import type {
+  MemoryCompactionDistillRequest,
+  MemoryCompactionTurnDigest,
+} from "../contracts/driver-port.js";
 import {
   DEFAULT_COMPACTION_WATERMARK_TURNS,
   type DirtyMemoryReauditDecision,
   type MemoryCompactionBatchRecord,
   type MemoryCompactionCandidateInput,
-  type MemoryCompactionDistillRequest,
-  type MemoryCompactionTurnDigest,
   type MemoryCompactionWatermark,
   type MemoryItem,
   type RejectedCompactionCandidate,
   type SettledMainlineTurnSlice,
-} from "../contracts/index.js";
+} from "../contracts/memory-schemas.js";
+import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../contracts/timers.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { inspectWorkspaceMemoryFileState } from "../state/memory-ledger.js";
@@ -280,8 +283,8 @@ function advanceWatermarkPastBatchInTx(
 }
 
 export class MemoryCompactionRunner {
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private pollTimer: UnrefTimer | null = null;
+  private readonly idleTimers = new Map<string, UnrefTimer>();
   private readonly activeTopicLocks = new Map<
     string,
     { readonly controller: AbortController; readonly promise: Promise<TopicCompactionOutcome> }
@@ -298,10 +301,10 @@ export class MemoryCompactionRunner {
 
   start(): void {
     if (this.closed || this.pollTimer) return;
-    this.pollTimer = setInterval(
+    this.pollTimer = startUnrefInterval(
       () => this.sweepEligibleTopics(),
       this.options.pollIntervalMs,
-    ).unref();
+    );
   }
 
   onMainlineTurnFinishedSync(threadId: string): void {
@@ -328,9 +331,8 @@ export class MemoryCompactionRunner {
 
   scheduleTopicIdleCheck(topicId: string, delayMs = this.options.idleDebounceMs): void {
     if (this.closed || this.ctx.isClosed()) return;
-    const prev = this.idleTimers.get(topicId);
-    if (prev) clearTimeout(prev);
-    const handle = setTimeout(
+    this.idleTimers.get(topicId)?.clear();
+    const handle = startUnrefTimer(
       () => {
         this.idleTimers.delete(topicId);
         if (this.closed || this.ctx.isClosed()) return;
@@ -338,7 +340,6 @@ export class MemoryCompactionRunner {
       },
       Math.max(10, delayMs),
     );
-    handle.unref();
     this.idleTimers.set(topicId, handle);
   }
 
@@ -379,11 +380,11 @@ export class MemoryCompactionRunner {
   stop(): void {
     this.closed = true;
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      this.pollTimer.clear();
       this.pollTimer = null;
     }
     for (const timer of this.idleTimers.values()) {
-      clearTimeout(timer);
+      timer.clear();
     }
     this.idleTimers.clear();
     for (const { controller } of this.activeTopicLocks.values()) {
@@ -507,16 +508,16 @@ export class MemoryCompactionRunner {
     if (this.closed || this.ctx.isClosed() || signal.aborted) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       const onAbort = () => {
-        clearTimeout(timer);
+        timer.clear();
         resolve(false);
       };
-      const timer = setTimeout(
+      const timer = startUnrefTimer(
         () => {
           signal.removeEventListener("abort", onAbort);
           resolve(!this.closed && !this.ctx.isClosed() && !signal.aborted);
         },
         Math.max(1, ms),
-      ).unref();
+      );
       signal.addEventListener("abort", onAbort, { once: true });
     });
   }

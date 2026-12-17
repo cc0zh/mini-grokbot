@@ -1,4 +1,4 @@
-import type { TaskTodo, TaskTodoStatus } from "../contracts/index.js";
+import type { TaskTodo, TaskTodoStatus } from "../contracts/workspace-schemas.js";
 
 export const MAX_TODO_ITEMS = 10;
 export const MAX_TODO_TEXT_CHARS = 120;

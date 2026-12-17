@@ -9,14 +9,14 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { SkillRuntimePort } from "../contracts/skill-schedule-ports.js";
 import type {
   DiscoveredSkillMeta,
   FrozenSkillCatalog,
   PublicSkillMeta,
   SkillDiscoveryDiagnostic,
   SkillOrigin,
-  SkillRuntimePort,
-} from "../contracts/index.js";
+} from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { executeActivateSkill, isStrictlyInsideDir } from "./skill-tools.js";
 

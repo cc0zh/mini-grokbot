@@ -20,17 +20,19 @@ export default async function verifyLiveConfig() {
   const cases = [
     ["disabled mock mode", "AI_MODE", { ...valid, AI_MODE: "mock" }],
     ["invalid AI_MODE value", "AI_MODE", { ...valid, AI_MODE: "invalid" }],
-    ...Object.entries({ AI_API_KEY: key, AI_BASE_URL: root, AI_MODEL: "fixture" }).flatMap(
-      ([legacy, value]) => {
-        const field = `OPEN${legacy}`;
-        const env = { ...valid };
-        delete env[field];
-        return [
-          [`missing ${field}`, field, env],
-          [`only legacy ${legacy}`, field, { ...env, [legacy]: value }],
-        ];
-      },
-    ),
+    ...Object.entries({
+      AI_API_KEY: key,
+      AI_BASE_URL: root,
+      AI_MODEL: "fixture",
+    }).flatMap(([legacy, value]) => {
+      const field = `OPEN${legacy}`;
+      const env = { ...valid };
+      delete env[field];
+      return [
+        [`missing ${field}`, field, env],
+        [`only legacy ${legacy}`, field, { ...env, [legacy]: value }],
+      ];
+    }),
     ...["not-a-number", "0", "-1", "10.5", "", "9007199254740992"].map((value) => [
       `invalid live window: ${JSON.stringify(value)}`,
       "OPENAI_CONTEXT_WINDOW",
@@ -71,6 +73,11 @@ export default async function verifyLiveConfig() {
       `live-config: valid live config ready; mock mode and ${cases.length - 1} invalid configurations rejected before ready`,
     );
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
   }
 }

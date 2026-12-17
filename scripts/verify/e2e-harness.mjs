@@ -42,7 +42,10 @@ export async function createE2eContext({ rootDir, totalChecks = 4, title }) {
 
   async function snap(page, fileName) {
     if (!screenshotDir) return;
-    await page.screenshot({ path: join(screenshotDir, fileName), fullPage: false });
+    await page.screenshot({
+      path: join(screenshotDir, fileName),
+      fullPage: false,
+    });
   }
 
   function hasFailures() {
@@ -91,7 +94,10 @@ export function openSseCollector(origin, token) {
   const abort = new AbortController();
   const ready = (async () => {
     const res = await fetch(`${origin}/api/v1/desk/events`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "text/event-stream",
+      },
       signal: abort.signal,
     });
     assert.equal(res.status, 200, "SSE endpoint must return 200");

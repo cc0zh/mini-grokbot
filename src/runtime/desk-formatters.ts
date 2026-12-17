@@ -1,4 +1,5 @@
-import { getToolCatalogEntry, MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/index.js";
+import { MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/domain.js";
+import { getToolCatalogEntry } from "../contracts/tool-catalog.js";
 
 export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {
   const withoutCode = text.replace(/```[\s\S]*?```/g, " ").replace(/```+/g, " ");

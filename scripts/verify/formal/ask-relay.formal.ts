@@ -94,19 +94,22 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
 
   // 1. Worker ask actions (normal relay, mustAskHuman, and optional non-secretary owner)
   if (!terminal && w.asksIssued < cfg.maxAsks) {
-    const askVariants: Array<{ label: string; mustAskHuman: boolean; hasSecretaryOwner: boolean }> =
-      [
-        {
-          label: `worker_ask(#${w.nextAskId}, relay)`,
-          mustAskHuman: false,
-          hasSecretaryOwner: true,
-        },
-        {
-          label: `worker_ask(#${w.nextAskId}, must_human)`,
-          mustAskHuman: true,
-          hasSecretaryOwner: true,
-        },
-      ];
+    const askVariants: Array<{
+      label: string;
+      mustAskHuman: boolean;
+      hasSecretaryOwner: boolean;
+    }> = [
+      {
+        label: `worker_ask(#${w.nextAskId}, relay)`,
+        mustAskHuman: false,
+        hasSecretaryOwner: true,
+      },
+      {
+        label: `worker_ask(#${w.nextAskId}, must_human)`,
+        mustAskHuman: true,
+        hasSecretaryOwner: true,
+      },
+    ];
     if (cfg.includeStandaloneWorker) {
       askVariants.push({
         label: `worker_ask(#${w.nextAskId}, no_owner)`,
@@ -145,7 +148,9 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
   // 1b. Settle deferred human_attention ask atomically at turn completion; probe premature human resolve
   if (k.workerPhase === "running" && k.activeAsk?.status === "pending_human_settle") {
     const settleNext = cloneWorld(w);
-    const settleRes = transitionAskRelay(settleNext.kernel, { type: "worker_settle_ask" });
+    const settleRes = transitionAskRelay(settleNext.kernel, {
+      type: "worker_settle_ask",
+    });
     if (settleRes.accepted) {
       settleNext.kernel = settleRes.next;
       out.push(["worker_settle_ask", settleNext]);
@@ -372,7 +377,10 @@ function violation(w: World, outgoingCount: number): string | null {
   return null;
 }
 
-function explore(cfg: ExploreConfig): { states: number; counterexample?: string } {
+function explore(cfg: ExploreConfig): {
+  states: number;
+  counterexample?: string;
+} {
   const init: World = {
     kernel: createInitialAskRelayState(),
     nextAskId: 1,

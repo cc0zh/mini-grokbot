@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 
 function readMsgText(msg) {

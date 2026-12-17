@@ -1,9 +1,8 @@
+import type { CapabilityPackId } from "../contracts/tool-catalog.js";
 import {
-  type CapabilityPackId,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   MAX_WORKFLOW_NODES,
-  normalizeWorkspaceRelPath,
   type WorkflowBlueprint,
   type WorkflowForkEdge,
   type WorkflowLoopEdge,
@@ -12,7 +11,8 @@ import {
   type WorkflowValidationError,
   type WorkflowValidationResult,
   type WorkflowVerifyGateNode,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import { canonicalizeExecArgv } from "./exec-argv.js";
 import { validateBlueprintAgentAndSandboxConstraints } from "./workflow-yaml.js";
 

@@ -2,15 +2,14 @@ import { randomUUID } from "node:crypto";
 import type {
   DeskSendMessageResponse,
   EpochFenceToken,
-  SessionKind,
   Topic,
   UserMessage,
   WorkerSession,
-  WorkerState,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { SessionKind, WorkerState } from "../contracts/session-state.js";
 import { DispatchPolicy } from "../governance/execution-policies.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
-import type { DeskRuntimeContext } from "./desk-types.js";
+import { type DeskRuntimeContext, type OpaqueRoleKind, sealRoleKind } from "./desk-types.js";
 import {
   flushWorkerLifecyclePostCommit,
   preemptThreadForHumanTurnInTx,
@@ -20,7 +19,7 @@ export type SignalSource = "human" | "control_plane";
 
 export interface AdmittedHumanTurn {
   threadId: string;
-  sessionKind: SessionKind;
+  roleKind: OpaqueRoleKind;
   runId: string;
   epoch: number;
   fence: EpochFenceToken;
@@ -219,7 +218,7 @@ function startAdmittedHumanTurnInTx(
   return {
     kind: "admitted",
     threadId,
-    sessionKind: kind,
+    roleKind: sealRoleKind(kind),
     runId: started.runId,
     epoch: lifecycle.fence.expectedEpoch,
     fence: lifecycle.fence,

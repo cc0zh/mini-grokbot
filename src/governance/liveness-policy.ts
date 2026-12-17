@@ -4,8 +4,8 @@ import {
   RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
   type SessionActivityKind,
-  type SessionKind,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { SessionKind } from "../contracts/session-state.js";
 
 export { DEFAULT_IDLE_MODEL_MS };
 

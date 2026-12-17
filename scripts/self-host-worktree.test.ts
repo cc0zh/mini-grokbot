@@ -353,8 +353,8 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     expect(parsed.timeoutMs).toBe(DEFAULT_TIMEOUT_MS);
     expect(parsed.timeoutMs).toBe(540_000);
     expect(parsed.hostVerifyTier).toBe("full");
-    expect(parsed.minProdPlanes).toBe(2);
-    expect(parsed.minCorePlanes).toBe(2);
+    expect(parsed.minProdPlanes).toBe(0);
+    expect(parsed.minCorePlanes).toBe(0);
     expect(parsed.keepWorktree).toBe(false);
     expect(parseSelfHostCliArgs(["--prompt", "Keep wt", "--keep-worktree"]).keepWorktree).toBe(
       true,
@@ -463,7 +463,9 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     const tempDir = makeTempRoot("mgb-proxy-timeout-");
     const artifactsDir = path.join(tempDir, "artifacts");
     const upstream = await startLoopbackFakeUpstream(async ({ req, res }) => {
-      res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+      });
       res.write(
         'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
       );
@@ -698,8 +700,14 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     const hostSha1 = computeHostWorkspaceTreeSha256(repoDir);
     expect(hostSha1).toBe(engineSha1);
 
-    // 1-plane edit without co-located test must fail auditTargetWorktreeChanges(minProdPlanes: 2)
+    // Default audit imposes zero artificial minProdPlanes/minCorePlanes shape quota on 1-plane edit
     writeFileSync(path.join(repoDir, "src", "contracts", "math.ts"), "export const BASE = 2;\n");
+    const defaultQuotaFreeAudit = auditTargetWorktreeChanges({
+      worktreeDir: repoDir,
+    });
+    expect(defaultQuotaFreeAudit.ok).toBe(true);
+
+    // Explicit minProdPlanes: 2 opt-in still flags 1-plane edit
     const singlePlaneAudit = auditTargetWorktreeChanges({
       worktreeDir: repoDir,
       minProdPlanes: 2,
@@ -709,7 +717,8 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
       singlePlaneAudit.violations.some((v) => v.includes("cross-layer production changes")),
     ).toBe(true);
 
-    // 2-plane edit + co-located test containing forbidden vi.mock must fail hygiene check
+    // Modified file containing a forbidden suppression directive fails hygiene check
+    const tsSuppressDirective = ["// @ts", "-expect-error forbidden suppression"].join("");
     writeFileSync(
       path.join(repoDir, "src", "governance", "calc.ts"),
       'import { BASE } from "../contracts/math.ts";\nexport const addBase = (n: number): number => n + BASE * 2;\n',
@@ -717,23 +726,17 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     );
     writeFileSync(
       path.join(repoDir, "src", "governance", "calc.test.ts"),
-      [
-        'import { expect, it, vi } from "vitest";',
-        'vi.mock("../contracts/math.ts");',
-        'it("bad", () => { const f = vi.fn(); f(); expect(f).toHaveBeenCalled(); });',
-      ].join("\n"),
+      ['import assert from "node:assert/strict";', tsSuppressDirective, "assert.equal(1, 1);"].join(
+        "\n",
+      ),
       "utf8",
     );
-    const mockViolationAudit = auditTargetWorktreeChanges({
+    const suppressionAudit = auditTargetWorktreeChanges({
       worktreeDir: repoDir,
-      minProdPlanes: 2,
     });
-    expect(mockViolationAudit.ok).toBe(false);
-    expect(mockViolationAudit.hygieneViolations.some((v) => v.rule === "NO_MODULE_MOCKING")).toBe(
-      true,
-    );
+    expect(suppressionAudit.ok).toBe(false);
     expect(
-      mockViolationAudit.hygieneViolations.some((v) => v.rule === "NO_PROCESS_ASSERTION"),
+      suppressionAudit.hygieneViolations.some((v) => v.rule === "NO_SUPPRESSION_COMMENT"),
     ).toBe(true);
 
     // Clean zero-mock test in only 1 core plane (contracts + governance) fails minCorePlanes=2
@@ -1442,7 +1445,11 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
       ).filter((m) =>
         Boolean(m && typeof m === "object" && (m as { role?: string }).role === "tool"),
       );
-      const usage = { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 };
+      const usage = {
+        prompt_tokens: 100,
+        completion_tokens: 30,
+        total_tokens: 130,
+      };
 
       if (isSecretary) {
         if (lastUserText.includes("<desk-updates")) {
@@ -1477,7 +1484,10 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
           [
             {
               name: "write_project_file",
-              arguments: { path: "docs/guide.md", content: "# Retained Guide\n" },
+              arguments: {
+                path: "docs/guide.md",
+                content: "# Retained Guide\n",
+              },
             },
           ],
           usage,

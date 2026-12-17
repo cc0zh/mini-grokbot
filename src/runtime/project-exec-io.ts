@@ -5,7 +5,7 @@ import {
   TOOL_OUTPUT_SPILL_MAX_BYTES,
   TOOL_OUTPUT_SPILL_REL_DIR,
   truncateToolOutputText,
-} from "../contracts/index.js";
+} from "../contracts/tool-output.js";
 
 const MAX_EXEC_SPILL_CAPTURE_BYTES = TOOL_OUTPUT_SPILL_MAX_BYTES;
 const MAX_EXEC_COMBINED_LINES = 1_850;

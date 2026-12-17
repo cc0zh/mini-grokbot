@@ -4,8 +4,8 @@ import type {
   DeskQueuedUpdate,
   DeskSendMessageResponse,
   UserMessage,
-  WorkerAskRelayStatus,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { WorkerAskRelayStatus } from "../contracts/session-state.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { threadMutations } from "./thread-store.js";
 

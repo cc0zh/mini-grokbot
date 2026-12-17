@@ -6,7 +6,7 @@ import {
   type WorkflowPresetSource,
   workflowBuiltinPresetIdSchema,
   workflowPresetIdSchema,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
 
 const WORKFLOW_FILE_EXTS = [".yaml", ".yml", ".json"] as const;
 

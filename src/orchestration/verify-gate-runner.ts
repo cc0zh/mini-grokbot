@@ -1,11 +1,8 @@
 import { randomUUID } from "node:crypto";
-import {
-  type SnapshotRecord,
-  TOOL_CATALOG,
-  TREE_HASH_EXEC_TOOL_SET,
-  type WorkerReceipt,
-  type WorkflowVerifyGatePredicate,
-} from "../contracts/index.js";
+import type { WorkerReceipt } from "../contracts/domain.js";
+import { TOOL_CATALOG, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import type { WorkflowVerifyGatePredicate } from "../contracts/workflow-schemas.js";
+import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";

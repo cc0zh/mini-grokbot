@@ -1,4 +1,5 @@
-import { workerReceiptSchema } from "../contracts/index.js";
+import { workerReceiptSchema } from "../contracts/domain.js";
+import { startUnrefInterval, type UnrefTimer } from "../contracts/timers.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { applyWorkerLifecycleInTx } from "./worker-lifecycle.js";
@@ -11,7 +12,7 @@ const DEFAULT_STALL_MS = 120_000;
  * long-silent running tasks that lack active runtime execution.
  */
 export class TaskWatchdog {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: UnrefTimer | null = null;
   private closed = false;
   private running = false;
 
@@ -23,7 +24,7 @@ export class TaskWatchdog {
   start(): void {
     if (this.closed || this.timer) return;
     const pollMs = Math.max(500, this.options?.pollIntervalMs ?? DEFAULT_POLL_MS);
-    this.timer = setInterval(() => this.tick(), pollMs).unref();
+    this.timer = startUnrefInterval(() => this.tick(), pollMs);
   }
 
   tick(nowMs = Date.now()): { recoveredUndelivered: number; recoveredStalled: number } {
@@ -141,7 +142,7 @@ export class TaskWatchdog {
   stop(): void {
     this.closed = true;
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer.clear();
       this.timer = null;
     }
   }

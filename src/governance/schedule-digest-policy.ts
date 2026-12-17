@@ -1,4 +1,4 @@
-import type { WorkerState } from "../contracts/index.js";
+import type { WorkerState } from "../contracts/session-state.js";
 
 export interface ScheduleDigestPolicyInput {
   readonly schedule: {

@@ -3,11 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  CAPABILITY_PACK_IDS,
-  WORKER_TOOL_IDS,
-  workerReceiptSchema,
-} from "../../../dist/contracts/index.js";
+import { workerReceiptSchema } from "../../../dist/contracts/domain.js";
+import { CAPABILITY_PACK_IDS, WORKER_TOOL_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 import {
   extractLastUserText,

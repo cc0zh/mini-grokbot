@@ -1,8 +1,15 @@
 import {
   estimateTextTokens,
   MAX_WORKER_RECEIPT_SUMMARY,
-  type RewindCheckpointMode,
-} from "../contracts/index.js";
+  type WorkerReceipt,
+  workerReceiptSchema,
+} from "../contracts/domain.js";
+import type {
+  DispatchedWorkerRecord,
+  EmpiricalTurnEvidence,
+} from "../contracts/receipt-schemas.js";
+import type { SessionLoopTerminalStatus, VerificationStatus } from "../contracts/session-state.js";
+import type { RewindCheckpointMode } from "../contracts/workspace-schemas.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. RewindPolicy                                                            */
@@ -339,14 +346,6 @@ export const TextSanitizationPolicy = Object.freeze({
 /* 4. ReceiptSynthesisPolicy (Pure Empirical Data->Control Evidence Reducer)  */
 /* -------------------------------------------------------------------------- */
 
-import {
-  type DispatchedWorkerRecord,
-  type EmpiricalTurnEvidence,
-  type SessionLoopTerminalStatus,
-  type VerificationStatus,
-  type WorkerReceipt,
-  workerReceiptSchema,
-} from "../contracts/index.js";
 import { SettlementPolicy } from "./settlement-policy.js";
 
 export interface SynthesizedWorkerTurnOutcome {

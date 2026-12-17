@@ -3,7 +3,8 @@ import {
   DEFAULT_IDLE_MODEL_MS,
   RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import { startUnrefTimer, type UnrefTimer } from "../contracts/timers.js";
 
 const idleWindowMs = {
   idle_model: DEFAULT_IDLE_MODEL_MS,
@@ -23,7 +24,7 @@ export interface RunWatchdogLimits {
 
 export class RunWatchdog {
   private idle: { cause: IdleCause; deadline: number } | undefined;
-  private timer: NodeJS.Timeout | undefined;
+  private timer: UnrefTimer | undefined;
   private disposed = false;
   private scheduleSeq = 0;
   private readonly idleMs: Record<IdleCause, number>;
@@ -81,15 +82,15 @@ export class RunWatchdog {
 
   arm(): void {
     if (this.disposed) return;
-    clearTimeout(this.timer);
+    this.timer?.clear();
     const { deadline } = this.nextTimeout();
-    this.timer = setTimeout(
+    this.timer = startUnrefTimer(
       () => {
         // Keep the absolute deadlines even if a timer wakes before the monotonic clock's deadline.
         if (this.check()) this.arm();
       },
       Math.max(1, Math.ceil(deadline - performance.now())),
-    ).unref();
+    );
   }
 
   check(): boolean {
@@ -104,7 +105,7 @@ export class RunWatchdog {
           ? "run_hard"
           : cause;
     const seqBefore = this.scheduleSeq;
-    clearTimeout(this.timer);
+    this.timer?.clear();
     this.timer = undefined;
     this.onTimeout(expired);
     if (this.disposed) return false;
@@ -117,7 +118,7 @@ export class RunWatchdog {
 
   dispose(): void {
     this.disposed = true;
-    clearTimeout(this.timer);
+    this.timer?.clear();
     this.timer = undefined;
   }
 

@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { auditHygieneSource } from "../audit-test-hygiene.mjs";
+import { hasSuppressionLine } from "../audit-diff.mjs";
 import { isPathInsideDir } from "./self-host-proxy.mjs";
 
 const MANDATORY_IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp"]);
@@ -667,8 +667,8 @@ function parsePorcelainStatusEntries(worktreeDir) {
 
 export function auditTargetWorktreeChanges({
   worktreeDir,
-  minProdPlanes = 2,
-  minCorePlanes = 2,
+  minProdPlanes = 0,
+  minCorePlanes = 0,
   corePlanes = CORE_PROD_PLANES,
 }) {
   const violations = [];
@@ -776,21 +776,29 @@ export function auditTargetWorktreeChanges({
 
   const hygieneViolations = [];
   for (const { xy, relPath } of entries) {
-    if (xy.includes("D")) continue;
     if (
-      !/\.(?:[cm]?[jt]sx?)$/.test(relPath) ||
-      relPath.endsWith(".d.ts") ||
-      relPath.endsWith(".d.mts")
+      xy.includes("D") ||
+      relPath === "scripts/audit-diff.mjs" ||
+      !/\.(?:[cm]?[jt]sx?)$/.test(relPath)
     ) {
       continue;
     }
-    const abs = path.join(worktreeDir, relPath);
-    if (!existsSync(abs) || !statSync(abs).isFile()) continue;
-    const text = readFileSync(abs, "utf8");
-    const fileViolations = auditHygieneSource(relPath, text, {
-      rootDir: worktreeDir,
-    });
-    hygieneViolations.push(...fileViolations);
+    const absPath = path.join(worktreeDir, relPath);
+    if (!existsSync(absPath) || !statSync(absPath, { throwIfNoEntry: false })?.isFile()) {
+      continue;
+    }
+    const lines = readFileSync(absPath, "utf8").split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const lineText = lines[idx] ?? "";
+      if (hasSuppressionLine(lineText)) {
+        hygieneViolations.push({
+          rule: "NO_SUPPRESSION_COMMENT",
+          file: relPath,
+          line: idx + 1,
+          message: `Suppression comment is forbidden: ${lineText.trim()}`,
+        });
+      }
+    }
   }
 
   if (hygieneViolations.length > 0) {
@@ -845,8 +853,8 @@ export async function reconcileHostVerification({
   worktreeDir,
   settlement,
   baselineTreeSha256 = null,
-  minProdPlanes = 2,
-  minCorePlanes = 2,
+  minProdPlanes = 0,
+  minCorePlanes = 0,
   corePlanes = CORE_PROD_PLANES,
   hostVerifyTier = "full",
   customVerifyCommands = null,

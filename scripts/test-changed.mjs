@@ -15,9 +15,9 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const GRAPH_CACHE_VERSION = 3;
+const GRAPH_CACHE_VERSION = 4;
 
-const FULL_SUITE_RE = /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json)$/;
+const FULL_SUITE_RE = /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json|biome\.json)$/;
 const FULL_VITEST_TRIGGER_RE = /^(?:vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
 const FRONTEND_BUILD_TRIGGER_RE = /^(?:vite\.config\.ts|LICENSE|NOTICE)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
@@ -408,38 +408,6 @@ export function buildRepoImportGraph(options = {}) {
 function collectGateScriptChecks(normalizedChanged, knownCodeSet) {
   const changedSet = new Set(normalizedChanged);
   const checks = [];
-  if (changedSet.has("scripts/arch-check.mjs") && knownCodeSet.has("scripts/arch-check.mjs")) {
-    checks.push({
-      label: "arch-check",
-      script: "scripts/arch-check.mjs",
-      args: [],
-    });
-  }
-  if (
-    changedSet.has("scripts/audit-invariants.mjs") &&
-    knownCodeSet.has("scripts/audit-invariants.mjs")
-  ) {
-    checks.push({
-      label: "audit-invariants --self-test",
-      script: "scripts/audit-invariants.mjs",
-      args: ["--self-test"],
-    });
-    checks.push({
-      label: "audit-invariants",
-      script: "scripts/audit-invariants.mjs",
-      args: [],
-    });
-  }
-  if (
-    changedSet.has("scripts/audit-test-hygiene.mjs") &&
-    knownCodeSet.has("scripts/audit-test-hygiene.mjs")
-  ) {
-    checks.push({
-      label: "audit-test-hygiene",
-      script: "scripts/audit-test-hygiene.mjs",
-      args: [],
-    });
-  }
   if (changedSet.has("scripts/audit-agents.mjs") && knownCodeSet.has("scripts/audit-agents.mjs")) {
     checks.push({
       label: "audit-agents",

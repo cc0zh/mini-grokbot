@@ -11,17 +11,17 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { deskRewindCheckpointPreviewSchema } from "../contracts/domain.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import {
   type Checkpoint,
   type CheckpointFileChange,
   type CheckpointKind,
   checkpointSchema,
-  deskRewindCheckpointPreviewSchema,
   diffManifests,
   type FileExplainEntry,
   fileExplainEntrySchema,
-  normalizeWorkspaceRelPath,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import {
   computeTopicConsistentCut,
   readCheckpointTreeManifest,

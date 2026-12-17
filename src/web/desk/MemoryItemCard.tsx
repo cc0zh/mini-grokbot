@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { DeskUpdateMemoryBody, MemoryItem } from "../../contracts/index.js";
+import type { DeskUpdateMemoryBody, MemoryItem } from "../../contracts/memory-schemas.js";
 import { extractWorkspaceFilePaths } from "../state/message-formatters.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
@@ -78,9 +78,10 @@ export function MemoryItemCard({
               onClick={() => {
                 const sum = editSummary.trim();
                 if (!sum) return;
-                void onUpdate(item.id, { summary: sum, detail: editDetail.trim() || sum }).then(
-                  () => setIsEditing(false),
-                );
+                void onUpdate(item.id, {
+                  summary: sum,
+                  detail: editDetail.trim() || sum,
+                }).then(() => setIsEditing(false));
               }}
             >
               保存

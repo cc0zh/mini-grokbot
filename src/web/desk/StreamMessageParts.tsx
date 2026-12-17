@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import type { Message, RunFailure, StageSubagentSummary } from "../../contracts/index.js";
+import type { Message } from "../../contracts/domain.js";
+import type { RunFailure } from "../../contracts/session-state.js";
+import type { StageSubagentSummary } from "../../contracts/workspace-schemas.js";
 import {
   type FoldedEnvelope,
   formatToolReceiptDisplay,

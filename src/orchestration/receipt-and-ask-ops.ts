@@ -1,15 +1,13 @@
 import { randomUUID } from "node:crypto";
+import type { EpochFenceToken, Topic, WorkerSession } from "../contracts/domain.js";
 import type {
-  EpochFenceToken,
   InspectReceiptInput,
   ReplyWorkerAskInput,
-  SessionKind,
   SessionReadMessageItem,
   SessionReadResult,
-  Topic,
   WorkerAskInput,
-  WorkerSession,
-} from "../contracts/index.js";
+} from "../contracts/receipt-schemas.js";
+import type { SessionKind } from "../contracts/session-state.js";
 import {
   type AskRelayState,
   decideAskRoute,

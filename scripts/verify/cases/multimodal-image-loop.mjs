@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
-import { CAPABILITY_PACK_IDS, MAX_IMAGE_RAW_BYTES } from "../../../dist/contracts/index.js";
+import { MAX_IMAGE_RAW_BYTES } from "../../../dist/contracts/attachment-schemas.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 import {
   extractLastUserText,

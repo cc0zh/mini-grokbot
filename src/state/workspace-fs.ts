@@ -13,13 +13,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { TOOL_OUTPUT_MAX_LINES } from "../contracts/tool-output.js";
 import {
   normalizeWorkspaceRelPath,
   type SafeWorkspaceRelPath,
-  TOOL_OUTPUT_MAX_LINES,
-  type WorkspaceEntry,
-  type WorkspacePreview,
-} from "../contracts/index.js";
+} from "../contracts/workspace-path.js";
+import type { WorkspaceEntry, WorkspacePreview } from "../contracts/workspace-schemas.js";
 import { parseDelimitedRows } from "./workspace-browse.js";
 import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
 import {

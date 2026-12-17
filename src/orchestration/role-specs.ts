@@ -1,34 +1,39 @@
 import type {
-  AgentTurnExecutionResult,
-  CowReadonlyMount,
   DeskQueuedUpdate,
   DeskToolActivityEvent,
-  DispatchedWorkerRecord,
-  EmpiricalTurnEvidence,
   EpochFenceToken,
-  MemoryItem,
   Message,
-  RunOwnerKind,
-  SessionKind,
-  SnapshotSandboxMode,
-  ToolExecutionCapture,
-  ToolReceiptReplayRow,
   Topic,
-  TurnPromptContextSpec,
-  TurnToolBindingSpec,
   WorkerReceipt,
   WorkerSession,
-} from "../contracts/index.js";
-import { SCRIPT_EXEC_TOOL_SET } from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type {
+  AgentTurnExecutionResult,
+  TurnPromptContextSpec,
+  TurnToolBindingSpec,
+} from "../contracts/driver-port.js";
+import type { MemoryItem } from "../contracts/memory-schemas.js";
+import type {
+  DispatchedWorkerRecord,
+  EmpiricalTurnEvidence,
+  ToolExecutionCapture,
+  ToolReceiptReplayRow,
+} from "../contracts/receipt-schemas.js";
+import type { RunOwnerKind, SessionKind } from "../contracts/session-state.js";
+import { SCRIPT_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import type { CowReadonlyMount, SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import {
   DispatchPolicy,
   FailurePolicy,
+  LivenessPolicy,
   type RoleCapabilities,
 } from "../governance/execution-policies.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { TodoPolicy } from "../governance/todo-policy.js";
+import { TurnKernel } from "../governance/turn-kernel.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
+import type { DeskStore } from "../state/desk-store.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
@@ -38,7 +43,13 @@ import {
   noticeSenderKind,
   resolveTurnFence,
 } from "./control-role-spec.js";
-import type { DeskRuntimeContext } from "./desk-types.js";
+import type { DeskSseDataMap } from "./desk-events.js";
+import {
+  type DeskRuntimeContext,
+  type OpaqueRoleKind,
+  sealRoleKind,
+  unsealRoleKind,
+} from "./desk-types.js";
 import {
   clearUntouchedStaleTodosOnSettleInTx,
   prepareFailureEmpiricalEvidence,
@@ -93,9 +104,25 @@ function countOkToolExecutions(
   return count;
 }
 
+export { type OpaqueRoleKind, sealRoleKind, unsealRoleKind };
+
+export function resolveOpaqueThreadRole(
+  store: Pick<DeskStore, "getThreadKind">,
+  threadId: string,
+): OpaqueRoleKind | null {
+  const kind = store.getThreadKind(threadId);
+  return kind ? sealRoleKind(kind) : null;
+}
+
+export type RoleBoundSseEventName =
+  | "desk.run_started"
+  | "desk.text_delta"
+  | "desk.thinking_delta"
+  | "desk.tool_activity";
+
 export interface EngineTurnDescriptor {
   readonly threadId: string;
-  readonly sessionKind: SessionKind;
+  readonly roleKind: OpaqueRoleKind;
   readonly runId: string;
   readonly epoch: number;
   readonly fence?: EpochFenceToken | undefined;
@@ -202,7 +229,7 @@ export interface TranslatedRoleTurn {
     | undefined;
 }
 
-export interface RoleSpec {
+export interface RoleSpecCore {
   readonly capabilities: RoleCapabilities;
   prepareTurnInput(ctx: DeskRuntimeContext, turn: EngineTurnDescriptor): PreparedRoleTurn;
   translateTurnResult(
@@ -211,6 +238,39 @@ export interface RoleSpec {
     prepared: PreparedRoleTurn,
     execResult: AgentTurnExecutionResult,
   ): TranslatedRoleTurn;
+}
+
+export interface RoleSpec extends RoleSpecCore {
+  createLivenessState(
+    params: Omit<Parameters<typeof LivenessPolicy.createState>[0], "sessionKind">,
+  ): ReturnType<typeof LivenessPolicy.createState>;
+  reduceTurnFailure(
+    input: Omit<Parameters<typeof TurnKernel.reduceTurnFailure>[0], "sessionKind">,
+    nowStr: string,
+  ): ReturnType<typeof TurnKernel.reduceTurnFailure>;
+  reduceTurnCompletion(
+    input: Omit<Parameters<typeof TurnKernel.reduceTurnCompletion>[0], "sessionKind">,
+    nowStr: string,
+  ): ReturnType<typeof TurnKernel.reduceTurnCompletion>;
+  emitStreamEvent<Name extends RoleBoundSseEventName>(
+    ctx: Pick<DeskRuntimeContext, "emitStreamEvent">,
+    event: Name,
+    data: Omit<DeskSseDataMap[Name], "role">,
+  ): void;
+}
+
+function bindRoleSpec(sessionKind: SessionKind, core: RoleSpecCore): RoleSpec {
+  return {
+    ...core,
+    createLivenessState: (params) => LivenessPolicy.createState({ ...params, sessionKind }),
+    reduceTurnFailure: (input, nowStr) =>
+      TurnKernel.reduceTurnFailure({ ...input, sessionKind }, nowStr),
+    reduceTurnCompletion: (input, nowStr) =>
+      TurnKernel.reduceTurnCompletion({ ...input, sessionKind }, nowStr),
+    emitStreamEvent(ctx, event, data) {
+      ctx.emitStreamEvent(event, { ...data, role: sessionKind } as DeskSseDataMap[typeof event]);
+    },
+  };
 }
 
 function buildDataTurnToolSpec(
@@ -240,23 +300,7 @@ function buildDataTurnToolSpec(
     callerDepth: worker.depth,
     ...(worker.allowedPacks !== null ? { allowedPacks: worker.allowedPacks } : {}),
     ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
-    ...(dataTools.handlers.onExecStart ? { onExecStart: dataTools.handlers.onExecStart } : {}),
-    ...(dataTools.handlers.onExecEnd ? { onExecEnd: dataTools.handlers.onExecEnd } : {}),
-    ...(dataTools.handlers.checkFileWriteFreshness
-      ? { checkFileWriteFreshness: dataTools.handlers.checkFileWriteFreshness }
-      : {}),
-    ...(dataTools.handlers.capturePreScriptReadState
-      ? {
-          capturePreScriptReadState: dataTools.handlers.capturePreScriptReadState,
-        }
-      : {}),
-    ...(dataTools.handlers.reconcilePostScriptReadState
-      ? {
-          reconcilePostScriptReadState: dataTools.handlers.reconcilePostScriptReadState,
-        }
-      : {}),
-    resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
-    handlers: dataTools.handlers,
+    ...dataTools.hooks,
   };
 }
 
@@ -270,7 +314,7 @@ function resolveTopLevelHumanAskFields(
   return humanAskEscalation ? { humanAskEscalation } : {};
 }
 
-function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec {
+function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpecCore {
   const capabilities = DispatchPolicy.resolveCapabilities(sessionKind);
   return {
     capabilities,
@@ -698,11 +742,11 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
 }
 
 const ROLE_SPECS: Readonly<Record<SessionKind, RoleSpec>> = Object.freeze({
-  secretary: createControlPlaneRoleSpec(),
-  coworker: createDataPlaneRoleSpec("coworker"),
-  subagent: createDataPlaneRoleSpec("subagent"),
+  secretary: bindRoleSpec("secretary", createControlPlaneRoleSpec()),
+  coworker: bindRoleSpec("coworker", createDataPlaneRoleSpec("coworker")),
+  subagent: bindRoleSpec("subagent", createDataPlaneRoleSpec("subagent")),
 });
 
-export function resolveRoleSpec(kind: SessionKind): RoleSpec {
-  return ROLE_SPECS[kind];
+export function resolveRoleSpec(kind: OpaqueRoleKind | SessionKind): RoleSpec {
+  return ROLE_SPECS[kind as SessionKind];
 }

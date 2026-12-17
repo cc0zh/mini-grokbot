@@ -1,23 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import {
-  type AgentType,
-  type CapabilityPackId,
-  type Checkpoint,
-  type CheckpointFileChange,
-  type CowReadonlyMount,
-  type ForkPromoteStrategy,
-  normalizeWorkspaceRelPath,
-  type SnapshotConflictEntry,
-  type SnapshotConflictReason,
-  type SnapshotReadSet,
-  type SnapshotRecord,
-  type SnapshotSandboxMode,
-  type SnapshotStatus,
-  type Topic,
-  type WorkspaceManifest,
-} from "../contracts/index.js";
+import type { Topic } from "../contracts/domain.js";
+import type { ForkPromoteStrategy } from "../contracts/session-state.js";
+import type { AgentType, CapabilityPackId } from "../contracts/tool-catalog.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
+import type {
+  Checkpoint,
+  CheckpointFileChange,
+  CowReadonlyMount,
+  SnapshotConflictEntry,
+  SnapshotConflictReason,
+  SnapshotReadSet,
+  SnapshotRecord,
+  SnapshotSandboxMode,
+  SnapshotStatus,
+  WorkspaceManifest,
+} from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { prepareCheckpointDiffAssets, snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";

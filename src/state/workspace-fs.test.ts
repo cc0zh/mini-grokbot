@@ -78,7 +78,10 @@ describe("state/workspace-fs & workspace-query invariants", () => {
       // Second hunk fails -> first hunk must NOT touch disk
       const failedEdit = editWorkspaceFile(root, "sample.ts", {
         edits: [
-          { oldText: "export const alpha = 1;  ", newText: "export const alpha = 10;  " },
+          {
+            oldText: "export const alpha = 1;  ",
+            newText: "export const alpha = 10;  ",
+          },
           { oldText: "non_existent_anchor", newText: "nope" },
         ],
       });
@@ -88,8 +91,14 @@ describe("state/workspace-fs & workspace-query invariants", () => {
       // Valid multi-hunk edit preserves UTF-8 BOM, CRLF line endings, and trailing spaces
       const okEdit = editWorkspaceFile(root, "sample.ts", {
         edits: [
-          { oldText: "export const alpha = 1;  ", newText: "export const alpha = 10;  " },
-          { oldText: "export const beta = 2;\t", newText: "export const beta = 20;\t" },
+          {
+            oldText: "export const alpha = 1;  ",
+            newText: "export const alpha = 10;  ",
+          },
+          {
+            oldText: "export const beta = 2;\t",
+            newText: "export const beta = 20;\t",
+          },
         ],
       });
       expect(okEdit.ok).toBe(true);
@@ -220,7 +229,10 @@ describe("state/workspace-fs & workspace-query invariants", () => {
         ]);
       }
 
-      const range = readWorkspaceFileRange(root, "table.csv", { offset: 2, limit: 1 });
+      const range = readWorkspaceFileRange(root, "table.csv", {
+        offset: 2,
+        limit: 1,
+      });
       expect(range.ok).toBe(true);
       if (range.ok) {
         expect(range.content).toBe("1,2");

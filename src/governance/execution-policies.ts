@@ -4,14 +4,16 @@ import type {
   AttentionPayloadMap,
   NeedDecisionPayload,
   ReadyForReviewPayload,
-  RunFailure,
   ScheduleKind,
   ScheduleStatus,
-  SessionKind,
   StalledOrErrorPayload,
+} from "../contracts/domain.js";
+import type {
+  RunFailure,
+  SessionKind,
   WorkerReceiptStatus,
   WorkerState,
-} from "../contracts/index.js";
+} from "../contracts/session-state.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. FailurePolicy                                                           */

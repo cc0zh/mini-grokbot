@@ -141,7 +141,10 @@ describe("receipt-read-candidates", () => {
     );
     expect(
       unwrapDirectReadBlobContent(
-        JSON.stringify({ workspacePath: "/ws", preview: { content: "preview-body" } }),
+        JSON.stringify({
+          workspacePath: "/ws",
+          preview: { content: "preview-body" },
+        }),
       ),
     ).toBe("preview-body");
     expect(parseGrepShaMap(JSON.stringify({ "src/a.ts": "abc", bad: 123 }))).toEqual({

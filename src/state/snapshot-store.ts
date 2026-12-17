@@ -8,7 +8,7 @@ import {
   type SnapshotStatus,
   snapshotRecordSchema,
   type WorkspaceManifest,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import { nowIso, snapshotFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";
 

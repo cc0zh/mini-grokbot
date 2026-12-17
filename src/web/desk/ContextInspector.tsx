@@ -1,13 +1,13 @@
 "use client";
 
+import type { DeskTopicView } from "../../contracts/desk-views.js";
 import type {
   DeskCreateMemoryBody,
   DeskOpenMemoryMirrorBody,
   DeskOpenMemoryMirrorResponse,
-  DeskTopicView,
   DeskUpdateMemoryBody,
   MemoryItem,
-} from "../../contracts/index.js";
+} from "../../contracts/memory-schemas.js";
 import type { DeskApi } from "../state/desk-api.js";
 import type { FileTouchEntry } from "../state/desk-update-router.js";
 import type { InspectorTab } from "../state/parsers.js";

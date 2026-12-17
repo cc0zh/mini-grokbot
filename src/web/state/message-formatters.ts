@@ -1,9 +1,7 @@
-import {
-  type DeskTurnToolReceipt,
-  getToolCatalogEntry,
-  normalizeWorkspaceRelPath,
-  type UserMessage,
-} from "../../contracts/index.js";
+import type { UserMessage } from "../../contracts/domain.js";
+import { getToolCatalogEntry } from "../../contracts/tool-catalog.js";
+import { normalizeWorkspaceRelPath } from "../../contracts/workspace-path.js";
+import type { DeskTurnToolReceipt } from "../../contracts/workspace-schemas.js";
 import {
   formatOpeningDispatchText,
   parseMessageAttachments,

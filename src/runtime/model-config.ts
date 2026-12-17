@@ -56,11 +56,17 @@ function resolveHotEnvFileSource(
   explicitEnvFilePath?: string,
 ): { envFilePath: string; isProcessExecEnvFile: boolean } | null {
   if (explicitEnvFilePath?.trim()) {
-    return { envFilePath: path.resolve(explicitEnvFilePath.trim()), isProcessExecEnvFile: false };
+    return {
+      envFilePath: path.resolve(explicitEnvFilePath.trim()),
+      isProcessExecEnvFile: false,
+    };
   }
   const deskEnvFile = env.DESK_ENV_FILE?.trim();
   if (deskEnvFile) {
-    return { envFilePath: path.resolve(deskEnvFile), isProcessExecEnvFile: false };
+    return {
+      envFilePath: path.resolve(deskEnvFile),
+      isProcessExecEnvFile: false,
+    };
   }
   if (env === process.env) {
     const fromExec = findProcessExecEnvFilePath();

@@ -1,11 +1,11 @@
-import {
-  type AgentType,
-  escapeXmlAttr,
-  type WorkflowBlueprint,
-  type WorkflowNode,
-  type WorkflowNodeRuntimeState,
-  type WorkflowTaskNode,
-} from "../contracts/index.js";
+import { escapeXmlAttr } from "../contracts/domain.js";
+import type { AgentType } from "../contracts/tool-catalog.js";
+import type {
+  WorkflowBlueprint,
+  WorkflowNode,
+  WorkflowNodeRuntimeState,
+  WorkflowTaskNode,
+} from "../contracts/workflow-schemas.js";
 
 export const UPSTREAM_HANDOFF_MAX_CHARS = 3_200;
 const MAX_HANDOFF_SUMMARY_CHARS = 360;

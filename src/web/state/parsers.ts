@@ -1,11 +1,10 @@
 import {
   ATTACHMENT_TAG_SOURCE,
-  DESK_DISPATCH_END_MARKER,
-  DESK_DISPATCH_MARKER,
   MAX_MESSAGE_ATTACHMENTS,
   SHA256_HEX_REGEX,
-  type WorkspaceEntry,
-} from "../../contracts/index.js";
+} from "../../contracts/attachment-schemas.js";
+import { DESK_DISPATCH_END_MARKER, DESK_DISPATCH_MARKER } from "../../contracts/domain.js";
+import type { WorkspaceEntry } from "../../contracts/workspace-schemas.js";
 
 export type ThemeMode = "light" | "dark" | "system";
 export type InspectorTab = "files" | "memory";
@@ -342,7 +341,14 @@ export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
       const o = oldCursor > 0 ? String(oldCursor++) : "";
       const n = newCursor > 0 ? String(newCursor++) : "";
       const text = raw.startsWith(" ") ? raw.slice(1) : raw;
-      hunkBuf.push({ key: `ctx:${seq}`, kind: "ctx", oldNum: o, newNum: n, sigil: " ", text });
+      hunkBuf.push({
+        key: `ctx:${seq}`,
+        kind: "ctx",
+        oldNum: o,
+        newNum: n,
+        sigil: " ",
+        text,
+      });
     }
   }
   flushDiffHunk(hunkBuf, parsed);

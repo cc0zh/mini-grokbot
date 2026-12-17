@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
-import type {
-  AttentionItem,
-  DeskSessionSnapshot,
-  DeskSnapshot,
-  MemoryItem,
-  WorkflowRunSummary,
-} from "../../../dist/contracts/index.js";
+import type { DeskSessionSnapshot, DeskSnapshot } from "../../../dist/contracts/desk-views.js";
+import type { AttentionItem } from "../../../dist/contracts/domain.js";
+import type { MemoryItem } from "../../../dist/contracts/memory-schemas.js";
+import type { WorkflowRunSummary } from "../../../dist/contracts/workflow-schemas.js";
 import {
   collectVisibleWorkflows,
   resolveChoiceShortcutAction,

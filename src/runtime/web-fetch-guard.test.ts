@@ -135,10 +135,16 @@ describe("web-fetch-guard", () => {
   it("enforces per-hop redirect SSRF validation, cross-origin sensitive header stripping, 303 POST->GET downgrade, loop & hop caps over real loopback HTTP", async () => {
     expect(MAX_WEB_FETCH_REDIRECTS).toBe(5);
 
-    const originALogs: Array<{ url: string; method: string; headers: Record<string, unknown> }> =
-      [];
-    const originBLogs: Array<{ url: string; method: string; headers: Record<string, unknown> }> =
-      [];
+    const originALogs: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, unknown>;
+    }> = [];
+    const originBLogs: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, unknown>;
+    }> = [];
     let trapHits = 0;
     let portA = 0;
     let portB = 0;
@@ -161,7 +167,9 @@ describe("web-fetch-guard", () => {
       const u = new URL(req.url ?? "/", `http://127.0.0.1:${portB}`);
       if (u.pathname === "/bounce-back") {
         const tok = u.searchParams.get("tok") ?? "0";
-        res.writeHead(302, { Location: `http://127.0.0.1:${portA}/final?tok=${tok}` });
+        res.writeHead(302, {
+          Location: `http://127.0.0.1:${portA}/final?tok=${tok}`,
+        });
         res.end();
         return;
       }
@@ -179,7 +187,9 @@ describe("web-fetch-guard", () => {
       const u = new URL(req.url ?? "/", `http://127.0.0.1:${portA}`);
       if (u.pathname === "/start-cross") {
         const tok = u.searchParams.get("tok") ?? "0";
-        res.writeHead(302, { Location: `http://127.0.0.1:${portB}/bounce-back?tok=${tok}` });
+        res.writeHead(302, {
+          Location: `http://127.0.0.1:${portB}/bounce-back?tok=${tok}`,
+        });
         res.end("hop");
         return;
       }
@@ -278,7 +288,9 @@ describe("web-fetch-guard", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ x: 1 }),
       });
-      expect((await res303.response.json()) as { method: string }).toEqual({ method: "GET" });
+      expect((await res303.response.json()) as { method: string }).toEqual({
+        method: "GET",
+      });
 
       const ok5 = await guardedWebFetch(`http://127.0.0.1:${portA}/chain/0/5`, {
         allowedLoopbackOriginsForTesting: allowedOrigins,

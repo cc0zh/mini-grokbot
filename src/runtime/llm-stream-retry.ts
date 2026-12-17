@@ -6,6 +6,7 @@ import {
   createAssistantMessageEventStream,
   type Model,
 } from "@earendil-works/pi-ai";
+import { startUnrefTimer } from "../contracts/timers.js";
 
 export const DEFAULT_LLM_STREAM_MAX_RETRIES = 2;
 const DEFAULT_BASE_DELAY_MS = 400;
@@ -82,14 +83,13 @@ function sleepAbortable(delayMs: number, signal: AbortSignal): Promise<"ok" | "a
   if (delayMs <= 0) return Promise.resolve("ok");
   return new Promise((resolve) => {
     const onAbort = () => {
-      clearTimeout(timer);
+      timer.clear();
       resolve("aborted");
     };
-    const timer = setTimeout(() => {
+    const timer = startUnrefTimer(() => {
       signal.removeEventListener("abort", onAbort);
       resolve("ok");
     }, delayMs);
-    timer.unref();
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }

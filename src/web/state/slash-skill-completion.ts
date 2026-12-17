@@ -1,4 +1,4 @@
-import type { PublicSkillMeta, SkillOrigin } from "../../contracts/index.js";
+import type { PublicSkillMeta, SkillOrigin } from "../../contracts/skill-schemas.js";
 
 /**
  * Strictly isomorphic to backend LEADING_SKILL_INVOCATION_RE:

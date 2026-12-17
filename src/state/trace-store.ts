@@ -1,19 +1,15 @@
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { DeskQueuedUpdate, Message, Topic, WorkerReceipt } from "../contracts/domain.js";
+import type { MemoryItem } from "../contracts/memory-schemas.js";
+import type { SessionKind, WorkerState } from "../contracts/session-state.js";
 import type {
-  DeskQueuedUpdate,
-  MemoryItem,
-  Message,
-  SessionKind,
-  Topic,
   TraceSeedState,
   TraceSeedThread,
   TraceWorkspaceManifestEntry,
   TurnTraceBundle,
-  WorkerReceipt,
-  WorkerState,
-} from "../contracts/index.js";
+} from "../contracts/trace-schemas.js";
 import { listMemoryItems } from "./memory.js";
 import { decodeText } from "./sql-primitives.js";
 import { getTaskMeta } from "./task-meta.js";
@@ -26,7 +22,7 @@ interface RawThreadRow {
   id: string;
   name: string;
   session_kind: SessionKind;
-  agent_type: import("../contracts/index.js").AgentType;
+  agent_type: import("../contracts/tool-catalog.js").AgentType;
   topic_id: string | null;
   parent_thread_id: string | null;
   workflow_run_id: string | null;

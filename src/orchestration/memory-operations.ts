@@ -1,11 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
+import type { EpochFenceToken } from "../contracts/domain.js";
 import {
   type DeskCreateMemoryBody,
   type DeskDeleteMemoryResponse,
   type DeskListMemoryResponse,
   type DeskOpenMemoryMirrorBody,
   type DeskUpdateMemoryBody,
-  type EpochFenceToken,
   type MemoryFileLivenessDecision,
   type MemoryItem,
   type MemoryKind,
@@ -14,10 +14,10 @@ import {
   type MemoryStatus,
   type MemorySummaryItem,
   memorySummaryItemSchema,
-  type SessionKind,
-  type SnapshotSandboxMode,
   type StoredMemoryRecord,
-} from "../contracts/index.js";
+} from "../contracts/memory-schemas.js";
+import type { SessionKind } from "../contracts/session-state.js";
+import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { toMemorySummaryItem } from "../state/memory.js";

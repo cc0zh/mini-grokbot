@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
+import type { ForkPromoteStrategy } from "../contracts/session-state.js";
+import type { CapabilityPackId } from "../contracts/tool-catalog.js";
 import type {
-  CapabilityPackId,
-  ForkPromoteStrategy,
   WorkflowBlueprint,
   WorkflowEffect,
   WorkflowNode,
@@ -13,8 +13,8 @@ import type {
   WorkflowRunSummary,
   WorkflowTriggerSource,
   WorkflowValidationError,
-  WorkspaceManifest,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
+import type { WorkspaceManifest } from "../contracts/workspace-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import { parseCriticVerdict, WORKFLOW_PRESETS } from "../governance/workflow-presets.js";

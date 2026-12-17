@@ -8,6 +8,7 @@ import {
   type ToolExecutionMode,
 } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, StopReason } from "@earendil-works/pi-ai";
+import type { VisionHydrationOptions } from "../contracts/attachment-port.js";
 import {
   DESK_STEER_CLOSE_TAG,
   DESK_STEER_OPEN_TAG,
@@ -17,10 +18,9 @@ import {
   type SessionActivityEvent,
   type SessionActivityType,
   type SessionProgressCause,
-  type ToolExecutionCapture,
-  type TurnTraceCollector,
-  type VisionHydrationOptions,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
+import type { TurnTraceCollector } from "../contracts/trace-schemas.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
 import { hydrateUserMessageContent } from "./desk-context.js";
 import { formatToolDetail } from "./desk-formatters.js";

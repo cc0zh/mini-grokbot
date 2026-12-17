@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { AttentionItem } from "../../contracts/domain.js";
+import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
 import type {
-  AttentionItem,
   DeskContextTelemetry,
-  DeskResolveAttentionDecision,
   DeskSnapshotFileDiffResponse,
-  DeskTopicView,
   RewindCheckpointMode,
-} from "../../contracts/index.js";
+} from "../../contracts/workspace-schemas.js";
 import { createDeskApi, type DeskApi, DeskHttpError } from "./desk-api.js";
 import {
   buildSettledChoiceRecord,
@@ -120,7 +120,12 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   const bootstrapPromiseRef = useRef<Promise<unknown> | null>(null);
 
   useEffect(() => {
-    deskStorage.writeNavState({ activeThreadId, selectedTopicId, inspectorOpen, inspectorTab });
+    deskStorage.writeNavState({
+      activeThreadId,
+      selectedTopicId,
+      inspectorOpen,
+      inspectorTab,
+    });
   }, [activeThreadId, selectedTopicId, inspectorOpen, inspectorTab]);
 
   const effectiveTopic: DeskTopicView | null = useMemo(() => {
@@ -144,7 +149,12 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     async (topicId: string) => {
       if (!topicId) return;
       const gen = (projRef.current.checkpointReqGenByTopic[topicId] ?? 0) + 1;
-      dispatchProj({ type: "begin_aux_sync", kind: "checkpoints", topicId, gen });
+      dispatchProj({
+        type: "begin_aux_sync",
+        kind: "checkpoints",
+        topicId,
+        gen,
+      });
       try {
         const cpRes = await api.listCheckpoints(topicId);
         dispatchProj({
@@ -204,7 +214,12 @@ export function useDeskStore(request: typeof fetch, credential: string) {
           status: "all",
           ...(q.trim() ? { q: q.trim() } : {}),
         });
-        dispatchProj({ type: "receive_memory_response", gen, query: q, items: res.items });
+        dispatchProj({
+          type: "receive_memory_response",
+          gen,
+          query: q,
+          items: res.items,
+        });
       } catch {
         // Ignore transient memory fetch errors.
       }
@@ -244,7 +259,11 @@ export function useDeskStore(request: typeof fetch, credential: string) {
           targetThreadId,
           targetThreadId === "secretary" ? preferredTopic || undefined : undefined,
         );
-        dispatchProj({ type: "receive_session_response", req, session: nextSession });
+        dispatchProj({
+          type: "receive_session_response",
+          req,
+          session: nextSession,
+        });
         return nextSession;
       } catch (err) {
         if (
@@ -293,7 +312,11 @@ export function useDeskStore(request: typeof fetch, credential: string) {
           validThread,
           validThread === "secretary" ? preferredTopic : undefined,
         );
-        dispatchProj({ type: "receive_session_response", req, session: nextSession });
+        dispatchProj({
+          type: "receive_session_response",
+          req,
+          session: nextSession,
+        });
 
         const topicToLoad = nextSession.topic?.id ?? preferredTopic ?? "";
         const auxTopics = collectSyncAuxTopicIds(
@@ -368,7 +391,10 @@ export function useDeskStore(request: typeof fetch, credential: string) {
             const plan = planDeskUpdatedRefresh(evt, curThread, effectiveTopicIdRef.current);
             if (plan.selectTopicId) {
               prevSecretaryTopicRef.current = plan.selectTopicId;
-              dispatchProj({ type: "select_topic", topicId: plan.selectTopicId });
+              dispatchProj({
+                type: "select_topic",
+                topicId: plan.selectTopicId,
+              });
             }
             if (plan.refreshMemory) void refreshMemory();
             if (plan.refreshDesk) void refreshDeskOnly();
@@ -386,7 +412,9 @@ export function useDeskStore(request: typeof fetch, credential: string) {
           },
           onResyncRequired: async () => {
             await Promise.all([
-              refreshDeskAndSession(projRef.current.activeThreadId, { isResync: true }),
+              refreshDeskAndSession(projRef.current.activeThreadId, {
+                isResync: true,
+              }),
               refreshMemory(projRef.current.memoryQuery),
             ]);
             setWorkspaceRefreshTick((n) => n + 1);
@@ -612,7 +640,12 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       if (topicId) dispatchProj({ type: "select_topic", topicId });
       setBranchDiff(null);
       if (relPath) {
-        setRequestedFileTarget({ path: relPath, line, endLine, nonce: Date.now() });
+        setRequestedFileTarget({
+          path: relPath,
+          line,
+          endLine,
+          nonce: Date.now(),
+        });
       }
       setInspectorTab("files");
       setInspectorOpen(true);
@@ -766,7 +799,10 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   const rewindToCheckpoint = useCallback(
     async (
       checkpointId: string,
-      options?: { mode?: RewindCheckpointMode; revertMemoryIds?: readonly string[] },
+      options?: {
+        mode?: RewindCheckpointMode;
+        revertMemoryIds?: readonly string[];
+      },
     ) => {
       setBusyActionId(checkpointId);
       setBannerError("");

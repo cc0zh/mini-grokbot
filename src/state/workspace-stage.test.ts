@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { diffManifests } from "../contracts/index.js";
+import { diffManifests } from "../contracts/workspace-schemas.js";
 import {
   commitPreparedCheckpoint,
   listPendingRewindStageDirs,

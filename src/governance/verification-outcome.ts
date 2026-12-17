@@ -1,8 +1,5 @@
-import type {
-  ObservedFileMutation,
-  ObservedScriptRun,
-  VerificationStatus,
-} from "../contracts/index.js";
+import type { ObservedFileMutation, ObservedScriptRun } from "../contracts/receipt-schemas.js";
+import type { VerificationStatus } from "../contracts/session-state.js";
 
 export interface VerificationOutcomeResult {
   readonly verificationStatus: VerificationStatus;

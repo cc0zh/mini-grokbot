@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { estimateTextTokens } from "../contracts/domain.js";
 import {
   DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
   type DiscoveredSkillMeta,
-  estimateTextTokens,
-} from "../contracts/index.js";
+} from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "./skill-policy.js";
 
 function makeRng(seed: number): () => number {

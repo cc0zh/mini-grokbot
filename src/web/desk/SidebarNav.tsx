@@ -1,7 +1,7 @@
 "use client";
 
 import { memo, useState } from "react";
-import type { DeskRuntimeInfo, DeskWorkerSummary } from "../../contracts/index.js";
+import type { DeskRuntimeInfo, DeskWorkerSummary } from "../../contracts/domain.js";
 import type { SidebarTopicEntry } from "../state/desk-view-model.js";
 import type { ThemeMode } from "../state/parsers.js";
 import { IconButton } from "../ui/icon-button.js";

@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { normalizeWorkspaceRelPath } from "../contracts/index.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import {
   ensureWorkspaceDeskDirs,
   materializeCowSandbox,

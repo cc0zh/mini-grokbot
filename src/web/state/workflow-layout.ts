@@ -3,7 +3,7 @@ import type {
   WorkflowNode,
   WorkflowNodeRuntimeState,
   WorkflowNodeStatus,
-} from "../../contracts/index.js";
+} from "../../contracts/workflow-schemas.js";
 
 export interface WorkflowRuntimeLike {
   readonly blueprint: WorkflowBlueprint;
@@ -133,7 +133,13 @@ function buildForwardBezier(from: WorkflowNodeBox, to: WorkflowNodeBox): string 
 
 export function computeWorkflowLayout(blueprint: WorkflowBlueprint): WorkflowTopologyLayout {
   if (blueprint.nodes.length === 0) {
-    return { width: 584, height: 96, nodes: [], forwardPaths: [], loopArcs: [] };
+    return {
+      width: 584,
+      height: 96,
+      nodes: [],
+      forwardPaths: [],
+      loopArcs: [],
+    };
   }
 
   const { adj, branchHintByNode } = buildForwardAdjacency(blueprint);
@@ -244,7 +250,13 @@ export function computeWorkflowLayout(blueprint: WorkflowBlueprint): WorkflowTop
     ];
   });
 
-  return { width: totalWidth, height: Math.round(totalHeight), nodes, forwardPaths, loopArcs };
+  return {
+    width: totalWidth,
+    height: Math.round(totalHeight),
+    nodes,
+    forwardPaths,
+    loopArcs,
+  };
 }
 
 export function extractNodeStatesForNode(

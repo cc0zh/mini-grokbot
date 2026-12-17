@@ -4,7 +4,7 @@ import {
   deskAttachmentMetaSchema,
   deskUploadAttachmentBodySchema,
 } from "./attachment-schemas.js";
-import { agentTypeSchema, contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
+import { contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
 import {
   createTopicBodySchema,
   deskBrowseDirectoriesResponseSchema,
@@ -48,6 +48,7 @@ import {
   deskUpdateMemoryBodySchema,
   memoryItemSchema,
 } from "./memory-schemas.js";
+import { agentTypeSchema } from "./tool-catalog.js";
 import {
   deskListWorkflowsResponseSchema,
   deskWorkflowActionResponseSchema,

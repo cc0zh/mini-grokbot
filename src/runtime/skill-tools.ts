@@ -8,33 +8,15 @@ import {
   statSync,
 } from "node:fs";
 import path from "node:path";
-import { z } from "zod";
 import {
-  type ActivateSkillInput,
   type ActivateSkillResult,
-  activateSkillInputSchema,
   type DiscoveredSkillMeta,
   type FrozenSkillCatalog,
   MAX_SKILL_BODY_CHARS,
-  type ToolHandlerMap,
-} from "../contracts/index.js";
+} from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
-
-export const SKILL_TOOL_SCHEMAS = {
-  activateSkill: z.toJSONSchema(activateSkillInputSchema, { io: "input" }),
-};
-
-export const SKILL_TOOL_PARSERS = {
-  activateSkill: (args: unknown) => activateSkillInputSchema.parse(args),
-};
-
-export interface SkillToolRuntimeContext {
-  toolHandlers?: ToolHandlerMap;
-  beforeToolExecution?: (toolName: string) => Promise<void>;
-  activateSkill?(input: ActivateSkillInput): ActivateSkillResult;
-}
 
 export function isStrictlyInsideDir(parentReal: string, targetReal: string): boolean {
   const rel = path.relative(parentReal, targetReal);
@@ -287,25 +269,4 @@ export function executeActivateSkill(input: {
       message: err instanceof Error ? err.message : String(err),
     };
   }
-}
-
-export async function runActivateSkillTool(context: SkillToolRuntimeContext, args: unknown) {
-  await context.beforeToolExecution?.("activate_skill");
-  const parsed = activateSkillInputSchema.parse(args);
-  const fn = context.toolHandlers?.activate_skill ?? context.activateSkill;
-  const result = fn
-    ? await fn({
-        name: parsed.name,
-        ...(parsed.resourcePath !== undefined ? { resourcePath: parsed.resourcePath } : {}),
-      })
-    : {
-        ok: false as const,
-        code: "skill_not_found" as const,
-        message: "Skill runtime is unavailable in this session.",
-      };
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(result) }],
-    details: result,
-    isError: (result as { ok?: boolean }).ok === false,
-  };
 }

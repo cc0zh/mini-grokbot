@@ -1,43 +1,52 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+export type SqliteDatabase = DatabaseSync;
+
 import {
-  agentTypeSchema,
   attentionItemStatusSchema,
   attentionItemTypeSchema,
-  mailboxSignalKindSchema,
+  scheduleKindSchema,
+  scheduleStatusSchema,
+} from "../contracts/domain.js";
+import {
   mainlineMemoryStatusSchema,
   memoryCompactionBatchStatusSchema,
   memoryDirtyReasonSchema,
   memoryKindSchema,
   memoryScopeSchema,
   memorySourceSchema,
-  messageSenderKindSchema,
-  runFailureSchema,
-  runOwnerKindSchema,
+} from "../contracts/memory-schemas.js";
+import {
+  MAILBOX_SIGNAL_KINDS,
+  MESSAGE_SENDER_KINDS,
+  RUN_FAILURES,
+  RUN_OWNER_KINDS,
+  RUN_STATUSES,
   runStatusSchema,
-  scheduleKindSchema,
-  scheduleStatusSchema,
-  sessionKindSchema,
-  snapshotSandboxModeSchema,
-  snapshotStatusSchema,
-  workerAskRelayStatusSchema,
-  workerStateSchema,
+  SESSION_KINDS,
+  WORKER_ASK_RELAY_STATUSES,
+  WORKER_STATES,
+} from "../contracts/session-state.js";
+import { AGENT_TYPE_IDS } from "../contracts/tool-catalog.js";
+import {
   workflowPresetSourceSchema,
   workflowRunStatusSchema,
   workflowTriggerSourceSchema,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
+import { snapshotSandboxModeSchema, snapshotStatusSchema } from "../contracts/workspace-schemas.js";
 import { sqlEnumList } from "./sql-primitives.js";
 
 export const SCHEMA_VERSION = 1;
 
-const runStatuses = sqlEnumList(runStatusSchema.options);
-const runFailures = sqlEnumList(runFailureSchema.options);
-const runOwnerKinds = sqlEnumList(runOwnerKindSchema.options);
-const sessionKinds = sqlEnumList(sessionKindSchema.options);
-const agentTypes = sqlEnumList(agentTypeSchema.options);
-const messageSenderKinds = sqlEnumList(messageSenderKindSchema.options);
-const workerStates = sqlEnumList(workerStateSchema.options);
+const runStatuses = sqlEnumList(RUN_STATUSES);
+const runFailures = sqlEnumList(RUN_FAILURES);
+const runOwnerKinds = sqlEnumList(RUN_OWNER_KINDS);
+const sessionKinds = sqlEnumList(SESSION_KINDS);
+const agentTypes = sqlEnumList(AGENT_TYPE_IDS);
+const messageSenderKinds = sqlEnumList(MESSAGE_SENDER_KINDS);
+const workerStates = sqlEnumList(WORKER_STATES);
 const attentionTypes = sqlEnumList(attentionItemTypeSchema.options);
 const attentionStatuses = sqlEnumList(attentionItemStatusSchema.options);
 const scheduleKinds = sqlEnumList(scheduleKindSchema.options);
@@ -48,8 +57,8 @@ const memorySources = sqlEnumList(memorySourceSchema.options);
 const memoryStatuses = sqlEnumList(mainlineMemoryStatusSchema.options);
 const memoryDirtyReasons = sqlEnumList(memoryDirtyReasonSchema.options);
 const memoryCompactionBatchStatuses = sqlEnumList(memoryCompactionBatchStatusSchema.options);
-const mailboxKinds = sqlEnumList(mailboxSignalKindSchema.options);
-const askRelayStatuses = sqlEnumList(workerAskRelayStatusSchema.options);
+const mailboxKinds = sqlEnumList(MAILBOX_SIGNAL_KINDS);
+const askRelayStatuses = sqlEnumList(WORKER_ASK_RELAY_STATUSES);
 const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
 const snapshotStatuses = sqlEnumList(snapshotStatusSchema.options);
 const workflowRunStatuses = sqlEnumList(workflowRunStatusSchema.options);
@@ -467,85 +476,96 @@ const schema = `
     ON tool_receipts(thread_id, run_id, seq ASC);
 `;
 
-function hasSchemaTable(db: DatabaseSync, tableName: string): boolean {
-  return Boolean(
-    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName),
-  );
+function splitTopLevelSqlItems(body: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+    } else if (ch === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts;
 }
 
-function hasSchemaColumns(
-  db: DatabaseSync,
-  pragmaSql:
-    | "PRAGMA table_info(topics)"
-    | "PRAGMA table_info(threads)"
-    | "PRAGMA table_info(runs)"
-    | "PRAGMA table_info(messages)"
-    | "PRAGMA table_info(worker_ask_relays)"
-    | "PRAGMA table_info(schedules)"
-    | "PRAGMA table_info(workflow_runs)"
-    | "PRAGMA table_info(memory_items)"
-    | "PRAGMA table_info(tool_receipts)",
-  required: readonly string[],
-): boolean {
-  const existing = new Set(
-    db
-      .prepare(pragmaSql)
-      .all()
-      .map((row) => String(row.name)),
-  );
-  return required.every((col) => existing.has(col));
+export function parseSchemaDdlTables(ddl: string): {
+  readonly strictTables: ReadonlyMap<string, readonly string[]>;
+  readonly virtualTables: ReadonlySet<string>;
+} {
+  const strictTables = new Map<string, readonly string[]>();
+  const virtualTables = new Set<string>();
+  const headerRe =
+    /CREATE\s+(VIRTUAL\s+)?TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z0-9_]+)(?:\s+USING\s+[a-z0-9_]+)?\s*\(/gi;
+  for (let m = headerRe.exec(ddl); m !== null; m = headerRe.exec(ddl)) {
+    const isVirtual = Boolean(m[1]);
+    const tableName = m[2];
+    if (!tableName) continue;
+    const openParenIdx = headerRe.lastIndex - 1;
+    let depth = 1;
+    let quote = "";
+    let idx = openParenIdx + 1;
+    while (idx < ddl.length && depth > 0) {
+      const ch = ddl[idx];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      idx += 1;
+    }
+    if (isVirtual) {
+      virtualTables.add(tableName);
+      continue;
+    }
+    const cols: string[] = [];
+    for (const rawItem of splitTopLevelSqlItems(ddl.slice(openParenIdx + 1, idx - 1))) {
+      const item = rawItem.trim();
+      if (!item || /^(?:PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|CONSTRAINT)\b/i.test(item)) {
+        continue;
+      }
+      const colMatch = /^([a-z0-9_]+)\s+/i.exec(item);
+      if (colMatch?.[1]) cols.push(colMatch[1]);
+    }
+    strictTables.set(tableName, Object.freeze(cols));
+  }
+  return { strictTables, virtualTables };
 }
+
+export const EXPECTED_SCHEMA_TABLES = parseSchemaDdlTables(schema);
 
 function isCurrentSchemaVersion(db: DatabaseSync, initialVersion: number): boolean {
-  return (
-    initialVersion === SCHEMA_VERSION &&
-    hasSchemaTable(db, "session_mailbox") &&
-    hasSchemaTable(db, "snapshots") &&
-    hasSchemaTable(db, "workflow_runs") &&
-    !hasSchemaColumns(db, "PRAGMA table_info(topics)", ["stages_json"]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(threads)", [
-      "agent_type",
-      "workflow_run_id",
-      "workflow_node_id",
-      "dismissed_at",
-      "depth",
-      "active_snapshot_id",
-      "allowed_packs_json",
-    ]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(messages)", ["sender_kind", "thinking_text"]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(worker_ask_relays)", ["recommended_index"]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(schedules)", [
-      "workflow_preset_id",
-      "workflow_args_json",
-    ]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(workflow_runs)", [
-      "preset_source",
-      "trigger_source",
-      "schedule_id",
-      "stopped_by_user",
-    ]) &&
-    hasSchemaTable(db, "memory_tombstones") &&
-    hasSchemaTable(db, "memory_funnel_stats") &&
-    hasSchemaTable(db, "memory_compaction_watermarks") &&
-    hasSchemaTable(db, "memory_compaction_batches") &&
-    hasSchemaTable(db, "memory_compaction_dead_letters") &&
-    hasSchemaColumns(db, "PRAGMA table_info(runs)", [
-      "failure_detail",
-      "input_tokens",
-      "output_tokens",
-      "cache_read_tokens",
-      "cache_write_tokens",
-    ]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(tool_receipts)", ["llm_turn_index"]) &&
-    hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
-      "keywords",
-      "rel_path",
-      "file_sha256",
-      "dirty_reason",
-      "appearances",
-      "hit_count",
-    ])
-  );
+  if (initialVersion !== SCHEMA_VERSION) return false;
+  const hasTableStmt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  for (const virtualName of EXPECTED_SCHEMA_TABLES.virtualTables) {
+    if (!hasTableStmt.get(virtualName)) return false;
+  }
+  const colsStmt = db.prepare("SELECT name FROM pragma_table_info(?)");
+  for (const [tableName, expectedCols] of EXPECTED_SCHEMA_TABLES.strictTables) {
+    if (!hasTableStmt.get(tableName)) return false;
+    const existing = new Set(colsStmt.all(tableName).map((row) => String(row.name)));
+    if (existing.size !== expectedCols.length || !expectedCols.every((c) => existing.has(c))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function openDatabase(path: string): DatabaseSync {

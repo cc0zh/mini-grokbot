@@ -1,11 +1,11 @@
 import type {
-  Checkpoint,
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
-  MemoryItem,
-  WorkflowRunSummary,
-} from "../../contracts/index.js";
+} from "../../contracts/desk-views.js";
+import type { MemoryItem } from "../../contracts/memory-schemas.js";
+import type { WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
+import type { Checkpoint } from "../../contracts/workspace-schemas.js";
 import type {
   DeskSseRunFinishedData,
   DeskSseRunStartedData,
@@ -193,8 +193,15 @@ export type DeskProjectionAction =
   | { readonly type: "activate_created_topic"; readonly topic: DeskTopicView }
   | { readonly type: "set_memory_query"; readonly query: string }
   | { readonly type: "begin_desk_sync"; readonly gen: number }
-  | { readonly type: "receive_desk_response"; readonly gen: number; readonly desk: DeskSnapshot }
-  | { readonly type: "begin_session_sync"; readonly req: SessionSyncRequestMeta }
+  | {
+      readonly type: "receive_desk_response";
+      readonly gen: number;
+      readonly desk: DeskSnapshot;
+    }
+  | {
+      readonly type: "begin_session_sync";
+      readonly req: SessionSyncRequestMeta;
+    }
   | {
       readonly type: "receive_session_response";
       readonly req: SessionSyncRequestMeta;
@@ -227,8 +234,14 @@ export type DeskProjectionAction =
     }
   | { readonly type: "sse_run_started"; readonly evt: DeskSseRunStartedData }
   | { readonly type: "sse_text_delta"; readonly evt: DeskSseTextDeltaData }
-  | { readonly type: "sse_thinking_delta"; readonly evt: DeskSseThinkingDeltaData }
-  | { readonly type: "sse_tool_activity"; readonly evt: DeskSseToolActivityData }
+  | {
+      readonly type: "sse_thinking_delta";
+      readonly evt: DeskSseThinkingDeltaData;
+    }
+  | {
+      readonly type: "sse_tool_activity";
+      readonly evt: DeskSseToolActivityData;
+    }
   | { readonly type: "sse_run_finished"; readonly evt: DeskSseRunFinishedData };
 
 function applyDeskResponse(
@@ -311,8 +324,14 @@ function applySseStreamUpdate(
   action:
     | { readonly type: "sse_run_started"; readonly evt: DeskSseRunStartedData }
     | { readonly type: "sse_text_delta"; readonly evt: DeskSseTextDeltaData }
-    | { readonly type: "sse_thinking_delta"; readonly evt: DeskSseThinkingDeltaData }
-    | { readonly type: "sse_tool_activity"; readonly evt: DeskSseToolActivityData },
+    | {
+        readonly type: "sse_thinking_delta";
+        readonly evt: DeskSseThinkingDeltaData;
+      }
+    | {
+        readonly type: "sse_tool_activity";
+        readonly evt: DeskSseToolActivityData;
+      },
 ): DeskProjectionState {
   const { threadId, runId } = action.evt;
   if (state.settledRunIds.includes(runId)) return state;
@@ -398,7 +417,9 @@ function applyNavAction(
   state: DeskProjectionState,
   action: Extract<
     DeskProjectionAction,
-    { type: "select_thread" | "select_topic" | "activate_created_topic" | "set_memory_query" }
+    {
+      type: "select_thread" | "select_topic" | "activate_created_topic" | "set_memory_query";
+    }
   >,
 ): DeskProjectionState {
   if (action.type === "activate_created_topic") {
@@ -443,7 +464,11 @@ function applyNavAction(
         state.activeThreadId === "secretary" ? state.sessionReqGen + 1 : state.sessionReqGen,
     };
   }
-  return { ...state, memoryQuery: action.query, memoryReqGen: state.memoryReqGen + 1 };
+  return {
+    ...state,
+    memoryQuery: action.query,
+    memoryReqGen: state.memoryReqGen + 1,
+  };
 }
 
 function applyAuxSyncAction(
@@ -470,7 +495,10 @@ function applyAuxSyncAction(
   if (action.type === "begin_aux_sync") {
     const map =
       action.kind === "workflows" ? state.workflowReqGenByTopic : state.checkpointReqGenByTopic;
-    const nextMap = { ...map, [action.topicId]: Math.max(map[action.topicId] ?? 0, action.gen) };
+    const nextMap = {
+      ...map,
+      [action.topicId]: Math.max(map[action.topicId] ?? 0, action.gen),
+    };
     return action.kind === "workflows"
       ? { ...state, workflowReqGenByTopic: nextMap }
       : { ...state, checkpointReqGenByTopic: nextMap };
@@ -489,7 +517,10 @@ function applyAuxSyncAction(
   if (action.gen !== (state.checkpointReqGenByTopic[action.topicId] ?? 0)) return state;
   return {
     ...state,
-    checkpointsByTopic: { ...state.checkpointsByTopic, [action.topicId]: action.checkpoints },
+    checkpointsByTopic: {
+      ...state.checkpointsByTopic,
+      [action.topicId]: action.checkpoints,
+    },
   };
 }
 
@@ -512,7 +543,10 @@ export function reduceDeskProjection(
     return applyDeskResponse(state, action.gen, action.desk);
   }
   if (action.type === "begin_session_sync") {
-    return { ...state, sessionReqGen: Math.max(state.sessionReqGen, action.req.gen) };
+    return {
+      ...state,
+      sessionReqGen: Math.max(state.sessionReqGen, action.req.gen),
+    };
   }
   if (action.type === "receive_session_response") {
     return applySessionResponse(state, action.req, action.session);

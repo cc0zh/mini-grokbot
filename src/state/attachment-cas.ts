@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { AttachmentCasPort, AttachmentCasRecord } from "../contracts/attachment-port.js";
 import {
-  type AttachmentCasPort,
-  type AttachmentCasRecord,
   type DeskAttachmentMeta,
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
-} from "../contracts/index.js";
+} from "../contracts/attachment-schemas.js";
 
 const EXT_TO_MIME: ReadonlyArray<readonly [string, RasterImageMimeType]> = [
   ["png", "image/png"],

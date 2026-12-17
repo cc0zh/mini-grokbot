@@ -28,7 +28,7 @@ const { buildRequested, runCheck, snap, printSummary } = await createE2eContext(
 ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { createService } = await import("../dist/transport/service.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/tool-catalog.js");
 
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-e2e-todo-slash-"));
 const dbPath = join(tempDir, "todo-slash.sqlite");

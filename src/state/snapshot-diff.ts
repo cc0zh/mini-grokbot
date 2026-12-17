@@ -1,16 +1,18 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { TOOL_OUTPUT_MAX_LINES } from "../contracts/tool-output.js";
+import {
+  normalizeWorkspaceRelPath,
+  type SafeWorkspaceRelPath,
+} from "../contracts/workspace-path.js";
 import {
   type DeskSnapshotFileDiffResponse,
   deskSnapshotFileDiffResponseSchema,
-  normalizeWorkspaceRelPath,
-  type SafeWorkspaceRelPath,
   type SnapshotDiffChangeKind,
   type SnapshotRecord,
   type SnapshotVerifyReceiptExcerpt,
-  TOOL_OUTPUT_MAX_LINES,
-} from "../contracts/index.js";
+} from "../contracts/workspace-schemas.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";

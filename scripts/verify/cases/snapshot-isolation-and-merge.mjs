@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 import { startOpenAiFixture } from "../openai-fixture.mjs";
 

@@ -1,24 +1,23 @@
 import {
-  type AgentType,
   type ApprovalDispatchPayload,
   type AttentionItem,
-  type CapabilityPackId,
-  type DispatchWorkerResult,
   type EpochFenceToken,
-  MAX_ACTIVE_COWORKERS,
-  type MessageSenderKind,
   mintEpochFenceToken,
-  type TaskLifecycleMode,
   type Topic,
-  type TopicSummaryView,
   type TopicWorkflowSummaryItem,
   type WorkerReceipt,
   type WorkerSession,
-  type WorkerState,
-  type WorkflowRunRecord,
-  type WorkflowRunSummary,
   workerReceiptSchema,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { MessageSenderKind, WorkerState } from "../contracts/session-state.js";
+import {
+  type AgentType,
+  type CapabilityPackId,
+  MAX_ACTIVE_COWORKERS,
+} from "../contracts/tool-catalog.js";
+import type { DispatchWorkerResult, TopicSummaryView } from "../contracts/tool-handler-ports.js";
+import type { WorkflowRunRecord, WorkflowRunSummary } from "../contracts/workflow-schemas.js";
+import type { TaskLifecycleMode } from "../contracts/workspace-schemas.js";
 import {
   AttentionPolicy,
   DispatchPolicy,

@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  CAPABILITY_PACK_IDS,
   MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
   MAX_LSM_EXPERIENCE_DETAIL_CHARS,
   MEMORY_FILE_SOFT_DIRTY_NOTICE,
-} from "../../../dist/contracts/index.js";
+} from "../../../dist/contracts/memory-schemas.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 import {
   extractLastUserText,

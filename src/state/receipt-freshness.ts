@@ -1,6 +1,9 @@
 import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import type { FileWriteFreshnessCheckResult, StaleReadNotice } from "../contracts/index.js";
+import type {
+  FileWriteFreshnessCheckResult,
+  StaleReadNotice,
+} from "../contracts/receipt-schemas.js";
 import { stmt } from "./sql-primitives.js";
 import { getThreadInheritedFileReads } from "./standalone-sessions.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";

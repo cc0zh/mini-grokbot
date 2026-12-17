@@ -1,10 +1,9 @@
-import {
-  FILE_TARGET_TOOL_SET,
-  type InspectReceiptInput,
-  type SessionStatsAnomaly,
-  type ToolReceiptReplayRow,
-  TREE_HASH_EXEC_TOOL_SET,
-} from "../contracts/index.js";
+import type {
+  InspectReceiptInput,
+  SessionStatsAnomaly,
+  ToolReceiptReplayRow,
+} from "../contracts/receipt-schemas.js";
+import { FILE_TARGET_TOOL_SET, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
 
 const MAX_ARGS_SUMMARY_CHARS = 120;
 const SUMMARY_ARG_KEYS = ["path", "pattern", "query", "receipt_id", "receiptId", "goal"] as const;

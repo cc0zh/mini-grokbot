@@ -1,4 +1,4 @@
-import { normalizeWorkspaceRelPath } from "../contracts/index.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 
 export const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
 export const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;

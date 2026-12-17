@@ -150,7 +150,11 @@ export default async function verifySchemaVersion() {
 
     // Schema v1 invariants: STRICT tables (including snapshots), session_mailbox, threads.run_epoch/depth, FTS5, CHECK constraints, FKs, idempotent reopen
     const invPath = join(dir, "schema-v1-invariants.sqlite");
-    createService({ dbPath: invPath, accessToken: TOKEN, env: TEST_LIVE_ENV }).close();
+    createService({
+      dbPath: invPath,
+      accessToken: TOKEN,
+      env: TEST_LIVE_ENV,
+    }).close();
     const invDb = new DatabaseSync(invPath);
     try {
       assert.equal(invDb.prepare("PRAGMA user_version").get().user_version, schemaVersion);
@@ -394,7 +398,14 @@ export default async function verifySchemaVersion() {
       const validBlueprintJson = JSON.stringify({
         title: "赛马验证",
         entryNodeId: "n1",
-        nodes: [{ kind: "task", nodeId: "n1", title: "测试节点", promptTemplate: "verify" }],
+        nodes: [
+          {
+            kind: "task",
+            nodeId: "n1",
+            title: "测试节点",
+            promptTemplate: "verify",
+          },
+        ],
         edges: [],
       });
       invDb
@@ -620,7 +631,11 @@ export default async function verifySchemaVersion() {
       invDb.close();
     }
 
-    createService({ dbPath: invPath, accessToken: TOKEN, env: TEST_LIVE_ENV }).close();
+    createService({
+      dbPath: invPath,
+      accessToken: TOKEN,
+      env: TEST_LIVE_ENV,
+    }).close();
     const reopened = new DatabaseSync(invPath, { readOnly: true });
     try {
       assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, schemaVersion);
@@ -630,6 +645,11 @@ export default async function verifySchemaVersion() {
       reopened.close();
     }
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
   }
 }

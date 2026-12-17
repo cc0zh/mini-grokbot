@@ -1,9 +1,24 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { type CowReadonlyMount, normalizeWorkspaceRelPath } from "../contracts/index.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
+import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
 import { BLOCKED_DESK_PATTERN, TRAVERSAL_PATTERN } from "../governance/exec-argv.js";
 import { isPathInsideActivatedSkillScripts } from "./skill-tools.js";
+
+export type SafeSpawnOptions = Omit<SpawnOptions, "shell">;
+
+export function spawnSafeChild(
+  command: string,
+  args: readonly string[],
+  options?: SafeSpawnOptions,
+): ChildProcess {
+  const { shell: _ignored, ...rest } = (options ?? {}) as SpawnOptions;
+  return spawn(command, args, {
+    ...rest,
+    shell: false,
+  });
+}
 
 export type ProjectExecErrorCode =
   | "workspace_not_bound"
@@ -273,8 +288,7 @@ export function terminateProcessTree(child: ChildProcess): void {
       const taskkillExe = path.join(systemRoot, "System32", "taskkill.exe");
       const taskkillBin = existsSync(taskkillExe) ? taskkillExe : "taskkill.exe";
       try {
-        spawn(taskkillBin, ["/pid", String(pid), "/T", "/F"], {
-          shell: false,
+        spawnSafeChild(taskkillBin, ["/pid", String(pid), "/T", "/F"], {
           windowsHide: true,
           stdio: "ignore",
         }).unref();

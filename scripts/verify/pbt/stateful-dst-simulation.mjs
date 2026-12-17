@@ -6,7 +6,7 @@ import {
   attentionItemSchema,
   mintEpochFenceToken,
   workerReceiptSchema,
-} from "../../../dist/contracts/index.js";
+} from "../../../dist/contracts/domain.js";
 import { DispatchPolicy } from "../../../dist/governance/execution-policies.js";
 import { TurnKernel } from "../../../dist/governance/turn-kernel.js";
 import {
@@ -16,7 +16,7 @@ import {
 } from "../../../dist/orchestration/desk-actions.js";
 import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { LiveHandleRegistry } from "../../../dist/orchestration/live-handles.js";
-import { resolveRoleSpec } from "../../../dist/orchestration/role-specs.js";
+import { resolveRoleSpec, unsealRoleKind } from "../../../dist/orchestration/role-specs.js";
 import { deliverSignal, steerWorkerOp } from "../../../dist/orchestration/session-mailbox.js";
 import { reconcileOrphansOnStartupOp } from "../../../dist/orchestration/startup-recovery.js";
 import { TaskWatchdog } from "../../../dist/orchestration/task-watchdog.js";
@@ -333,7 +333,9 @@ async function verifySeededStatefulDstLifecycle() {
           const fiber = {
             ...turn,
             fence: mintEpochFenceToken(turn.threadId, turn.epoch),
-            handlers: prepared.toolSpec.handlers,
+            toolHandlers: prepared.toolSpec.toolHandlers,
+            onExecStart: prepared.toolSpec.onExecStart,
+            onExecEnd: prepared.toolSpec.onExecEnd,
             controller,
             steeredTexts,
             execDepth: 0,
@@ -355,7 +357,7 @@ async function verifySeededStatefulDstLifecycle() {
         const settleFiber = (fiber, outcomeKind, nonce) => {
           if (fiber.execDepth > 0) {
             while (fiber.execDepth > 0) {
-              fiber.handlers.onExecEnd?.();
+              fiber.onExecEnd?.();
               fiber.execDepth -= 1;
             }
           }
@@ -570,7 +572,7 @@ async function verifySeededStatefulDstLifecycle() {
                   registerFiber(
                     {
                       threadId: admitted.threadId,
-                      sessionKind: admitted.sessionKind,
+                      sessionKind: unsealRoleKind(admitted.roleKind),
                       runId: admitted.runId,
                       epoch: admitted.epoch,
                       ownerKind: "human",
@@ -607,24 +609,24 @@ async function verifySeededStatefulDstLifecycle() {
               const fiber = inFlightFibers[step.slot % inFlightFibers.length];
               if (fiber.sessionKind === "coworker") {
                 if (step.alt) {
-                  fiber.handlers.onExecStart?.();
+                  fiber.onExecStart?.();
                   fiber.execDepth += 1;
                   const runExec = store.getActiveRunInfo(fiber.threadId)?.activeExecCount ?? 0;
                   const metaExec = store.tasks.get(fiber.threadId)?.activeExecCount ?? 0;
                   assert.equal(runExec, fiber.execDepth);
                   assert.equal(metaExec, fiber.execDepth);
                 } else {
-                  const searched = fiber.handlers.memorySearch?.({
+                  const searched = fiber.toolHandlers.memory_search?.({
                     query: `progress-${step.nonce}`,
                   });
                   assert.equal(
                     searched?.ok,
                     true,
-                    `memorySearch failed: ${JSON.stringify(searched)}`,
+                    `memory_search failed: ${JSON.stringify(searched)}`,
                   );
                 }
               } else {
-                const listed = fiber.handlers.listTopics?.();
+                const listed = fiber.toolHandlers.list_topics?.({});
                 assert(Array.isArray(listed));
               }
               break;
@@ -635,7 +637,7 @@ async function verifySeededStatefulDstLifecycle() {
               const z = zombieFibers[step.slot % zombieFibers.length];
               if (z.sessionKind === "coworker") {
                 assert.deepEqual(
-                  z.handlers.spawnSubagent?.({
+                  z.toolHandlers.spawn_subagent?.({
                     brief: "zombie",
                     prompt: "must block stale epoch",
                   }),
@@ -645,25 +647,30 @@ async function verifySeededStatefulDstLifecycle() {
                     reason: "stale_epoch",
                   },
                 );
-                assert.equal("memoryUpsert" in z.handlers, false);
+                assert.equal("memory_upsert" in z.toolHandlers, false);
                 assert.deepEqual(
-                  z.handlers.ask?.({ question: `ZOMBIE_ASK_${step.nonce}`, mustAskHuman: true }),
+                  z.toolHandlers.ask?.({
+                    question: `ZOMBIE_ASK_${step.nonce}`,
+                    mustAskHuman: true,
+                  }),
                   { accepted: false, route: "human_attention", code: "stale_epoch" },
                 );
                 const execBefore = store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0;
-                z.handlers.onExecStart?.();
+                z.onExecStart?.();
                 assert.equal(store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0, execBefore);
               } else {
                 assert.deepEqual(
-                  z.handlers.createTopic?.({ title: `ZOMBIE_TOPIC_${step.nonce}` }),
+                  z.toolHandlers.create_topic?.({ title: `ZOMBIE_TOPIC_${step.nonce}` }),
                   {
                     ok: false,
                     code: "stale_epoch",
                   },
                 );
                 assert.deepEqual(
-                  z.handlers.dispatchWorker?.({
+                  z.toolHandlers.dispatch_worker?.({
                     topicId: topicAuto.id,
+                    brief: "zombie",
+                    prompt: `ZOMBIE_TASK_${step.nonce}`,
                     task: `ZOMBIE_TASK_${step.nonce}`,
                   }),
                   { accepted: false, code: "stale_epoch" },

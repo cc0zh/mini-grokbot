@@ -9,14 +9,11 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  type AttentionItem,
-  type DeskContextTelemetry,
-  type DeskTopicView,
-  type DeskWorkerSummary,
-  MAX_MESSAGE_ATTACHMENTS,
-  type PublicSkillMeta,
-} from "../../contracts/index.js";
+import { MAX_MESSAGE_ATTACHMENTS } from "../../contracts/attachment-schemas.js";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { AttentionItem, DeskWorkerSummary } from "../../contracts/domain.js";
+import type { PublicSkillMeta } from "../../contracts/skill-schemas.js";
+import type { DeskContextTelemetry } from "../../contracts/workspace-schemas.js";
 import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
 import type { DockedTodoProjection } from "../state/desk-view-model.js";
 import { dedupeAttachmentShas, VISION_DISABLED_TOOLTIP } from "../state/image-normalizer.js";
@@ -82,7 +79,10 @@ const SKILL_REFRESH_COOLDOWN_MS = 3_000;
 
 function getDefaultDecisionOption(decision: AttentionItem | null): string | null {
   if (!decision) return null;
-  const payload = decision.payload as { options?: unknown; suggestedAction?: unknown };
+  const payload = decision.payload as {
+    options?: unknown;
+    suggestedAction?: unknown;
+  };
   if (!Array.isArray(payload.options)) return null;
   const clean = payload.options.filter(
     (o): o is string => typeof o === "string" && o.trim().length > 0,

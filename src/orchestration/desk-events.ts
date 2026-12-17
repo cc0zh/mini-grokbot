@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { type DeskSseEvent, type DeskSseEventName, deskSseEvents } from "../contracts/index.js";
+import { type DeskSseEvent, type DeskSseEventName, deskSseEvents } from "../contracts/domain.js";
+import { startUnrefTimer } from "../contracts/timers.js";
 
 const KEEPALIVE_MS = 15_000;
 const MAX_BUFFER = 4_096;
@@ -75,9 +76,9 @@ export class DeskEventBus {
       const changed = await new Promise<boolean>((resolve) => {
         const wake = () => finish(true);
         const abort = () => finish(false);
-        const timer = setTimeout(abort, KEEPALIVE_MS).unref();
+        const timer = startUnrefTimer(abort, KEEPALIVE_MS);
         const finish = (arrived: boolean) => {
-          clearTimeout(timer);
+          timer.clear();
           this.listeners.delete(wake);
           signal.removeEventListener("abort", abort);
           resolve(arrived);

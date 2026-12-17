@@ -2,12 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
 import {
-  type CheckpointFileChange,
-  diffManifests,
-  normalizeWorkspaceRelPath,
-  type SnapshotRecord,
-  TREE_HASH_EXEC_TOOL_SET,
   type WorkflowBlueprint,
   type WorkflowBranchCompareItem,
   type WorkflowNodeRuntimeState,
@@ -19,7 +15,13 @@ import {
   type WorkflowTriggerSource,
   workflowRunRecordSchema,
   workflowRunSummarySchema,
-} from "../contracts/index.js";
+} from "../contracts/workflow-schemas.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
+import {
+  type CheckpointFileChange,
+  diffManifests,
+  type SnapshotRecord,
+} from "../contracts/workspace-schemas.js";
 import { nowIso, type Row, snapshotFromRow } from "./row-mappers.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import { decodeText, encodeText, stmt } from "./sql-primitives.js";

@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import type { Schedule, Topic } from "../contracts/index.js";
+import type { Schedule, Topic } from "../contracts/domain.js";
 import { createHttpScheduleExternalProbe } from "./schedule-external-probe.js";
 
 async function closeServer(srv: Server): Promise<void> {

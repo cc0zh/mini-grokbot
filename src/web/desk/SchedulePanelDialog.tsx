@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { DeskTopicView, Schedule, ScheduleKind } from "../../contracts/index.js";
+import type { DeskTopicView } from "../../contracts/desk-views.js";
+import type { Schedule, ScheduleKind } from "../../contracts/domain.js";
 import type { DeskApi } from "../state/desk-api.js";
 import { formatDateTimeShort } from "../state/parsers.js";
 import { Badge } from "../ui/badge.js";

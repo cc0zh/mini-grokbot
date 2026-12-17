@@ -1,12 +1,15 @@
-import type {
-  Checkpoint,
-  CheckpointKind,
-  Topic,
-  VerificationStatus,
-  WorkerReceipt,
-  WorkerSession,
-} from "../contracts/index.js";
-import { diffManifests, workerReceiptSchema } from "../contracts/index.js";
+import {
+  type Topic,
+  type WorkerReceipt,
+  type WorkerSession,
+  workerReceiptSchema,
+} from "../contracts/domain.js";
+import type { VerificationStatus } from "../contracts/session-state.js";
+import {
+  type Checkpoint,
+  type CheckpointKind,
+  diffManifests,
+} from "../contracts/workspace-schemas.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import {

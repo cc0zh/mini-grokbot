@@ -1,9 +1,7 @@
+import { escapePromptData, escapeXmlAttr, utf8ByteLength } from "../contracts/domain.js";
 import {
-  buildFtsMatchQuery,
   DEFAULT_COMPACTION_WATERMARK_TURNS,
   DEFAULT_L1_MEMORY_BUDGET_BYTES,
-  escapePromptData,
-  escapeXmlAttr,
   MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
   MAX_L1_MEMORY_BUDGET_BYTES,
   MAX_LSM_EXPERIENCE_DETAIL_CHARS,
@@ -14,10 +12,13 @@ import {
   type MemorySearchCandidate,
   type MemorySummaryItem,
   MIN_L1_MEMORY_BUDGET_BYTES,
-  normalizeWorkspaceRelPath,
+} from "../contracts/memory-schemas.js";
+import {
+  buildFtsMatchQuery,
   tokenizeMemoryText,
   tokenizeToFtsColumn,
-} from "../contracts/index.js";
+} from "../contracts/memory-tokenizer.js";
+import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import {
   computeTombstoneFingerprint,
   evaluateCompactionBatch,
@@ -315,9 +316,8 @@ export function packL1Directory(input: {
       a.cand.summaryItem.id.localeCompare(b.cand.summaryItem.id),
   );
 
-  const wrapperReserveBytes = Buffer.byteLength(
+  const wrapperReserveBytes = utf8ByteLength(
     '<memory-index hint="use memory_read(id) or memory_search(query) for L2 detail">\n</memory-index>\n  <l2-stock remaining="9999">另有 9999 条历史经验留存 L2，按需调用 memory_search(query) 检索或 memory_read(id) 精读。</l2-stock>',
-    "utf8",
   );
   const availableLineBudget = Math.max(128, maxBytes - wrapperReserveBytes);
 
@@ -325,7 +325,7 @@ export function packL1Directory(input: {
   let usedLineBytes = 0;
   for (const { cand } of ranked) {
     const lineXml = formatL1MemoryLineXml(cand.summaryItem);
-    const lineBytes = Buffer.byteLength(`${lineXml}\n`, "utf8");
+    const lineBytes = utf8ByteLength(`${lineXml}\n`);
     if (selected.length > 0 && usedLineBytes + lineBytes > availableLineBudget) continue;
     if (lineBytes > availableLineBudget && selected.length === 0) break;
     selected.push(cand.summaryItem);

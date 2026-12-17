@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { httpEndpoints } from "../contracts/index.js";
+import { httpEndpoints } from "../contracts/http.js";
 import { AccessEntry } from "./access-entry.js";
 import { CommandDeskApp } from "./desk-app.js";
 import { deskStorage } from "./state/parsers.js";

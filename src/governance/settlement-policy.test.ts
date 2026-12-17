@@ -41,7 +41,14 @@ describe("governance/settlement-policy & snapshot-policy invariants", () => {
     const probeOutcome = SettlementPolicy.resolveVerificationOutcome({
       changedFiles: ["src/app.ts"],
       scriptRuns: [
-        { seq: 1, command: "node", args: ["-v"], ok: true, exitCode: 0, timedOut: false },
+        {
+          seq: 1,
+          command: "node",
+          args: ["-v"],
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+        },
       ],
     });
     expect(probeOutcome.verificationStatus).toBe("unverified");
@@ -51,7 +58,14 @@ describe("governance/settlement-policy & snapshot-policy invariants", () => {
     const failedOutcome = SettlementPolicy.resolveVerificationOutcome({
       changedFiles: ["src/app.ts"],
       scriptRuns: [
-        { seq: 1, command: "pnpm", args: ["test"], ok: false, exitCode: 1, timedOut: false },
+        {
+          seq: 1,
+          command: "pnpm",
+          args: ["test"],
+          ok: false,
+          exitCode: 1,
+          timedOut: false,
+        },
       ],
     });
     expect(failedOutcome.verificationStatus).toBe("failed");
@@ -81,7 +95,14 @@ describe("governance/settlement-policy & snapshot-policy invariants", () => {
       changedFiles: ["src/app.ts"],
       fileMutations: [{ seq: 3, path: "src/app.ts" }],
       scriptRuns: [
-        { seq: 2, command: "pnpm", args: ["test"], ok: true, exitCode: 0, timedOut: false },
+        {
+          seq: 2,
+          command: "pnpm",
+          args: ["test"],
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+        },
       ],
     });
     expect(postWriteOutcome.verificationStatus).toBe("unverified");

@@ -2,42 +2,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentTurnDriver } from "../contracts/index.js";
 import { openDatabase } from "../state/db.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
+import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { buildScheduleDigestInput, evaluateSchedule } from "./schedule-runner.js";
 
-function makeInertDriver(): AgentTurnDriver {
-  return {
-    getPaidLlmCallCount: () => 0,
-    formatDeskUpdates: () => "<desk-updates></desk-updates>",
-    formatDeskDispatch: () => "",
-    distillTopicMemory: async () => ({
-      ok: true,
-      rawText: '{"noop":true,"candidates":[]}',
-      noop: true,
-      candidates: [],
-    }),
-    executeTurn: async () => ({
-      status: "completed",
-      finalTurnText: "ok",
-      lastAnyTurnText: "ok",
-      stopReason: "stop",
-      errorMessage: null,
-      blockedToolAttempts: [],
-      llmTurnCount: 1,
-      toolCallCount: 0,
-      historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
-      evidence: {
-        dispatchedWorkers: [],
-        changedFiles: [],
-        verificationNotes: [],
-        askRequest: null,
-      },
-    }),
-  };
-}
+const makeInertDriver = createInertTurnDriver;
 
 describe("schedule-runner digest isolation, focus lease deferral & worker rebinding", () => {
   const tempDirs: string[] = [];

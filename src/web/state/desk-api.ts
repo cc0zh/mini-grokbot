@@ -1,66 +1,80 @@
 import type { z } from "zod";
 import {
-  type CapabilityPackId,
   type DeskAttachmentMeta,
-  type DeskCreateMemoryBody,
+  deskAttachmentMetaSchema,
+  type RasterImageMimeType,
+} from "../../contracts/attachment-schemas.js";
+import {
   type DeskCreateScheduleBody,
-  type DeskDeleteMemoryResponse,
-  type DeskDeleteScheduleResponse,
-  type DeskListCheckpointsResponse,
-  type DeskListMemoryResponse,
-  type DeskListWorkflowsResponse,
-  type DeskOpenMemoryMirrorBody,
-  type DeskOpenMemoryMirrorResponse,
-  type DeskResolveAttentionDecision,
-  type DeskResolveAttentionResponse,
-  type DeskRewindCheckpointResponse,
   type DeskRunScheduleResponse,
-  type DeskSendMessageResponse,
   type DeskSessionSnapshot,
   type DeskSnapshot,
-  type DeskSnapshotFileDiffResponse,
   type DeskTopicView,
-  type DeskUpdateMemoryBody,
+  deskRunScheduleResponseSchema,
+  deskSessionSnapshotSchema,
+  deskSnapshotSchema,
+  deskTopicViewSchema,
+} from "../../contracts/desk-views.js";
+import {
+  type DeskResolveAttentionResponse,
+  type DeskRewindCheckpointResponse,
+  type DeskSendMessageResponse,
   type DeskWorkerActionResponse,
-  type DeskWorkflowActionResponse,
-  type DeskWorkspaceFileResponse,
-  type DeskWorkspaceOpenResponse,
-  type DeskWorkspaceTreeResponse,
-  deskAttachmentMetaSchema,
-  deskBrowseDirectoriesResponseSchema,
-  deskDeleteMemoryResponseSchema,
-  deskDeleteScheduleResponseSchema,
-  deskListCheckpointsResponseSchema,
-  deskListMemoryResponseSchema,
-  deskListWorkflowsResponseSchema,
-  deskOpenMemoryMirrorResponseSchema,
   deskResolveAttentionResponseSchema,
   deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
-  deskRunScheduleResponseSchema,
   deskSendMessageResponseSchema,
-  deskSessionSnapshotSchema,
-  deskSnapshotFileDiffResponseSchema,
-  deskSnapshotSchema,
   deskSseEvents,
-  deskTopicViewSchema,
   deskWorkerActionResponseSchema,
-  deskWorkflowActionResponseSchema,
+  type Schedule,
+  scheduleSchema,
+} from "../../contracts/domain.js";
+import {
+  deskBrowseDirectoriesResponseSchema,
+  deskDeleteScheduleResponseSchema,
+  deskListCheckpointsResponseSchema,
   deskWorkspaceFileResponseSchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
+} from "../../contracts/http-schemas.js";
+import type {
+  DeskDeleteScheduleResponse,
+  DeskListCheckpointsResponse,
+  DeskWorkspaceFileResponse,
+  DeskWorkspaceOpenResponse,
+  DeskWorkspaceTreeResponse,
+} from "../../contracts/http-types.js";
+import {
+  type DeskCreateMemoryBody,
+  type DeskDeleteMemoryResponse,
+  type DeskListMemoryResponse,
+  type DeskOpenMemoryMirrorBody,
+  type DeskOpenMemoryMirrorResponse,
+  type DeskUpdateMemoryBody,
+  deskDeleteMemoryResponseSchema,
+  deskListMemoryResponseSchema,
+  deskOpenMemoryMirrorResponseSchema,
   type MemoryItem,
   type MemoryKind,
   type MemoryScope,
   type MemoryStatus,
   memoryItemSchema,
-  type RasterImageMimeType,
+} from "../../contracts/memory-schemas.js";
+import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
+import type { CapabilityPackId } from "../../contracts/tool-catalog.js";
+import {
+  type DeskListWorkflowsResponse,
+  type DeskWorkflowActionResponse,
+  deskListWorkflowsResponseSchema,
+  deskWorkflowActionResponseSchema,
+} from "../../contracts/workflow-schemas.js";
+import {
+  type DeskSnapshotFileDiffResponse,
+  deskSnapshotFileDiffResponseSchema,
   type RewindCheckpointMode,
-  type Schedule,
   type SessionHandoffResult,
-  scheduleSchema,
   sessionHandoffResultSchema,
-} from "../../contracts/index.js";
+} from "../../contracts/workspace-schemas.js";
 import { type DeskSseCursor, evaluateSseCursorFrame } from "./web-projection-kernel.js";
 
 export type { DeskSseCursor };

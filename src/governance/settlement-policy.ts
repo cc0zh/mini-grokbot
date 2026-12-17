@@ -1,4 +1,5 @@
-import type { AgentType, VerificationStatus, WorkerReceiptStatus } from "../contracts/index.js";
+import type { VerificationStatus, WorkerReceiptStatus } from "../contracts/session-state.js";
+import type { AgentType } from "../contracts/tool-catalog.js";
 import {
   classifyVerificationCommand,
   type FailureVerificationEvidenceInput,

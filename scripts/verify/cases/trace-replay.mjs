@@ -117,7 +117,12 @@ export default async function verifyTraceReplay() {
     service?.close();
     await fixture.close();
     try {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(tmpDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
     } catch {
       // ignore Windows cleanup lock
     }

@@ -4,14 +4,12 @@ import {
   type AssistantMessage,
   assistantMessageSchema,
   type Message,
-  type MessageSenderKind,
   type RawLlmUsage,
   type Run,
-  type RunFailure,
-  type RunOwnerKind,
   type UserMessage,
   userMessageSchema,
-} from "../contracts/index.js";
+} from "../contracts/domain.js";
+import type { MessageSenderKind, RunFailure, RunOwnerKind } from "../contracts/session-state.js";
 import { messageFromRow, nowIso, type Row, runFromRow, workerFromRow } from "./row-mappers.js";
 import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 

@@ -9,7 +9,9 @@ import type {
   ToolResultMessage,
   Usage,
 } from "@earendil-works/pi-ai";
-import type { Message, ToolReceiptReplayRow, VisionHydrationOptions } from "../contracts/index.js";
+import type { VisionHydrationOptions } from "../contracts/attachment-port.js";
+import type { Message } from "../contracts/domain.js";
+import type { ToolReceiptReplayRow } from "../contracts/receipt-schemas.js";
 
 const ZERO_USAGE: Usage = {
   input: 0,

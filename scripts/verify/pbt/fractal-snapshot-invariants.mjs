@@ -12,14 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as contracts from "../../../dist/contracts/index.js";
 import {
   CAPABILITY_PACK_IDS,
   isToolAllowedAtDepth,
   MAX_CALLER_DEPTH,
   TOOL_CATALOG,
   WORKER_TOOL_IDS,
-} from "../../../dist/contracts/index.js";
+} from "../../../dist/contracts/tool-catalog.js";
+import { diffManifests } from "../../../dist/contracts/workspace-schemas.js";
 import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js";
 import { createToolGate, RoleToolPolicy } from "../../../dist/governance/tool-gate.js";
@@ -1574,8 +1574,8 @@ async function verifyManifestDiffInvariants() {
       return { before, after };
     },
     ({ before, after }) => {
-      assert.deepEqual(contracts.diffManifests(before, before), []);
-      const changes = contracts.diffManifests(before, after);
+      assert.deepEqual(diffManifests(before, before), []);
+      const changes = diffManifests(before, after);
       for (let i = 1; i < changes.length; i += 1) {
         assert(
           changes[i - 1].path < changes[i].path,

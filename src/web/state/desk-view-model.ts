@@ -1,20 +1,24 @@
 import type {
-  AssistantMessage,
-  AttentionItem,
-  Checkpoint,
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
-  DeskTurnToolReceipt,
+} from "../../contracts/desk-views.js";
+import type {
+  AssistantMessage,
+  AttentionItem,
   DeskWorkerSummary,
   Message,
   Run,
-  RunFailure,
+  UserMessage,
+} from "../../contracts/domain.js";
+import type { RunFailure } from "../../contracts/session-state.js";
+import type { WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
+import type {
+  Checkpoint,
+  DeskTurnToolReceipt,
   StageSubagentSummary,
   TaskMeta,
-  UserMessage,
-  WorkflowRunSummary,
-} from "../../contracts/index.js";
+} from "../../contracts/workspace-schemas.js";
 import {
   type ParsedDeskDispatch,
   type ParsedDeskUpdates,
@@ -22,7 +26,10 @@ import {
   parseDeskUpdatesMessage,
 } from "./parsers.js";
 
-export { type DockedTodoProjection, projectDockedTodoTracker } from "./docked-todo-projection.js";
+export {
+  type DockedTodoProjection,
+  projectDockedTodoTracker,
+} from "./docked-todo-projection.js";
 export {
   type LiveStreamAction,
   type LiveThreadStream,
@@ -229,7 +236,11 @@ function buildCheckpointAnchorMap(
   for (const cp of asc) {
     const nextOrdinal = (ordinalByTopic.get(cp.topicId) ?? 0) + 1;
     ordinalByTopic.set(cp.topicId, nextOrdinal);
-    out.set(cp.id, { checkpoint: cp, ordinal: nextOrdinal, changedFileCount: cp.files.length });
+    out.set(cp.id, {
+      checkpoint: cp,
+      ordinal: nextOrdinal,
+      changedFileCount: cp.files.length,
+    });
   }
   return out;
 }
@@ -322,7 +333,10 @@ function pairNextUpdates(
   dispatch: ParsedDeskDispatch,
   nextMsg: Message | undefined,
   rewoundIds: ReadonlySet<string>,
-): { readonly updatesMsg: UserMessage; readonly updates: ParsedDeskUpdates } | null {
+): {
+  readonly updatesMsg: UserMessage;
+  readonly updates: ParsedDeskUpdates;
+} | null {
   if (nextMsg?.author !== "user" || rewoundIds.has(nextMsg.id)) return null;
   const updates = parseDeskUpdatesMessage(nextMsg.text);
   if (!updates) return null;

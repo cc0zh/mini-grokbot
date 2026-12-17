@@ -5,7 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
-import { CAPABILITY_PACK_IDS, httpEndpoints } from "../../../dist/contracts/index.js";
+import { httpEndpoints } from "../../../dist/contracts/http.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/tool-catalog.js";
 import { createService } from "../../../dist/transport/service.js";
 
 export default async function verifyAuthEntry() {
