@@ -2311,67 +2311,6 @@
       }
     },
     {
-      "includes": ["scripts/verify/formal/**/*.formal.ts"],
-      "linter": {
-        "rules": {
-          "style": {
-            "noRestrictedImports": {
-              "level": "error",
-              "options": {
-                "paths": {
-                  "node:timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: timers/promises is forbidden in formal state-space checks.",
-                  "timers/promises": "NO_BARE_SLEEP_IN_FAST_TESTS: timers/promises is forbidden in formal state-space checks."
-                },
-                "patterns": [
-                  {
-                    "group": ["@earendil-works/pi-*"],
-                    "message": "SDK_ISOLATION: only src/runtime/** may import @earendil-works/pi-* packages."
-                  },
-                  {
-                    "group": [
-                      "./index",
-                      "./index.js",
-                      "./index.ts",
-                      "../contracts/index",
-                      "../contracts/index.js",
-                      "../contracts/index.ts",
-                      "../../contracts/index",
-                      "../../contracts/index.js",
-                      "../../contracts/index.ts",
-                      "../../../contracts/index",
-                      "../../../contracts/index.js",
-                      "../../../contracts/index.ts",
-                      "**/contracts/index",
-                      "**/contracts/index.js",
-                      "**/contracts/index.ts",
-                      "../dist/contracts/index",
-                      "../dist/contracts/index.js",
-                      "../../dist/contracts/index",
-                      "../../dist/contracts/index.js",
-                      "../../../dist/contracts/index",
-                      "../../../dist/contracts/index.js",
-                      "**/dist/contracts/index",
-                      "**/dist/contracts/index.js"
-                    ],
-                    "message": "NO_CONTRACTS_BARREL: src/contracts/index barrel is permanently retired; import the narrow leaf contract module directly."
-                  }
-                ]
-              }
-            },
-            "noRestrictedGlobals": {
-              "level": "error",
-              "options": {
-                "deniedGlobals": {
-                  "setTimeout": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setTimeout is forbidden in formal state-space checks.",
-                  "setInterval": "NO_BARE_SLEEP_IN_FAST_TESTS: bare setInterval is forbidden in formal state-space checks."
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
       "includes": ["scripts/verify/cases/**", "scripts/verify-e2e*"],
       "linter": {
         "rules": {

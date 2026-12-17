@@ -3,8 +3,6 @@ export interface RepoImportGraph {
   readonly knownCodeSet: ReadonlySet<string>;
   readonly reverseDeps: ReadonlyMap<string, ReadonlySet<string>>;
   readonly allVitest: readonly string[];
-  readonly allFormal: readonly string[];
-  readonly allPbt: readonly string[];
   readonly allDesk: readonly string[];
 }
 
@@ -21,8 +19,6 @@ export interface AffectedVerificationPlan {
   readonly buildMode: "none" | "server" | "full";
   readonly gateChecks: readonly GateScriptCheck[];
   readonly vitestFiles: readonly string[];
-  readonly formalSuites: readonly string[];
-  readonly pbtSuites: readonly string[];
   readonly deskCases: readonly string[];
 }
 

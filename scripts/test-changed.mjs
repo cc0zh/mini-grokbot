@@ -15,16 +15,15 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const GRAPH_CACHE_VERSION = 4;
+const GRAPH_CACHE_VERSION = 5;
 
 const FULL_SUITE_RE = /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json|biome\.json)$/;
 const FULL_VITEST_TRIGGER_RE = /^(?:vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
 const FRONTEND_BUILD_TRIGGER_RE = /^(?:vite\.config\.ts|LICENSE|NOTICE)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const VITEST_TEST_RE = /^(?:src|scripts)\/.*\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
-const ISOLATED_TEST_RE = /\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
-const FORMAL_SUITE_RE = /^scripts\/verify\/formal\/([^/]+)\.formal\.ts$/;
-const PBT_SUITE_RE = /^scripts\/verify\/pbt\/([^/]+)\.mjs$/;
+const ISOLATED_TEST_RE =
+  /(?:\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$|^src\/(?:state|orchestration)\/.*\.formal\.(?:test|spec)\.ts$)/;
 const DESK_CASE_RE = /^scripts\/verify\/cases\/([^/]+)\.mjs$/;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
 
@@ -380,16 +379,10 @@ export function buildRepoImportGraph(options = {}) {
   }
 
   const allVitest = [];
-  const allFormal = [];
-  const allPbt = [];
   const allDesk = [];
 
   for (const rel of [...knownCodeSet].sort()) {
     if (VITEST_TEST_RE.test(rel)) allVitest.push(rel);
-    const formalMatch = FORMAL_SUITE_RE.exec(rel);
-    if (formalMatch?.[1]) allFormal.push(formalMatch[1]);
-    const pbtMatch = PBT_SUITE_RE.exec(rel);
-    if (pbtMatch?.[1]) allPbt.push(pbtMatch[1]);
     const deskMatch = DESK_CASE_RE.exec(rel);
     if (deskMatch?.[1]) allDesk.push(deskMatch[1]);
   }
@@ -399,8 +392,6 @@ export function buildRepoImportGraph(options = {}) {
     knownCodeSet,
     reverseDeps,
     allVitest,
-    allFormal,
-    allPbt,
     allDesk,
   };
 }
@@ -463,8 +454,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       buildMode: "full",
       gateChecks,
       vitestFiles: [...graph.allVitest],
-      formalSuites: [...graph.allFormal],
-      pbtSuites: [...graph.allPbt],
       deskCases: [...graph.allDesk],
     };
   }
@@ -472,12 +461,8 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
   let runAllVitest = false;
   let needsFrontendBuild = false;
   const vitestSet = new Set();
-  const formalSet = new Set();
-  const pbtSet = new Set();
   const deskSet = new Set();
 
-  const allFormalSet = new Set(graph.allFormal);
-  const allPbtSet = new Set(graph.allPbt);
   const allDeskSet = new Set(graph.allDesk);
   const addDesk = (name) => {
     if (allDeskSet.has(name)) deskSet.add(name);
@@ -528,26 +513,12 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     if (VITEST_TEST_RE.test(rel)) {
       vitestSet.add(rel);
     }
-    const formalMatch = FORMAL_SUITE_RE.exec(rel);
-    if (formalMatch?.[1] && allFormalSet.has(formalMatch[1])) {
-      formalSet.add(formalMatch[1]);
-    }
-    const pbtMatch = PBT_SUITE_RE.exec(rel);
-    if (pbtMatch?.[1] && allPbtSet.has(pbtMatch[1])) {
-      pbtSet.add(pbtMatch[1]);
-    }
     const deskMatch = DESK_CASE_RE.exec(rel);
     if (deskMatch?.[1] && allDeskSet.has(deskMatch[1])) {
       deskSet.add(deskMatch[1]);
     }
     if (rel === "scripts/run-vitest.mjs") {
       runAllVitest = true;
-    }
-    if (rel === "scripts/verify-formal.mjs") {
-      for (const s of graph.allFormal) formalSet.add(s);
-    }
-    if (rel === "scripts/verify-pbt.mjs" || rel === "scripts/verify/pbt-harness.mjs") {
-      for (const s of graph.allPbt) pbtSet.add(s);
     }
     if (rel === "scripts/verify-desk.mjs") {
       for (const c of graph.allDesk) deskSet.add(c);
@@ -562,7 +533,7 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     for (const vf of graph.allVitest) vitestSet.add(vf);
   }
 
-  const needsDist = formalSet.size > 0 || pbtSet.size > 0 || deskSet.size > 0;
+  const needsDist = deskSet.size > 0;
   const requiresWebUiAssets =
     needsFrontendBuild ||
     ((deskSet.has("server-static") || deskSet.has("kernel-steer-and-handoff")) && !webUiBuilt);
@@ -575,8 +546,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     buildMode,
     gateChecks,
     vitestFiles: [...vitestSet].sort(),
-    formalSuites: [...formalSet].sort(),
-    pbtSuites: [...pbtSet].sort(),
     deskCases: [...deskSet].sort(),
   };
 }
@@ -586,8 +555,6 @@ function hasAnyPlannedWork(plan) {
     Boolean(plan.fullSuiteReason) ||
     plan.gateChecks.length > 0 ||
     plan.vitestFiles.length > 0 ||
-    plan.formalSuites.length > 0 ||
-    plan.pbtSuites.length > 0 ||
     plan.deskCases.length > 0
   );
 }
@@ -713,16 +680,6 @@ async function runCli() {
     );
     for (const tf of plan.vitestFiles.slice(0, 12)) console.log(`  * [vitest] ${tf}`);
   }
-  if (plan.formalSuites.length > 0) {
-    console.log(
-      `[test:changed] 命中 ${plan.formalSuites.length}/${graph.allFormal.length} 套形式化验证：${plan.formalSuites.join(", ")}`,
-    );
-  }
-  if (plan.pbtSuites.length > 0) {
-    console.log(
-      `[test:changed] 命中 ${plan.pbtSuites.length}/${graph.allPbt.length} 套 PBT：${plan.pbtSuites.join(", ")}`,
-    );
-  }
   if (plan.deskCases.length > 0) {
     console.log(
       `[test:changed] 命中 ${plan.deskCases.length}/${graph.allDesk.length} 个黑盒用例：${plan.deskCases.slice(0, 10).join(", ")}${plan.deskCases.length > 10 ? " ..." : ""}`,
@@ -743,24 +700,6 @@ async function runCli() {
 
   const buildStatus = runDistBuild(plan.buildMode);
   if (buildStatus !== 0) process.exit(buildStatus);
-
-  if (plan.formalSuites.length > 0) {
-    const args =
-      plan.formalSuites.length === graph.allFormal.length
-        ? []
-        : plan.formalSuites.flatMap((name) => ["--case", name]);
-    const status = runNodeScript("scripts/verify-formal.mjs", args);
-    if (status !== 0) process.exit(status);
-  }
-
-  if (plan.pbtSuites.length > 0) {
-    const args =
-      plan.pbtSuites.length === graph.allPbt.length
-        ? []
-        : plan.pbtSuites.flatMap((name) => ["--case", name]);
-    const status = runNodeScript("scripts/verify-pbt.mjs", args);
-    if (status !== 0) process.exit(status);
-  }
 
   if (plan.deskCases.length > 0) {
     const args =
