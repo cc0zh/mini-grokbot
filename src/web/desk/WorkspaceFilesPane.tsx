@@ -1,12 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { DeskTopicView } from "../../contracts/desk-views.js";
 import type { WorkspaceEntry, WorkspacePreview } from "../../contracts/workspace-schemas.js";
-import type { DeskApi } from "../state/desk-api.js";
+import { useDeskStores, useInspectorSlice, useSessionSlice } from "../state/desk-stores.js";
 import type { FileTouchEntry } from "../state/desk-update-router.js";
 import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../state/parsers.js";
-import type { BranchDiffPreview, RequestedFileTarget } from "../state/use-desk-store.js";
 import { Button } from "../ui/button.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";
@@ -14,18 +12,6 @@ import { type TreeNode, TreeView } from "../ui/tree-view.js";
 import { DiffPreviewBody, SourcePreviewBody } from "./WorkspacePreviewViews.js";
 
 type FileSubTab = "source" | "diff";
-
-export interface WorkspaceFilesPaneProps {
-  readonly api: DeskApi;
-  readonly topic: DeskTopicView | null;
-  readonly refreshTick: number;
-  readonly requestedFileTarget: RequestedFileTarget | null;
-  readonly branchDiff: BranchDiffPreview | null;
-  readonly fileTouches: ReadonlyMap<string, FileTouchEntry>;
-  readonly onClearBranchDiff: () => void;
-  readonly onOpenTopicSettings: (topicId: string) => void;
-  readonly onLocateTurn: (touch: FileTouchEntry) => void;
-}
 
 function mapHierarchyToTreeNodes(
   nodes: readonly WorkspaceHierarchyNode[],
@@ -58,7 +44,15 @@ function mapHierarchyToTreeNodes(
   });
 }
 
-export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
+export function WorkspaceFilesPane() {
+  const stores = useDeskStores();
+  const { api, inspector } = stores;
+  const topic = useSessionSlice((s) => s.effectiveTopic);
+  const fileTouches = useSessionSlice((s) => s.sessionFileTouches);
+  const refreshTick = useInspectorSlice((s) => s.workspaceRefreshTick);
+  const requestedFileTarget = useInspectorSlice((s) => s.requestedFileTarget);
+  const branchDiff = useInspectorSlice((s) => s.branchDiff);
+
   const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [preview, setPreview] = useState<WorkspacePreview | null>(null);
@@ -69,8 +63,8 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
   const [rawLoading, setRawLoading] = useState(false);
   const loadSeqRef = useRef(0);
 
-  const topicId = props.topic?.id ?? "";
-  const workspacePath = props.topic?.workspacePath ?? null;
+  const topicId = topic?.id ?? "";
+  const workspacePath = topic?.workspacePath ?? null;
 
   const loadFile = useCallback(
     async (relPath: string) => {
@@ -79,7 +73,7 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
       setSelectedPath(relPath);
       setFileError("");
       try {
-        const res = await props.api.getWorkspaceFile(topicId, relPath);
+        const res = await api.getWorkspaceFile(topicId, relPath);
         if (loadSeqRef.current === seq) setPreview(res.preview);
       } catch {
         if (loadSeqRef.current === seq) {
@@ -88,7 +82,7 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
         }
       }
     },
-    [props.api, topicId, workspacePath],
+    [api, topicId, workspacePath],
   );
 
   const loadTree = useCallback(async () => {
@@ -98,28 +92,28 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
       return;
     }
     try {
-      const res = await props.api.getWorkspaceTree(topicId);
+      const res = await api.getWorkspaceTree(topicId);
       setEntries(res.entries);
     } catch {
       setEntries([]);
     }
-  }, [props.api, topicId, workspacePath]);
+  }, [api, topicId, workspacePath]);
 
   useEffect(() => {
-    void props.refreshTick;
+    void refreshTick;
     void loadTree();
-  }, [loadTree, props.refreshTick]);
+  }, [loadTree, refreshTick]);
 
   useEffect(() => {
-    if (props.requestedFileTarget && workspacePath) {
+    if (requestedFileTarget && workspacePath) {
       setSubTab("source");
-      void loadFile(props.requestedFileTarget.path);
+      void loadFile(requestedFileTarget.path);
     }
-  }, [props.requestedFileTarget, workspacePath, loadFile]);
+  }, [requestedFileTarget, workspacePath, loadFile]);
 
   useEffect(() => {
-    if (props.branchDiff) setSubTab("diff");
-  }, [props.branchDiff]);
+    if (branchDiff) setSubTab("diff");
+  }, [branchDiff]);
 
   useEffect(() => {
     const isRich = preview?.previewKind === "image" || preview?.previewKind === "html";
@@ -131,7 +125,7 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
     let alive = true;
     let created: string | null = null;
     setRawLoading(true);
-    void props.api
+    void api
       .fetchWorkspaceRaw(preview.rawUrl)
       .then(async (res) => {
         if (!alive) return;
@@ -150,22 +144,22 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
       alive = false;
       if (created) URL.revokeObjectURL(created);
     };
-  }, [props.api, preview]);
+  }, [api, preview]);
 
   const hierarchy = useMemo(() => buildWorkspaceHierarchy(entries), [entries]);
   const treeNodes = useMemo(
-    () => mapHierarchyToTreeNodes(hierarchy.nodes, props.fileTouches),
-    [hierarchy.nodes, props.fileTouches],
+    () => mapHierarchyToTreeNodes(hierarchy.nodes, fileTouches),
+    [hierarchy.nodes, fileTouches],
   );
-  const selectedTouch = selectedPath ? props.fileTouches.get(selectedPath) : undefined;
+  const selectedTouch = selectedPath ? fileTouches.get(selectedPath) : undefined;
 
-  if (!props.topic) return <div className="desk-wfp__pad">请先新建或选择一个项目。</div>;
+  if (!topic) return <div className="desk-wfp__pad">请先新建或选择一个项目。</div>;
   if (!workspacePath) {
-    const currentId = props.topic.id;
+    const currentId = topic.id;
     return (
       <div className="desk-wfp__pad">
         <p className="desk-wfp__muted">当前项目尚未绑定本地文件夹。</p>
-        <Button variant="primary" size="sm" onClick={() => props.onOpenTopicSettings(currentId)}>
+        <Button variant="primary" size="sm" onClick={() => stores.setEditingTopicId(currentId)}>
           绑定本地目录
         </Button>
       </div>
@@ -174,8 +168,8 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
 
   const renderSubBody = () => {
     if (subTab === "diff") {
-      return props.branchDiff ? (
-        <DiffPreviewBody diff={props.branchDiff} />
+      return branchDiff ? (
+        <DiffPreviewBody diff={branchDiff} />
       ) : (
         <p className="desk-wfp__muted">在流内工作流分支对比中点击任意文件名查看行级 Diff。</p>
       );
@@ -184,16 +178,16 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
     if (!preview) {
       return <p className="desk-wfp__muted">点击上方文件树中的文件查看只读预览。</p>;
     }
-    const hlMatched = props.requestedFileTarget?.path === preview.path;
+    const hlMatched = requestedFileTarget?.path === preview.path;
     return (
       <SourcePreviewBody
         preview={preview}
         objectUrl={objectUrl}
         htmlText={htmlText}
         rawLoading={rawLoading}
-        highlightLine={hlMatched ? props.requestedFileTarget?.line : undefined}
-        highlightEndLine={hlMatched ? props.requestedFileTarget?.endLine : undefined}
-        highlightNonce={hlMatched ? props.requestedFileTarget?.nonce : undefined}
+        highlightLine={hlMatched ? requestedFileTarget?.line : undefined}
+        highlightEndLine={hlMatched ? requestedFileTarget?.endLine : undefined}
+        highlightNonce={hlMatched ? requestedFileTarget?.nonce : undefined}
       />
     );
   };
@@ -231,7 +225,7 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
             selected={selectedPath}
             defaultExpanded={hierarchy.defaultOpenFolderIds}
             onSelect={(id) => {
-              props.onClearBranchDiff();
+              inspector.clearBranchDiff();
               setSubTab("source");
               void loadFile(id);
             }}
@@ -255,7 +249,7 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
             <button
               type="button"
               data-testid="file-locate-turn-btn"
-              onClick={() => props.onLocateTurn(selectedTouch)}
+              onClick={() => stores.locateTurn(selectedTouch)}
               className="desk-wfp__native"
             >
               <span>定位回合 ↗</span>
@@ -265,7 +259,7 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
             <button
               type="button"
               data-testid="file-open-native-btn"
-              onClick={() => void props.api.openWorkspaceFile(topicId, selectedPath)}
+              onClick={() => void api.openWorkspaceFile(topicId, selectedPath)}
               className="desk-wfp__native"
             >
               <span>原生打开</span>

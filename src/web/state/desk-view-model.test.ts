@@ -20,7 +20,6 @@ import {
   projectDockedTodoTracker,
   projectSidebarTopics,
   projectStreamBlocks,
-  reduceLiveStreams,
   type StreamBlock,
 } from "./desk-view-model.js";
 import { dedupeAttachmentShas, reconcileAttachmentSlotUpdate } from "./image-normalizer.js";
@@ -417,60 +416,47 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
   });
 
   it("enforces live stream run fencing, multi-turn reset, failed snapshot cleanup, workflow version merge, layout, quotes, IME, attachments, and slash skills", () => {
-    // 1. Live stream fencing & reset
-    let streams = reduceLiveStreams(
-      {},
-      {
-        type: "run_started",
-        evt: {
-          threadId: "w-1",
-          runId: "r-old",
-          role: "coworker",
-          topicId: "t-1",
-        },
-      },
-    );
-    streams = reduceLiveStreams(streams, {
-      type: "text_delta",
+    // 1. Live stream fencing & reset via real projection kernel
+    let streamProj = createInitialDeskProjectionState({
+      activeThreadId: "w-1",
+      selectedTopicId: "t-1",
+    });
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_run_started",
+      evt: { threadId: "w-1", runId: "r-old", role: "coworker", topicId: "t-1" },
+    });
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_text_delta",
       evt: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "old" },
     });
-    streams = reduceLiveStreams(streams, {
-      type: "clear_settled",
-      threadId: "w-1",
-      runId: "r-old",
-    });
-    streams = reduceLiveStreams(streams, {
-      type: "run_started",
-      evt: {
-        threadId: "w-1",
-        runId: "r-new",
-        role: "coworker",
-        topicId: "t-1",
-      },
-    });
-    streams = reduceLiveStreams(streams, {
-      type: "text_delta",
-      evt: {
-        threadId: "w-1",
-        runId: "r-new",
-        role: "coworker",
-        delta: "first-turn",
-      },
-    });
-    // Out-of-order stale delta ignored
-    streams = reduceLiveStreams(streams, {
-      type: "text_delta",
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_run_finished",
       evt: {
         threadId: "w-1",
         runId: "r-old",
         role: "coworker",
-        delta: "zombie",
+        topicId: "t-1",
+        status: "completed",
+        blockedToolAttempts: [],
       },
     });
-    expect(streams["w-1"]?.text).toBe("first-turn");
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_run_started",
+      evt: { threadId: "w-1", runId: "r-new", role: "coworker", topicId: "t-1" },
+    });
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_text_delta",
+      evt: { threadId: "w-1", runId: "r-new", role: "coworker", delta: "first-turn" },
+    });
+    // Out-of-order stale delta ignored
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_text_delta",
+      evt: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "zombie" },
+    });
+    expect(streamProj.liveStreams["w-1"]?.text).toBe("first-turn");
     // Multi-turn reset replaces prior turn draft cleanly
-    streams = reduceLiveStreams(streams, {
-      type: "text_delta",
+    streamProj = reduceDeskProjection(streamProj, {
+      type: "sse_text_delta",
       evt: {
         threadId: "w-1",
         runId: "r-new",
@@ -479,7 +465,7 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
         reset: true,
       },
     });
-    expect(streams["w-1"]?.text).toBe("final-turn");
+    expect(streamProj.liveStreams["w-1"]?.text).toBe("final-turn");
 
     // 2. Workflow version merge preserves newer updatedAt
     const newerWf = {

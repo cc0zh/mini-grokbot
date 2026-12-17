@@ -3,32 +3,18 @@
 import { useEffect, useMemo, useState } from "react";
 import type { DeskTopicView } from "../../contracts/desk-views.js";
 import type {
-  DeskCreateMemoryBody,
   DeskOpenMemoryMirrorBody,
-  DeskOpenMemoryMirrorResponse,
-  DeskUpdateMemoryBody,
   MemoryItem,
   MemoryKind,
   MemoryScope,
 } from "../../contracts/memory-schemas.js";
+import { useDeskStores, useMemorySlice, useSessionSlice } from "../state/desk-stores.js";
 import { Button } from "../ui/button.js";
 import { Checkbox } from "../ui/checkbox.js";
 import { TextField } from "../ui/text-field.js";
 import { MemoryItemCard } from "./MemoryItemCard.js";
 
-export interface MemoryRulesPaneProps {
-  readonly topics: readonly DeskTopicView[];
-  readonly currentTopic: DeskTopicView | null;
-  readonly items: readonly MemoryItem[];
-  readonly searchQuery: string;
-  readonly onChangeSearchQuery: (query: string) => void;
-  readonly onCreate: (body: DeskCreateMemoryBody) => Promise<unknown>;
-  readonly onUpdate: (memoryId: string, body: DeskUpdateMemoryBody) => Promise<unknown>;
-  readonly onPinAsRule: (memoryId: string) => Promise<unknown>;
-  readonly onDelete: (memoryId: string) => Promise<unknown>;
-  readonly onOpenMirror: (body: DeskOpenMemoryMirrorBody) => Promise<DeskOpenMemoryMirrorResponse>;
-  readonly onInspectFile?: ((relPath: string, topicId?: string) => void) | undefined;
-}
+const EMPTY_TOPICS: readonly DeskTopicView[] = [];
 
 type KindFilter = "all" | "rule" | "experience";
 type ScopeFilter = "all" | "global" | "topic";
@@ -63,7 +49,13 @@ function matchesMemoryFilter(
   return true;
 }
 
-export function MemoryRulesPane(props: MemoryRulesPaneProps) {
+export function MemoryRulesPane() {
+  const { memory, inspector } = useDeskStores();
+  const items = useMemorySlice((s) => s.items);
+  const searchQuery = useMemorySlice((s) => s.searchQuery);
+  const topics = useSessionSlice((s) => s.desk?.topics ?? EMPTY_TOPICS);
+  const currentTopic = useSessionSlice((s) => s.effectiveTopic);
+
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>("all");
   const [showSuperseded, setShowSuperseded] = useState(false);
@@ -82,23 +74,20 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
   } | null>(null);
   const [error, setError] = useState("");
 
-  const currentTopicId = props.currentTopic?.id ?? "";
+  const currentTopicId = currentTopic?.id ?? "";
 
   useEffect(() => {
     setMirrorPreview((prev) =>
       prev && prev.body.scope === "topic" && prev.body.topicId !== currentTopicId ? null : prev,
     );
   }, [currentTopicId]);
-  const topicTitles = useMemo(
-    () => new Map(props.topics.map((t) => [t.id, t.title])),
-    [props.topics],
-  );
+  const topicTitles = useMemo(() => new Map(topics.map((t) => [t.id, t.title])), [topics]);
   const filtered = useMemo(
     () =>
-      props.items.filter((item) =>
+      items.filter((item) =>
         matchesMemoryFilter(item, kindFilter, scopeFilter, showSuperseded, currentTopicId),
       ),
-    [props.items, kindFilter, scopeFilter, showSuperseded, currentTopicId],
+    [items, kindFilter, scopeFilter, showSuperseded, currentTopicId],
   );
 
   const handleCreate = async (event: React.FormEvent) => {
@@ -107,7 +96,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
     if (!summary) return;
     setError("");
     try {
-      await props.onCreate({
+      await memory.createMemory({
         scope: createScope,
         ...(createScope === "topic" && currentTopicId ? { topicId: currentTopicId } : {}),
         kind: createKind,
@@ -125,7 +114,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
   const handleDelete = async (item: MemoryItem) => {
     setError("");
     try {
-      await props.onDelete(item.id);
+      await memory.deleteMemory(item.id);
       setDeletedBackup(item.source === "owner" ? item : null);
     } catch {
       setError("删除记忆失败。");
@@ -136,7 +125,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
     if (!deletedBackup) return;
     const item = deletedBackup;
     setDeletedBackup(null);
-    await props.onCreate({
+    await memory.createMemory({
       scope: item.scope,
       ...(item.scope === "topic" && item.topicId ? { topicId: item.topicId } : {}),
       kind: item.kind,
@@ -163,7 +152,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
       relHint: "global/MEMORY.md",
       body: { scope: "global", file: "MEMORY.md" },
     },
-    ...(props.currentTopic?.workspacePath
+    ...(currentTopic?.workspacePath
       ? [
           {
             id: "open-topic-rules-mirror",
@@ -192,7 +181,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
   const handleOpenMirror = async (m: (typeof mirrors)[number]) => {
     setError("");
     try {
-      const res = await props.onOpenMirror(m.body);
+      const res = await memory.openMemoryMirror(m.body);
       setMirrorPreview({
         label: m.label,
         relHint: m.relHint,
@@ -216,8 +205,8 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
             size="sm"
             clearable
             inputTestId="memory-search-input"
-            value={props.searchQuery}
-            onChange={(e) => props.onChangeSearchQuery(e.target.value)}
+            value={searchQuery}
+            onChange={(e) => memory.setSearchQuery(e.target.value)}
             placeholder="搜索规则与经验…"
             className="desk-mrp__search"
           />
@@ -309,7 +298,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
             >
               <option value="global">全局</option>
               {currentTopicId ? (
-                <option value="topic">{props.currentTopic?.title ?? "当前项目"}</option>
+                <option value="topic">{currentTopic?.title ?? "当前项目"}</option>
               ) : null}
             </select>
           </div>
@@ -355,13 +344,11 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
               scopeText={
                 item.scope === "global" ? "全局" : (topicTitles.get(item.topicId ?? "") ?? "项目")
               }
-              onUpdate={props.onUpdate}
-              onPinAsRule={props.onPinAsRule}
+              onUpdate={memory.updateMemory}
+              onPinAsRule={memory.pinMemoryAsRule}
               onDelete={handleDelete}
-              onInspectFile={
-                props.onInspectFile
-                  ? (relPath) => props.onInspectFile?.(relPath, item.topicId ?? currentTopicId)
-                  : undefined
+              onInspectFile={(relPath) =>
+                inspector.openFile(relPath, item.topicId ?? currentTopicId)
               }
             />
           ))
@@ -377,8 +364,8 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
               type="button"
               data-testid="memory-mirror-open-external"
               onClick={() => {
-                void props
-                  .onOpenMirror({ ...mirrorPreview.body, openExternal: true })
+                void memory
+                  .openMemoryMirror({ ...mirrorPreview.body, openExternal: true })
                   .catch(() => setError("调用外部编辑器打开镜像文件失败。"));
               }}
               className="desk-mrp__preview-btn"

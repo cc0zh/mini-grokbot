@@ -8,10 +8,20 @@ import type { DeskTopicView } from "../../contracts/desk-views.js";
 import type { AttentionItem } from "../../contracts/domain.js";
 import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
 import type { WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
-import type { LiveThreadStream, StreamBlock } from "../state/desk-view-model.js";
+import {
+  useDeskStores,
+  useFeedbackSlice,
+  useHasThreadLiveStream,
+  useInspectorSlice,
+  useSessionSlice,
+  useThreadLiveStream,
+  useUiSlice,
+} from "../state/desk-stores.js";
+import type { StreamBlock } from "../state/desk-view-model.js";
+import type { LocatedTurnFlash } from "../state/inspector-store.js";
+import type { LiveThreadStream } from "../state/live-stream-store.js";
 import { normalizeMarkdownTables, stripProtocolIds } from "../state/message-formatters.js";
 import { parseMessageAttachments, stripInternalTaskJargon } from "../state/parsers.js";
-import type { LocatedTurnFlash } from "../state/use-desk-store.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ActiveChoiceRail, SettledChoiceRow } from "./InlineChoiceCards.js";
@@ -24,35 +34,7 @@ import {
 import { HandoffDivider, RunFailureCard } from "./StreamMessageParts.js";
 
 const STICKY_BOTTOM_THRESHOLD_PX = 88;
-
-export interface StreamTimelineProps {
-  readonly activeThreadId: string;
-  readonly loadedSessionId: string;
-  readonly topics: readonly DeskTopicView[];
-  readonly streamBlocks: readonly StreamBlock[];
-  readonly liveStream: LiveThreadStream | undefined;
-  readonly handoffSummary: string | null;
-  readonly decisionInboxItems: readonly AttentionItem[];
-  readonly inlineChoiceItems: readonly AttentionItem[];
-  readonly workflows: readonly WorkflowRunSummary[];
-  readonly composerDraftEmpty: boolean;
-  readonly bannerError: string;
-  readonly blockedHint: string;
-  readonly blockedCodes: readonly string[];
-  readonly busyActionId: string | null;
-  readonly locatedTurn: LocatedTurnFlash | null;
-  readonly messageCallbacks: StreamMessageBlockCallbacks;
-  readonly workflowCallbacks: Omit<
-    InlineWorkflowBlockProps,
-    "run" | "checkpointAnchor" | "highlighted"
-  >;
-  readonly onResolveAttention: (
-    item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
-  ) => void;
-  readonly onJumpToAttentionContext: (item: AttentionItem) => void;
-}
+const EMPTY_TOPICS: readonly DeskTopicView[] = [];
 
 const LIVE_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
 
@@ -265,7 +247,11 @@ function toInboxEntry(
   workflowsById: ReadonlyMap<string, WorkflowRunSummary>,
   projectTitle: string,
   busy: boolean,
-  onResolveAttention: StreamTimelineProps["onResolveAttention"],
+  onResolveAttention: (
+    item: AttentionItem,
+    decision: DeskResolveAttentionDecision,
+    note?: string,
+  ) => void,
   onJump: (item: AttentionItem) => void,
 ): DecisionInboxEntry {
   const wfId = (item.payload as { workflowRunId?: string }).workflowRunId;
@@ -348,7 +334,42 @@ function isBlockHighlighted(
   return false;
 }
 
-export function StreamTimeline(props: StreamTimelineProps) {
+function LiveStreamSlot({
+  activeThreadId,
+  callbacks,
+  onAdvance,
+}: {
+  readonly activeThreadId: string;
+  readonly callbacks: StreamMessageBlockCallbacks;
+  readonly onAdvance: () => void;
+}) {
+  const stream = useThreadLiveStream(activeThreadId);
+  useEffect(() => {
+    if (stream?.text) onAdvance();
+  }, [stream?.text, onAdvance]);
+  if (!stream) return null;
+  return <LiveStreamTail stream={stream} callbacks={callbacks} />;
+}
+
+export function StreamTimeline() {
+  const stores = useDeskStores();
+  const activeThreadId = useSessionSlice((s) => s.activeThreadId);
+  const effectiveTopicId = useSessionSlice((s) => s.effectiveTopicId);
+  const loadedSessionId = useSessionSlice((s) => s.session?.session.id ?? "");
+  const topics = useSessionSlice((s) => s.desk?.topics ?? EMPTY_TOPICS);
+  const streamBlocks = useSessionSlice((s) => s.streamBlocks);
+  const handoffSummary = useSessionSlice((s) => s.session?.session.handoffSummary ?? null);
+  const decisionInboxItems = useSessionSlice((s) => s.attention.decisionInboxItems);
+  const inlineChoiceItems = useSessionSlice((s) => s.attention.inlineChoiceItems);
+  const workflows = useSessionSlice((s) => s.visibleWorkflows);
+  const hasLiveStream = useHasThreadLiveStream(activeThreadId);
+  const composerDraftEmpty = useUiSlice((s) => !s.hasDraftText && s.quotes.length === 0);
+  const bannerError = useFeedbackSlice((s) => s.bannerError);
+  const blockedHint = useFeedbackSlice((s) => s.blockedHint);
+  const blockedCodes = useFeedbackSlice((s) => s.blockedCodes);
+  const busyActionId = useFeedbackSlice((s) => s.busyActionId);
+  const locatedTurn = useInspectorSlice((s) => s.locatedTurn);
+
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
   const pointerSelectingRef = useRef(false);
@@ -375,6 +396,16 @@ export function StreamTimeline(props: StreamTimelineProps) {
     setShowJumpBottom(false);
   }, []);
 
+  const autoScrollIfPinned = useCallback(() => {
+    if (
+      pinnedBottomRef.current &&
+      !pointerSelectingRef.current &&
+      !hasActiveSelectionInScroller(scrollerRef.current)
+    ) {
+      scrollToBottom("auto");
+    }
+  }, [scrollToBottom]);
+
   const handleScroll = () => {
     const el = scrollerRef.current;
     if (!el) return;
@@ -386,23 +417,18 @@ export function StreamTimeline(props: StreamTimelineProps) {
 
   useEffect(() => {
     scrollToBottom("auto");
-  }, [props.activeThreadId, scrollToBottom]);
+  }, [activeThreadId, scrollToBottom]);
 
   useEffect(() => {
-    if (
-      pinnedBottomRef.current &&
-      !pointerSelectingRef.current &&
-      !hasActiveSelectionInScroller(scrollerRef.current)
-    ) {
-      scrollToBottom("auto");
-    }
-  }, [props.streamBlocks.length, props.liveStream?.text, scrollToBottom]);
+    void streamBlocks.length;
+    autoScrollIfPinned();
+  }, [streamBlocks.length, autoScrollIfPinned]);
 
   useEffect(() => {
-    const loc = props.locatedTurn;
+    const loc = locatedTurn;
     const el = scrollerRef.current;
     if (!loc || !el || scrolledNonceRef.current === loc.nonce) return;
-    void props.streamBlocks;
+    void streamBlocks;
     const target =
       (loc.blockKey ? el.querySelector<HTMLElement>(`[data-block-key="${loc.blockKey}"]`) : null) ??
       (loc.checkpointId
@@ -416,38 +442,101 @@ export function StreamTimeline(props: StreamTimelineProps) {
       pinnedBottomRef.current = false;
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [props.locatedTurn, props.streamBlocks]);
+  }, [locatedTurn, streamBlocks]);
+
+  const handleResolveAttention = useCallback(
+    (item: AttentionItem, decision: DeskResolveAttentionDecision, note?: string) => {
+      void stores.resolveAttentionAction(item, decision, note);
+    },
+    [stores],
+  );
+
+  const handleJumpToAttention = useCallback(
+    (item: AttentionItem) => {
+      const wfId = (item.payload as { workflowRunId?: string }).workflowRunId;
+      if (wfId) {
+        stores.selectTopic(item.topicId);
+        document.getElementById(`workflow-${wfId}`)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+        return;
+      }
+      if (item.workerSessionId) {
+        stores.jumpToCoworker(item.workerSessionId, item.topicId);
+      } else {
+        stores.selectThread("secretary", item.topicId);
+      }
+    },
+    [stores],
+  );
+
+  const messageCallbacks = useMemo<StreamMessageBlockCallbacks>(
+    () => ({
+      topicId: effectiveTopicId,
+      busyActionId,
+      onStopWorker: stores.stopWorker,
+      onInspectFile: stores.inspector.openFile,
+      onJumpToCoworker: stores.jumpToCoworker,
+      onPreviewRewind: (checkpointId, opts) =>
+        stores.api.previewRewindCheckpoint(checkpointId, opts),
+      onConfirmRewind: stores.rewindToCheckpoint,
+      onFetchAttachmentBlob: (sha256) => stores.api.fetchAttachmentBlob(sha256),
+    }),
+    [effectiveTopicId, busyActionId, stores],
+  );
+
+  const workflowCallbacks = useMemo<
+    Omit<InlineWorkflowBlockProps, "run" | "checkpointAnchor" | "highlighted">
+  >(
+    () => ({
+      busyActionId,
+      onPromoteBranch: (wfId, branchKey) => {
+        void stores.promoteWorkflowBranchAction(wfId, branchKey);
+      },
+      onDeriveBranch: stores.deriveFromBranch,
+      onCancelWorkflow: stores.cancelWorkflow,
+      onResumeWorkflow: stores.resumeWorkflow,
+      onInspectSnapshotDiff: (params) => {
+        void stores.inspector.inspectSnapshotDiff(params);
+      },
+      onInspectFile: stores.inspector.openFile,
+      onPreviewRewind: messageCallbacks.onPreviewRewind,
+      onConfirmRewind: stores.rewindToCheckpoint,
+    }),
+    [busyActionId, stores, messageCallbacks.onPreviewRewind],
+  );
 
   const inboxEntries = useMemo(() => {
-    if (props.activeThreadId !== "secretary") return [];
-    const titleMap = new Map(props.topics.map((t) => [t.id, t.title]));
-    const workflowsById = new Map(props.workflows.map((w) => [w.id, w]));
-    return props.decisionInboxItems.map((item) =>
+    if (activeThreadId !== "secretary") return [];
+    const titleMap = new Map(topics.map((t) => [t.id, t.title]));
+    const workflowsById = new Map(workflows.map((w) => [w.id, w]));
+    return decisionInboxItems.map((item) =>
       toInboxEntry(
         item,
         workflowsById,
         titleMap.get(item.topicId) ?? item.topicId,
-        props.busyActionId === item.id,
-        props.onResolveAttention,
-        props.onJumpToAttentionContext,
+        busyActionId === item.id,
+        handleResolveAttention,
+        handleJumpToAttention,
       ),
     );
   }, [
-    props.activeThreadId,
-    props.decisionInboxItems,
-    props.workflows,
-    props.topics,
-    props.busyActionId,
-    props.onResolveAttention,
-    props.onJumpToAttentionContext,
+    activeThreadId,
+    decisionInboxItems,
+    workflows,
+    topics,
+    busyActionId,
+    handleResolveAttention,
+    handleJumpToAttention,
   ]);
 
-  const locBlockKey = props.locatedTurn?.blockKey ?? null;
-  const trimmedHandoff = props.handoffSummary?.trim() ?? "";
+  const locBlockKey = locatedTurn?.blockKey ?? null;
+  const trimmedHandoff = handoffSummary?.trim() ?? "";
   const hasItems =
-    props.streamBlocks.length > 0 ||
-    Boolean(props.liveStream) ||
-    props.inlineChoiceItems.length > 0 ||
+    streamBlocks.length > 0 ||
+    hasLiveStream ||
+    inlineChoiceItems.length > 0 ||
     inboxEntries.length > 0 ||
     Boolean(trimmedHandoff);
 
@@ -459,9 +548,7 @@ export function StreamTimeline(props: StreamTimelineProps) {
       <div
         ref={scrollerRef}
         data-testid="stream-timeline"
-        data-session-id={
-          props.loadedSessionId === props.activeThreadId ? props.activeThreadId : "loading"
-        }
+        data-session-id={loadedSessionId === activeThreadId ? activeThreadId : "loading"}
         onPointerDown={() => {
           pointerSelectingRef.current = true;
         }}
@@ -469,26 +556,26 @@ export function StreamTimeline(props: StreamTimelineProps) {
         className="desk-st__scroller desk-scroll"
       >
         <div className="desk-st__lane">
-          {props.bannerError || props.blockedHint ? (
+          {bannerError || blockedHint ? (
             <div className="desk-st__sticky-top">
-              {props.bannerError ? (
+              {bannerError ? (
                 <div
                   role="alert"
                   data-testid="desk-error-banner"
                   className="desk-st__banner desk-st__banner--err"
                 >
-                  {props.bannerError}
+                  {bannerError}
                 </div>
               ) : null}
 
-              {props.blockedHint ? (
+              {blockedHint ? (
                 <div
                   role="status"
                   data-testid="tool-gate-blocked-banner"
-                  data-blocked-codes={props.blockedCodes.join(",")}
+                  data-blocked-codes={blockedCodes.join(",")}
                   className="desk-st__banner desk-st__banner--warn"
                 >
-                  {props.blockedHint}
+                  {blockedHint}
                 </div>
               ) : null}
             </div>
@@ -501,17 +588,17 @@ export function StreamTimeline(props: StreamTimelineProps) {
           {!hasItems ? (
             <div data-testid="stream-empty-state" className="desk-st__empty">
               <p className="desk-st__empty-title">
-                {props.activeThreadId === "secretary" ? "向常驻秘书交代任务" : "执行代理待命中"}
+                {activeThreadId === "secretary" ? "向常驻秘书交代任务" : "执行代理待命中"}
               </p>
               <p className="desk-st__empty-sub">
-                {props.activeThreadId === "secretary"
+                {activeThreadId === "secretary"
                   ? "单轮问题直接回复；多步任务与多方案对比会在当前对话流内展开"
                   : "直接发送消息即可继续对话，或在执行中追加指令"}
               </p>
             </div>
           ) : null}
 
-          {props.streamBlocks.map((block) => {
+          {streamBlocks.map((block) => {
             if (block.kind === "workflow_run") {
               return (
                 <InlineWorkflowBlock
@@ -519,7 +606,7 @@ export function StreamTimeline(props: StreamTimelineProps) {
                   run={block.run}
                   checkpointAnchor={block.checkpointAnchor}
                   highlighted={Boolean(locBlockKey && block.key === locBlockKey)}
-                  {...props.workflowCallbacks}
+                  {...workflowCallbacks}
                 />
               );
             }
@@ -541,22 +628,24 @@ export function StreamTimeline(props: StreamTimelineProps) {
               <StreamMessageBlock
                 key={block.key}
                 block={block}
-                highlighted={isBlockHighlighted(block, props.locatedTurn)}
-                callbacks={props.messageCallbacks}
+                highlighted={isBlockHighlighted(block, locatedTurn)}
+                callbacks={messageCallbacks}
               />
             );
           })}
 
-          {props.liveStream ? (
-            <LiveStreamTail stream={props.liveStream} callbacks={props.messageCallbacks} />
-          ) : null}
+          <LiveStreamSlot
+            activeThreadId={activeThreadId}
+            callbacks={messageCallbacks}
+            onAdvance={autoScrollIfPinned}
+          />
 
           <ActiveChoiceRail
-            items={props.inlineChoiceItems}
-            topics={props.topics}
-            busyActionId={props.busyActionId}
-            composerDraftEmpty={props.composerDraftEmpty}
-            onResolveAttention={props.onResolveAttention}
+            items={inlineChoiceItems}
+            topics={topics}
+            busyActionId={busyActionId}
+            composerDraftEmpty={composerDraftEmpty}
+            onResolveAttention={handleResolveAttention}
           />
         </div>
       </div>

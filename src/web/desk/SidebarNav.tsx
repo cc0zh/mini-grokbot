@@ -1,32 +1,13 @@
 "use client";
 
-import { memo, useState } from "react";
-import type { DeskRuntimeInfo, DeskWorkerSummary } from "../../contracts/domain.js";
+import { memo, useCallback, useState } from "react";
+import type { DeskWorkerSummary } from "../../contracts/domain.js";
+import { useDeskStores, useSessionSlice, useUiSlice } from "../state/desk-stores.js";
 import type { SidebarTopicEntry } from "../state/desk-view-model.js";
 import type { ThemeMode } from "../state/parsers.js";
+import { markDeskRender } from "../state/store-cell.js";
 import { IconButton } from "../ui/icon-button.js";
 import { Icon } from "../ui/icons.js";
-
-export interface SidebarNavProps {
-  readonly activeThreadId: string;
-  readonly selectedTopicId: string;
-  readonly triageCount: number;
-  readonly activeScheduleCount: number;
-  readonly activeTopics: readonly SidebarTopicEntry[];
-  readonly archivedTopics: readonly SidebarTopicEntry[];
-  readonly unreadByWorkerId: ReadonlyMap<string, unknown>;
-  readonly runtime: DeskRuntimeInfo | null;
-  readonly themeMode: ThemeMode;
-  readonly onSelectSecretary: () => void;
-  readonly onOpenSchedules: () => void;
-  readonly onSelectTopic: (topicId: string) => void;
-  readonly onSelectCoworker: (workerId: string, topicId: string) => void;
-  readonly onDismissCoworker: (workerId: string) => void;
-  readonly onOpenCreateTopic: () => void;
-  readonly onOpenTopicSettings: (topicId: string) => void;
-  readonly onToggleSidebar: () => void;
-  readonly onCycleTheme: () => void;
-}
 
 function CoworkerRow({
   worker,
@@ -168,12 +149,34 @@ const THEME_LABELS: Readonly<Record<ThemeMode, string>> = {
   system: "跟随系统",
 };
 
-export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
+export const SidebarNav = memo(function SidebarNav() {
+  markDeskRender("SidebarNav");
+  const stores = useDeskStores();
+  const activeThreadId = useSessionSlice((s) => s.activeThreadId);
+  const selectedTopicId = useSessionSlice((s) => s.effectiveTopicId);
+  const triageCount = useSessionSlice((s) => s.attention.triageInboxItems.length);
+  const activeScheduleCount = useSessionSlice(
+    (s) => (s.desk?.schedules ?? []).filter((x) => x.status === "active").length,
+  );
+  const sidebar = useSessionSlice((s) => s.sidebar);
+  const unreadByWorkerId = useSessionSlice((s) => s.attention.unreadByWorkerId);
+  const runtime = useSessionSlice((s) => s.desk?.runtime ?? null);
+  const themeMode = useUiSlice((s) => s.themeMode);
+
   const [archivedOpen, setArchivedOpen] = useState(false);
-  const themeLabel = THEME_LABELS[props.themeMode];
-  const modelText = props.runtime
-    ? `${props.runtime.aiMode.toUpperCase()} · ${props.runtime.modelId ?? "local"}`
+  const themeLabel = THEME_LABELS[themeMode];
+  const modelText = runtime
+    ? `${runtime.aiMode.toUpperCase()} · ${runtime.modelId ?? "local"}`
     : "";
+
+  const handleSelectTopic = useCallback(
+    (topicId: string) => stores.selectThread("secretary", topicId),
+    [stores],
+  );
+  const handleSelectCoworker = useCallback(
+    (workerId: string, topicId: string) => stores.selectThread(workerId, topicId),
+    [stores],
+  );
 
   return (
     <nav aria-label="长期主体导航" data-testid="desk-left-sidebar" className="desk-sb">
@@ -190,27 +193,25 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
             label="收起左侧导航栏 (⌘\)"
             size="sm"
             data-testid="collapse-sidebar-btn"
-            onClick={props.onToggleSidebar}
+            onClick={stores.toggleSidebar}
           />
         </div>
 
         <button
           type="button"
           data-testid="nav-secretary"
-          data-active={
-            props.activeThreadId === "secretary" && !props.selectedTopicId ? "" : undefined
-          }
-          onClick={props.onSelectSecretary}
+          data-active={activeThreadId === "secretary" && !selectedTopicId ? "" : undefined}
+          onClick={() => stores.selectThread("secretary", "")}
           className="desk-sb__fixed-item"
         >
           <Icon name="inbox" size={14.5} />
           <span className="desk-sb__fixed-label">常驻秘书</span>
-          {props.triageCount > 0 ? (
+          {triageCount > 0 ? (
             <span
               data-testid="nav-secretary-triage-count"
               className="desk-sb__pill desk-sb__pill--alert tabular-nums"
             >
-              {props.triageCount}
+              {triageCount}
             </span>
           ) : null}
         </button>
@@ -218,13 +219,13 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
         <button
           type="button"
           data-testid="open-schedules-btn"
-          onClick={props.onOpenSchedules}
+          onClick={() => stores.setSchedulesOpen(true)}
           className="desk-sb__fixed-item"
         >
           <Icon name="clock" size={14.5} />
           <span className="desk-sb__fixed-label">定时任务</span>
-          {props.activeScheduleCount > 0 ? (
-            <span className="desk-sb__pill tabular-nums">{props.activeScheduleCount}</span>
+          {activeScheduleCount > 0 ? (
+            <span className="desk-sb__pill tabular-nums">{activeScheduleCount}</span>
           ) : null}
         </button>
       </div>
@@ -236,30 +237,30 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
           label="新建项目"
           size="sm"
           data-testid="new-topic-btn"
-          onClick={props.onOpenCreateTopic}
+          onClick={() => stores.setCreateTopicOpen(true)}
         />
       </div>
 
       <div className="desk-sb__scroll desk-scroll">
-        {props.activeTopics.length === 0 ? (
+        {sidebar.activeTopics.length === 0 ? (
           <p className="desk-sb__empty">暂无项目，点击右上角 + 新建</p>
         ) : (
-          props.activeTopics.map((entry) => (
+          sidebar.activeTopics.map((entry) => (
             <ProjectSection
               key={entry.topic.id}
               entry={entry}
-              activeThreadId={props.activeThreadId}
-              selectedTopicId={props.selectedTopicId}
-              unreadByWorkerId={props.unreadByWorkerId}
-              onSelectTopic={props.onSelectTopic}
-              onSelectCoworker={props.onSelectCoworker}
-              onDismissCoworker={props.onDismissCoworker}
-              onOpenTopicSettings={props.onOpenTopicSettings}
+              activeThreadId={activeThreadId}
+              selectedTopicId={selectedTopicId}
+              unreadByWorkerId={unreadByWorkerId}
+              onSelectTopic={handleSelectTopic}
+              onSelectCoworker={handleSelectCoworker}
+              onDismissCoworker={stores.dismissCoworker}
+              onOpenTopicSettings={stores.setEditingTopicId}
             />
           ))
         )}
 
-        {props.archivedTopics.length > 0 ? (
+        {sidebar.archivedTopics.length > 0 ? (
           <div className="desk-sb__archived">
             <button
               type="button"
@@ -268,20 +269,20 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
               className="desk-sb__archived-toggle"
             >
               <span>{archivedOpen ? "▾" : "▸"}</span>
-              <span>已归档项目 ({props.archivedTopics.length})</span>
+              <span>已归档项目 ({sidebar.archivedTopics.length})</span>
             </button>
             {archivedOpen
-              ? props.archivedTopics.map((entry) => (
+              ? sidebar.archivedTopics.map((entry) => (
                   <ProjectSection
                     key={entry.topic.id}
                     entry={entry}
-                    activeThreadId={props.activeThreadId}
-                    selectedTopicId={props.selectedTopicId}
-                    unreadByWorkerId={props.unreadByWorkerId}
-                    onSelectTopic={props.onSelectTopic}
-                    onSelectCoworker={props.onSelectCoworker}
-                    onDismissCoworker={props.onDismissCoworker}
-                    onOpenTopicSettings={props.onOpenTopicSettings}
+                    activeThreadId={activeThreadId}
+                    selectedTopicId={selectedTopicId}
+                    unreadByWorkerId={unreadByWorkerId}
+                    onSelectTopic={handleSelectTopic}
+                    onSelectCoworker={handleSelectCoworker}
+                    onDismissCoworker={stores.dismissCoworker}
+                    onOpenTopicSettings={stores.setEditingTopicId}
                   />
                 ))
               : null}
@@ -290,7 +291,7 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
       </div>
 
       <div className="desk-sb__foot">
-        {props.runtime ? (
+        {runtime ? (
           <span data-testid="runtime-model-badge" className="desk-sb__model" title={modelText}>
             {modelText}
           </span>
@@ -301,10 +302,10 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
           type="button"
           data-testid="theme-cycle-btn"
           aria-label={`切换主题（当前：${themeLabel}）`}
-          onClick={props.onCycleTheme}
+          onClick={stores.cycleTheme}
           className="desk-sb__theme-btn"
         >
-          <Icon name={props.themeMode === "dark" ? "moon" : "sun"} size={13} />
+          <Icon name={themeMode === "dark" ? "moon" : "sun"} size={13} />
           <span>{themeLabel}</span>
         </button>
       </div>
