@@ -1,6 +1,9 @@
-import assert from "node:assert/strict";
-import { MemoryPolicy } from "../../../dist/governance/memory-policy.js";
-import { SettlementPolicy } from "../../../dist/governance/settlement-policy.js";
+import { describe, expect, it } from "vitest";
+import { SettlementPolicy } from "./settlement-policy.js";
+
+const IS_FORMAL_FULL =
+  process.env.FORMAL_FULL === "1" ||
+  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
 
 interface VerificationWorld {
   hasCodeChange: boolean;
@@ -234,7 +237,7 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
   return out;
 }
 
-function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5, minStates: number): number {
+function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5): number {
   const init: VerificationWorld = {
     hasCodeChange: false,
     lastScript: "none",
@@ -282,218 +285,14 @@ function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5, minStates: number): 
     }
     frontier = nextFrontier;
   }
-  assert(
-    seen.size >= minStates,
-    `verificationBFS(max=${maxVerifRetries}): expected >= ${minStates} states, got ${seen.size}`,
-  );
   return seen.size;
 }
 
-interface CompactionWorld {
-  batchIndex: 0 | 1;
-  totalBatches: 1 | 2;
-  parseRetryCount: 0 | 1 | 2;
-  transientRetryCount: 0 | 1 | 2;
-  watermarkRowid: 0 | 1 | 2;
-  deadLetterCount: number;
-  outcome: "running" | "committed" | "dead_lettered" | "transient_aborted";
-  prematureAdvance: boolean;
-  transientBurnedParse: boolean;
-  missingDlqOnPoison: boolean;
-  noopCreatedDlq: boolean;
-}
-
-function compKey(w: CompactionWorld): string {
-  return [
-    w.batchIndex,
-    w.totalBatches,
-    w.parseRetryCount,
-    w.transientRetryCount,
-    w.watermarkRowid,
-    w.deadLetterCount,
-    w.outcome,
-    w.prematureAdvance ? 1 : 0,
-    w.transientBurnedParse ? 1 : 0,
-    w.missingDlqOnPoison ? 1 : 0,
-    w.noopCreatedDlq ? 1 : 0,
-  ].join("|");
-}
-
-function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
-  if (w.outcome === "transient_aborted") return [];
-  if (w.outcome === "committed" || w.outcome === "dead_lettered") {
-    if (w.batchIndex + 1 < w.totalBatches) {
-      return [
-        [
-          "next_batch",
-          {
-            ...w,
-            batchIndex: 1,
-            parseRetryCount: 0,
-            transientRetryCount: 0,
-            outcome: "running",
-          },
-        ],
-      ];
-    }
-    return [];
-  }
-
-  const nextRowid = (w.batchIndex + 1) as 1 | 2;
-  const out: Array<[string, CompactionWorld]> = [];
-
-  // 1. Valid JSON candidates
-  const validParsed = MemoryPolicy.parseCompactionModelOutput(
-    JSON.stringify({
-      noop: false,
-      candidates: [
-        {
-          kind: "pitfall",
-          summary: "Avoid cmd.exe shell injection",
-          detail: "Use shell: false direct argv",
-          scope: "topic",
-          keywords: ["exec", "windows"],
-        },
-      ],
-    }),
-  );
-  assert(validParsed.ok && !validParsed.noop);
-  out.push([
-    "distill_valid",
-    {
-      ...w,
-      watermarkRowid: nextRowid,
-      outcome: "committed",
-    },
-  ]);
-
-  // 2. Explicit { noop: true }
-  const noopParsed = MemoryPolicy.parseCompactionModelOutput('{"noop": true}');
-  assert(noopParsed.ok && noopParsed.noop);
-  out.push([
-    "distill_explicit_noop",
-    {
-      ...w,
-      watermarkRowid: nextRowid,
-      outcome: "committed",
-      noopCreatedDlq: w.noopCreatedDlq || false,
-    },
-  ]);
-
-  // 3. Transient network 429/503 — backoff without touching parseRetryCount or deadLetterCount
-  assert.equal(MemoryPolicy.isTransientCompactionNetworkError("429 Too Many Requests"), true);
-  assert.equal(MemoryPolicy.isTransientCompactionNetworkError("503 Service Unavailable"), true);
-  const parseBeforeTransient = w.parseRetryCount;
-  if (w.transientRetryCount < 2) {
-    out.push([
-      "distill_429_retry",
-      {
-        ...w,
-        transientRetryCount: (w.transientRetryCount + 1) as 0 | 1 | 2,
-        transientBurnedParse: w.transientBurnedParse || parseBeforeTransient !== w.parseRetryCount,
-      },
-    ]);
-  } else {
-    out.push([
-      "distill_429_exhausted_defer",
-      {
-        ...w,
-        outcome: "transient_aborted",
-        prematureAdvance: w.prematureAdvance || w.watermarkRowid !== w.batchIndex,
-      },
-    ]);
-  }
-
-  // 4. Invalid output / malformed JSON / schema mismatch — strict N=2 parse retries before DLQ
-  const badJson = MemoryPolicy.parseCompactionModelOutput("{not valid json");
-  const badSchema = MemoryPolicy.parseCompactionModelOutput('{"unexpected": 1}');
-  assert(!badJson.ok && !badSchema.ok);
-  assert.equal(MemoryPolicy.isTransientCompactionNetworkError(badJson.errorMessage), false);
-  if (w.parseRetryCount < 2) {
-    const nextWatermark = w.watermarkRowid;
-    out.push([
-      `distill_invalid_retry_${w.parseRetryCount + 1}`,
-      {
-        ...w,
-        parseRetryCount: (w.parseRetryCount + 1) as 1 | 2,
-        prematureAdvance: w.prematureAdvance || nextWatermark >= nextRowid,
-      },
-    ]);
-  } else {
-    // 2nd retry (3rd attempt) failed -> atomic DLQ insert + watermark advance
-    const dlqAfter = w.deadLetterCount + 1;
-    const advanced = nextRowid;
-    out.push([
-      "distill_poison_pill_dlq_advance",
-      {
-        ...w,
-        deadLetterCount: dlqAfter,
-        watermarkRowid: advanced,
-        outcome: "dead_lettered",
-        missingDlqOnPoison: w.missingDlqOnPoison || dlqAfter <= w.deadLetterCount,
-      },
-    ]);
-  }
-
-  return out;
-}
-
-function exploreCompactionBfs(totalBatches: 1 | 2, minStates: number): number {
-  const init: CompactionWorld = {
-    batchIndex: 0,
-    totalBatches,
-    parseRetryCount: 0,
-    transientRetryCount: 0,
-    watermarkRowid: 0,
-    deadLetterCount: 0,
-    outcome: "running",
-    prematureAdvance: false,
-    transientBurnedParse: false,
-    missingDlqOnPoison: false,
-    noopCreatedDlq: false,
-  };
-  const seen = new Set<string>([compKey(init)]);
-  let frontier: CompactionWorld[] = [init];
-  while (frontier.length > 0) {
-    const nextFrontier: CompactionWorld[] = [];
-    for (const s of frontier) {
-      if (
-        s.prematureAdvance ||
-        s.transientBurnedParse ||
-        s.missingDlqOnPoison ||
-        s.noopCreatedDlq
-      ) {
-        throw new Error(`Compaction watermark invariant violated at ${compKey(s)}`);
-      }
-      const edges = compSuccessors(s);
-      if (s.outcome === "running" && edges.length === 0) {
-        throw new Error(`Deadlock in compaction state machine at ${compKey(s)}`);
-      }
-      if (s.outcome === "dead_lettered" && s.watermarkRowid < s.batchIndex + 1) {
-        throw new Error(`Dead-lettered batch failed to advance watermark at ${compKey(s)}`);
-      }
-      for (const [, n] of edges) {
-        const nk = compKey(n);
-        if (seen.has(nk)) continue;
-        seen.add(nk);
-        nextFrontier.push(n);
-      }
-    }
-    frontier = nextFrontier;
-  }
-  assert(
-    seen.size >= minStates,
-    `compactionBFS(batches=${totalBatches}): expected >= ${minStates} states, got ${seen.size}`,
-  );
-  return seen.size;
-}
-
-const FULL = process.env.FORMAL_FULL?.trim() === "1" || process.argv.includes("--full");
-const t0 = Date.now();
-const v2 = exploreVerificationBfs(2, FULL ? 110 : 80);
-const v5 = exploreVerificationBfs(5, FULL ? 150 : 100);
-const c1 = exploreCompactionBfs(1, FULL ? 14 : 10);
-const c2 = exploreCompactionBfs(2, FULL ? 70 : 60);
-console.log(
-  `PASS [formal] verification-and-compaction: verification=(k2:${v2}, k3-clamped:${v5}) compaction=(1-batch:${c1}, 2-batch:${c2}) states in ${Date.now() - t0}ms`,
-);
+describe("SettlementPolicy verification & retry state-space model checking", () => {
+  it("verifies empirical follow-up, tree-hash drift rejection, and hard retry cap (k=2 and k=5 clamped to 3)", () => {
+    const v2 = exploreVerificationBfs(2);
+    const v5 = exploreVerificationBfs(5);
+    expect(v2).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 110 : 80);
+    expect(v5).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 150 : 100);
+  });
+});

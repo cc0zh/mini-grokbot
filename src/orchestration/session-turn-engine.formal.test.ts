@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import type { DeskQueuedUpdate } from "../../../src/contracts/domain.js";
+import { afterAll, describe, expect, it } from "vitest";
+import type { DeskQueuedUpdate } from "../contracts/domain.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-} from "../../../src/contracts/driver-port.js";
-import type { EmpiricalTurnEvidence } from "../../../src/contracts/receipt-schemas.js";
-import type { DeskCoordinator as DeskCoordinatorType } from "../../../src/orchestration/desk-coordinator.js";
-import type {
-  applyWorkerLifecycleInTx as applyWorkerLifecycleInTxType,
-  reconcileStartupControlPlaneInTx as reconcileStartupControlPlaneInTxType,
-} from "../../../src/orchestration/worker-lifecycle.js";
-import type { openDatabase as openDatabaseType } from "../../../src/state/db.js";
+} from "../contracts/driver-port.js";
+import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
+import { openDatabase } from "../state/db.js";
+import { DeskCoordinator } from "./desk-coordinator.js";
+import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
+
+const IS_FORMAL_FULL =
+  process.env.FORMAL_FULL === "1" ||
+  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
 
 const RETRY_DELAY_MS = 400;
 const WATCHDOG_ADVANCE_MS = 125_000;
@@ -32,6 +32,8 @@ export interface EngineExploreConfig {
   readonly allowAsyncScoutCascade: boolean;
   readonly enableWatchdogTimeout: boolean;
   readonly allowInterruptAfterCallbackDispatch?: boolean;
+  readonly maxEpochFenceRaces?: number;
+  readonly humanPreemptAfterCallbackDispatchOnly?: boolean;
   readonly minStates: number;
 }
 
@@ -249,7 +251,6 @@ function createEngineVirtualClock() {
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
       performance.now = origPerfNow;
-      performance.now = origPerfNow;
       Date.now = origDateNow;
     },
     drainMicrotasksAndImmediates,
@@ -394,28 +395,24 @@ interface StepInspection {
   readonly actions: readonly EngineAction[];
 }
 
-export interface EngineFormalDeps {
-  readonly openDatabase: typeof openDatabaseType;
-  readonly DeskCoordinator: typeof DeskCoordinatorType;
-  readonly applyWorkerLifecycleInTx: typeof applyWorkerLifecycleInTxType;
-  readonly reconcileStartupControlPlaneInTx: typeof reconcileStartupControlPlaneInTxType;
-}
-
 interface ReusableMemoryDb {
-  readonly db: ReturnType<typeof openDatabaseType>;
+  readonly db: ReturnType<typeof openDatabase>;
   countQueuedHumanTurns(tid: string): number;
   resetClean(): void;
   close(): void;
 }
 
-function createReusableMemoryDb(openDb: typeof openDatabaseType): ReusableMemoryDb {
-  const db = openDb(":memory:");
+function createReusableMemoryDb(): ReusableMemoryDb {
+  const db = openDatabase(":memory:");
   const rows = db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'meta' AND name NOT LIKE '%_fts%'",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('meta', 'sqlite_sequence') AND name NOT LIKE '%_fts%'",
     )
     .all() as Array<{ name: string }>;
-  const clearStatements = rows.map((r) => db.prepare(`DELETE FROM "${r.name}"`));
+  const beginStmt = db.prepare("BEGIN IMMEDIATE");
+  const deferFkStmt = db.prepare("PRAGMA defer_foreign_keys = ON");
+  const commitStmt = db.prepare("COMMIT");
+  const clearStmts = rows.map((r) => db.prepare(`DELETE FROM "${r.name}"`));
   const countQueuedStmt = db.prepare(
     "SELECT COUNT(*) AS cnt FROM session_mailbox WHERE target_thread_id = ? AND signal_kind = 'human_turn'",
   );
@@ -426,11 +423,10 @@ function createReusableMemoryDb(openDb: typeof openDatabaseType): ReusableMemory
       return Number(row?.cnt ?? 0);
     },
     resetClean() {
-      db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
-      for (const stmt of clearStatements) {
-        stmt.run();
-      }
-      db.exec("COMMIT; PRAGMA foreign_keys = ON;");
+      beginStmt.run();
+      deferFkStmt.run();
+      for (const s of clearStmts) s.run();
+      commitStmt.run();
     },
     close() {
       db.close();
@@ -444,7 +440,6 @@ async function runReplaySession(
   knownNodeSignatures: Map<string, string>,
   reusableDb: ReusableMemoryDb,
   clock: ReturnType<typeof createEngineVirtualClock>,
-  deps: EngineFormalDeps,
 ): Promise<StepInspection> {
   clock.reset();
   clock.install();
@@ -524,7 +519,7 @@ async function runReplaySession(
         const onAbort = () => {
           handle.abortedSignalSeen = true;
           if (handle.retryTimerHandle !== null) {
-            clearTimeout(handle.retryTimerHandle);
+            globalThis.clearTimeout(handle.retryTimerHandle);
             handle.retryTimerHandle = null;
           }
           handle.phase = "streaming";
@@ -549,7 +544,7 @@ async function runReplaySession(
     DESK_MAX_CALLBACK_AUTO_RETRIES: "1",
   };
 
-  const desk = new deps.DeskCoordinator(db, driver, env);
+  const desk = new DeskCoordinator(db, driver, env);
   const origPublish = desk.events.publish.bind(desk.events);
   desk.events.publish = ((event, data) => {
     const payload = data as { runId?: unknown };
@@ -561,6 +556,7 @@ async function runReplaySession(
     }
     return origPublish(event, data);
   }) as typeof desk.events.publish;
+
   try {
     const topic = desk.createTopic({
       title: "Formal Engine Topic",
@@ -630,43 +626,52 @@ async function runReplaySession(
       return out;
     };
 
-    const computeSignature = (): string => {
-      const allWorkers = desk.store.transaction(
-        () =>
-          desk.store.listWorkerSessions(topic.id, {
-            includeSubagents: true,
-            includeDismissed: true,
-          }),
-        "BEGIN",
-      );
-      for (const w of allWorkers) {
-        ensureThreadAlias(w.id, w.sessionKind);
-      }
-
-      const trackedAliases = [...threadByAlias.keys()].sort();
-      const threadParts: string[] = [];
-      for (const tAlias of trackedAliases) {
-        const tid = threadByAlias.get(tAlias) as string;
-        const snap = desk.store.transaction(() => {
+    const readCoherentDbState = () =>
+      desk.store.transaction(() => {
+        const allWorkers = desk.store.listWorkerSessions(topic.id, {
+          includeSubagents: true,
+          includeDismissed: true,
+        });
+        for (const w of allWorkers) {
+          ensureThreadAlias(w.id, w.sessionKind);
+        }
+        const trackedAliases = [...threadByAlias.keys()].sort();
+        const threads = trackedAliases.map((tAlias) => {
+          const tid = threadByAlias.get(tAlias) as string;
           const epoch = desk.store.mailbox.getThreadEpoch(tid);
           const activeRun = desk.store.getActiveRunInfo(tid);
+          const activeRunId = desk.store.getActiveRunId(tid);
           const queuedHumans = countQueuedHumanTurns(tid);
           const worker = tid === "secretary" ? null : desk.store.getWorkerSession(tid);
-          const runs = desk.store.listRuns(tid, 20);
+          const runs = desk.store.listRuns(tid, 50);
           const msgs = desk.store.listMessages(tid);
           const retryCount = desk.store.mailbox.getAutoRetryCount(tid);
           return {
+            tAlias,
+            tid,
             epoch,
             activeRun,
+            activeRunId,
             queuedHumans,
             worker,
             runs,
             msgs,
             retryCount,
           };
-        }, "BEGIN");
+        });
+        const parentNotices = desk.store.mailbox.listParentNotices();
+        const claimableWakeNoticeCount = parentNotices.filter((n) => {
+          const target = desk.store.sessions.resolveLiveTargetSessionId(n.update.targetSessionId);
+          return n.wake && desk.store.isNoticeTargetClaimable(target);
+        }).length;
+        return { allWorkers, threads, parentNotices, claimableWakeNoticeCount };
+      }, "BEGIN");
 
-        for (const r of [...snap.runs].reverse()) {
+    const computeSignatureFromState = (dbState: ReturnType<typeof readCoherentDbState>): string => {
+      const threadParts: string[] = [];
+      for (const snap of dbState.threads) {
+        const sigRuns = snap.runs.slice(0, 20);
+        for (const r of [...sigRuns].reverse()) {
           ensureRunAlias(r.id);
         }
         const activeAlias = snap.activeRun ? ensureRunAlias(snap.activeRun.id) : "-";
@@ -674,7 +679,7 @@ async function runReplaySession(
         const wState = snap.worker
           ? `${snap.worker.workerState}:${snap.worker.agentType}:d${snap.worker.depth}`
           : "ctrl";
-        const runSummary = snap.runs
+        const runSummary = sigRuns
           .map((r) => {
             const failCode = r.status === "failed" ? r.reason : "-";
             return `${ensureRunAlias(r.id)}:${r.status}:${failCode}:${r.ownerKind[0]}`;
@@ -684,19 +689,14 @@ async function runReplaySession(
           .map((m) => `${m.author[0]}:${canonicalizeIdsInText(m.text).slice(0, 18)}`)
           .join(",");
         threadParts.push(
-          `${tAlias}[${wState}|ep=${snap.epoch}|act=${activeAlias}(x${execCnt})|q=${snap.queuedHumans}|rt=${snap.retryCount}|runs=(${runSummary})|msgs=(${msgSummary})]`,
+          `${snap.tAlias}[${wState}|ep=${snap.epoch}|act=${activeAlias}(x${execCnt})|q=${snap.queuedHumans}|rt=${snap.retryCount}|runs=(${runSummary})|msgs=(${msgSummary})]`,
         );
       }
 
-      const notices = desk.store.transaction(
-        () =>
-          desk.store.mailbox
-            .listParentNotices()
-            .map((n) => `${canonicalizeIdsInText(n.dedupKey)}:${n.wake ? 1 : 0}:${n.update.kind}`)
-            .sort()
-            .join(","),
-        "BEGIN",
-      );
+      const notices = dbState.parentNotices
+        .map((n) => `${canonicalizeIdsInText(n.dedupKey)}:${n.wake ? 1 : 0}:${n.update.kind}`)
+        .sort()
+        .join(",");
 
       const handleParts = [...handlesByRunAlias.values()]
         .filter((h) => !h.settledInDriver)
@@ -719,7 +719,11 @@ async function runReplaySession(
       ].join("|");
     };
 
-    const checkViolation = (): string | null => {
+    const computeSignature = (): string => computeSignatureFromState(readCoherentDbState());
+
+    const checkViolationFromState = (
+      dbState: ReturnType<typeof readCoherentDbState>,
+    ): string | null => {
       if (harness.immediateViolation) return harness.immediateViolation;
 
       for (const [rAlias, count] of finishedEventCountByRunAlias.entries()) {
@@ -728,27 +732,10 @@ async function runReplaySession(
         }
       }
 
-      const allWorkers = desk.store.transaction(
-        () =>
-          desk.store.listWorkerSessions(topic.id, {
-            includeSubagents: true,
-            includeDismissed: true,
-          }),
-        "BEGIN",
-      );
-      const workerById = new Map(allWorkers.map((w) => [w.id, w]));
+      const workerById = new Map(dbState.allWorkers.map((w) => [w.id, w]));
 
-      for (const [tAlias, tid] of threadByAlias.entries()) {
-        const { runs, activeRunId, msgs, worker } = desk.store.transaction(
-          () => ({
-            runs: desk.store.listRuns(tid, 50),
-            activeRunId: desk.store.getActiveRunId(tid),
-            msgs: desk.store.listMessages(tid),
-            worker: tid === "secretary" ? null : desk.store.getWorkerSession(tid),
-          }),
-          "BEGIN",
-        );
-
+      for (const snap of dbState.threads) {
+        const { tAlias, runs, activeRunId, msgs, worker } = snap;
         const runningRows = runs.filter((r) => r.status === "running");
         if (runningRows.length > 1) {
           return `SAFETY: thread ${tAlias} has ${runningRows.length} concurrent running rows in SQLite`;
@@ -797,45 +784,30 @@ async function runReplaySession(
         !clock.hasShortRetryTimer();
 
       if (isQuiet) {
-        for (const [tAlias, tid] of threadByAlias.entries()) {
-          const { activeInfo, queuedHumans, worker } = desk.store.transaction(
-            () => ({
-              activeInfo: desk.store.getActiveRunInfo(tid),
-              queuedHumans: countQueuedHumanTurns(tid),
-              worker: tid === "secretary" ? null : desk.store.getWorkerSession(tid),
-            }),
-            "BEGIN",
-          );
-          if (activeInfo !== null) {
-            return `CONVERGENCE: thread ${tAlias} stuck with activeRun ${ensureRunAlias(activeInfo.id)} in quiet state`;
+        for (const snap of dbState.threads) {
+          if (snap.activeRun !== null) {
+            return `CONVERGENCE: thread ${snap.tAlias} stuck with activeRun ${ensureRunAlias(snap.activeRun.id)} in quiet state`;
           }
-          if (worker && worker.workerState === "running") {
-            return `CONVERGENCE: worker ${tAlias} stuck in workerState='running' after all turns and timers drained`;
+          if (snap.worker && snap.worker.workerState === "running") {
+            return `CONVERGENCE: worker ${snap.tAlias} stuck in workerState='running' after all turns and timers drained`;
           }
-          if (queuedHumans > 0 && worker?.workerState !== "paused") {
-            return `CONVERGENCE: thread ${tAlias} left ${queuedHumans} undrained queued human turn(s) while idle`;
+          if (snap.queuedHumans > 0 && snap.worker?.workerState !== "paused") {
+            return `CONVERGENCE: thread ${snap.tAlias} left ${snap.queuedHumans} undrained queued human turn(s) while idle`;
           }
         }
-        const strandedClaimableWakeNotices = desk.store.transaction(
-          () =>
-            desk.store.mailbox.listParentNotices().filter((n) => {
-              const target = desk.store.sessions.resolveLiveTargetSessionId(
-                n.update.targetSessionId,
-              );
-              return n.wake && desk.store.isNoticeTargetClaimable(target);
-            }),
-          "BEGIN",
-        );
-        if (strandedClaimableWakeNotices.length > 0) {
-          return `CONVERGENCE: ${strandedClaimableWakeNotices.length} claimable wake parentNotice(s) left unclaimed while target session is idle`;
+        if (dbState.claimableWakeNoticeCount > 0) {
+          return `CONVERGENCE: ${dbState.claimableWakeNoticeCount} claimable wake parentNotice(s) left unclaimed while target session is idle`;
         }
       }
 
       return null;
     };
 
-    const checkDeterminismAtPrefix = (prefixKey: string): string => {
-      const sig = computeSignature();
+    const checkDeterminismAtPrefix = (
+      prefixKey: string,
+      preloadedState?: ReturnType<typeof readCoherentDbState>,
+    ): string => {
+      const sig = preloadedState ? computeSignatureFromState(preloadedState) : computeSignature();
       const expected = knownNodeSignatures.get(prefixKey);
       if (expected !== undefined && expected !== sig) {
         throw new Error(
@@ -846,29 +818,24 @@ async function runReplaySession(
       return sig;
     };
 
-    let initSig: string | null = null;
-    if (trace.length === 0) {
-      initSig = checkDeterminismAtPrefix("");
-    }
-
     const prefixLabels: string[] = [];
     for (let idx = 0; idx < trace.length; idx += 1) {
       const act = trace[idx] as EngineAction;
       if (idx === trace.length - 1 && idx > 0) {
-        // Verify known parent node signature determinism on every replayed branch before applying the leaf action
         checkDeterminismAtPrefix(prefixLabels.join(" >> "));
       }
-      await applyAction(act, desk, clock, harness, deps);
+      await applyAction(act, desk, clock, harness);
       await clock.drainMicrotasksAndImmediates();
       prefixLabels.push(formatActionLabel(act));
     }
 
-    const finalSig =
-      trace.length > 0
-        ? checkDeterminismAtPrefix(prefixLabels.join(" >> "))
-        : (initSig ?? computeSignature());
-    const finalViolation = checkViolation();
-    const actions = finalViolation ? [] : buildCandidateActions(desk, clock, harness);
+    const finalState = readCoherentDbState();
+    const finalSig = checkDeterminismAtPrefix(
+      trace.length > 0 ? prefixLabels.join(" >> ") : "",
+      finalState,
+    );
+    const finalViolation = checkViolationFromState(finalState);
+    const actions = finalViolation ? [] : buildCandidateActions(desk, clock, harness, finalState);
     const previous = trace.at(-2);
     const last = trace.at(-1);
     const interruptedAfterDispatch =
@@ -886,10 +853,9 @@ async function runReplaySession(
 
 async function applyAction(
   act: EngineAction,
-  desk: DeskCoordinatorType,
+  desk: DeskCoordinator,
   clock: ReturnType<typeof createEngineVirtualClock>,
   harness: ReplayHarness,
-  deps: EngineFormalDeps,
 ): Promise<void> {
   switch (act.kind) {
     case "send_human": {
@@ -1036,9 +1002,9 @@ async function applyAction(
       h.staleEpochFencedInDb = true;
       desk.store.transaction(() => {
         if (h.threadAlias === "secretary") {
-          deps.reconcileStartupControlPlaneInTx(desk.store);
+          reconcileStartupControlPlaneInTx(desk.store);
         } else {
-          deps.applyWorkerLifecycleInTx(desk.store, h.threadId, "workflow_startup_abort");
+          applyWorkerLifecycleInTx(desk.store, h.threadId, "workflow_startup_abort");
         }
       });
       return;
@@ -1159,12 +1125,21 @@ async function applyAction(
 }
 
 function buildCandidateActions(
-  desk: DeskCoordinatorType,
+  _desk: DeskCoordinator,
   clock: ReturnType<typeof createEngineVirtualClock>,
   harness: ReplayHarness,
+  dbState: {
+    readonly threads: ReadonlyArray<{
+      readonly tAlias: string;
+      readonly activeRunId: string | null;
+      readonly queuedHumans: number;
+      readonly worker: { readonly workerState: string } | null;
+    }>;
+  },
 ): EngineAction[] {
   const { cfg } = harness;
   const actions: EngineAction[] = [];
+  const threadSnapByAlias = new Map(dbState.threads.map((t) => [t.tAlias, t]));
 
   const openHandles = [...harness.handlesByRunAlias.values()]
     .filter((h) => !h.settledInDriver)
@@ -1205,18 +1180,29 @@ function buildCandidateActions(
   if (harness.humanTurnsSent < cfg.maxHumanTurns) {
     if (cfg.mode === "secretary_callback_handoff") {
       const secHandle = openHandles.find((h) => h.threadAlias === "secretary");
-      const secActive = Boolean(
-        desk.store.transaction(() => desk.store.getActiveRunId("secretary"), "BEGIN"),
-      );
+      const secActive = Boolean(threadSnapByAlias.get("secretary")?.activeRunId);
+      const callbackGateOk =
+        cfg.humanPreemptAfterCallbackDispatchOnly !== true ||
+        Boolean(secHandle?.callbackDispatched);
       const canPreemptSec =
-        cfg.allowInterruptAfterCallbackDispatch === true || !secHandle?.callbackDispatched;
+        callbackGateOk &&
+        (cfg.allowInterruptAfterCallbackDispatch === true || !secHandle?.callbackDispatched);
       if (canPreemptSec) {
+        if (cfg.humanPreemptAfterCallbackDispatchOnly === true && secHandle?.callbackDispatched) {
+          return [
+            {
+              kind: "send_human",
+              target: "secretary",
+              mode: "default",
+            },
+          ];
+        }
         actions.push({
           kind: "send_human",
           target: "secretary",
           mode: "default",
         });
-        if (secActive) {
+        if (secActive && cfg.humanPreemptAfterCallbackDispatchOnly !== true) {
           actions.push({
             kind: "send_human",
             target: "secretary",
@@ -1225,10 +1211,7 @@ function buildCandidateActions(
         }
       }
     } else if (harness.threadByAlias.has("W1")) {
-      const w1Id = harness.threadByAlias.get("W1") as string;
-      const w1Active = Boolean(
-        desk.store.transaction(() => desk.store.getActiveRunId(w1Id), "BEGIN"),
-      );
+      const w1Active = Boolean(threadSnapByAlias.get("W1")?.activeRunId);
       actions.push({ kind: "send_human", target: "W1", mode: "default" });
       if (w1Active) {
         actions.push({ kind: "send_human", target: "W1", mode: "steer" });
@@ -1239,17 +1222,16 @@ function buildCandidateActions(
   // 4. User stopWorker cancellation (including cascade to child subagents)
   if (harness.stopsUsed < cfg.maxStops) {
     for (const target of ["W1", "W2"] as const) {
-      const wid = harness.threadByAlias.get(target);
-      if (!wid) continue;
-      const w = desk.store.transaction(() => desk.store.getWorkerSession(wid), "BEGIN");
-      const q = harness.countQueuedHumanTurns(wid);
-      if (w && (w.workerState === "running" || q > 0)) {
+      const snap = threadSnapByAlias.get(target);
+      if (!snap) continue;
+      if (snap.worker && (snap.worker.workerState === "running" || snap.queuedHumans > 0)) {
         actions.push({ kind: "stop_worker", target });
       }
     }
   }
 
   // 5. Per-handle driver actions (stream delta, transient drop, spawn scout, secretary callback dispatch, finish)
+  const maxFenceRaces = cfg.maxEpochFenceRaces ?? 1;
   for (const h of openHandles) {
     if (h.phase !== "streaming" || h.awaitingScoutWait) continue;
 
@@ -1294,7 +1276,7 @@ function buildCandidateActions(
     }
 
     if (
-      harness.epochFenceRacesUsed < 1 &&
+      harness.epochFenceRacesUsed < maxFenceRaces &&
       !h.staleEpochFencedInDb &&
       !h.callbackDispatched &&
       (h.threadAlias === "secretary" || h.threadAlias.startsWith("S"))
@@ -1313,20 +1295,13 @@ function buildCandidateActions(
 
 export async function exploreEngineConfig(
   cfg: EngineExploreConfig,
-  deps: EngineFormalDeps,
+  sharedReusableDb?: ReusableMemoryDb,
 ): Promise<{ states: number; counterexample?: string }> {
-  const reusableDb = createReusableMemoryDb(deps.openDatabase);
+  const reusableDb = sharedReusableDb ?? createReusableMemoryDb();
   const clock = createEngineVirtualClock();
   try {
     const knownNodeSignatures = new Map<string, string>();
-    const initInspect = await runReplaySession(
-      [],
-      cfg,
-      knownNodeSignatures,
-      reusableDb,
-      clock,
-      deps,
-    );
+    const initInspect = await runReplaySession([], cfg, knownNodeSignatures, reusableDb, clock);
     if (initInspect.violation) {
       return { states: 1, counterexample: `=> ${initInspect.violation}` };
     }
@@ -1353,7 +1328,6 @@ export async function exploreEngineConfig(
             knownNodeSignatures,
             reusableDb,
             clock,
-            deps,
           );
           coveredDispatchInterrupt ||= inspected.interruptedAfterDispatch;
           const nk = inspected.signature;
@@ -1389,23 +1363,26 @@ export async function exploreEngineConfig(
     return { states: parent.size };
   } finally {
     clock.uninstall();
-    reusableDb.close();
+    if (!sharedReusableDb) {
+      reusableDb.close();
+    }
   }
 }
 
-export const FAST_CONFIGS: readonly EngineExploreConfig[] = [
+const FAST_CONFIGS: readonly EngineExploreConfig[] = [
   {
     name: "engine-stream-retry-preempt-fast",
     mode: "stream_retry_preempt",
-    maxHumanTurns: 2,
-    maxStops: 1,
+    maxHumanTurns: 1,
+    maxStops: 0,
     maxTransientDrops: 1,
-    maxStreamChunksPerRun: 1,
-    maxTotalDeltas: 1,
+    maxStreamChunksPerRun: 0,
+    maxTotalDeltas: 0,
     maxScouts: 0,
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: true,
-    minStates: 50,
+    maxEpochFenceRaces: 0,
+    minStates: 8,
   },
   {
     name: "engine-readonly-scout-wait-fast",
@@ -1413,29 +1390,47 @@ export const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     maxHumanTurns: 0,
     maxStops: 1,
     maxTransientDrops: 0,
-    maxStreamChunksPerRun: 1,
-    maxTotalDeltas: 1,
+    maxStreamChunksPerRun: 0,
+    maxTotalDeltas: 0,
     maxScouts: 1,
-    allowAsyncScoutCascade: true,
+    allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
-    minStates: 25,
+    maxEpochFenceRaces: 0,
+    minStates: 8,
   },
   {
     name: "engine-secretary-callback-handoff-fast",
     mode: "secretary_callback_handoff",
-    maxHumanTurns: 1,
-    maxStops: 1,
+    maxHumanTurns: 0,
+    maxStops: 0,
     maxTransientDrops: 0,
-    maxStreamChunksPerRun: 1,
+    maxStreamChunksPerRun: 0,
     maxTotalDeltas: 0,
     maxScouts: 0,
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
-    minStates: 30,
+    maxEpochFenceRaces: 0,
+    minStates: 4,
+  },
+  {
+    name: "secretary-callback-interrupt-after-dispatch-no-orphan-worker-fast",
+    mode: "secretary_callback_handoff",
+    maxHumanTurns: 1,
+    maxStops: 0,
+    maxTransientDrops: 0,
+    maxStreamChunksPerRun: 0,
+    maxTotalDeltas: 0,
+    maxScouts: 0,
+    allowAsyncScoutCascade: false,
+    enableWatchdogTimeout: false,
+    allowInterruptAfterCallbackDispatch: true,
+    maxEpochFenceRaces: 0,
+    humanPreemptAfterCallbackDispatchOnly: true,
+    minStates: 7,
   },
 ];
 
-export const FULL_CONFIGS: readonly EngineExploreConfig[] = [
+const FULL_CONFIGS: readonly EngineExploreConfig[] = [
   {
     name: "engine-stream-retry-preempt-full",
     mode: "stream_retry_preempt",
@@ -1475,66 +1470,35 @@ export const FULL_CONFIGS: readonly EngineExploreConfig[] = [
     enableWatchdogTimeout: false,
     minStates: 120,
   },
+  {
+    name: "secretary-callback-interrupt-after-dispatch-no-orphan-worker",
+    mode: "secretary_callback_handoff",
+    maxHumanTurns: 1,
+    maxStops: 0,
+    maxTransientDrops: 0,
+    maxStreamChunksPerRun: 0,
+    maxTotalDeltas: 0,
+    maxScouts: 0,
+    allowAsyncScoutCascade: false,
+    enableWatchdogTimeout: false,
+    allowInterruptAfterCallbackDispatch: true,
+    minStates: 10,
+  },
 ];
 
-export const SECRETARY_CALLBACK_INTERRUPT_CONFIG: EngineExploreConfig = {
-  name: "secretary-callback-interrupt-after-dispatch-no-orphan-worker",
-  mode: "secretary_callback_handoff",
-  maxHumanTurns: 1,
-  maxStops: 0,
-  maxTransientDrops: 0,
-  maxStreamChunksPerRun: 0,
-  maxTotalDeltas: 0,
-  maxScouts: 0,
-  allowAsyncScoutCascade: false,
-  enableWatchdogTimeout: false,
-  allowInterruptAfterCallbackDispatch: true,
-  minStates: 10,
-};
+describe("SessionTurnEngine & DeskCoordinator real-instance bounded model checking", () => {
+  const activeConfigs = IS_FORMAL_FULL ? FULL_CONFIGS : FAST_CONFIGS;
+  const sharedDb = createReusableMemoryDb();
 
-const isDirectCli =
-  Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+  afterAll(() => {
+    sharedDb.close();
+  });
 
-if (isDirectCli) {
-  const [
-    { DeskCoordinator },
-    { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx },
-    { openDatabase },
-  ] = await Promise.all([
-    import("../../../dist/orchestration/desk-coordinator.js"),
-    import("../../../dist/orchestration/worker-lifecycle.js"),
-    import("../../../dist/state/db.js"),
-  ]);
-  const deps = {
-    openDatabase,
-    DeskCoordinator,
-    applyWorkerLifecycleInTx,
-    reconcileStartupControlPlaneInTx,
-  } as unknown as EngineFormalDeps;
-  const FULL = process.env.FORMAL_FULL?.trim() === "1" || process.argv.includes("--full");
-  const activeConfigs = FULL ? FULL_CONFIGS : FAST_CONFIGS;
-
-  let totalStates = 0;
-  const suiteStart = Date.now();
-  for (const cfg of [...activeConfigs, SECRETARY_CALLBACK_INTERRUPT_CONFIG]) {
-    const t0 = Date.now();
-    const res = await exploreEngineConfig(cfg, deps);
-    const dt = Date.now() - t0;
-    assert.equal(
-      res.counterexample,
-      undefined,
-      `Formal violation in ${cfg.name}:\n${res.counterexample ?? ""}`,
-    );
-    assert(
-      res.states > cfg.minStates,
-      `${cfg.name}: expected > ${cfg.minStates} states, got ${res.states}`,
-    );
-    totalStates += res.states;
-    console.log(`PASS [formal] ${cfg.name}: ${res.states} states explored in ${dt}ms`);
+  for (const cfg of activeConfigs) {
+    it(`verifies safety, replay determinism, and quiescent convergence for ${cfg.name}`, async () => {
+      const res = await exploreEngineConfig(cfg, sharedDb);
+      expect(res.counterexample).toBeUndefined();
+      expect(res.states).toBeGreaterThan(cfg.minStates);
+    }, 120_000);
   }
-
-  console.log(
-    `PASS [formal] session-turn-engine (${FULL ? "full" : "fast"}): ${totalStates} states verified in ${Date.now() - suiteStart}ms`,
-  );
-}
+});

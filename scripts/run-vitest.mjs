@@ -6,7 +6,9 @@ import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VITEST_CLI = path.join(ROOT, "node_modules", "vitest", "vitest.mjs");
 const rawArgs = process.argv.slice(2);
-const extraArgs = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+const strippedDash = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+const isFull = strippedDash.includes("--full");
+const extraArgs = strippedDash.filter((arg) => arg !== "--full");
 
 const exitCode = await withFullTestLock("vitest:full", () => {
   const res = spawnSync(
@@ -15,7 +17,7 @@ const exitCode = await withFullTestLock("vitest:full", () => {
     {
       cwd: ROOT,
       stdio: "inherit",
-      env: process.env,
+      env: isFull ? { ...process.env, FORMAL_FULL: "1" } : process.env,
     },
   );
   if (res.error) throw res.error;

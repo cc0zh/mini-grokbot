@@ -25,24 +25,23 @@
 - **零劫持与分层测试卫生红线（`biome.json` + `scripts/audit-diff.mjs`）**：
   - 生产源码（`src/**` 非 `*.test.ts(x)`）严禁导入 `vitest`、`openai-fixture` 或测试文件，严禁包含测试环境返回假数据的特判分支。
   - 全仓测试严禁模块劫持与过程断言（`NO_MODULE_MOCKING` / `NO_PROCESS_ASSERTION`：`vi.mock` / `vi.doMock` / `vi.spyOn` / `vi.resetModules` / `vi.fn` / `node:test` `mock.*` / `toHaveBeenCalled*`），严禁聚焦、跳过或条件跳过测试（`NO_FOCUSED_OR_SKIPPED_TEST`：`.only` / `.skip` / `.todo` / `.skipIf` / `.runIf` / `fit` / `xit` 及 `{ skip/only/todo: true }`）；全仓源码与脚本严禁抑制指令（`@ts-ignore` / `@ts-expect-error` / `@ts-nocheck` / `eslint-disable` / `biome-ignore` / `v8|c8|istanbul ignore`，由 `biome.json` `noTsIgnore` 与 `scripts/audit-diff.mjs` 联合拦截）。
-  - 同目录快速单测（`src/**/*.test.ts`，含环境/子进程隔离场景用 `*.isolated.test.ts`）与形式化验证（`scripts/verify/formal/*.formal.ts`）严禁裸 `setTimeout` 慢等待；普通测试严禁 `readFileSync`/`readFile` 读取 `src/**/*.ts(x)` 文本做字符串假断言；全仓严禁 `pkill`/`killall`/`taskkill /im` 按名盲杀进程（仅按 PID 清理）。
+  - 同目录快速单测与有界形式化验证（`src/**/*.test.ts`，含 `*.formal.test.ts` 与环境/子进程隔离场景 `*.isolated.test.ts`）严禁裸 `setTimeout` 慢等待；普通测试严禁 `readFileSync`/`readFile` 读取 `src/**/*.ts(x)` 文本做字符串假断言；全仓严禁 `pkill`/`killall`/`taskkill /im` 按名盲杀进程（仅按 PID 清理）。
   - 端到端黑盒用例（`scripts/verify/cases/*.mjs`）仅导入公开边界 `dist/transport/service.js` 或具体叶子契约 `dist/contracts/*.js`。
 
 ## 日常快测与收尾命令
 
 ```bash
-# 全层增量测试路由（基于仓内完整模块反向导入传递闭包：同目录 Vitest 免预编译直跑，命中 formal/pbt/cases 时按需构建 dist/ 并路由执行，兼容 Git 工作树与无 .git 的 cow_isolated 沙箱）
+# 全层增量测试路由（基于仓内完整模块反向导入传递闭包：同目录 Vitest 与 *.formal.test.ts 免预编译直跑，命中外层黑盒 cases 时按需构建 dist/ 并路由执行，兼容 Git 工作树与无 .git 的 cow_isolated 沙箱）
 pnpm test:changed
 pnpm test:changed -- --dry             # 仅预览受影响范围
 
 # 分层测试执行
-pnpm run test:unit                     # 全量 Vitest 单元/属性测试（内置 PID+心跳 FIFO 排队锁）
+pnpm run test:unit                     # 全量 Vitest 单元与同目录小界限形式化测试（FORMAL_FULL=1 跑全状态空间）
 pnpm test:case -- --case <case-name>   # 单跑 scripts/verify/cases/<name>.mjs
-pnpm test:formal -- --case <name>      # 单跑 scripts/verify/formal/<name>.formal.ts
 
 # 提交前完整静态门禁与验证套件
 pnpm run check                         # lint (biome check .) + audit:agents + typecheck (tsc -b incremental)
-pnpm run verify:ci                     # check + test:unit + build + verify:formal + verify:pbt + verify-desk + audit:diff
+pnpm run verify:ci                     # check + run-vitest --full + build + verify-desk + audit:diff
 pnpm run verify:e2e                    # Playwright 本地回环假模型旅程（零外部 API 成本）
 ```
 

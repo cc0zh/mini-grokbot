@@ -34,7 +34,7 @@ describe("tester writeScope & tdd-critic-loop co-located test alignment", () => 
     for (const allowedPath of [
       "src/state/receipt-read-seeding.test.ts",
       "src/runtime/web-capabilities.isolated.test.ts",
-      "scripts/verify/formal/ask-relay.formal.ts",
+      "src/governance/ask-relay-kernel.formal.test.ts",
       "scripts/verify/cases/daily-crud.mjs",
       "tests/smoke.spec.ts",
     ]) {

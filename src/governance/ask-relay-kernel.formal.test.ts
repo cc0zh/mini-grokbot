@@ -1,11 +1,15 @@
-import assert from "node:assert/strict";
+import { describe, expect, it } from "vitest";
 import {
   type AskRelayState,
   createInitialAskRelayState,
   decideAskRoute,
   projectLiveAskRelayState,
   transitionAskRelay,
-} from "../../../dist/governance/ask-relay-kernel.js";
+} from "./ask-relay-kernel.js";
+
+const IS_FORMAL_FULL =
+  process.env.FORMAL_FULL === "1" ||
+  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
 
 interface InFlightSecretaryAction {
   kind: "secretary_answer" | "secretary_escalate_human";
@@ -423,9 +427,7 @@ function explore(cfg: ExploreConfig): {
   return { states: parent.size };
 }
 
-const FULL = process.env.FORMAL_FULL?.trim() === "1" || process.argv.includes("--full");
-
-const configs: ExploreConfig[] = FULL
+const configs: readonly ExploreConfig[] = IS_FORMAL_FULL
   ? [
       {
         name: "ask-relay-full",
@@ -455,18 +457,12 @@ const configs: ExploreConfig[] = FULL
       },
     ];
 
-for (const cfg of configs) {
-  const started = Date.now();
-  const result = explore(cfg);
-  const elapsedMs = Date.now() - started;
-  assert.equal(
-    result.counterexample,
-    undefined,
-    `Formal violation in ${cfg.name}:\n${result.counterexample ?? ""}`,
-  );
-  assert(
-    result.states > cfg.minStates,
-    `${cfg.name}: expected > ${cfg.minStates} states, got ${result.states}`,
-  );
-  console.log(`PASS [formal] ${cfg.name}: ${result.states} states explored in ${elapsedMs}ms`);
-}
+describe("AskRelayKernel bounded state-space model checking", () => {
+  for (const cfg of configs) {
+    it(`verifies safety, epoch fencing, and liveness invariants for ${cfg.name}`, () => {
+      const result = explore(cfg);
+      expect(result.counterexample).toBeUndefined();
+      expect(result.states).toBeGreaterThan(cfg.minStates);
+    });
+  }
+});
