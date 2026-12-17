@@ -15,8 +15,8 @@ import {
   promoteForkOp,
   settleForkedCoworkerTurnOp,
 } from "./checkpoint-fork-operations.js";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
 import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import {
   createCoworkerSessionOp,
   listCheckpointsOp,
@@ -303,5 +303,205 @@ describe("checkpoint-fork-operations mid-timeline history clone, CoW sandbox dif
     expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v2 loop");
     expect(existsSync(join(ws, ".env"))).toBe(true);
     expect(existsSync(join(ws, "dist", "bundle.js"))).toBe(true);
+  });
+});
+
+import type { AgentTurnDriver } from "../contracts/driver-port.js";
+import { buildWorkerUserPrompt } from "../runtime/desk-context.js";
+import { editWorkspaceFile, readWorkspaceFileRange } from "../state/workspace-fs.js";
+import { makeCompletedTurnResult } from "./driver-test-fixture.js";
+import { createSessionTurnEngine } from "./session-turn-engine.js";
+
+describe("checkpoint-fork-operations files_only ABA stale-read write guard & files_and_context baseline reset", () => {
+  const tempDirs: string[] = [];
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()?.();
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves persisted messages on files_only rewind, injects <stale-reads>, blocks edit_project_file with stale_file_write_blocked until re-read, and resets baselines on files_and_context rewind", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "mgb-aba-guard-"));
+    tempDirs.push(wsDir);
+    writeFileSync(join(wsDir, "aba.txt"), "version=0\n", "utf8");
+
+    let abaStaleInjected = false;
+    let abaStaleWriteBlocked = false;
+    let abaCtxRewindClearedStale = false;
+
+    const driver: AgentTurnDriver = {
+      getPaidLlmCallCount: () => 0,
+      formatDeskUpdates: () => "<desk-updates></desk-updates>",
+      formatDeskDispatch: () => "",
+      executeTurn: async (req) => {
+        if (req.promptSpec.plane !== "data" || req.toolSpec.plane !== "data") {
+          return makeCompletedTurnResult("ok");
+        }
+        const promptEnvelope = buildWorkerUserPrompt({
+          history: req.history,
+          currentTask: req.promptSpec.inputText,
+          systemPrompt: "worker-test",
+          tools: [],
+          contextWindow: 128_000,
+          ...(req.promptSpec.staleReads ? { staleReads: req.promptSpec.staleReads } : {}),
+        });
+        const text = req.promptSpec.inputText;
+
+        if (text === "ABA_STEP_1" || text === "ABA_STEP_2") {
+          const nextContent = text === "ABA_STEP_1" ? "version=1\n" : "version=2\n";
+          const writeOut = writeWorkspaceFile(wsDir, "aba.txt", nextContent);
+          const cap = {
+            seq: 1,
+            toolCallId: `tc_${randomUUID().slice(0, 8)}`,
+            toolName: "write_project_file",
+            args: { path: "aba.txt", content: nextContent },
+            ok: true,
+            durationMs: 2,
+            rawOutput: JSON.stringify(writeOut),
+          };
+          req.onToolExecution?.(cap);
+          return {
+            ...makeCompletedTurnResult(`${text} saved`, { changedFiles: ["aba.txt"] }),
+            toolExecutions: [cap],
+          };
+        }
+
+        if (text === "ABA_STEP_3") {
+          if (
+            promptEnvelope.userPrompt.includes("<stale-reads>") &&
+            promptEnvelope.userPrompt.includes("aba.txt")
+          ) {
+            abaStaleInjected = true;
+          }
+          const preReadCheck = req.toolSpec.checkFileWriteFreshness?.("aba.txt");
+          expect(preReadCheck).toMatchObject({ ok: false, code: "stale_file_write_blocked" });
+          if (
+            preReadCheck &&
+            !preReadCheck.ok &&
+            preReadCheck.code === "stale_file_write_blocked"
+          ) {
+            abaStaleWriteBlocked = true;
+          }
+
+          // Re-read aba.txt to refresh verified file baseline
+          const readOut = readWorkspaceFileRange(wsDir, "aba.txt");
+          const readCap = {
+            seq: 1,
+            toolCallId: `tc_read_${randomUUID().slice(0, 8)}`,
+            toolName: "read_project_file",
+            args: { path: "aba.txt" },
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify(readOut),
+          };
+          req.onToolExecution?.(readCap);
+
+          const postReadCheck = req.toolSpec.checkFileWriteFreshness?.("aba.txt");
+          expect(postReadCheck).toEqual({ ok: true });
+
+          const editOut = editWorkspaceFile(wsDir, "aba.txt", {
+            oldText: "version=1",
+            newText: "version=3",
+          });
+          expect(editOut.ok).toBe(true);
+          const editCap = {
+            seq: 2,
+            toolCallId: `tc_edit_${randomUUID().slice(0, 8)}`,
+            toolName: "edit_project_file",
+            args: { path: "aba.txt", oldText: "version=1", newText: "version=3" },
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify(editOut),
+          };
+          req.onToolExecution?.(editCap);
+          return {
+            ...makeCompletedTurnResult("重读后已安全更新至 version=3。", {
+              changedFiles: ["aba.txt"],
+            }),
+            toolExecutions: [readCap, editCap],
+          };
+        }
+
+        if (text === "ABA_STEP_4_CTX") {
+          abaCtxRewindClearedStale = !promptEnvelope.userPrompt.includes("<stale-reads>");
+          return makeCompletedTurnResult("files_and_context 回滚后基线已清空。");
+        }
+
+        return makeCompletedTurnResult("ok");
+      },
+    };
+
+    let engine!: ReturnType<typeof createSessionTurnEngine>;
+    const fx = createNarrowRuntimeContextFixture({
+      driver,
+      onDrainMailbox: (t) => engine.drainMailbox(t),
+    });
+    cleanups.push(() => fx.close());
+    engine = createSessionTurnEngine(fx.ctx);
+
+    const topic = fx.ctx.createTopic({
+      title: "ABA Stale Guard Topic",
+      workspacePath: wsDir,
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    });
+    const wRes = createCoworkerSessionOp(fx.ctx, { topicId: topic.id, name: "aba-worker" });
+    expect(wRes.status).toBe(201);
+    if (wRes.status !== 201) return;
+    const workerId = wRes.data.id;
+
+    const sendAndWait = async (stepText: string) => {
+      const prevId = fx.store.getLatestRun(workerId)?.id ?? null;
+      expect(
+        (await engine.sendMessage(workerId, { submissionId: randomUUID(), text: stepText })).status,
+      ).toBe(200);
+      const isDone = () => {
+        const r = fx.store.getLatestRun(workerId);
+        return Boolean(r && r.id !== prevId && r.status !== "running");
+      };
+      if (isDone()) return;
+      const ac = new AbortController();
+      const cur = fx.events.cursor();
+      try {
+        for await (const _e of fx.events.follow(cur, ac.signal)) {
+          if (isDone()) {
+            ac.abort();
+            return;
+          }
+        }
+      } finally {
+        ac.abort();
+      }
+    };
+
+    await sendAndWait("ABA_STEP_1");
+    const cpsRes = listCheckpointsOp(fx.ctx, topic.id);
+    expect(cpsRes.status).toBe(200);
+    if (cpsRes.status !== 200) return;
+    const cpV1 = cpsRes.data.checkpoints.find((c) => c.taskId === workerId);
+    expect(cpV1).toBeDefined();
+    if (!cpV1) return;
+
+    await sendAndWait("ABA_STEP_2");
+    expect(readFileSync(join(wsDir, "aba.txt"), "utf8")).toBe("version=2\n");
+    const msgLenBeforeRewind = fx.store.listMessages(workerId).length;
+
+    const rwFilesOnly = rewindCheckpointOp(fx.ctx, cpV1.id, { mode: "files_only" });
+    expect(rwFilesOnly.status).toBe(200);
+    expect(readFileSync(join(wsDir, "aba.txt"), "utf8")).toBe("version=1\n");
+    expect(fx.store.listMessages(workerId).length).toBe(msgLenBeforeRewind);
+
+    await sendAndWait("ABA_STEP_3");
+    expect(abaStaleInjected).toBe(true);
+    expect(abaStaleWriteBlocked).toBe(true);
+    expect(readFileSync(join(wsDir, "aba.txt"), "utf8")).toBe("version=3\n");
+
+    const rwCtx = rewindCheckpointOp(fx.ctx, cpV1.id, { mode: "files_and_context" });
+    expect(rwCtx.status).toBe(200);
+    await sendAndWait("ABA_STEP_4_CTX");
+    expect(abaCtxRewindClearedStale).toBe(true);
   });
 });

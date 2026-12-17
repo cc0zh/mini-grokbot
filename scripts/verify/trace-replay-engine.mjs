@@ -14,7 +14,6 @@ import {
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { clearTimeout as rawNodeClearTimeout, setTimeout as rawNodeSetTimeout } from "node:timers";
 import { setTimeout as rawDelay } from "node:timers/promises";
 
@@ -29,6 +28,7 @@ async function resolveCreateService() {
   }
   return cachedCreateService;
 }
+void resolveCreateService();
 
 const REPLAY_TOKEN = "local-trace-replay-token";
 const REPLAY_API_KEY = "local-trace-replay-key";
@@ -281,6 +281,7 @@ async function settleLoopbackWire(fastVirtual = false) {
   if (fastVirtual) {
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
     return;
   }
   await rawDelay(LOOPBACK_IO_SETTLE_MS);
@@ -313,7 +314,7 @@ async function executeScriptedStreamEvents({
       if (evt.type === "sse_comment") {
         const text = typeof evt.comment === "string" ? evt.comment : "keepalive";
         res.write(`: ${text}\n\n`);
-        await settleLoopbackWire();
+        await settleLoopbackWire(Boolean(virtualClock));
       } else if (evt.type === "advance_virtual_ms") {
         const ms = Math.max(0, Number(evt.ms ?? 0));
         if (virtualClock) {
@@ -321,13 +322,13 @@ async function executeScriptedStreamEvents({
         } else if (ms > 0) {
           await rawDelay(ms);
         }
-        await settleLoopbackWire();
+        await settleLoopbackWire(Boolean(virtualClock));
       } else if (evt.type === "text_delta") {
         const text = String(evt.text ?? "");
         const delta = getRoleSent() ? { content: text } : { role: "assistant", content: text };
         markRoleSent();
         writeChunk(delta, null);
-        await settleLoopbackWire();
+        await settleLoopbackWire(Boolean(virtualClock));
       } else if (evt.type === "tool_call_delta") {
         const rawArgs = substituteReplayPlaceholders(
           String(evt.argumentsChunk ?? "{}"),
@@ -349,10 +350,10 @@ async function executeScriptedStreamEvents({
         };
         markRoleSent();
         writeChunk(delta, null);
-        await settleLoopbackWire();
+        await settleLoopbackWire(Boolean(virtualClock));
       } else if (evt.type === "raw_sse_bytes") {
         res.write(String(evt.data ?? ""));
-        await settleLoopbackWire();
+        await settleLoopbackWire(Boolean(virtualClock));
       } else if (evt.type === "tcp_abrupt_eof") {
         closedAbruptly = true;
         if (res.socket && !res.socket.destroyed) {
@@ -373,7 +374,7 @@ async function executeScriptedStreamEvents({
           } else {
             await rawDelay(step);
           }
-          await settleLoopbackWire();
+          await settleLoopbackWire(Boolean(virtualClock));
         }
         closedAbruptly = true;
         if (!res.destroyed) res.destroy();
@@ -494,7 +495,7 @@ async function startTraceSseServer(
       });
       res.flushHeaders?.();
       if (hasScriptedEvents) {
-        await settleLoopbackWire();
+        await settleLoopbackWire(Boolean(virtualClock));
       }
 
       const id = `replay_frame_${frame.turnIndex}_${randomUUID().slice(0, 8)}`;
@@ -620,120 +621,115 @@ function restoreTempWorkspace(bundle, workspaceDir) {
   }
 }
 
-function seedTempDatabase(dbPath, bundle, workspaceDir) {
-  const db = new DatabaseSync(dbPath);
-  try {
-    const now = new Date().toISOString();
-    const seed = bundle.seedState ?? {};
+function seedDatabaseInstance(db, bundle, workspaceDir) {
+  const now = new Date().toISOString();
+  const seed = bundle.seedState ?? {};
 
-    db.prepare(
-      `INSERT OR IGNORE INTO threads
+  db.prepare(
+    `INSERT OR IGNORE INTO threads
        (id, name, session_kind, topic_id, parent_thread_id, worker_state, meta_json, created_at, updated_at)
        VALUES ('secretary', ?, 'secretary', NULL, NULL, NULL, '{}', ?, ?)`,
-    ).run("Secretary", now, now);
+  ).run("Secretary", now, now);
 
-    if (seed.topic) {
-      const t = seed.topic;
-      db.prepare(
-        `INSERT OR REPLACE INTO topics
+  if (seed.topic) {
+    const t = seed.topic;
+    db.prepare(
+      `INSERT OR REPLACE INTO topics
          (id, title, capability_pack_ids, auto_dispatch, workspace_path, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        t.id,
-        encodeSqlText(t.title),
-        JSON.stringify(t.capabilityPackIds ?? []),
-        t.autoDispatch ? 1 : 0,
-        workspaceDir,
-        t.createdAt ?? now,
-        t.updatedAt ?? now,
-      );
-    }
+    ).run(
+      t.id,
+      encodeSqlText(t.title),
+      JSON.stringify(t.capabilityPackIds ?? []),
+      t.autoDispatch ? 1 : 0,
+      workspaceDir,
+      t.createdAt ?? now,
+      t.updatedAt ?? now,
+    );
+  }
 
-    if (seed.thread) {
-      const th = seed.thread;
-      const normKind =
-        th.sessionKind === "secretary"
-          ? "secretary"
-          : th.sessionKind === "subagent"
-            ? "subagent"
-            : "coworker";
-      const safeWorkerState = normKind === "secretary" ? null : "idle";
-      db.prepare(
-        `INSERT OR REPLACE INTO threads
+  if (seed.thread) {
+    const th = seed.thread;
+    const normKind =
+      th.sessionKind === "secretary"
+        ? "secretary"
+        : th.sessionKind === "subagent"
+          ? "subagent"
+          : "coworker";
+    const safeWorkerState = normKind === "secretary" ? null : "idle";
+    db.prepare(
+      `INSERT OR REPLACE INTO threads
          (id, name, session_kind, agent_type, topic_id, parent_thread_id, worker_state,
           last_receipt_json, handoff_summary, handoff_boundary_msg_id, meta_json,
           auto_retry_count, run_epoch, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        th.id,
-        th.name,
-        normKind,
-        th.agentType ?? "general",
-        th.topicId ?? null,
-        th.parentThreadId ?? (normKind === "subagent" ? "secretary" : null),
-        safeWorkerState,
-        th.lastReceipt ? JSON.stringify(th.lastReceipt) : null,
-        th.handoffSummary ? encodeSqlText(th.handoffSummary) : null,
-        th.handoffBoundaryMsgId ?? null,
-        th.metaJson || "{}",
-        th.autoRetryCount ?? 0,
-        th.runEpoch ?? 0,
-        th.createdAt ?? now,
-        th.updatedAt ?? now,
-      );
-    }
+    ).run(
+      th.id,
+      th.name,
+      normKind,
+      th.agentType ?? "general",
+      th.topicId ?? null,
+      th.parentThreadId ?? (normKind === "subagent" ? "secretary" : null),
+      safeWorkerState,
+      th.lastReceipt ? JSON.stringify(th.lastReceipt) : null,
+      th.handoffSummary ? encodeSqlText(th.handoffSummary) : null,
+      th.handoffBoundaryMsgId ?? null,
+      th.metaJson || "{}",
+      th.autoRetryCount ?? 0,
+      th.runEpoch ?? 0,
+      th.createdAt ?? now,
+      th.updatedAt ?? now,
+    );
+  }
 
-    const threadId = seed.thread?.id ?? bundle.meta.threadId;
-    const messages = Array.isArray(seed.messages) ? seed.messages : [];
-    for (let i = 0; i < messages.length; i += 1) {
-      const m = messages[i];
-      const msgRole = m.author ?? m.role ?? "user";
-      if (msgRole === "assistant" && m.runId) {
-        db.prepare(
-          `INSERT OR IGNORE INTO runs
+  const threadId = seed.thread?.id ?? bundle.meta.threadId;
+  const messages = Array.isArray(seed.messages) ? seed.messages : [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    const msgRole = m.author ?? m.role ?? "user";
+    if (msgRole === "assistant" && m.runId) {
+      db.prepare(
+        `INSERT OR IGNORE INTO runs
            (thread_id, id, submission_id, input_message_id, owner_kind, status, started_at, ended_at)
            VALUES (?, ?, NULL, ?, 'system', 'completed', ?, ?)`,
-        ).run(threadId, m.runId, m.id, m.createdAt ?? now, m.createdAt ?? now);
-      }
-      db.prepare(
-        `INSERT OR REPLACE INTO messages
+      ).run(threadId, m.runId, m.id, m.createdAt ?? now, m.createdAt ?? now);
+    }
+    db.prepare(
+      `INSERT OR REPLACE INTO messages
          (thread_id, id, position, role, sender_kind, text, created_at, run_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        threadId,
-        m.id,
-        m.position ?? i + 1,
-        msgRole,
-        m.senderKind ?? (msgRole === "assistant" ? "coworker" : "user"),
-        encodeSqlText(m.text),
-        m.createdAt ?? now,
-        msgRole === "assistant" ? (m.runId ?? null) : null,
-      );
-    }
+    ).run(
+      threadId,
+      m.id,
+      m.position ?? i + 1,
+      msgRole,
+      m.senderKind ?? (msgRole === "assistant" ? "coworker" : "user"),
+      encodeSqlText(m.text),
+      m.createdAt ?? now,
+      msgRole === "assistant" ? (m.runId ?? null) : null,
+    );
+  }
 
-    const memories = Array.isArray(seed.memoryItems) ? seed.memoryItems : [];
-    for (const mem of memories) {
-      db.prepare(
-        `INSERT OR REPLACE INTO memory_items
+  const memories = Array.isArray(seed.memoryItems) ? seed.memoryItems : [];
+  for (const mem of memories) {
+    db.prepare(
+      `INSERT OR REPLACE INTO memory_items
          (id, scope, topic_id, kind, summary, detail, source, checkpoint_id, origin_message_id,
           status, superseded_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?)`,
-      ).run(
-        mem.id,
-        mem.scope,
-        mem.topicId ?? null,
-        mem.kind,
-        encodeSqlText(mem.summary),
-        encodeSqlText(mem.detail),
-        mem.source ?? "owner",
-        mem.originMessageId ?? null,
-        mem.status ?? "active",
-        mem.createdAt ?? now,
-        mem.updatedAt ?? now,
-      );
-    }
-  } finally {
-    db.close();
+    ).run(
+      mem.id,
+      mem.scope,
+      mem.topicId ?? null,
+      mem.kind,
+      encodeSqlText(mem.summary),
+      encodeSqlText(mem.detail),
+      mem.source ?? "owner",
+      mem.originMessageId ?? null,
+      mem.status ?? "active",
+      mem.createdAt ?? now,
+      mem.updatedAt ?? now,
+    );
   }
 }
 
@@ -807,7 +803,6 @@ export async function replayTraceBundle(bundle, options = {}) {
     options.virtualClock ?? bundleOpts.virtualClock ?? hasVirtualTimingDirectives(bundle);
 
   const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mini-grokbot-replay-"));
-  const tempDbPath = path.join(tmpRoot, "replay.sqlite");
   const tempWorkspaceDir = bundle.seedState?.topic ? path.join(tmpRoot, "workspace") : null;
   const replayTraceDir = path.join(tmpRoot, "replay.traces");
 
@@ -846,32 +841,25 @@ export async function replayTraceBundle(bundle, options = {}) {
   const wallStartedAt = performance.now();
   let service = null;
   try {
-    // 1. Initialize schema cleanly via production createService
-    const initSvc = createService({
-      dbPath: tempDbPath,
-      accessToken: REPLAY_TOKEN,
-      env: replayEnv,
-      traceDir: null,
-    });
-    initSvc.close();
-
-    // 2. Restore workspace files & seed minimal DB state
+    // 1. Restore workspace files before booting service
     if (tempWorkspaceDir) {
       restoreTempWorkspace(bundle, tempWorkspaceDir);
     }
-    seedTempDatabase(tempDbPath, bundle, tempWorkspaceDir);
 
-    // 3. Install virtual clock (if enabled) right before booting production service
+    // 2. Install virtual clock (if enabled) right before booting production service
     virtualClock?.install();
 
-    // 4. Boot production service with loopback SSE + externalTape
+    // 3. Boot production service over :memory: SQLite with synchronous pre-coordinator seed hook
     const externalTape = buildExternalTapeResolver(bundle, { realExec });
     service = createService({
-      dbPath: tempDbPath,
+      dbPath: ":memory:",
       accessToken: REPLAY_TOKEN,
       env: replayEnv,
       externalTape,
       traceDir: replayTraceDir,
+      globalSkillsDir: bundleOpts.globalSkillsDir ?? null,
+      builtinSkillsDir: bundleOpts.builtinSkillsDir ?? null,
+      onSeedDatabase: (db) => seedDatabaseInstance(db, bundle, tempWorkspaceDir),
     });
 
     // 5. Arm mid-run external signals (steer / abort)
@@ -938,15 +926,18 @@ export async function replayTraceBundle(bundle, options = {}) {
     }
 
     // 7. Wait for replayed trace bundle to land on disk (using real wall-clock poll, never virtual)
-    const maxPolls = Math.max(10, Math.ceil(timeoutMs / 15));
+    const maxPolls = Math.max(20, Math.ceil(timeoutMs / 4));
     let replayedTracePath = null;
     for (let poll = 0; poll < maxPolls; poll += 1) {
       replayedTracePath = findLatestTraceFile(replayTraceDir);
       if (replayedTracePath) {
-        await rawDelay(10);
         break;
       }
-      await rawDelay(15);
+      if (poll < 4) {
+        await new Promise((resolve) => setImmediate(resolve));
+      } else {
+        await rawDelay(4);
+      }
     }
     const virtualElapsedMs = virtualClock ? virtualClock.virtualElapsedMs() : 0;
     virtualClock?.uninstall();

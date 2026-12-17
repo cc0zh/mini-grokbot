@@ -1,6 +1,11 @@
 import type { Topic } from "../contracts/domain.js";
 import type { SkillRuntimePort } from "../contracts/skill-port.js";
-import type { DiscoveredSkillMeta, FrozenSkillCatalog } from "../contracts/skill-schemas.js";
+import type {
+  ActivateSkillResult,
+  DiscoveredSkillMeta,
+  FrozenSkillCatalog,
+  PublicSkillMeta,
+} from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import type { SkillAssignmentTracker } from "./desk-types.js";
 
@@ -25,6 +30,8 @@ export class SkillSessionManager implements SkillAssignmentTracker {
   private readonly frozenCatalogByThread = new Map<string, FrozenSkillCatalog>();
   private readonly activatedGlobalDirsByThread = new Map<string, Set<string>>();
 
+  constructor(private readonly defaultSkillRuntime?: SkillRuntimePort) {}
+
   assignSkills(threadId: string, skills: readonly string[] | undefined): readonly string[] {
     const existing = this.assignedSkillsByThread.get(threadId);
     if (!skills || skills.length === 0) {
@@ -44,7 +51,7 @@ export class SkillSessionManager implements SkillAssignmentTracker {
   getOrFreezeControlCatalog(
     threadId: string,
     workspaceRoots: readonly string[],
-    skillRuntime: SkillRuntimePort | undefined,
+    skillRuntime: SkillRuntimePort | undefined = this.defaultSkillRuntime,
   ): FrozenSkillCatalog {
     const fresh = skillRuntime
       ? skillRuntime.resolveControlPlaneCatalog({ workspaceRoots })
@@ -66,7 +73,7 @@ export class SkillSessionManager implements SkillAssignmentTracker {
     threadId: string,
     workspaceRoot: string | null,
     explicitSkills: readonly string[] | undefined,
-    skillRuntime: SkillRuntimePort | undefined,
+    skillRuntime: SkillRuntimePort | undefined = this.defaultSkillRuntime,
   ): {
     readonly frozenAvailableSkillsXml: string;
     readonly activeCatalog: FrozenSkillCatalog;
@@ -96,7 +103,7 @@ export class SkillSessionManager implements SkillAssignmentTracker {
     threadId: string,
     workspaceRoot: string | null,
     explicitSkills: readonly string[] | undefined,
-    skillRuntime: SkillRuntimePort | undefined,
+    skillRuntime: SkillRuntimePort | undefined = this.defaultSkillRuntime,
   ): FrozenSkillCatalog {
     return this.resolveDataCatalogs(threadId, workspaceRoot, explicitSkills, skillRuntime)
       .activeCatalog;
@@ -109,6 +116,87 @@ export class SkillSessionManager implements SkillAssignmentTracker {
       this.activatedGlobalDirsByThread.set(threadId, dirs);
     }
     return dirs;
+  }
+
+  prepareControlTurn(input: {
+    readonly threadId: string;
+    readonly workspaceRoots: readonly string[];
+  }): {
+    readonly availableSkillsXml?: string;
+    readonly loadedSkills?: readonly DiscoveredSkillMeta[];
+  } {
+    const catalog = this.getOrFreezeControlCatalog(
+      input.threadId,
+      input.workspaceRoots,
+      this.defaultSkillRuntime,
+    );
+    return {
+      availableSkillsXml: catalog.availableSkillsXml,
+      loadedSkills: catalog.skills,
+    };
+  }
+
+  prepareDataTurn(input: {
+    readonly threadId: string;
+    readonly executionRootDir: string | null;
+    readonly topicWorkspacePath: string | null;
+    readonly explicitSkills: readonly string[] | null;
+  }): {
+    readonly skillCatalog: FrozenSkillCatalog | undefined;
+    readonly activatedGlobalSkillDirs: Set<string>;
+    readonly promptFields: {
+      readonly availableSkillsXml?: string;
+      readonly loadedSkills?: readonly DiscoveredSkillMeta[];
+      readonly activatedGlobalSkillDirs: Set<string>;
+    };
+  } {
+    const effectiveWsRoot = input.executionRootDir ?? input.topicWorkspacePath;
+    const { frozenAvailableSkillsXml, activeCatalog } = this.resolveDataCatalogs(
+      input.threadId,
+      effectiveWsRoot,
+      input.explicitSkills ?? undefined,
+      this.defaultSkillRuntime,
+    );
+    const activatedGlobalSkillDirs = this.getActivatedGlobalSkillDirs(input.threadId);
+    return {
+      skillCatalog: activeCatalog,
+      activatedGlobalSkillDirs,
+      promptFields: {
+        availableSkillsXml: frozenAvailableSkillsXml,
+        loadedSkills: activeCatalog.skills,
+        activatedGlobalSkillDirs,
+      },
+    };
+  }
+
+  activateSkill(input: {
+    readonly catalog?: FrozenSkillCatalog | undefined;
+    readonly name: string;
+    readonly resourcePath?: string | undefined;
+    readonly activatedGlobalSkillDirs?: Set<string> | undefined;
+  }): ActivateSkillResult {
+    if (!this.defaultSkillRuntime) {
+      return {
+        ok: false,
+        code: "skill_not_found",
+        message: "Skill runtime unavailable.",
+      };
+    }
+    return this.defaultSkillRuntime.activateSkill({
+      catalog: input.catalog ?? EMPTY_SKILL_CATALOG,
+      name: input.name,
+      ...(input.resourcePath !== undefined ? { resourcePath: input.resourcePath } : {}),
+      activatedGlobalSkillDirs: input.activatedGlobalSkillDirs ?? new Set<string>(),
+    });
+  }
+
+  listSessionSkills(input: {
+    readonly plane: "control" | "data";
+    readonly workspaceRoot: string | null;
+  }): readonly PublicSkillMeta[] {
+    return this.defaultSkillRuntime?.listSessionSkills
+      ? [...this.defaultSkillRuntime.listSessionSkills(input)]
+      : [];
   }
 
   clearThread(threadId: string): void {
@@ -152,13 +240,15 @@ export function prepareControlTurnSkills(
   input: {
     readonly threadId: string;
     readonly workspaceRoots: readonly string[];
-    readonly skillRuntime: SkillRuntimePort | undefined;
+    readonly skillRuntime?: SkillRuntimePort | undefined;
   },
 ): {
   readonly availableSkillsXml?: string;
   readonly loadedSkills?: readonly DiscoveredSkillMeta[];
 } {
-  if (!(skillSessions instanceof SkillSessionManager)) return {};
+  if (!(skillSessions instanceof SkillSessionManager)) {
+    return skillSessions?.prepareControlTurn?.(input) ?? {};
+  }
   const catalog = skillSessions.getOrFreezeControlCatalog(
     input.threadId,
     input.workspaceRoots,
@@ -177,7 +267,7 @@ export function prepareDataTurnSkills(
     readonly executionRootDir: string | null;
     readonly topicWorkspacePath: string | null;
     readonly explicitSkills: readonly string[] | null;
-    readonly skillRuntime: SkillRuntimePort | undefined;
+    readonly skillRuntime?: SkillRuntimePort | undefined;
   },
 ): {
   readonly skillCatalog: FrozenSkillCatalog | undefined;
@@ -189,6 +279,9 @@ export function prepareDataTurnSkills(
   };
 } {
   if (!(skillSessions instanceof SkillSessionManager)) {
+    if (skillSessions?.prepareDataTurn) {
+      return skillSessions.prepareDataTurn(input);
+    }
     const activatedGlobalSkillDirs = new Set<string>();
     return {
       skillCatalog: undefined,

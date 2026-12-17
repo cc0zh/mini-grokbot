@@ -1,4 +1,3 @@
-import type { AttachmentCasPort } from "../contracts/attachment-port.js";
 import type {
   DeskCreateScheduleBody,
   DeskSessionSnapshot,
@@ -25,13 +24,7 @@ import type {
   DeskUpdateMemoryBody,
   MemoryScope,
 } from "../contracts/memory-schemas.js";
-import type {
-  ScheduleExternalDigests,
-  ScheduleExternalProbePort,
-} from "../contracts/schedule-probe-port.js";
 import type { DeskResolveAttentionDecision, DeskUpdateReason } from "../contracts/session-state.js";
-import type { SkillRuntimePort } from "../contracts/skill-port.js";
-import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import type { SnapshotStatus } from "../contracts/workspace-schemas.js";
 import type { ReceiptAttentionPayload } from "../governance/execution-policies.js";
 import { ImagePolicy } from "../governance/image-policy.js";
@@ -56,13 +49,16 @@ import {
 } from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
+  createInMemorySkillAssignmentTracker,
   type DeskRuntimeContext,
   parsePositiveIntEnv,
   resolveWatchdogLimitsFromEnv,
+  type SkillAssignmentTracker,
 } from "./desk-types.js";
 import { LiveHandleRegistry } from "./live-handles.js";
 import {
   MemoryCompactionRunner,
+  type MemoryCompactionWorkspaceHooks,
   reconcileTopicMemoryWatermarkOp,
   rollbackMemoryCompactionBatchOp,
 } from "./memory-compaction-runner.js";
@@ -94,12 +90,13 @@ import {
   manageSchedule,
   probeScheduleExternalDigestsSafe,
   runScheduleNowOp,
+  type ScheduleDigestMap,
   type ScheduleEvaluationResult,
+  type ScheduleProbeLike,
   ScheduleRunner,
   updateScheduleOp,
 } from "./schedule-runner.js";
 import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
-import { SkillSessionManager } from "./skill-sessions.js";
 import {
   dropSnapshotSubtreeOp,
   type ForkSnapshotInput,
@@ -116,6 +113,7 @@ import {
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
 import { TaskWatchdog } from "./task-watchdog.js";
+import type { VerifyGateWorkspaceHooks } from "./verify-gate-runner.js";
 import {
   cancelWorkflowOp,
   type DispatchWorkflowInput,
@@ -136,12 +134,13 @@ export class DeskCoordinator {
   private readonly scheduleRunner: ScheduleRunner;
   private readonly taskWatchdog: TaskWatchdog;
   private readonly memoryCompactor: MemoryCompactionRunner;
-  private readonly skillSessions = new SkillSessionManager();
+  private readonly skillSessions: SkillAssignmentTracker;
   private readonly ctx: DeskRuntimeContext & {
-    readonly workspaceHooks?: WorkspaceToolHooks | undefined;
-    readonly skillRuntime?: SkillRuntimePort | undefined;
-    readonly attachments?: AttachmentCasPort | undefined;
-    readonly skillSessions: SkillSessionManager;
+    readonly workspaceHooks?:
+      | (VerifyGateWorkspaceHooks & MemoryCompactionWorkspaceHooks)
+      | undefined;
+    readonly attachments?: { has(sha256: string): boolean } | undefined;
+    readonly skillSessions: SkillAssignmentTracker;
   };
   private readonly engine: SessionTurnEngine;
 
@@ -152,12 +151,13 @@ export class DeskCoordinator {
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
     traceDir: string | null = null,
-    workspaceHooks?: WorkspaceToolHooks,
-    skillRuntime?: SkillRuntimePort,
-    private readonly attachments?: AttachmentCasPort,
-    private readonly externalProbe?: ScheduleExternalProbePort,
+    workspaceHooks?: VerifyGateWorkspaceHooks & MemoryCompactionWorkspaceHooks,
+    skillSessions?: SkillAssignmentTracker,
+    private readonly attachments?: { has(sha256: string): boolean },
+    private readonly externalProbe?: ScheduleProbeLike,
   ) {
     this.store = new DeskStore(db, traceDir, env);
+    this.skillSessions = skillSessions ?? createInMemorySkillAssignmentTracker();
     this.ctx = {
       store: this.store,
       driver: this.driver,
@@ -167,7 +167,6 @@ export class DeskCoordinator {
       defaultWorkspacesDir: this.defaultWorkspacesDir,
       liveHandles: this.liveHandles,
       ...(workspaceHooks ? { workspaceHooks } : {}),
-      ...(skillRuntime ? { skillRuntime } : {}),
       ...(attachments ? { attachments } : {}),
       skillSessions: this.skillSessions,
       createTopic: (input) => this.createTopic(input),
@@ -495,9 +494,9 @@ export class DeskCoordinator {
       };
     }, "BEGIN");
     if (!base) return null;
-    const availableSkills = this.ctx.skillRuntime?.listSessionSkills
+    const availableSkills = this.skillSessions.listSessionSkills
       ? [
-          ...this.ctx.skillRuntime.listSessionSkills({
+          ...this.skillSessions.listSessionSkills({
             plane: base.plane,
             workspaceRoot: base.workspaceRoot,
           }),
@@ -661,7 +660,7 @@ export class DeskCoordinator {
   }
 
   async runScheduleNow(scheduleId: string, options?: { digestInput?: string; nowMs?: number }) {
-    let externalDigests: ScheduleExternalDigests | undefined;
+    let externalDigests: ScheduleDigestMap | undefined;
     if (options?.digestInput === undefined && this.externalProbe) {
       const schedule = this.store.transaction(() => this.store.getSchedule(scheduleId), "BEGIN");
       if (!schedule) return { status: 404 as const, code: "schedule_not_found" as const };

@@ -8,6 +8,21 @@
       "path": "./tsconfig.governance.json"
     },
     {
+      "path": "./tsconfig.state.json"
+    },
+    {
+      "path": "./tsconfig.runtime.json"
+    },
+    {
+      "path": "./tsconfig.orchestration.json"
+    },
+    {
+      "path": "./tsconfig.transport.json"
+    },
+    {
+      "path": "./tsconfig.web.json"
+    },
+    {
       "path": "./tsconfig.app.json"
     }
   ]

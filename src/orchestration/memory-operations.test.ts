@@ -8,7 +8,6 @@ import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_SET } from "../contracts/tool-catal
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../runtime/desk-context.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
 import {
   createMemoryOp,
   deleteMemoryOp,
@@ -20,6 +19,7 @@ import {
   updateMemoryOp,
   writeTopicRuleForWorkerOp,
 } from "./memory-operations.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createCoworkerSessionOp, handoffSessionOp } from "./project-operations.js";
 
 function extractUserTexts(

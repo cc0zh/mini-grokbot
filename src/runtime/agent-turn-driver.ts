@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import type { AttachmentCasPort, VisionHydrationOptions } from "../contracts/attachment-port.js";
 import type { DeskQueuedUpdate } from "../contracts/domain.js";
 import type {
   AgentTurnDriver,
@@ -38,6 +37,7 @@ import {
 } from "./desk-context.js";
 import { resolveLlmStreamRetryPolicyFromEnv } from "./llm-stream-retry.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
+import type { PromptVisionLookup as VisionHydrationOptions } from "./replay-messages.js";
 import { runSessionLoop } from "./session-loop.js";
 import {
   bindSecretaryTools,
@@ -482,7 +482,7 @@ export function createAgentTurnDriver({
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   workspaceHooks?: WorkspaceToolHooks;
-  attachmentCas?: AttachmentCasPort;
+  attachmentCas?: VisionHydrationOptions["attachmentCas"];
   externalTape?: ExternalTapeResolver;
   webCapabilityOptions?: WebCapabilityProviderOptions;
 }): AgentTurnDriver {

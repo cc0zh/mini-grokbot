@@ -26,8 +26,8 @@ import { runListProjectFilesTool, runReadProjectFileTool } from "../runtime/proj
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../state/workspace-fs.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorker, recordWorkerReceipt } from "./desk-actions.js";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
 import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import {
   createCoworkerSessionOp,
   explainFileOp,

@@ -13,8 +13,8 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
 import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { listCheckpointsOp, rewindCheckpointOp } from "./project-operations.js";
 import {
   dropSnapshotSubtreeOp,

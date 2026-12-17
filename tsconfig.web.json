@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": ".mgb-tmp/tsc-types",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.web.tsbuildinfo",
+    "assumeChangesOnlyAffectDirectDependencies": true
+  },
+  "references": [
+    {
+      "path": "./tsconfig.contracts.json"
+    }
+  ],
+  "include": ["src/web/**/*.ts", "src/web/**/*.tsx"],
+  "exclude": [
+    "src/web/**/*.test.ts",
+    "src/web/**/*.test.tsx",
+    "src/web/**/*.spec.ts",
+    "src/web/**/*.spec.tsx"
+  ]
+}

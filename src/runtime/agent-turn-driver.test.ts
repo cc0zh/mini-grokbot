@@ -998,3 +998,465 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
     }
   });
 });
+
+import { utimesSync } from "node:fs";
+import { createNarrowRuntimeContextFixture } from "../orchestration/narrow-runtime-fixture.js";
+import { createSessionTurnEngine } from "../orchestration/session-turn-engine.js";
+
+describe("agent-turn-driver Magpie session affinity headers, upstream usage + trace persistence, .env mtime hot-reload & parallel error coalescing", () => {
+  it("sends 4 x-magpie-session prefixes + x-magpie-subagent, persists raw cache usage to runs & trace bundle, hot-reloads DESK_ENV_FILE on mtime while honoring explicit env, and coalesces parallel tool errors (streak 1 -> warn 3 -> abort 4)", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-magpie-driver-"));
+    const wsDir = path.join(tmpDir, "ws");
+    const traceDir = path.join(tmpDir, "traces");
+    const envFilePath = path.join(tmpDir, ".env.hot");
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(
+      envFilePath,
+      [
+        "OPENAI_MODEL=magpie-v1",
+        "OPENAI_BACKGROUND_MODEL=magpie-bg-v1",
+        "OPENAI_SUPPORTS_VISION=false",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const host = "magpie-hardening-openai.local";
+    const baseEnv: NodeJS.ProcessEnv = {
+      AI_MODE: "live",
+      OPENAI_BASE_URL: `http://${host}/v1`,
+      OPENAI_API_KEY: "magpie-key",
+      DESK_ENV_FILE: envFilePath,
+      DESK_TRACE_DIR: traceDir,
+      DESK_LLM_STREAM_MAX_RETRIES: "1",
+      DESK_LLM_RETRY_BASE_MS: "1",
+    };
+
+    const observedHeaders: Array<{
+      tag: string;
+      session: string;
+      subagent: string | null;
+      model: string;
+    }> = [];
+    let loopLlmTurns = 0;
+    let loopSteerObservedBeforeTurn4 = false;
+    let compactionHttpCalls = 0;
+
+    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
+    let engine!: ReturnType<typeof createSessionTurnEngine>;
+
+    try {
+      await withMockedOpenAiFetch(
+        host,
+        ({ headers, body }) => {
+          const model = String(body?.model ?? "");
+          const session = headers.get("x-magpie-session") ?? "";
+          const subagent = headers.get("x-magpie-subagent");
+          const fullText = readAllMessageText(body?.messages);
+
+          if (fullText.includes("<memory-compaction-input")) {
+            compactionHttpCalls += 1;
+            observedHeaders.push({ tag: "compaction", session, subagent, model });
+            if (compactionHttpCalls <= 2) {
+              return new Response(
+                JSON.stringify({ error: { message: "429 rate_limit exceeded" } }),
+                {
+                  status: 429,
+                  statusText: "429 Too Many Requests",
+                  headers: { "Content-Type": "application/json", "Retry-After": "0" },
+                },
+              );
+            }
+            return new Response(
+              formatSseFrames(model, [
+                { delta: { role: "assistant" } },
+                { delta: { content: '{"noop":true,"candidates":[]}' } },
+                { delta: {}, finishReason: "stop" },
+              ]),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+
+          const lastUserMsg = [...(body?.messages ?? [])].reverse().find((m) => m.role === "user");
+          const lastUserOnly = lastUserMsg ? readAllMessageText([lastUserMsg]) : "";
+          const historyTail =
+            lastUserOnly.lastIndexOf("</history>") >= 0
+              ? lastUserOnly.slice(lastUserOnly.lastIndexOf("</history>") + "</history>".length)
+              : lastUserOnly;
+
+          if (historyTail.includes("PING_HOT_1")) {
+            observedHeaders.push({ tag: "secretary_1", session, subagent, model });
+            const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
+            const sse = [
+              `data: ${JSON.stringify({
+                id,
+                object: "chat.completion.chunk",
+                created: 1,
+                model,
+                choices: [
+                  {
+                    index: 0,
+                    delta: { role: "assistant", content: "PONG_HOT_1" },
+                    finish_reason: null,
+                  },
+                ],
+              })}\n\n`,
+              `data: ${JSON.stringify({
+                id,
+                object: "chat.completion.chunk",
+                created: 1,
+                model,
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: {
+                  prompt_tokens: 1500,
+                  completion_tokens: 120,
+                  prompt_tokens_details: { cached_tokens: 1200 },
+                  cache_creation_input_tokens: 45,
+                },
+              })}\n\n`,
+              "data: [DONE]\n\n",
+            ].join("");
+            return new Response(sse, {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          }
+
+          if (historyTail.includes("PING_HOT_2")) {
+            observedHeaders.push({ tag: "secretary_2", session, subagent, model });
+            return new Response(
+              formatSseFrames(model, [
+                { delta: { role: "assistant" } },
+                { delta: { content: `PONG_HOT_2_${model}` } },
+                { delta: {}, finishReason: "stop" },
+              ]),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+
+          if (fullText.includes("EXPLICIT_OVERRIDE_PING")) {
+            observedHeaders.push({ tag: "explicit_override", session, subagent, model });
+            return new Response(
+              formatSseFrames(model, [
+                { delta: { role: "assistant" } },
+                { delta: { content: `EXPLICIT_${model}` } },
+                { delta: {}, finishReason: "stop" },
+              ]),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+
+          if (fullText.includes("SUBAGENT_HEADER_PROBE")) {
+            observedHeaders.push({ tag: "subagent", session, subagent, model });
+            return new Response(
+              formatSseFrames(model, [
+                { delta: { role: "assistant" } },
+                { delta: { content: "SUBAGENT_OK" } },
+                { delta: {}, finishReason: "stop" },
+              ]),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+
+          if (fullText.includes("LOOP_GUARD_TEST")) {
+            observedHeaders.push({ tag: "coworker", session, subagent, model });
+            loopLlmTurns += 1;
+            if (loopLlmTurns === 1) {
+              return new Response(
+                formatSseFrames(model, [
+                  { delta: { role: "assistant" } },
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: "call_err_a",
+                          type: "function",
+                          function: {
+                            name: "read_project_file",
+                            arguments: JSON.stringify({ path: "missing-a.txt" }),
+                          },
+                        },
+                        {
+                          index: 1,
+                          id: "call_err_b",
+                          type: "function",
+                          function: {
+                            name: "read_project_file",
+                            arguments: JSON.stringify({ path: "missing-b.txt" }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  { delta: {}, finishReason: "tool_calls" },
+                ]),
+                { status: 200, headers: { "Content-Type": "text/event-stream" } },
+              );
+            }
+            if (loopLlmTurns === 2 || loopLlmTurns === 3) {
+              const target = loopLlmTurns === 2 ? "missing-c.txt" : "missing-d.txt";
+              return new Response(
+                formatSseFrames(model, [
+                  { delta: { role: "assistant" } },
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: `call_err_${loopLlmTurns}`,
+                          type: "function",
+                          function: {
+                            name: "read_project_file",
+                            arguments: JSON.stringify({ path: target }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  { delta: {}, finishReason: "tool_calls" },
+                ]),
+                { status: 200, headers: { "Content-Type": "text/event-stream" } },
+              );
+            }
+            if (fullText.includes("系统防空转纠偏")) {
+              loopSteerObservedBeforeTurn4 = true;
+            }
+            return new Response(
+              formatSseFrames(model, [
+                { delta: { role: "assistant" } },
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_err_4",
+                        type: "function",
+                        function: {
+                          name: "read_project_file",
+                          arguments: JSON.stringify({ path: "missing-e.txt" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+                { delta: {}, finishReason: "tool_calls" },
+              ]),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+
+          return new Response(
+            formatSseFrames(model, [
+              { delta: { role: "assistant" } },
+              { delta: { content: "ok" } },
+              { delta: {}, finishReason: "stop" },
+            ]),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          );
+        },
+        async () => {
+          const workspaceHooks = createWorkspaceHooks(baseEnv);
+          const driver = createAgentTurnDriver({
+            env: baseEnv,
+            capabilityRegistry: createTopicCapabilityRegistry((tid) =>
+              fx.store.getTopicCapabilityPackIds(tid),
+            ),
+            workspaceHooks,
+          });
+          fx = createNarrowRuntimeContextFixture({
+            driver,
+            env: baseEnv,
+            traceDir,
+            workspaceHooks,
+            onDrainMailbox: (t) => engine.drainMailbox(t),
+            onSpawnDelegatedTurn: (wid, task, owner, opts) =>
+              engine.spawnDelegatedTurn(wid, task, owner, opts),
+          });
+          engine = createSessionTurnEngine(fx.ctx);
+
+          const waitIdle = async (threadId: string) => {
+            const check = () =>
+              fx.store.transaction(() => fx.store.getActiveRunId(threadId) === null, "BEGIN");
+            if (check()) return;
+            const ac = new AbortController();
+            const cur = fx.events.cursor();
+            try {
+              for await (const _e of fx.events.follow(cur, ac.signal)) {
+                if (check()) {
+                  ac.abort();
+                  return;
+                }
+              }
+            } finally {
+              ac.abort();
+            }
+          };
+
+          // 1. Secretary PING_HOT_1 -> header desk:secretary, model magpie-v1, raw usage persisted to runs & trace bundle
+          fx.store.ensureSecretarySession();
+          await engine.sendMessage("secretary", { submissionId: randomUUID(), text: "PING_HOT_1" });
+          await waitIdle("secretary");
+
+          const secHeader1 = observedHeaders.find((h) => h.tag === "secretary_1");
+          expect(secHeader1).toEqual({
+            tag: "secretary_1",
+            session: "desk:secretary",
+            subagent: null,
+            model: "magpie-v1",
+          });
+          const secRun1 = fx.store.getLatestRun("secretary");
+          expect(secRun1?.usage).toEqual({
+            inputTokens: 1500,
+            outputTokens: 120,
+            cacheReadTokens: 1200,
+            cacheWriteTokens: 45,
+          });
+          // Verify trace bundle written on disk includes cacheReadTokens: 1200
+          const recentTracesDir = path.join(traceDir, "recent");
+          expect(existsSync(recentTracesDir)).toBe(true);
+          const traceFiles = readdirSync(recentTracesDir).filter((f) => f.endsWith(".trace.json"));
+          expect(traceFiles.length).toBeGreaterThanOrEqual(1);
+          const traceJson = readFileSync(path.join(recentTracesDir, traceFiles[0] ?? ""), "utf8");
+          expect(traceJson).toContain('"cacheReadTokens": 1200');
+
+          // 2. .env mtime hot-reload switches model to magpie-v2 without restart
+          writeFileSync(
+            envFilePath,
+            [
+              "OPENAI_MODEL=magpie-v2",
+              "OPENAI_BACKGROUND_MODEL=magpie-bg-v1",
+              "OPENAI_SUPPORTS_VISION=false",
+            ].join("\n"),
+            "utf8",
+          );
+          const future = new Date(Date.now() + 5_000);
+          utimesSync(envFilePath, future, future);
+
+          await engine.sendMessage("secretary", { submissionId: randomUUID(), text: "PING_HOT_2" });
+          await waitIdle("secretary");
+          expect(
+            fx.store
+              .listMessages("secretary")
+              .some((m) => m.author === "assistant" && m.text.includes("PONG_HOT_2_magpie-v2")),
+          ).toBe(true);
+
+          // 3. Explicit env.OPENAI_MODEL overrides DESK_ENV_FILE
+          const explicitEnv: NodeJS.ProcessEnv = {
+            ...baseEnv,
+            OPENAI_MODEL: "explicit-override-model",
+          };
+          const ovDriver = createAgentTurnDriver({
+            env: explicitEnv,
+            capabilityRegistry: createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]),
+          });
+          const ovFx = createNarrowRuntimeContextFixture({ driver: ovDriver, env: explicitEnv });
+          try {
+            const ovEngine = createSessionTurnEngine(ovFx.ctx);
+            ovFx.store.ensureSecretarySession();
+            await ovEngine.sendMessage("secretary", {
+              submissionId: randomUUID(),
+              text: "EXPLICIT_OVERRIDE_PING",
+            });
+            const ac = new AbortController();
+            const cur = ovFx.events.cursor();
+            if (ovFx.store.getActiveRunId("secretary") !== null) {
+              for await (const _e of ovFx.events.follow(cur, ac.signal)) {
+                if (ovFx.store.getActiveRunId("secretary") === null) {
+                  ac.abort();
+                  break;
+                }
+              }
+            }
+            expect(
+              ovFx.store
+                .listMessages("secretary")
+                .some(
+                  (m) =>
+                    m.author === "assistant" && m.text.includes("EXPLICIT_explicit-override-model"),
+                ),
+            ).toBe(true);
+          } finally {
+            ovFx.close();
+          }
+
+          // 4. Coworker parallel tool error coalescing (2 errors in Turn 1 = streak 1 -> warn on 3 -> abort on 4) + desk:coworker:<id> header
+          const topic = fx.ctx.createTopic({
+            title: "Magpie Hardening Topic",
+            workspacePath: wsDir,
+            capabilityPackIds: [...CAPABILITY_PACK_IDS],
+          });
+          const wLoop = fx.store.createWorkerSession({ topicId: topic.id, name: "loop-guard" });
+          await engine.sendMessage(wLoop.id, {
+            submissionId: randomUUID(),
+            text: "LOOP_GUARD_TEST",
+          });
+          await waitIdle(wLoop.id);
+
+          const loopRun = fx.store.getLatestRun(wLoop.id);
+          expect(loopLlmTurns).toBe(4);
+          expect(loopSteerObservedBeforeTurn4).toBe(true);
+          expect(loopRun?.status).toBe("failed");
+          const coworkerHeader = observedHeaders.find((h) => h.tag === "coworker");
+          expect(coworkerHeader?.session).toBe(`desk:coworker:${wLoop.id}`);
+          expect(coworkerHeader?.subagent).toBeNull();
+
+          // 5. Subagent / workflow node header (desk:subagent:<id> + non-empty X-Magpie-Subagent)
+          const subWorker = fx.store.createWorkerSession({
+            topicId: topic.id,
+            sessionKind: "subagent",
+            agentType: "reviewer",
+            name: "wf-reviewer",
+            parentThreadId: wLoop.id,
+            depth: 2,
+          });
+          await engine.sendMessage(subWorker.id, {
+            submissionId: randomUUID(),
+            text: "SUBAGENT_HEADER_PROBE",
+          });
+          await waitIdle(subWorker.id);
+          const subHeader = observedHeaders.find((h) => h.tag === "subagent");
+          expect(subHeader?.session).toBe(`desk:subagent:${subWorker.id}`);
+          expect((subHeader?.subagent ?? "").length).toBeGreaterThan(0);
+
+          // 6. Compaction distiller uses OPENAI_BACKGROUND_MODEL (magpie-bg-v1), desk:compaction:<topicId>, X-Magpie-Subagent, and classifies 429 as transient_network
+          const distillInput = {
+            topicId: topic.id,
+            topicTitle: topic.title,
+            existingExperiences: [],
+            dirtyFiles: [],
+            turns: [
+              {
+                turnIndex: 1,
+                threadId: wLoop.id,
+                workerSessionId: wLoop.id,
+                workerName: "loop-guard",
+                originMessageId: null,
+                userText: "测试背景模型蒸馏",
+                assistantText: "已记录架构规则。",
+                touchedFiles: [],
+              },
+            ],
+            signal: new AbortController().signal,
+          };
+          if (!driver.distillTopicMemory) {
+            throw new Error("Expected driver.distillTopicMemory to be defined");
+          }
+          const distill429 = await driver.distillTopicMemory(distillInput);
+          expect(distill429).toMatchObject({ ok: false, errorKind: "transient_network" });
+          const distillRes = await driver.distillTopicMemory(distillInput);
+          expect(distillRes.ok).toBe(true);
+          const compactionHeaders = observedHeaders.filter((h) => h.tag === "compaction");
+          expect(compactionHeaders.length).toBe(3);
+          for (const h of compactionHeaders) {
+            expect(h.model).toBe("magpie-bg-v1");
+            expect(h.session).toBe(`desk:compaction:${topic.id}`);
+            expect((h.subagent ?? "").length).toBeGreaterThan(0);
+          }
+        },
+      );
+    } finally {
+      fx?.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -13,6 +13,7 @@ import {
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { EventCursorResetError } from "../orchestration/desk-events.js";
+import { SkillSessionManager } from "../orchestration/skill-sessions.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import {
@@ -22,7 +23,7 @@ import {
 import { createSkillRuntime } from "../runtime/skill-loader.js";
 import type { WebCapabilityProviderOptions } from "../runtime/web-capabilities.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
-import { openDatabase } from "../state/db.js";
+import { openDatabase, type SqliteDatabase } from "../state/db.js";
 import { resolveTraceDir } from "../state/trace-store.js";
 import { isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
 import {
@@ -59,6 +60,7 @@ export function createService({
   externalProbe,
   externalProbeOptions,
   webCapabilityOptions,
+  onSeedDatabase,
 }: {
   dbPath: string;
   accessToken: string;
@@ -70,6 +72,7 @@ export function createService({
   externalProbe?: ScheduleExternalProbePort;
   externalProbeOptions?: HttpScheduleExternalProbeOptions;
   webCapabilityOptions?: WebCapabilityProviderOptions;
+  onSeedDatabase?: (db: SqliteDatabase) => void;
 }) {
   const ep = httpEndpoints;
   if (
@@ -81,6 +84,14 @@ export function createService({
   }
   const key = digest(accessToken);
   const db = openDatabase(dbPath);
+  if (onSeedDatabase) {
+    try {
+      onSeedDatabase(db);
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
   let desk: DeskCoordinator;
   let capabilityRegistry: TopicCapabilityRegistry;
   let attachments: ReturnType<typeof createAttachmentCasStore>;
@@ -124,7 +135,7 @@ export function createService({
       defaultWorkspacesDir,
       effectiveTraceDir,
       workspaceHooks,
-      skillRuntime,
+      new SkillSessionManager(skillRuntime),
       attachmentCas,
       effectiveExternalProbe,
     );

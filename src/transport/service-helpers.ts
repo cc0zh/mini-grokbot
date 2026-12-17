@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
 import type { z } from "zod";
 import type { AttachmentCasPort } from "../contracts/attachment-port.js";
+import type { Topic } from "../contracts/domain.js";
 import type { httpEndpoints } from "../contracts/http.js";
 import type { ScheduleExternalProbePort } from "../contracts/schedule-probe-port.js";
 import type { EditProjectFileInput } from "../contracts/workspace-edit-types.js";
 import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
-import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { runProjectScript, spawnSafeChild } from "../runtime/project-exec.js";
 import {
   createHttpScheduleExternalProbe,
@@ -185,8 +185,68 @@ type ActionReply =
   | { status: 200; body: unknown }
   | { status: 400 | 403 | 404 | 409; body: { error: { code: string } } };
 
+type StatusDataOrCode<
+  S extends 400 | 403 | 404 | 409 = 400 | 403 | 404 | 409,
+  C extends string = string,
+> = { readonly status: 200; readonly data: unknown } | { readonly status: S; readonly code: C };
+
+type ActionPayload<A extends DeskActionBody["action"]> = Omit<
+  Extract<DeskActionBody, { action: A }>,
+  "action"
+>;
+
+export interface DeskActionCoordinatorPort {
+  getTopicById(topicId: string): Topic | null;
+  updateTaskMeta(
+    taskId: string,
+    patch: Omit<ActionPayload<"update_task_meta">, "taskId">,
+  ): StatusDataOrCode;
+  rewindCheckpoint(
+    checkpointId: string,
+    options?: Omit<ActionPayload<"rewind_checkpoint">, "checkpointId">,
+  ): StatusDataOrCode;
+  listWorkflows(topicId: string): StatusDataOrCode<404, "topic_not_found">;
+  getSnapshotFileDiff(input: {
+    topicId: string;
+    snapshotId: string;
+    path: string;
+    against?: "base" | "live";
+  }):
+    | { readonly ok: true; readonly diff: unknown }
+    | { readonly ok: false; readonly status: 400 | 403 | 404; readonly code: string };
+  forkCheckpoint(input: ActionPayload<"fork_checkpoint">): StatusDataOrCode;
+  promoteFork(input: ActionPayload<"promote_fork">): StatusDataOrCode;
+  discardFork(input: ActionPayload<"discard_fork">): StatusDataOrCode;
+  dispatchWorkflow(input: ActionPayload<"dispatch_workflow">): StatusDataOrCode;
+  promoteWorkflowBranch(input: ActionPayload<"promote_workflow_branch">): StatusDataOrCode;
+  resumeWorkflow(input: ActionPayload<"resume_workflow">): StatusDataOrCode;
+  cancelWorkflow(input: ActionPayload<"cancel_workflow">): StatusDataOrCode;
+  stopWorker(
+    workerId: string,
+    options?: { allowPreemptHuman?: boolean },
+  ):
+    | { readonly status: 200; readonly workerSession: unknown }
+    | { readonly status: 400 | 403 | 404 | 409; readonly code: string };
+  dismissCoworker(
+    workerId: string,
+  ):
+    | { readonly status: 200; readonly workerSession: unknown }
+    | { readonly status: 400 | 403 | 404 | 409; readonly code: string };
+  handoffSession(threadId: string, reason?: string): StatusDataOrCode;
+  resolveAttentionItem(
+    attentionId: string,
+    decision: ActionPayload<"resolve_attention">["decision"],
+    note?: string,
+  ): StatusDataOrCode;
+  openMemoryMirror(
+    input: ActionPayload<"open_memory_mirror">,
+  ):
+    | { readonly status: 200; readonly absPath: string; readonly content: string }
+    | { readonly status: 404; readonly code: string };
+}
+
 function handleOpenWorkspaceAction(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   env: NodeJS.ProcessEnv,
   act: Extract<DeskActionBody, { action: "open_workspace" }>,
 ): ActionReply {
@@ -207,7 +267,7 @@ function handleOpenWorkspaceAction(
 }
 
 function handleDeskTaskAndRewindAction(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   act: Extract<DeskActionBody, { action: "update_task_meta" | "rewind_checkpoint" }>,
 ): ActionReply {
   if (act.action === "update_task_meta") {
@@ -233,7 +293,7 @@ function handleDeskTaskAndRewindAction(
 }
 
 export function resolveWorkflowsProjectView(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   topicId: string,
 ): { status: 200; body: unknown } | { status: 404; body: { error: { code: "topic_not_found" } } } {
   const res = desk.listWorkflows(topicId);
@@ -243,7 +303,7 @@ export function resolveWorkflowsProjectView(
 }
 
 export function resolveSnapshotDiffProjectView(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   topicId: string,
   snapshotId: string | undefined,
   relPath: string | undefined,
@@ -266,7 +326,7 @@ export function resolveSnapshotDiffProjectView(
 }
 
 function handleCheckpointForkAction(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   act: Extract<DeskActionBody, { action: "fork_checkpoint" | "promote_fork" | "discard_fork" }>,
 ): ActionReply {
   if (act.action === "fork_checkpoint") {
@@ -297,7 +357,7 @@ function handleCheckpointForkAction(
 }
 
 function handleWorkflowAction(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   act: Extract<
     DeskActionBody,
     {
@@ -349,7 +409,7 @@ function handleWorkflowAction(
 }
 
 function handleWorkerSessionAction(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   act: Extract<DeskActionBody, { action: "stop_worker" | "dismiss_coworker" | "handoff_session" }>,
 ): ActionReply {
   if (act.action === "stop_worker") {
@@ -394,7 +454,7 @@ function isCheckpointForkAction(
 }
 
 export function dispatchDeskAction(
-  desk: DeskCoordinator,
+  desk: DeskActionCoordinatorPort,
   env: NodeJS.ProcessEnv,
   act: DeskActionBody,
 ): ActionReply {

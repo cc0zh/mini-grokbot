@@ -1,0 +1,30 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": ".mgb-tmp/tsc-types",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.orchestration.tsbuildinfo",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "assumeChangesOnlyAffectDirectDependencies": true
+  },
+  "references": [
+    {
+      "path": "./tsconfig.contracts.json"
+    },
+    {
+      "path": "./tsconfig.governance.json"
+    },
+    {
+      "path": "./tsconfig.state.json"
+    }
+  ],
+  "include": ["src/orchestration/**/*.ts"],
+  "exclude": [
+    "src/orchestration/**/*.test.ts",
+    "src/orchestration/**/*.spec.ts",
+    "src/orchestration/driver-test-fixture.ts",
+    "src/orchestration/narrow-runtime-fixture.ts"
+  ]
+}

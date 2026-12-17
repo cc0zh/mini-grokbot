@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 
 describe("task-watchdog stale silent running recovery & undelivered completion delivery", () => {

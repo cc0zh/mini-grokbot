@@ -17,7 +17,7 @@ import {
   recordWorkerReceipt,
   stopWorkerOp,
 } from "./desk-actions.js";
-import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
 import {
   buildScheduleDigestInput,

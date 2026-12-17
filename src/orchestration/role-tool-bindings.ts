@@ -9,7 +9,6 @@ import type {
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
 } from "../contracts/receipt-schemas.js";
-import type { SkillRuntimePort } from "../contracts/skill-port.js";
 import type { FrozenSkillCatalog } from "../contracts/skill-schemas.js";
 import { TOOL_CATALOG } from "../contracts/tool-catalog.js";
 import type {
@@ -52,7 +51,6 @@ import {
   type ScoutHandoffTopicAllowance,
 } from "./scout-handoff.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
-import { EMPTY_SKILL_CATALOG } from "./skill-sessions.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
 import { cancelWorkflowOp, dispatchWorkflowOp, resumeWorkflowOp } from "./workflow-runner.js";
 
@@ -67,7 +65,6 @@ export interface TurnToolBindingTurnMeta {
 
 type ToolBindingContext = DeskRuntimeContext & {
   readonly attachments?: { has(sha256: string): boolean } | undefined;
-  readonly skillRuntime?: SkillRuntimePort | undefined;
 };
 
 function buildControlDispatchInput(
@@ -582,18 +579,18 @@ export function buildDataPlaneToolBindings(
         input: args,
       }),
     activate_skill: (args) => {
-      if (!ctx.skillRuntime) {
+      if (!ctx.skillSessions?.activateSkill) {
         return {
           ok: false,
           code: "skill_not_found",
           message: "Skill runtime unavailable.",
         };
       }
-      return ctx.skillRuntime.activateSkill({
-        catalog: skillCatalog ?? EMPTY_SKILL_CATALOG,
+      return ctx.skillSessions.activateSkill({
+        ...(skillCatalog ? { catalog: skillCatalog } : {}),
         name: args.name,
         ...(args.resourcePath !== undefined ? { resourcePath: args.resourcePath } : {}),
-        activatedGlobalSkillDirs: activatedGlobalSkillDirs ?? new Set<string>(),
+        ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
       });
     },
     ask: (args) => {

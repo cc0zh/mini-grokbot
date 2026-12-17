@@ -75,7 +75,6 @@ import {
   type PreparedTaskCompletion,
   prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
-import { prepareDataTurnSkills, type SkillTurnContext } from "./skill-sessions.js";
 import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 import { cancelFailedTurnAsksInTx } from "./worker-lifecycle.js";
 
@@ -426,14 +425,17 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           ctx.skillSessions?.assignSkills(loaded.worker.id, turnLeadingSkills);
         }
       }
-      const skillCtx = ctx as DeskRuntimeContext & SkillTurnContext;
-      const dataSkills = prepareDataTurnSkills(ctx.skillSessions, {
+      const fallbackActivatedDirs = new Set<string>();
+      const dataSkills = ctx.skillSessions?.prepareDataTurn?.({
         threadId: loaded.worker.id,
         executionRootDir: loaded.executionRootDir,
         topicWorkspacePath: loaded.topic.workspacePath,
         explicitSkills: loaded.workflowSkills,
-        skillRuntime: skillCtx.skillRuntime,
-      });
+      }) ?? {
+        skillCatalog: undefined,
+        activatedGlobalSkillDirs: fallbackActivatedDirs,
+        promptFields: { activatedGlobalSkillDirs: fallbackActivatedDirs },
+      };
       const dataTools = buildDataPlaneToolBindings(
         ctx,
         turn,

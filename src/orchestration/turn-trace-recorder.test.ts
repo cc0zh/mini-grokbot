@@ -15,10 +15,8 @@ import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import type { TurnTraceBundle } from "../contracts/trace-schemas.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";
-import {
-  createNarrowRuntimeContextFixture,
-  makeCompletedTurnResult,
-} from "./driver-test-fixture.js";
+import { makeCompletedTurnResult } from "./driver-test-fixture.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { resolveOpaqueThreadRole, resolveRoleSpec } from "./role-specs.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { createTurnTraceSession } from "./turn-trace-recorder.js";

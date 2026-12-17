@@ -53,18 +53,24 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: node scripts/audit-agents.mjs
+      - run: pnpm run typecheck
       - name: Fetch PR base branch
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: git fetch --no-tags origin "+refs/heads/${env:BASE_REF}:refs/remotes/origin/${env:BASE_REF}"
-      - name: Run affected Windows verification suite (PR fast path)
+      - name: Run affected Windows verification suite and wire smoke (PR)
         if: github.event_name == 'pull_request'
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
           BASE_REF: ${{ github.base_ref || 'main' }}
-        run: node scripts/test-changed.mjs --base "origin/${env:BASE_REF}"
+        run: |
+          node scripts/test-changed.mjs --base "origin/${env:BASE_REF}"
+          pnpm build
+          node scripts/verify-desk.mjs
       - name: Build and run full Windows verification suite (main push)
         if: github.event_name != 'pull_request'
         env:
