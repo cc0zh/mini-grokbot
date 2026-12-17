@@ -63,6 +63,7 @@ import {
   getThreadFrozenL1Memory,
   getThreadHandoffContext,
   getThreadInheritedFileReads,
+  getTraceSeedThread,
   listMessagesSinceHandoffBoundary,
   mergeThreadInheritedFileReads,
   resolveLiveTargetSessionId,
@@ -79,7 +80,6 @@ import {
   touchTaskHeartbeat,
   updateTaskMeta,
 } from "./task-meta.js";
-import { TraceStore } from "./trace-store.js";
 import { WorkflowStore } from "./workflow-store.js";
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";
 import { applyStagedTreeFs, cleanupStageDir, prepareManifestTreeStage } from "./workspace-stage.js";
@@ -123,6 +123,7 @@ const THREAD_SESSION_METHODS = Object.freeze({
   setFrozenL1Memory: setThreadFrozenL1Memory,
   resolveLiveTargetSessionId,
   listMessagesSinceHandoffBoundary,
+  getTraceSeedThread,
 });
 
 const MEMORY_METHODS = Object.freeze({
@@ -245,7 +246,6 @@ export class DeskStore extends SessionStore {
   readonly snapshots;
   readonly workflows;
   readonly receipts;
-  readonly traces: TraceStore;
   private readonly rawDb: DatabaseSync;
   private readonly fallbackBlobDir: string | null;
 
@@ -256,7 +256,6 @@ export class DeskStore extends SessionStore {
   ) {
     super(db);
     this.rawDb = db;
-    this.traces = new TraceStore(db, traceDir, env);
 
     const boundMailbox = bindDbMethods(db, MailboxStore);
     const boundEpochs = bindDbMethods(db, EPOCH_AND_RETRY_METHODS);

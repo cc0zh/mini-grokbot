@@ -5,12 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 export type SqliteDatabase = DatabaseSync;
 
 import { AGENT_TYPE_IDS } from "../contracts/agent-primitives.js";
-import {
-  attentionItemStatusSchema,
-  attentionItemTypeSchema,
-  scheduleKindSchema,
-  scheduleStatusSchema,
-} from "../contracts/domain.js";
+import { attentionItemStatusSchema, attentionItemTypeSchema } from "../contracts/domain.js";
 import {
   mainlineMemoryStatusSchema,
   memoryCompactionBatchStatusSchema,
@@ -37,6 +32,11 @@ import {
 } from "../contracts/workflow-schemas.js";
 import { snapshotSandboxModeSchema, snapshotStatusSchema } from "../contracts/workspace-schemas.js";
 import { sqlEnumList } from "./sql-primitives.js";
+import {
+  getRegisteredSchemaDdl,
+  markRegisteredDdlsApplied,
+  registerSchemaDdl,
+} from "./sqlite-executor.js";
 
 export const SCHEMA_VERSION = 1;
 
@@ -49,8 +49,6 @@ const messageSenderKinds = sqlEnumList(MESSAGE_SENDER_KINDS);
 const workerStates = sqlEnumList(WORKER_STATES);
 const attentionTypes = sqlEnumList(attentionItemTypeSchema.options);
 const attentionStatuses = sqlEnumList(attentionItemStatusSchema.options);
-const scheduleKinds = sqlEnumList(scheduleKindSchema.options);
-const scheduleStatuses = sqlEnumList(scheduleStatusSchema.options);
 const memoryScopes = sqlEnumList(memoryScopeSchema.options);
 const memoryKinds = sqlEnumList(memoryKindSchema.options);
 const memorySources = sqlEnumList(memorySourceSchema.options);
@@ -231,30 +229,6 @@ const schema = `
   CREATE INDEX IF NOT EXISTS attention_items_by_topic
     ON attention_items(topic_id, status, created_at DESC);
 
-  CREATE TABLE IF NOT EXISTS schedules (
-    id TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT NOT NULL REFERENCES topics(id),
-    worker_session_id TEXT REFERENCES threads(id),
-    kind TEXT NOT NULL CHECK (kind IN (${scheduleKinds})),
-    cron_expr TEXT,
-    run_at TEXT,
-    task_prompt TEXT NOT NULL CHECK (length(trim(task_prompt)) > 0 AND instr(task_prompt, char(0)) = 0),
-    workflow_preset_id TEXT,
-    workflow_args_json TEXT CHECK (workflow_args_json IS NULL OR json_type(workflow_args_json) = 'object'),
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${scheduleStatuses})),
-    last_digest_hash TEXT,
-    last_run_at TEXT,
-    next_run_at TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    CHECK (
-      (kind = 'once' AND run_at IS NOT NULL AND cron_expr IS NULL)
-      OR (kind = 'recurring' AND cron_expr IS NOT NULL AND length(trim(cron_expr)) > 0)
-    )
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS schedules_by_topic_status ON schedules(topic_id, status);
-  CREATE INDEX IF NOT EXISTS schedules_by_status_next_run ON schedules(status, next_run_at);
 
   CREATE TABLE IF NOT EXISTS checkpoints (
     id TEXT PRIMARY KEY NOT NULL,
@@ -318,7 +292,7 @@ const schema = `
     preset_id TEXT,
     preset_source TEXT NOT NULL DEFAULT 'builtin' CHECK (preset_source IN (${workflowPresetSources})),
     trigger_source TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_source IN (${workflowTriggerSources})),
-    schedule_id TEXT REFERENCES schedules(id) ON DELETE SET NULL,
+    schedule_id TEXT,
     stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1)),
     title TEXT NOT NULL,
     blueprint_json TEXT NOT NULL CHECK (json_type(blueprint_json) = 'object'),
@@ -549,16 +523,29 @@ export function parseSchemaDdlTables(ddl: string): {
   return { strictTables, virtualTables };
 }
 
-export const EXPECTED_SCHEMA_TABLES = parseSchemaDdlTables(schema);
+registerSchemaDdl("core", schema);
 
-function isCurrentSchemaVersion(db: DatabaseSync, initialVersion: number): boolean {
+export const EXPECTED_SCHEMA_TABLES = {
+  get strictTables() {
+    return parseSchemaDdlTables(getRegisteredSchemaDdl()).strictTables;
+  },
+  get virtualTables() {
+    return parseSchemaDdlTables(getRegisteredSchemaDdl()).virtualTables;
+  },
+};
+
+function isCurrentSchemaVersion(
+  db: DatabaseSync,
+  initialVersion: number,
+  expected: ReturnType<typeof parseSchemaDdlTables>,
+): boolean {
   if (initialVersion !== SCHEMA_VERSION) return false;
   const hasTableStmt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
-  for (const virtualName of EXPECTED_SCHEMA_TABLES.virtualTables) {
+  for (const virtualName of expected.virtualTables) {
     if (!hasTableStmt.get(virtualName)) return false;
   }
   const colsStmt = db.prepare("SELECT name FROM pragma_table_info(?)");
-  for (const [tableName, expectedCols] of EXPECTED_SCHEMA_TABLES.strictTables) {
+  for (const [tableName, expectedCols] of expected.strictTables) {
     if (!hasTableStmt.get(tableName)) return false;
     const existing = new Set(colsStmt.all(tableName).map((row) => String(row.name)));
     if (existing.size !== expectedCols.length || !expectedCols.every((c) => existing.has(c))) {
@@ -580,7 +567,12 @@ export function openDatabase(path: string): DatabaseSync {
       db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get(),
     );
     const isFresh = initialVersion === 0 && !hasExistingTables;
-    const isCurrentSchema = isCurrentSchemaVersion(db, initialVersion);
+    const fullDdl = getRegisteredSchemaDdl();
+    const isCurrentSchema = isCurrentSchemaVersion(
+      db,
+      initialVersion,
+      parseSchemaDdlTables(fullDdl),
+    );
 
     if (!isFresh && !isCurrentSchema) {
       throw new Error(
@@ -591,11 +583,12 @@ export function openDatabase(path: string): DatabaseSync {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN IMMEDIATE;");
-    db.exec(schema);
+    db.exec(fullDdl);
     if (db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error("数据库外键一致性检查失败；请删除损坏的数据库文件后重启。");
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON;`);
+    markRegisteredDdlsApplied(db);
     return db;
   } catch (error) {
     db.close();

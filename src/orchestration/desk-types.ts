@@ -128,6 +128,7 @@ export interface DeskRuntimeContext {
   readonly env: NodeJS.ProcessEnv;
   readonly globalMemoryDir: string | null;
   readonly defaultWorkspacesDir: string | null;
+  readonly traceDir?: string | null | undefined;
   readonly liveHandles: ScopedLiveHandles;
   readonly skillSessions?: SkillAssignmentTracker | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;

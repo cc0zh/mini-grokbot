@@ -7,9 +7,7 @@ import {
   type RawLlmUsage,
   type Run,
   runSchema,
-  type Schedule,
   type SecretarySession,
-  scheduleSchema,
   secretarySessionSchema,
   type Topic,
   topicSchema,
@@ -189,25 +187,6 @@ export const attentionFromRow = (row: Row): AttentionItem =>
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     resolvedAt: row.resolved_at ?? null,
-  });
-
-export const scheduleFromRow = (row: Row): Schedule =>
-  scheduleSchema.parse({
-    id: row.id,
-    topicId: row.topic_id,
-    workerSessionId: row.worker_session_id ?? null,
-    kind: row.kind,
-    cronExpr: row.cron_expr ?? null,
-    runAt: row.run_at ?? null,
-    taskPrompt: decodeText(row.task_prompt),
-    workflowPresetId: row.workflow_preset_id ?? null,
-    workflowArgs: row.workflow_args_json ? JSON.parse(String(row.workflow_args_json)) : null,
-    status: row.status,
-    lastDigestHash: row.last_digest_hash ?? null,
-    lastRunAt: row.last_run_at ?? null,
-    nextRunAt: row.next_run_at ?? null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
   });
 
 export const memoryItemFromRow = (row: Row): MemoryItem =>

@@ -77,6 +77,7 @@ export class DeskCoordinator {
       env: this.env,
       globalMemoryDir,
       defaultWorkspacesDir,
+      traceDir,
       liveHandles: this.liveHandles,
       ...(workspaceHooks ? { workspaceHooks } : {}),
       ...(attachments ? { attachments } : {}),

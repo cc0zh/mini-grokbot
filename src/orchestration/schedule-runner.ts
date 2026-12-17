@@ -10,6 +10,7 @@ import {
   SchedulePolicy,
 } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
+import { getScheduleStore } from "../state/schedule-store.js";
 import type { SessionStore } from "../state/session-store.js";
 import {
   computeManifestTreeSha256,
@@ -234,7 +235,7 @@ export function manageSchedule(
     } {
   return store.transaction(() => {
     if (command.action === "list") {
-      return { ok: true, schedules: store.listSchedules(command.topicId) };
+      return { ok: true, schedules: getScheduleStore(store).list(command.topicId) };
     }
     if (command.action === "create") {
       const topic = store.getTopic(command.topicId);
@@ -246,21 +247,21 @@ export function manageSchedule(
         }
       }
       const nextRunAt = command.nextRunAt ?? computeNextRunAt(command);
-      const schedule = store.createSchedule({
+      const schedule = getScheduleStore(store).create({
         ...command,
         ...(nextRunAt !== null ? { nextRunAt } : {}),
       });
       return { ok: true, schedule };
     }
     if (command.action === "delete") {
-      const deleted = store.deleteSchedule(command.scheduleId);
+      const deleted = getScheduleStore(store).delete(command.scheduleId);
       return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
     }
     if (command.action === "pause") {
-      const updated = store.updateScheduleStatus(command.scheduleId, "paused");
+      const updated = getScheduleStore(store).updateStatus(command.scheduleId, "paused");
       return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
     }
-    const existing = store.getSchedule(command.scheduleId);
+    const existing = getScheduleStore(store).getById(command.scheduleId);
     if (!existing) return { ok: false, code: "schedule_not_found" };
     if (existing.status === "completed") {
       return { ok: false, code: "schedule_already_completed" };
@@ -270,7 +271,7 @@ export function manageSchedule(
       existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= nowIso)
         ? computeNextRunAt(existing)
         : existing.nextRunAt;
-    const updated = store.updateScheduleStatus(command.scheduleId, "active", nextRunAt);
+    const updated = getScheduleStore(store).updateStatus(command.scheduleId, "active", nextRunAt);
     return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
   });
 }
@@ -280,7 +281,7 @@ export function evaluateSchedule(
   input: EvaluateScheduleInput,
 ): ScheduleEvaluationResult {
   return store.transaction(() => {
-    const schedule = store.getSchedule(input.scheduleId);
+    const schedule = getScheduleStore(store).getById(input.scheduleId);
     if (!schedule) {
       return { executed: false, reason: "schedule_not_found", attentionCreated: false };
     }
@@ -308,7 +309,7 @@ export function evaluateSchedule(
       return { executed: false, reason: decision.reason, attentionCreated: false };
     }
     if (decision.action === "backoff") {
-      store.updateScheduleStatus(schedule.id, "active", decision.nextRunAt);
+      getScheduleStore(store).updateStatus(schedule.id, "active", decision.nextRunAt);
       return { executed: false, reason: decision.reason, attentionCreated: false };
     }
 
@@ -324,11 +325,11 @@ export function evaluateSchedule(
           : {}),
     };
     if (decision.action === "noop") {
-      store.recordScheduleRun(schedule.id, runRecord);
+      getScheduleStore(store).recordRun(schedule.id, runRecord);
       return { executed: true, changed: false, digestHash, attentionCreated: false };
     }
 
-    store.recordScheduleRun(schedule.id, runRecord);
+    getScheduleStore(store).recordRun(schedule.id, runRecord);
     return executeScheduleFireInTx({
       store,
       schedule,
@@ -400,7 +401,7 @@ function executeScheduleFireInTx(params: {
     if (dispatched.accepted) {
       dispatchedWorkerSessionId = dispatched.workerSessionId;
       if (!reusableBoundWorkerId) {
-        store.bindScheduleWorkerSession(schedule.id, dispatchedWorkerSessionId);
+        getScheduleStore(store).bindWorkerSession(schedule.id, dispatchedWorkerSessionId);
       }
     }
   }
@@ -511,7 +512,7 @@ export function deleteScheduleOp(
 ):
   | { status: 200; data: { deleted: true; scheduleId: string } }
   | { status: 404; code: "schedule_not_found" } {
-  const existing = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
+  const existing = store.transaction(() => getScheduleStore(store).getById(scheduleId), "BEGIN");
   if (!existing) return { status: 404, code: "schedule_not_found" };
   const res = manageSchedule(store, { action: "delete", scheduleId });
   if (!res.ok) return { status: 404, code: "schedule_not_found" };
@@ -543,7 +544,7 @@ export function runScheduleNowOp(
     }) => void;
   } = {},
 ): { status: 200; data: DeskRunScheduleResponse } | { status: 404; code: "schedule_not_found" } {
-  const schedule = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
+  const schedule = store.transaction(() => getScheduleStore(store).getById(scheduleId), "BEGIN");
   if (!schedule) return { status: 404, code: "schedule_not_found" };
   const nowMs = options.nowMs ?? Date.now();
   const digestInput =
@@ -558,7 +559,8 @@ export function runScheduleNowOp(
     },
     nowMs,
   );
-  const latest = store.transaction(() => store.getSchedule(scheduleId), "BEGIN") ?? schedule;
+  const latest =
+    store.transaction(() => getScheduleStore(store).getById(scheduleId), "BEGIN") ?? schedule;
   if (evalRes.executed) {
     emitUpdate("schedule_updated", { topicId: schedule.topicId });
     if (evalRes.attentionCreated) {
@@ -595,7 +597,10 @@ export function evaluateScheduleWithLease(
 ):
   | ScheduleEvaluationResult
   | { executed: false; reason: "focus_lease_active"; attentionCreated: false } {
-  const schedule = store.transaction(() => store.getSchedule(input.scheduleId), "BEGIN");
+  const schedule = store.transaction(
+    () => getScheduleStore(store).getById(input.scheduleId),
+    "BEGIN",
+  );
   if (schedule && isTopicFocusLeaseActive(store, schedule.topicId, nowMs)) {
     return { executed: false, reason: "focus_lease_active", attentionCreated: false };
   }
@@ -615,7 +620,10 @@ export async function runScheduleWithContextOp(
 > {
   let externalDigests: ScheduleDigestMap | undefined;
   if (options?.digestInput === undefined && options?.externalProbe) {
-    const schedule = ctx.store.transaction(() => ctx.store.getSchedule(scheduleId), "BEGIN");
+    const schedule = ctx.store.transaction(
+      () => getScheduleStore(ctx.store).getById(scheduleId),
+      "BEGIN",
+    );
     if (!schedule) return { status: 404, code: "schedule_not_found" };
     externalDigests = await probeScheduleExternalDigestsSafe(
       options.externalProbe,
@@ -659,7 +667,7 @@ export async function runDueSchedulesOp(
 ): Promise<void> {
   const nowMs = options?.nowMs ?? Date.now();
   const due = ctx.store.transaction(
-    () => ctx.store.listDueSchedules(new Date(nowMs).toISOString()),
+    () => getScheduleStore(ctx.store).listDue(new Date(nowMs).toISOString()),
     "BEGIN",
   );
   for (const schedule of due) {

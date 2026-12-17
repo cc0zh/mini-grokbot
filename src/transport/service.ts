@@ -74,6 +74,7 @@ import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../runtime/tools/regist
 import type { WebCapabilityProviderOptions } from "../runtime/web-capabilities.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase, type SqliteDatabase } from "../state/db.js";
+import { getScheduleStore } from "../state/schedule-store.js";
 import { resolveTraceDir } from "../state/trace-store.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
 import {
@@ -635,7 +636,10 @@ export function createService({
 
   app.get(ep.deskListSchedules.path, (c) => {
     const topicId = c.req.query("topicId") || undefined;
-    const schedules = desk.store.transaction(() => desk.store.listSchedules(topicId), "BEGIN");
+    const schedules = desk.store.transaction(
+      () => getScheduleStore(desk.store).list(topicId),
+      "BEGIN",
+    );
     return c.json(ep.deskListSchedules.json[200].parse({ schedules }), 200);
   });
 

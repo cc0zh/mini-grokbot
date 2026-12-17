@@ -33,6 +33,7 @@ import {
   prepareCheckpointRewind,
 } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
+import { getScheduleStore } from "../state/schedule-store.js";
 import { isMessageExcludedByRewind, validateTaskStage } from "../state/task-meta.js";
 import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -748,7 +749,7 @@ export function getDeskSnapshotOp(ctx: DeskRuntimeContext): DeskSnapshot {
     const secretary: SecretarySession = ctx.store.ensureSecretarySession();
     const topics = ctx.store.listTopics().map((topic) => buildTopicView(ctx.store, topic));
     const attentionItems = ctx.store.listAttentionItems({ status: "open" });
-    const schedules = ctx.store.listSchedules();
+    const schedules = getScheduleStore(ctx.store).list();
     return {
       secretary,
       topics,

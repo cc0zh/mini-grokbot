@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import "./schedule-store.js";
 import { EXPECTED_SCHEMA_TABLES, openDatabase, SCHEMA_VERSION } from "./db.js";
 import { DeskStore } from "./desk-store.js";
 import { decodeText, encodeText, hasLoneSurrogateOrNul } from "./sql-primitives.js";

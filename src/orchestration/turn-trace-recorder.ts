@@ -10,6 +10,7 @@ import type {
   TurnTraceBundle,
   TurnTraceCollector,
 } from "../contracts/trace-schemas.js";
+import { TraceStore } from "../state/trace-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
   type EngineTurnDescriptor,
@@ -73,7 +74,7 @@ export function createTurnTraceSession(
   turn: EngineTurnDescriptor,
   prepared: PreparedRoleTurn,
 ): TurnTraceSession {
-  if (!ctx.store.traces.getTraceDir()) {
+  if (!ctx.traceDir) {
     return {
       collector: undefined,
       finalizeSuccess: () => {},
@@ -91,10 +92,12 @@ export function createTurnTraceSession(
     signals: [],
   };
 
+  const traces = new TraceStore(ctx.traceDir, ctx.env);
   let seedState: TraceSeedState | null = null;
   try {
-    seedState = ctx.store.traces.captureSeedState({
-      threadId: turn.threadId,
+    seedState = traces.buildSeedState({
+      thread: ctx.store.sessions.getTraceSeedThread(turn.threadId),
+      activeMemories: ctx.store.memory.list({ status: "active" }),
       topic: prepared.internalState.topic,
       history: prepared.history,
       handoffSummary: prepared.handoffSummary,
@@ -148,7 +151,7 @@ export function createTurnTraceSession(
       externalTape,
     };
     try {
-      ctx.store.traces.saveBundle(bundle);
+      traces.saveBundle(bundle);
     } catch {
       // Trace persistence is best-effort and must never fail the turn
     }

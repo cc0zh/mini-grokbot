@@ -1,43 +1,17 @@
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import type { DeskQueuedUpdate, Message, Topic, WorkerReceipt } from "../contracts/domain.js";
+import type { DeskQueuedUpdate, Message, Topic } from "../contracts/domain.js";
 import type { MemoryItem } from "../contracts/memory-schemas.js";
-import type { SessionKind, WorkerState } from "../contracts/session-state.js";
 import type {
   TraceSeedState,
   TraceSeedThread,
   TraceWorkspaceManifestEntry,
   TurnTraceBundle,
 } from "../contracts/trace-schemas.js";
-import { listMemoryItems } from "./memory.js";
-import { decodeText } from "./sql-primitives.js";
-import { getTaskMeta } from "./task-meta.js";
 
 const RECENT_LIMIT = 5;
 const INCIDENTS_LIMIT = 30;
 const SENSITIVE_ENV_KEYS = ["OPENAI_API_KEY", "ACCESS_TOKEN", "DESK_ACCESS_TOKEN", "API_KEY"];
-
-interface RawThreadRow {
-  id: string;
-  name: string;
-  session_kind: SessionKind;
-  agent_type: import("../contracts/agent-primitives.js").AgentType;
-  topic_id: string | null;
-  parent_thread_id: string | null;
-  workflow_run_id: string | null;
-  workflow_node_id: string | null;
-  dismissed_at: number | null;
-  worker_state: WorkerState | null;
-  last_receipt_json: string | null;
-  handoff_summary: string | null;
-  handoff_boundary_msg_id: string | null;
-  meta_json: string;
-  auto_retry_count: number;
-  run_epoch: number;
-  created_at: string;
-  updated_at: string;
-}
 
 export function resolveTraceDir(
   dbPath: string | null | undefined,
@@ -63,9 +37,7 @@ function redactTraceJson(rawJson: string, secrets: readonly string[]): string {
   out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "sk-[REDACTED]");
   for (const secret of secrets) {
     const escaped = JSON.stringify(secret).slice(1, -1);
-    if (escaped.length >= 8) {
-      out = out.replaceAll(escaped, "[REDACTED]");
-    }
+    if (escaped.length >= 8) out = out.replaceAll(escaped, "[REDACTED]");
   }
   return out;
 }
@@ -94,9 +66,7 @@ function classifyBundle(bundle: TurnTraceBundle): {
   ) {
     return { bucket: "incidents", reason: o.status };
   }
-  if (o.blockedToolAttempts.length > 0) {
-    return { bucket: "incidents", reason: "blocked_tool" };
-  }
+  if (o.blockedToolAttempts.length > 0) return { bucket: "incidents", reason: "blocked_tool" };
   return { bucket: "recent", reason: o.status };
 }
 
@@ -122,7 +92,6 @@ function pruneDirectory(dir: string, maxFiles: number): void {
 
 export class TraceStore {
   constructor(
-    private readonly db: DatabaseSync,
     private readonly traceDir: string | null,
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
@@ -131,8 +100,9 @@ export class TraceStore {
     return this.traceDir;
   }
 
-  captureSeedState(params: {
-    threadId: string;
+  buildSeedState(params: {
+    thread: TraceSeedThread | null;
+    activeMemories: readonly MemoryItem[];
     topic: Topic | null;
     history: readonly Message[];
     handoffSummary: string | null;
@@ -141,52 +111,8 @@ export class TraceStore {
     silentUpdates?: readonly DeskQueuedUpdate[];
     baselineManifest: Record<string, TraceWorkspaceManifestEntry> | null;
   }): TraceSeedState {
-    const row = this.db
-      .prepare(
-        `SELECT id, name, session_kind, agent_type, topic_id, parent_thread_id,
-                workflow_run_id, workflow_node_id, dismissed_at, worker_state,
-                last_receipt_json, handoff_summary, handoff_boundary_msg_id, meta_json,
-                auto_retry_count, run_epoch, created_at, updated_at
-         FROM threads WHERE id = ?`,
-      )
-      .get(params.threadId) as RawThreadRow | undefined;
-
-    let thread: TraceSeedThread | null = null;
-    if (row) {
-      let lastReceipt: WorkerReceipt | null = null;
-      if (row.last_receipt_json) {
-        try {
-          lastReceipt = JSON.parse(row.last_receipt_json) as WorkerReceipt;
-        } catch {
-          lastReceipt = null;
-        }
-      }
-      thread = {
-        id: row.id,
-        name: row.name,
-        sessionKind: row.session_kind,
-        agentType: row.agent_type,
-        topicId: row.topic_id,
-        parentThreadId: row.parent_thread_id,
-        workflowRunId: row.workflow_run_id,
-        workflowNodeId: row.workflow_node_id,
-        dismissedAt: row.dismissed_at,
-        workerState: row.worker_state,
-        lastReceipt,
-        handoffSummary: row.handoff_summary ? decodeText(row.handoff_summary) : null,
-        handoffBoundaryMsgId: row.handoff_boundary_msg_id,
-        metaJson: row.meta_json,
-        taskMeta: getTaskMeta(this.db, row.id),
-        autoRetryCount: row.auto_retry_count,
-        runEpoch: row.run_epoch,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      };
-    }
-
-    const topicId = params.topic?.id ?? thread?.topicId ?? null;
-    const allActive = listMemoryItems(this.db, { status: "active" });
-    const scopedMemories = allActive.filter(
+    const topicId = params.topic?.id ?? params.thread?.topicId ?? null;
+    const scopedMemories = params.activeMemories.filter(
       (item) => item.scope === "global" || (topicId !== null && item.topicId === topicId),
     );
     const sourceBlobsDir = params.topic?.workspacePath
@@ -194,7 +120,7 @@ export class TraceStore {
       : null;
 
     return {
-      thread,
+      thread: params.thread,
       messages: [...params.history],
       handoffSummary: params.handoffSummary,
       topic: params.topic,

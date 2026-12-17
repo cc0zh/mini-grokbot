@@ -10,6 +10,7 @@ import { startUnrefTimer } from "../contracts/timers.js";
 import { createDeterministicVirtualClock } from "../contracts/virtual-clock.js";
 import { createHttpScheduleExternalProbe } from "../runtime/schedule-external-probe.js";
 import type { DeskStore } from "../state/desk-store.js";
+import { getScheduleStore } from "../state/schedule-store.js";
 import { buildSituationSnapshotWithContext } from "./control-role-spec.js";
 import {
   dismissCoworkerOp,
@@ -66,7 +67,10 @@ function evaluateScheduleWithLease(
       reason: "focus_lease_active";
       attentionCreated: false;
     } {
-  const schedule = store.transaction(() => store.getSchedule(input.scheduleId), "BEGIN");
+  const schedule = store.transaction(
+    () => getScheduleStore(store).getById(input.scheduleId),
+    "BEGIN",
+  );
   if (schedule && isTopicFocusLeaseActive(store, schedule.topicId, nowMs)) {
     return {
       executed: false,
@@ -412,7 +416,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       const runner = new ScheduleRunner({
         pollIntervalMs: 40,
         onTick: () => {
-          const due = fx.store.listDueSchedules(new Date(Date.now()).toISOString());
+          const due = getScheduleStore(fx.store).listDue(new Date(Date.now()).toISOString());
           for (const sched of due) {
             runScheduleNowOp(
               fx.store,
@@ -428,7 +432,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       try {
         clock.advanceByMs(50);
         await new Promise<void>((r) => setImmediate(r));
-        const afterOnce = fx.store.getSchedule(onceId);
+        const afterOnce = getScheduleStore(fx.store).getById(onceId);
         expect(afterOnce?.status).toBe("completed");
         expect(afterOnce?.nextRunAt).toBeNull();
         const attnAfterOnce = fx.store.listAttentionItems({ topicId: topic.id }).length;
@@ -530,7 +534,11 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     expect(resumed.status === 200 && resumed.data.status).toBe("active");
     const deleted = deleteScheduleOp(fx.store, emit, recId);
     expect(deleted).toEqual({ status: 200, data: { deleted: true, scheduleId: recId } });
-    expect(fx.store.listSchedules().some((s) => s.id === recId)).toBe(false);
+    expect(
+      getScheduleStore(fx.store)
+        .list()
+        .some((s) => s.id === recId),
+    ).toBe(false);
 
     // 4. Headless scheduled WorkflowRun launch from .grokbot/workflows/nightly-audit.yaml + {{target}} substitution
     const wfTopic = fx.ctx.createTopic({
@@ -662,7 +670,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     // Dismissing bound worker allows clean rebinding on next digest change
     if (boundWorkerId) {
       dismissCoworkerOp(fx.ctx, boundWorkerId);
-      const latestSched = fx.store.getSchedule(patrolSched.data.id);
+      const latestSched = getScheduleStore(fx.store).getById(patrolSched.data.id);
       if (latestSched) {
         const dNext = buildScheduleDigestInput(fx.store, latestSched);
         const rebound = evaluateSchedule(fx.store, {
@@ -705,7 +713,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     ) => fx.ctx.emitUpdate(reason, refs);
 
     const runWithProbe = async (scheduleId: string, probe: ScheduleExternalProbePort) => {
-      const sched = fx.store.getSchedule(scheduleId);
+      const sched = getScheduleStore(fx.store).getById(scheduleId);
       if (!sched) throw new Error("missing schedule");
       const externalDigests = await probeScheduleExternalDigestsSafe(probe, fx.store, sched);
       const res = runScheduleNowOp(

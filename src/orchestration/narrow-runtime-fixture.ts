@@ -74,6 +74,7 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     env,
     globalMemoryDir: options.globalMemoryDir ?? env.DESK_GLOBAL_MEMORY_DIR?.trim() ?? null,
     defaultWorkspacesDir: options.defaultWorkspacesDir ?? env.DESK_WORKSPACES_DIR?.trim() ?? null,
+    traceDir: options.traceDir ?? null,
     liveHandles,
     ...(options.skillSessions ? { skillSessions: options.skillSessions } : {}),
     ...(options.workspaceHooks ? { workspaceHooks: options.workspaceHooks } : {}),

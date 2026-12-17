@@ -4,12 +4,11 @@ import type {
   AttentionItem,
   AttentionItemType,
   EpochFenceToken,
-  Schedule,
-  ScheduleStatus,
   Topic,
 } from "../contracts/domain.js";
 import { RunStore } from "./run-store.js";
 import { stmt } from "./sql-primitives.js";
+import { SqliteExecutor } from "./sqlite-executor.js";
 import { ThreadStore } from "./thread-store.js";
 import { TopicStore } from "./topic-store.js";
 
@@ -18,7 +17,7 @@ export type FencedCommitResult<T> =
   | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
 
 export class SessionStore {
-  private txDepth = 0;
+  readonly executor: SqliteExecutor;
   private readonly topics: TopicStore;
 
   readonly ensureSecretarySession;
@@ -60,6 +59,7 @@ export class SessionStore {
   readonly appendUserMessage;
 
   constructor(private readonly db: DatabaseSync) {
+    this.executor = new SqliteExecutor(db);
     this.topics = new TopicStore(db);
 
     const threads = new ThreadStore(db);
@@ -136,19 +136,6 @@ export class SessionStore {
     status: "resolved" | "dismissed",
   ): number => this.topics.resolveOpenAttentionForWorker(workerSessionId, type, status);
 
-  createSchedule = (input: Parameters<TopicStore["createSchedule"]>[0]) =>
-    this.topics.createSchedule(input);
-  getSchedule = (id: string): Schedule | null => this.topics.getSchedule(id);
-  listSchedules = (topicId?: string): Schedule[] => this.topics.listSchedules(topicId);
-  listDueSchedules = (nowIsoStr: string): Schedule[] => this.topics.listDueSchedules(nowIsoStr);
-  updateScheduleStatus = (id: string, status: ScheduleStatus, nextRunAt?: string | null) =>
-    this.topics.updateScheduleStatus(id, status, nextRunAt);
-  deleteSchedule = (id: string): boolean => this.topics.deleteSchedule(id);
-  recordScheduleRun = (id: string, input: Parameters<TopicStore["recordScheduleRun"]>[1]) =>
-    this.topics.recordScheduleRun(id, input);
-  bindScheduleWorkerSession = (id: string, workerSessionId: string): Schedule | null =>
-    this.topics.bindScheduleWorkerSession(id, workerSessionId);
-
   fencedTransaction<T>(fence: EpochFenceToken, operation: () => T): FencedCommitResult<T>;
   fencedTransaction<T>(
     threadId: string,
@@ -174,47 +161,11 @@ export class SessionStore {
     });
   }
 
-  // A released savepoint is still reversible. Keep callbacks in registration order
-  // and truncate only the current scope's suffix on rollback.
-  private readonly pendingEffects: Array<() => void> = [];
-
   afterCommit(effect: () => void): void {
-    if (this.txDepth === 0) effect();
-    else this.pendingEffects.push(effect);
+    this.executor.afterCommit(effect);
   }
 
   transaction<T>(operation: () => T, begin = "BEGIN IMMEDIATE"): T {
-    const savepoint = this.txDepth ? `sp_desk_${this.txDepth}` : null;
-    const mark = this.pendingEffects.length;
-    this.db.exec(savepoint ? `SAVEPOINT ${savepoint}` : begin);
-    this.txDepth++;
-    let value: T;
-    try {
-      value = operation();
-      this.db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
-    } catch (error) {
-      this.pendingEffects.length = mark;
-      this.db.exec(
-        savepoint
-          ? `ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}`
-          : "ROLLBACK",
-      );
-      throw error;
-    } finally {
-      this.txDepth--;
-    }
-    // Detach before running callbacks so a re-entrant transaction owns a fresh queue.
-    if (!savepoint && this.pendingEffects.length) {
-      const errors: unknown[] = [];
-      for (const effect of this.pendingEffects.splice(0)) {
-        try {
-          effect();
-        } catch (error) {
-          errors.push(error);
-        }
-      }
-      if (errors.length) throw new AggregateError(errors, "Post-commit effect failed");
-    }
-    return value;
+    return this.executor.transaction(operation, begin);
   }
 }
