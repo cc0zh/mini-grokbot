@@ -12,14 +12,15 @@ import type {
   FrozenSkillCatalog,
   PublicSkillMeta,
 } from "../../shared/skill-schemas.js";
+import type { DeskEventBus, DeskSseDataMap } from "../infra/desk-events.js";
+import type { ScopedLiveHandles } from "../infra/live-handles.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-store.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
-import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { AgentTurnDriver } from "./driver-port.js";
-import type { ScopedLiveHandles } from "./live-handles.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
 import type { SessionStore } from "./session-store.js";
 import { SkillPolicy } from "./skill-policy.js";
@@ -111,12 +112,6 @@ export const MAX_CALLBACK_AUTO_RETRIES = 1;
 
 export function resolveMaxCallbackAutoRetries(env: NodeJS.ProcessEnv): number {
   return parsePositiveIntEnv(env.DESK_MAX_AUTO_RETRIES) ?? MAX_CALLBACK_AUTO_RETRIES;
-}
-
-export function parsePositiveIntEnv(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const parsed = Number.parseInt(value.trim(), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 export function resolveWatchdogLimitsFromEnv(

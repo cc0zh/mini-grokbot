@@ -4,18 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import {
   createScheduleOp,
   evaluateSchedule,
   runScheduleNowOp,
 } from "../schedule/schedule-runner.js";
-import { createAgentTurnDriver } from "../session/agent-turn-driver.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import { createSkillRuntime } from "../session/skill-loader.js";
 import { SkillSessionManager } from "../session/skill-sessions.js";
-import { openDatabase } from "../session/sqlite-executor.js";
 import { settleSubagentTurnOp } from "../session/subagent-operations.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";

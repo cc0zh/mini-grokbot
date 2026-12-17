@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { mintEpochFenceToken } from "../../shared/domain.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
@@ -26,7 +27,6 @@ import {
   createNarrowRuntimeContextFixture as createBaseFixture,
   type NarrowRuntimeFixtureOptions,
 } from "./narrow-runtime-fixture.js";
-import { openDatabase } from "./sqlite-executor.js";
 
 function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
   const ownsDb = options.ownsDb ?? !options.db;

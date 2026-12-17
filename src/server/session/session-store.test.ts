@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { SessionStore } from "./session-store.js";
-import { openDatabase } from "./sqlite-executor.js";
 
 describe("state/session-store epochs, savepoints, fork cloning & receipt baseline invariants", () => {
   it("enforces fencedTransaction stale_epoch rejection, savepoint afterCommit rollback discipline, and compare-and-delete parent notices", () => {

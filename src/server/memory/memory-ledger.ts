@@ -12,9 +12,9 @@ import {
   memoryCompactionPriorRecordSchema,
   type SettledMainlineTurnSlice,
 } from "../../shared/memory-schemas.js";
-import { parseTaskMetaFromThreadRow, type Row } from "../session/row-mappers.js";
-import { decodeText, encodeText, nowIso, stmt } from "../session/sql-primitives.js";
-import { canonicalTombstoneSeed } from "./memory-tokenizer.js";
+import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
+import { canonicalTombstoneSeed } from "../infra/text-tokenizer.js";
+import { parseTaskMetaFromThreadRow } from "../session/row-mappers.js";
 
 export function hashMemoryTombstoneFingerprint(summary: string, detail = ""): string {
   return createHash("sha256")

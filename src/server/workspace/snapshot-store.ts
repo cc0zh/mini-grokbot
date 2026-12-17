@@ -14,14 +14,13 @@ import {
   snapshotStatusSchema,
   type WorkspaceManifest,
 } from "../../shared/workspace-schemas.js";
-import { nowIso, snapshotFromRow } from "../session/row-mappers.js";
-import { encodeText, sqlEnumList, stmt } from "../session/sql-primitives.js";
+import { encodeText, nowIso, sqlEnumList, stmt } from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
   type SqliteExecutor,
   type SqliteExecutorTarget,
-} from "../session/sqlite-executor.js";
+} from "../infra/sqlite-executor.js";
 import {
   commitPreparedCheckpoint,
   deleteRewindJournal,
@@ -36,6 +35,7 @@ import {
   readSnapshotFileDiff,
   readSnapshotFileRange,
   resolveSnapshotLineageOrigin,
+  snapshotFromRow,
 } from "./snapshot-diff.js";
 import { resolveVerifiedCowSandboxMounts } from "./workspace-cow-sandbox.js";
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";

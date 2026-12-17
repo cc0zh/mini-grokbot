@@ -3,24 +3,24 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { DeskTopicView } from "../../shared/desk-views.js";
 import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../../shared/domain.js";
 import type { DeskUpdateReason, RunOwnerKind } from "../../shared/session-state.js";
+import { DeskEventBus, type DeskSseDataMap } from "../infra/desk-events.js";
+import { LiveHandleRegistry } from "../infra/live-handles.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-store.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
-import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
   type DeskRuntimeContext,
-  parsePositiveIntEnv,
   resolveWatchdogLimitsFromEnv,
   type SkillAssignmentTracker,
 } from "./desk-types.js";
 import type { AgentTurnDriver } from "./driver-port.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
-import { LiveHandleRegistry } from "./live-handles.js";
 import { SessionStore } from "./session-store.js";
-import { openDatabase, type SqliteDatabase } from "./sqlite-executor.js";
 import { TurnKernel } from "./turn-kernel.js";
 
 export interface NarrowRuntimeFixtureOptions {

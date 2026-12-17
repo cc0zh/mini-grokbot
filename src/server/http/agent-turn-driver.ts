@@ -3,6 +3,34 @@ import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { DeskQueuedUpdate } from "../../shared/domain.js";
+import { resolveLlmStreamRetryPolicyFromEnv } from "../infra/llm-stream-retry.js";
+import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "../infra/model-config.js";
+import type { ExternalTapeResolver, TurnTraceCollector } from "../infra/trace-store.js";
+import { MemoryCompactionPrompt } from "../memory/memory-compaction-policy.js";
+import {
+  buildSecretaryUserPrompt,
+  buildWorkerUserPrompt,
+  formatDeskDispatchEnvelope,
+  formatDeskUpdatesEnvelope,
+  SECRETARY_SYSTEM_PROMPT,
+  WORKER_SYSTEM_PROMPT,
+} from "../session/desk-context.js";
+import type {
+  AgentTurnDriver,
+  AgentTurnExecutionRequest,
+  AgentTurnExecutionResult,
+  MemoryCompactionDistillRequest,
+  MemoryCompactionDistillResult,
+  TurnPromptContextSpec,
+  TurnToolBindingSpec,
+} from "../session/driver-port.js";
+import type {
+  EmpiricalTurnEvidence,
+  ObservedFileMutation,
+  ObservedScriptRun,
+  ToolExecutionCapture,
+} from "../session/receipt-schemas.js";
+import type { PromptVisionLookup as VisionHydrationOptions } from "../session/replay-messages.js";
 import type {
   TopicCapabilityRegistry,
   WorkerToolResolutionOptions,
@@ -20,35 +48,7 @@ import {
   type WebCapabilityProviderOptions,
 } from "../tools/web-capabilities.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import {
-  buildSecretaryUserPrompt,
-  buildWorkerUserPrompt,
-  formatDeskDispatchEnvelope,
-  formatDeskUpdatesEnvelope,
-  MemoryCompactionPrompt,
-  SECRETARY_SYSTEM_PROMPT,
-  WORKER_SYSTEM_PROMPT,
-} from "./desk-context.js";
-import type {
-  AgentTurnDriver,
-  AgentTurnExecutionRequest,
-  AgentTurnExecutionResult,
-  MemoryCompactionDistillRequest,
-  MemoryCompactionDistillResult,
-  TurnPromptContextSpec,
-  TurnToolBindingSpec,
-} from "./driver-port.js";
-import { resolveLlmStreamRetryPolicyFromEnv } from "./llm-stream-retry.js";
-import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
-import type {
-  EmpiricalTurnEvidence,
-  ObservedFileMutation,
-  ObservedScriptRun,
-  ToolExecutionCapture,
-} from "./receipt-schemas.js";
-import type { PromptVisionLookup as VisionHydrationOptions } from "./replay-messages.js";
 import { runSessionLoop } from "./session-loop.js";
-import type { ExternalTapeResolver, TurnTraceCollector } from "./trace-schemas.js";
 import {
   createUsageAccumulator,
   enrichSingleToolExecution,

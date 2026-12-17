@@ -2,8 +2,8 @@ import type { Hono } from "hono";
 import type { z } from "zod";
 import { MAX_IMAGE_BASE64_CHARS } from "../../shared/attachment-schemas.js";
 import { httpEndpoints } from "../../shared/http.js";
-import { ImagePolicy } from "../session/image-policy.js";
-import type { AttachmentCasPort } from "../workspace/attachment-port.js";
+import type { AttachmentCasPort } from "../infra/attachment-cas.js";
+import { ImagePolicy } from "../infra/image-policy.js";
 
 type AttachmentBodyParser = <S extends z.ZodTypeAny>(
   req: { json(): Promise<unknown> },

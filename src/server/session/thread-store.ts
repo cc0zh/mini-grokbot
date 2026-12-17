@@ -14,8 +14,8 @@ import {
   sessionKindSchema,
   type WorkerState,
 } from "../../shared/session-state.js";
-import { nowIso, secretaryFromRow, workerFromRow } from "./row-mappers.js";
-import { encodeText, stmt } from "./sql-primitives.js";
+import { encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
+import { secretaryFromRow, workerFromRow } from "./row-mappers.js";
 
 /** Sole SQL write mutations for the threads table (Write Fan-in = 1). */
 export const threadMutations = Object.freeze({

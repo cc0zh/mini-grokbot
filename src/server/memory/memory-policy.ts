@@ -15,6 +15,11 @@ import {
 } from "../../shared/memory-schemas.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
+  buildFtsMatchQuery,
+  tokenizeMemoryText,
+  tokenizeToFtsColumn,
+} from "../infra/text-tokenizer.js";
+import {
   computeTombstoneFingerprint,
   evaluateCompactionBatch,
   isNoopMemoryUpdate,
@@ -29,7 +34,6 @@ import {
   redactMemorySecrets,
   stripMemoryEchoBlocks,
 } from "./memory-sanitization.js";
-import { buildFtsMatchQuery, tokenizeMemoryText, tokenizeToFtsColumn } from "./memory-tokenizer.js";
 
 export { buildFtsMatchQuery, computeTombstoneFingerprint, tokenizeMemoryText, tokenizeToFtsColumn };
 

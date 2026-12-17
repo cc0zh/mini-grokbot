@@ -12,6 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
@@ -38,12 +40,10 @@ import {
 } from "../workspace/workspace-fs.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { dismissCoworkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { getStageLoopViewOp } from "./project-operations.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import { openDatabase } from "./sqlite-executor.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
 
 interface WireMsg {

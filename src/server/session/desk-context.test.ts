@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { Message } from "../../shared/domain.js";
+import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { bindSecretaryTools, bindWorkerToolsForTopic } from "../tools/define-tool.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
-import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,

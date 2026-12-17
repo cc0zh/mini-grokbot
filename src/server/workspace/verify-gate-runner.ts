@@ -8,8 +8,8 @@ import type {
 } from "../../shared/workflow-schemas.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import type { CowReadonlyMount, SnapshotRecord } from "../../shared/workspace-schemas.js";
+import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { canonicalizeExecArgv } from "../tools/exec-argv.js";
 import { DEFAULT_TREE_HASH_EXEC_TOOL_ID, isTreeHashExecTool } from "../tools/tool-spec.js";
 import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
@@ -137,32 +137,6 @@ export function evaluateVerifyGate(
   if (input.gate.kind === "script_exit_zero") return evaluateScriptGate(input.gate, input);
   if (input.gate.kind === "files_exist") return evaluateFilesExistGate(input.gate, input);
   return evaluateReceiptStatusGate(input);
-}
-
-export interface KeyedAsyncMutex {
-  withLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
-}
-
-export function createKeyedAsyncMutex(): KeyedAsyncMutex {
-  const chains = new Map<string, Promise<void>>();
-  return {
-    async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-      const prev = chains.get(key) ?? Promise.resolve();
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const next = prev.then(() => gate);
-      chains.set(key, next);
-      await prev;
-      try {
-        return await fn();
-      } finally {
-        release();
-        if (chains.get(key) === next) chains.delete(key);
-      }
-    },
-  };
 }
 
 function clampStreamLog(raw: string | undefined): string {

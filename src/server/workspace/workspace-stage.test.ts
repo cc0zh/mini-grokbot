@@ -13,8 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { SessionStore } from "../session/session-store.js";
-import { openDatabase } from "../session/sqlite-executor.js";
 import {
   commitPreparedCheckpoint,
   listPendingRewindStageDirs,

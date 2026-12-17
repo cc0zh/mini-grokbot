@@ -15,5 +15,5 @@
     }
   ],
   "include": ["src/server/**/*.ts"],
-  "exclude": ["src/server/**/*.test.ts", "src/server/**/*.spec.ts", "src/server/**/*-fixture.ts"]
+  "exclude": ["src/server/**/*.test.*", "src/server/**/*.spec.*", "src/server/**/*fixture*"]
 }

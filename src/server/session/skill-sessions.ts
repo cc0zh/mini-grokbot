@@ -6,8 +6,8 @@ import type {
   PublicSkillMeta,
 } from "../../shared/skill-schemas.js";
 import type { SkillAssignmentTracker } from "./desk-types.js";
+import type { SkillRuntimePort } from "./skill-policy.js";
 import { SkillPolicy } from "./skill-policy.js";
-import type { SkillRuntimePort } from "./skill-port.js";
 
 export interface SkillTurnContext {
   readonly skillRuntime?: SkillRuntimePort | undefined;

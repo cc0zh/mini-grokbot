@@ -8,10 +8,9 @@ import {
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
 } from "../../shared/workspace-schemas.js";
-import type { TopicCapabilityRegistry } from "../tools/capabilities.js";
-import { type DefinedTool, getToolSchemaMeta } from "../tools/define-tool.js";
-import { CompactionPolicy } from "./content-policies.js";
-import { assemblePromptEnvelope, SECRETARY_SYSTEM_PROMPT } from "./desk-context.js";
+import { DEFAULT_CONTEXT_WINDOW } from "../infra/model-config.js";
+import { CompactionPolicy } from "../session/content-policies.js";
+import { assemblePromptEnvelope, SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";
 import {
   buildSituationXml,
   formatHistoryMessageLine,
@@ -19,14 +18,15 @@ import {
   formatRecentCheckpointsXml,
   isDeskUpdateMessage,
   WORKER_SYSTEM_PROMPT,
-} from "./desk-prompt-parts.js";
+} from "../session/desk-prompt-parts.js";
 import type {
   CollectedSessionContextData,
   RawDispatcherContextData,
   RawSessionContextData,
   RawWorkerContextData,
-} from "./driver-port.js";
-import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
+} from "../session/driver-port.js";
+import type { TopicCapabilityRegistry } from "../tools/capabilities.js";
+import { type DefinedTool, getToolSchemaMeta } from "../tools/define-tool.js";
 
 function resolveContextWindow(env: NodeJS.ProcessEnv): number {
   const raw = env.OPENAI_CONTEXT_WINDOW?.trim();

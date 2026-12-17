@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { deskContextTelemetrySchema } from "../../shared/workspace-schemas.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import { collectSessionContextData } from "../session/context-snapshot.js";
+import { SessionStore } from "../session/session-store.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
-import { collectSessionContextData } from "./context-snapshot.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
-import { SessionStore } from "./session-store.js";
-import { openDatabase } from "./sqlite-executor.js";
 
 describe("context-telemetry additive budget & role breakdown invariants", () => {
   it("enforces 128k token conservation, peers=0 toggle, secretary 15+2 toolset, scoped topic rules, worker cachedPrefixTokens, subagents XML breakdown, and peerSessions", () => {

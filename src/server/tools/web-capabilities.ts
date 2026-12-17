@@ -1,4 +1,12 @@
-import { startUnrefTimer } from "../session/timers.js";
+import { startUnrefTimer } from "../infra/timers.js";
+import {
+  cancelResponseBodySafe,
+  guardedWebFetch,
+  isWebFetchDenied,
+  type WebFetchDnsLookup,
+  type WebFetchFn,
+  type WebFetchGuardOptions,
+} from "../infra/web-fetch-guard.js";
 import {
   DEFAULT_WEB_USER_AGENT,
   fetchDirectWebPage,
@@ -12,14 +20,6 @@ import {
   stripHtmlToText,
   stripInlineHtmlToSingleLine,
 } from "./web-content-extractors.js";
-import {
-  cancelResponseBodySafe,
-  guardedWebFetch,
-  isWebFetchDenied,
-  type WebFetchDnsLookup,
-  type WebFetchFn,
-  type WebFetchGuardOptions,
-} from "./web-fetch-guard.js";
 
 export { MAX_WEB_RESPONSE_BYTES, parseExaMcpSearchResults, stripHtmlToText };
 

@@ -11,12 +11,33 @@ import {
   type SnapshotDiffChangeKind,
   type SnapshotRecord,
   type SnapshotVerifyReceiptExcerpt,
+  snapshotRecordSchema,
 } from "../../shared/workspace-schemas.js";
+import { decodeText, type Row, stmt } from "../infra/sql-primitives.js";
 import { ReceiptStore } from "../session/receipt-store.js";
-import { snapshotFromRow } from "../session/row-mappers.js";
-import { stmt } from "../session/sql-primitives.js";
 import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-output.js";
 import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";
+
+export const snapshotFromRow = (row: Row): SnapshotRecord =>
+  snapshotRecordSchema.parse({
+    id: row.id,
+    topicId: row.topic_id,
+    parentSnapshotId: row.parent_snapshot_id ?? null,
+    ownerThreadId: row.owner_thread_id ?? null,
+    workflowRunId: row.workflow_run_id ?? null,
+    branchKey: row.branch_key ?? "main",
+    sandboxMode: row.sandbox_mode,
+    status: row.status,
+    sandboxRelDir: row.sandbox_rel_dir ?? null,
+    baseManifest: JSON.parse(String(row.base_manifest_json ?? "{}")),
+    headManifest: JSON.parse(String(row.head_manifest_json ?? "{}")),
+    readSet: JSON.parse(String(row.read_set_json ?? "{}")),
+    writeSet: JSON.parse(String(row.write_set_json ?? "[]")),
+    verifyReceiptId: row.verify_receipt_id ?? null,
+    verifySummary: decodeText(row.verify_summary),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
 
 const MAX_ANCESTOR_HOPS = 64;
 
@@ -273,7 +294,10 @@ function readBranchFile(
   if (sandboxDir && existsSync(sandboxDir)) {
     const safe = resolveSafeWorkspacePath(sandboxDir, relPath);
     if (safe.ok) {
-      return { file: readBoundedFile(safe.absPath), resolvedSandboxDir: sandboxDir };
+      return {
+        file: readBoundedFile(safe.absPath),
+        resolvedSandboxDir: sandboxDir,
+      };
     }
   }
   const headEntry = snap.headManifest[relPath];
@@ -283,7 +307,10 @@ function readBranchFile(
       resolvedSandboxDir: sandboxDir,
     };
   }
-  return { file: { exists: false, isBinary: false, text: null }, resolvedSandboxDir: sandboxDir };
+  return {
+    file: { exists: false, isBinary: false, text: null },
+    resolvedSandboxDir: sandboxDir,
+  };
 }
 
 function readVerifyReceiptExcerpt(

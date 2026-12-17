@@ -8,16 +8,13 @@ import {
   type TaskTodo,
   taskMetaSchema,
 } from "../../shared/workspace-schemas.js";
+import { nowIso, type Row, stmt } from "../infra/sql-primitives.js";
 import {
   parseRawThreadMeta,
   parseTaskMetaFromThreadRow,
-  type Row,
   type StoredThreadMetaJson,
 } from "./row-mappers.js";
-import { stmt } from "./sql-primitives.js";
 import { threadMutations } from "./thread-store.js";
-
-const nowIso = () => new Date().toISOString();
 
 export function isMessageExcludedByRewind(
   messageId: string,

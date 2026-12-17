@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalizeExecArgv, parseShellFreeArgv } from "../tools/exec-argv.js";
+import { canonicalizeExecArgv, parseShellFreeArgv } from "../infra/exec-argv.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
 import { parseCriticVerdict, WORKFLOW_PRESETS } from "./workflow-presets.js";
 

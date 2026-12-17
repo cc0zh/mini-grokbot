@@ -2,19 +2,20 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { DeskEventBus } from "../infra/desk-events.js";
+import { LiveHandleRegistry } from "../infra/live-handles.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine, listCheckpointsOp } from "../workspace/workspace-engine.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
-import { DeskEventBus } from "./desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { AgentTurnExecutionResult } from "./driver-port.js";
 import {
   createControlledTurnDriver,
   type ControlledPendingTurn as PendingTurn,
 } from "./driver-test-fixture.js";
-import { LiveHandleRegistry } from "./live-handles.js";
 import {
   createCoworkerSessionOp,
   getDeskSnapshotOp,
@@ -24,7 +25,6 @@ import {
 import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
 import { SessionStore } from "./session-store.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import { openDatabase } from "./sqlite-executor.js";
 import {
   applyWorkerLifecycleInTx,
   flushWorkerLifecyclePostCommit,
@@ -595,6 +595,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { workerReceiptSchema } from "../../shared/domain.js";
+import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
@@ -609,7 +610,6 @@ import {
 } from "../workspace/workspace-fs.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
 
 interface WireMsg {
   readonly role?: string;

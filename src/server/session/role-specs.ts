@@ -10,8 +10,8 @@ import type {
 import type { MemoryItem } from "../../shared/memory-schemas.js";
 import type { RunOwnerKind, SessionKind } from "../../shared/session-state.js";
 import type { CowReadonlyMount, SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import type { DeskSseDataMap } from "../infra/desk-events.js";
 import { isScriptExecTool } from "../tools/tool-spec.js";
-
 import type { WorkspaceManifestEntry } from "../workspace/workspace-fs.js";
 import { ReceiptSynthesisPolicy } from "./content-policies.js";
 import {
@@ -21,7 +21,6 @@ import {
   noticeSenderKind,
   resolveTurnFence,
 } from "./control-role-spec.js";
-import type { DeskSseDataMap } from "./desk-events.js";
 import {
   type DeskRuntimeContext,
   type OpaqueRoleKind,

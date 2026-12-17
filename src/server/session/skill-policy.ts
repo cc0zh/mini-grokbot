@@ -1,7 +1,9 @@
 import { escapePromptData, escapeXmlAttr, estimateTextTokens } from "../../shared/domain.js";
 import {
+  type ActivateSkillResult,
   DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
   type DiscoveredSkillMeta,
+  type FrozenSkillCatalog,
   MAX_NODE_SKILLS,
   MAX_SKILL_BODY_CHARS,
   MAX_SKILL_DESCRIPTION_CHARS,
@@ -10,7 +12,7 @@ import {
   type SkillOrigin,
   skillNameSchema,
 } from "../../shared/skill-schemas.js";
-import { tokenizeMemoryText } from "../memory/memory-tokenizer.js";
+import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 
 export type SkillFrontmatterParseResult =
   | {
@@ -592,3 +594,25 @@ export const SkillPolicy = Object.freeze({
   truncateSkillContent,
   formatTransientSkillBlock,
 });
+
+export interface SkillRuntimePort {
+  resolveControlPlaneCatalog(input: {
+    workspaceRoots: readonly string[];
+    budgetTokens?: number;
+  }): FrozenSkillCatalog;
+  resolveDataPlaneCatalog(input: {
+    workspaceRoot: string | null;
+    assignedSkills?: readonly string[];
+    budgetTokens?: number;
+  }): FrozenSkillCatalog;
+  activateSkill(input: {
+    catalog: FrozenSkillCatalog;
+    name: string;
+    resourcePath?: string;
+    activatedGlobalSkillDirs: Set<string>;
+  }): ActivateSkillResult;
+  listSessionSkills?(input: {
+    plane: "control" | "data";
+    workspaceRoot: string | null;
+  }): readonly PublicSkillMeta[];
+}

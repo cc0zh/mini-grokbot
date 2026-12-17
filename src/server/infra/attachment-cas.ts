@@ -6,7 +6,31 @@ import {
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
-import type { AttachmentCasPort, AttachmentCasRecord } from "./attachment-port.js";
+
+export interface AttachmentCasRecord {
+  readonly sha256: string;
+  readonly mimeType: RasterImageMimeType;
+  readonly width: number;
+  readonly height: number;
+  readonly byteLength: number;
+  readonly bytes: Uint8Array;
+}
+
+export interface AttachmentCasPort {
+  putVerifiedImage(input: {
+    readonly bytes: Uint8Array;
+    readonly mimeType: RasterImageMimeType;
+    readonly width: number;
+    readonly height: number;
+  }): DeskAttachmentMeta;
+  get(sha256: string): AttachmentCasRecord | null;
+  has(sha256: string): boolean;
+}
+
+export interface VisionHydrationOptions {
+  readonly supportsVision: boolean;
+  readonly attachmentCas?: AttachmentCasPort | undefined;
+}
 
 const EXT_TO_MIME: ReadonlyArray<readonly [string, RasterImageMimeType]> = [
   ["png", "image/png"],

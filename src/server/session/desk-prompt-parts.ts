@@ -9,7 +9,6 @@ import {
   wrapUntrustedContent,
 } from "../../shared/domain.js";
 import type { MemoryItem, MemorySummaryItem } from "../../shared/memory-schemas.js";
-import { MemoryPolicy } from "../memory/memory-policy.js";
 import type { DeskSituationSnapshot } from "./driver-port.js";
 import type { StaleReadNotice } from "./receipt-schemas.js";
 
@@ -69,7 +68,11 @@ export function formatMemoryIndexXml(
 ): string {
   const items = memoryIndex ?? [];
   if (items.length === 0 && l2RemainingCount <= 0) return "";
-  const lines = items.map((item) => MemoryPolicy.formatL1MemoryLineXml(item));
+  const lines = items.map((item) => {
+    const pathAttr = item.relPath ? ` path="${escapeXmlAttr(item.relPath)}"` : "";
+    const noticeSuffix = item.livenessNotice ? ` ${item.livenessNotice}` : "";
+    return `  <item id="${escapeXmlAttr(item.id)}" scope="${escapeXmlAttr(item.scope)}" kind="${escapeXmlAttr(item.kind)}" source="${escapeXmlAttr(item.source)}"${pathAttr}>${escapePromptData(`${item.summary}${noticeSuffix}`)}</item>`;
+  });
   if (l2RemainingCount > 0) {
     lines.push(
       `  <l2-stock remaining="${l2RemainingCount}">另有 ${l2RemainingCount} 条历史经验留存 L2，按需调用 memory_search(query) 检索或 memory_read(id) 精读。</l2-stock>`,

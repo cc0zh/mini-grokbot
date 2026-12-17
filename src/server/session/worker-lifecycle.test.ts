@@ -2,6 +2,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import {
+  createDeterministicVirtualClock,
+  type DeterministicVirtualClock,
+} from "../infra/virtual-clock.js";
 import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
 import { dismissCoworkerOp, dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
@@ -14,11 +19,6 @@ import type {
 import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
-import { openDatabase } from "./sqlite-executor.js";
-import {
-  createDeterministicVirtualClock,
-  type DeterministicVirtualClock,
-} from "./virtual-clock.js";
 import { WORKER_LIFECYCLE_POLICIES } from "./worker-lifecycle.js";
 
 const makeInertDriver = createInertTurnDriver;

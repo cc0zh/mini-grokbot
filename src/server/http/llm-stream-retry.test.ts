@@ -3,14 +3,14 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import type { Topic } from "../../shared/domain.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import {
   computeLlmStreamRetryDelayMs,
   createTurnThinkSplitter,
   isTransientLlmStreamError,
-} from "./llm-stream-retry.js";
+} from "../infra/llm-stream-retry.js";
+import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import {
   createKeepaliveTappedFetch,
   enrichToolExecutions,

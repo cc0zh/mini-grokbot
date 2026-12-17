@@ -1,5 +1,5 @@
 import type { DeskSseEventName } from "../../shared/domain.js";
-import type { DeskSseDataMap } from "./desk-events.js";
+import type { DeskSseDataMap } from "../infra/desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { applySessionCompactionRoll } from "./session-handoff.js";
 import type { KernelEffect } from "./turn-kernel.js";

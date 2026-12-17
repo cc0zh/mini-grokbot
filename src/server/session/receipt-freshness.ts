@@ -1,12 +1,12 @@
 import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
+import { stmt } from "../infra/sql-primitives.js";
 import {
   hashFileCached,
   isBoundWorkspaceDir,
   resolveSafeWorkspacePath,
 } from "../workspace/workspace-fs.js";
 import type { FileWriteFreshnessCheckResult, StaleReadNotice } from "./receipt-schemas.js";
-import { stmt } from "./sql-primitives.js";
 import { getThreadInheritedFileReads } from "./standalone-sessions.js";
 
 export const DELETED_FILE_SENTINEL = "__deleted__";

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import {
   clampResearchReport,
   consumeCallbackHandoffInTx,
@@ -12,7 +13,6 @@ import {
   seedWorkerFromPriorTopicScoutInTx,
 } from "./scout-handoff.js";
 import { SessionStore } from "./session-store.js";
-import { openDatabase } from "./sqlite-executor.js";
 
 describe("scout-handoff & inherited file-read seeding", () => {
   const tempDirs: string[] = [];
@@ -244,6 +244,7 @@ describe("scout-handoff & inherited file-read seeding", () => {
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
@@ -258,7 +259,6 @@ import {
 } from "../workspace/workspace-fs.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createCoworkerSessionOp } from "./project-operations.js";

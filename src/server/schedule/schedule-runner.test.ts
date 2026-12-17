@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { startUnrefTimer } from "../infra/timers.js";
+import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { buildSituationSnapshotWithContext } from "../session/control-role-spec.js";
 import {
   dismissCoworkerOp,
@@ -18,11 +20,9 @@ import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fix
 import { createCoworkerSessionOp, getDeskSnapshotOp } from "../session/project-operations.js";
 import type { SessionStore } from "../session/session-store.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
-import { startUnrefTimer } from "../session/timers.js";
-import { createDeterministicVirtualClock } from "../session/virtual-clock.js";
 import { SchedulePolicy } from "./schedule-digest-policy.js";
+import type { ScheduleExternalProbePort } from "./schedule-external-probe.js";
 import { createHttpScheduleExternalProbe } from "./schedule-external-probe.js";
-import type { ScheduleExternalProbePort } from "./schedule-probe-port.js";
 import {
   buildScheduleDigestInput,
   createScheduleOp,

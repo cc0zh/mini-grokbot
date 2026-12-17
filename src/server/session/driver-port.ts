@@ -32,6 +32,7 @@ import type {
   TaskLifecycleMode,
   TodoWriteInput,
 } from "../../shared/workspace-schemas.js";
+import type { TurnTraceCollector } from "../infra/trace-store.js";
 import type {
   EmpiricalTurnEvidence,
   FileWriteFreshnessCheckResult,
@@ -43,7 +44,6 @@ import type {
   ToolReceiptReplayRow,
   WorkerAskInput,
 } from "./receipt-schemas.js";
-import type { TurnTraceCollector } from "./trace-schemas.js";
 
 export type DispatchWorkerFailureCode =
   | "topic_not_found"

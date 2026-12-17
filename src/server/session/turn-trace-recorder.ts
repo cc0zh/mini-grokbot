@@ -1,13 +1,5 @@
 import type { DeskBlockedToolAttempt, WorkerReceipt } from "../../shared/domain.js";
 import type { RunFailure } from "../../shared/session-state.js";
-import type { DeskRuntimeContext } from "./desk-types.js";
-import type { AgentTurnExecutionResult } from "./driver-port.js";
-import {
-  type EngineTurnDescriptor,
-  type PreparedRoleTurn,
-  type TranslatedRoleTurn,
-  unsealRoleKind,
-} from "./role-specs.js";
 import type {
   TraceExternalTape,
   TraceLlmFrame,
@@ -16,8 +8,16 @@ import type {
   TraceSeedState,
   TurnTraceBundle,
   TurnTraceCollector,
-} from "./trace-schemas.js";
-import { TraceStore } from "./trace-store.js";
+} from "../infra/trace-store.js";
+import { TraceStore } from "../infra/trace-store.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+import type { AgentTurnExecutionResult } from "./driver-port.js";
+import {
+  type EngineTurnDescriptor,
+  type PreparedRoleTurn,
+  type TranslatedRoleTurn,
+  unsealRoleKind,
+} from "./role-specs.js";
 
 export interface TurnTraceSession {
   readonly collector: TurnTraceCollector | undefined;

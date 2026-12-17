@@ -1,5 +1,7 @@
 import type { DatabaseSync, SQLOutputValue, StatementSync } from "node:sqlite";
 
+export type Row = Record<string, SQLOutputValue>;
+
 const stmtCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
 
 export const nowIso = (): string => new Date().toISOString();
@@ -47,4 +49,10 @@ export function hasLoneSurrogateOrNul(text: string): boolean {
     }
   }
   return false;
+}
+
+export function parsePositiveIntEnv(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number.parseInt(value.trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }

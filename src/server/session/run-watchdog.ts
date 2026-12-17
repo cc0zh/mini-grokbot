@@ -4,7 +4,7 @@ import {
   RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
 } from "../../shared/domain.js";
-import { startUnrefTimer, type UnrefTimer } from "./timers.js";
+import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 
 const idleWindowMs = {
   idle_model: DEFAULT_IDLE_MODEL_MS,

@@ -21,8 +21,8 @@ import {
   workflowBlueprintSchema,
 } from "../../shared/workflow-schemas.js";
 import type { WorkspaceManifest, WorkspaceManifestEntry } from "../../shared/workspace-schemas.js";
-import { type PbtRng, runProperty } from "../session/pbt-harness.js";
-import { canonicalizeExecArgv } from "../tools/exec-argv.js";
+import { canonicalizeExecArgv } from "../infra/exec-argv.js";
+import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
 import { WORKFLOW_PRESETS } from "./workflow-presets.js";

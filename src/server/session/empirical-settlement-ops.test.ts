@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
@@ -18,7 +19,6 @@ import {
 } from "../workspace/workspace-fs.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";

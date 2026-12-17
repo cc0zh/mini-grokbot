@@ -6,6 +6,11 @@ import type {
   DeskSseEventName,
 } from "../../shared/domain.js";
 import type { DeskUpdateReason } from "../../shared/session-state.js";
+import { DeskEventBus, type DeskSseDataMap } from "../infra/desk-events.js";
+import { ImagePolicy } from "../infra/image-policy.js";
+import { LiveHandleRegistry } from "../infra/live-handles.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-store.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
@@ -13,21 +18,16 @@ import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { VerifyGateWorkspaceHooks } from "../workspace/verify-gate-runner.js";
 import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
 import { touchTopicFocusLease } from "./desk-actions.js";
-import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
   createInMemorySkillAssignmentTracker,
   type DeskRuntimeContext,
-  parsePositiveIntEnv,
   resolveWatchdogLimitsFromEnv,
   type SkillAssignmentTracker,
 } from "./desk-types.js";
 import type { AgentTurnDriver } from "./driver-port.js";
-import { ImagePolicy } from "./image-policy.js";
-import { LiveHandleRegistry } from "./live-handles.js";
 import { createTopicOp } from "./project-operations.js";
 import { SessionStore } from "./session-store.js";
 import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
-import type { SqliteDatabase } from "./sqlite-executor.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
 import { TaskWatchdog } from "./task-watchdog.js";

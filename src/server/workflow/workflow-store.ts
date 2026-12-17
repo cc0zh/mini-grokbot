@@ -24,18 +24,28 @@ import {
   diffManifests,
   type SnapshotRecord,
 } from "../../shared/workspace-schemas.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { nowIso, type Row, snapshotFromRow } from "../session/row-mappers.js";
-import type { SessionStore } from "../session/session-store.js";
-import { decodeText, encodeText, sqlEnumList, stmt } from "../session/sql-primitives.js";
+import {
+  decodeText,
+  encodeText,
+  nowIso,
+  type Row,
+  sqlEnumList,
+  stmt,
+} from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
   type SqliteExecutor,
   type SqliteExecutorTarget,
-} from "../session/sqlite-executor.js";
+} from "../infra/sqlite-executor.js";
+import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { SessionStore } from "../session/session-store.js";
 import { ensureCheckpointsDdl } from "../workspace/checkpoints.js";
-import { getSnapshotById, resolveSnapshotLineageOrigin } from "../workspace/snapshot-diff.js";
+import {
+  getSnapshotById,
+  resolveSnapshotLineageOrigin,
+  snapshotFromRow,
+} from "../workspace/snapshot-diff.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import { SNAPSHOT_SCHEMA_DDL } from "../workspace/snapshot-store.js";
 import { isUpstreamWorkflowThread } from "./workflow-predecessors.js";

@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { SqliteExecutor } from "../session/sqlite-executor.js";
+import { SqliteExecutor } from "../infra/sqlite-executor.js";
 import { ScheduleStore } from "./schedule-store.js";
 
 describe("ScheduleStore standalone local DDL & SqliteExecutor savepoint/afterCommit semantics", () => {

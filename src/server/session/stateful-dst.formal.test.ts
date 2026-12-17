@@ -11,6 +11,10 @@ import {
 } from "../../shared/domain.js";
 import type { RunOwnerKind, SessionKind } from "../../shared/session-state.js";
 import type { Checkpoint } from "../../shared/workspace-schemas.js";
+import { DeskEventBus } from "../infra/desk-events.js";
+import { LiveHandleRegistry } from "../infra/live-handles.js";
+import { runProperty } from "../infra/pbt-test-fixture.js";
+import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import {
   applyPreparedRewindFs,
   commitPreparedCheckpoint,
@@ -23,16 +27,12 @@ import {
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { dispatchWorker, recordWorkerReceipt, stopWorkerOp } from "./desk-actions.js";
-import { DeskEventBus } from "./desk-events.js";
 import { type DeskRuntimeContext, sealRoleKind, unsealRoleKind } from "./desk-types.js";
 import type { TypedToolHandlerMap } from "./driver-port.js";
 import { DispatchPolicy } from "./execution-policies.js";
-import { LiveHandleRegistry } from "./live-handles.js";
-import { runProperty } from "./pbt-harness.js";
 import { resolveRoleSpec } from "./role-specs.js";
 import { deliverSignal, steerWorkerOp } from "./session-mailbox.js";
 import { SessionStore } from "./session-store.js";
-import { openDatabase, type SqliteDatabase } from "./sqlite-executor.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 import { TurnKernel } from "./turn-kernel.js";

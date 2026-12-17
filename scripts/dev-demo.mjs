@@ -46,7 +46,7 @@ await import("../dist/server/memory/memory.js");
 await import("../dist/server/schedule/schedule-store.js");
 await import("../dist/server/workspace/snapshot-store.js");
 await import("../dist/server/workflow/workflow-store.js");
-const { openDatabase } = await import("../dist/server/session/sqlite-executor.js");
+const { openDatabase } = await import("../dist/server/infra/sqlite-executor.js");
 const { SessionStore } = await import("../dist/server/session/session-store.js");
 const { CAPABILITY_PACK_IDS } = await import("../dist/shared/agent-primitives.js");
 

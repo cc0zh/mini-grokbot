@@ -9,6 +9,7 @@ import type {
   SnapshotReadSet,
   WorkspaceManifest,
 } from "../../shared/workspace-schemas.js";
+import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
 import {
   isFileReadTool,
   isFileTargetTool,
@@ -44,7 +45,6 @@ import type {
   ToolReceiptRecord,
   ToolReceiptReplayRow,
 } from "./receipt-schemas.js";
-import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import {
   getThreadInheritedFileReads,
   mergeThreadInheritedFileReads,

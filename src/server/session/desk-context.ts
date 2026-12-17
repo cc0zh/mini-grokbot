@@ -13,7 +13,7 @@ import {
 } from "../../shared/domain.js";
 import type { MemoryItem, MemorySummaryItem } from "../../shared/memory-schemas.js";
 import type { DiscoveredSkillMeta } from "../../shared/skill-schemas.js";
-import { MemoryPolicy } from "../memory/memory-policy.js";
+import { ImagePolicy } from "../infra/image-policy.js";
 import { CompactionPolicy } from "./content-policies.js";
 import {
   buildSituationXml,
@@ -30,8 +30,7 @@ import {
   WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
-import type { DeskSituationSnapshot, MemoryCompactionDistillRequest } from "./driver-port.js";
-import { ImagePolicy } from "./image-policy.js";
+import type { DeskSituationSnapshot } from "./driver-port.js";
 import type { StaleReadNotice, ToolReceiptReplayRow } from "./receipt-schemas.js";
 import type { PromptVisionLookup as VisionHydrationOptions } from "./replay-messages.js";
 import {
@@ -83,7 +82,11 @@ function makeUserMsg(
   timestamp: number,
   vision?: VisionHydrationOptions,
 ): UserMessage {
-  return { role: "user", content: hydrateUserMessageContent(text, vision), timestamp };
+  return {
+    role: "user",
+    content: hydrateUserMessageContent(text, vision),
+    timestamp,
+  };
 }
 
 function buildNativeHistoryMessages(input: {
@@ -647,63 +650,3 @@ export function buildWorkerUserPrompt(input: {
     historyOmitted: envelope.trimmed.historyOmitted,
   };
 }
-
-const MEMORY_COMPACTION_SYSTEM_PROMPT = [
-  "你是主题级（Topic）后台记忆 Compaction 提炼器（领域色盲：同等处理编码研发与纯中文文档/业务会话）。",
-  "1. 唯一判据：仅提炼能帮同一 Topic 未来会话省去重复摸索、排错或返工的跨会话复用经验（项目隐含约定、定稿口径/阈值、非显而易见的排障根因或架构边界）。",
-  "2. 严禁写入项：绝不生成人类硬规矩（rule）；绝不记录单次任务/单 PR 进度流水账（如“已完成某功能/测试通过”）；无跨会话复用增量时直接返回 noop: true。",
-  "3. 容量与替代纪律：单批最多新增 2 条独立经验；单条 summary <= 80 字、detail <= 1500 字（必须脱水精炼）、keywords 提供 4-6 个核心检索词；若新结论更新或推翻既有经验，必须在 supersedesId 填入旧经验 id 合并覆盖，严禁新旧并存。",
-  '4. 仅输出单个 JSON 对象：{"noop":true,"candidates":[]} 或 {"noop":false,"candidates":[{"summary":"...","detail":"...","keywords":["..."],"relPath":null,"supersedesId":null}]}。',
-].join("\n");
-
-function buildMemoryCompactionUserPrompt(req: MemoryCompactionDistillRequest): string {
-  const existingLines = req.existingExperiences.map((item) => {
-    const pathAttr = item.relPath ? ` path="${escapeXmlAttr(item.relPath)}"` : "";
-    const dirtyAttr = item.dirtyReason ? ` dirty="${escapeXmlAttr(item.dirtyReason)}"` : "";
-    return `  <experience id="${escapeXmlAttr(item.id)}" keywords="${escapeXmlAttr(item.keywords)}"${pathAttr}${dirtyAttr}>\n    <summary>${escapePromptData(item.summary)}</summary>\n    <detail>${escapePromptData(item.detail)}</detail>\n  </experience>`;
-  });
-  const dirtyLines = req.dirtyFiles.map((df) => {
-    const status = df.exists ? "present" : "missing";
-    const body = df.excerpt ? escapePromptData(df.excerpt) : "";
-    return `  <dirty-file memoryId="${escapeXmlAttr(df.memoryId)}" path="${escapeXmlAttr(df.relPath)}" status="${status}">${body}</dirty-file>`;
-  });
-  const turnLines = req.turns.map((t) => {
-    const filesAttr =
-      t.touchedFiles.length > 0
-        ? ` touchedFiles="${escapeXmlAttr(t.touchedFiles.join(", "))}"`
-        : "";
-    const msgAttr = t.originMessageId
-      ? ` originMessageId="${escapeXmlAttr(t.originMessageId)}"`
-      : "";
-    return [
-      `  <turn index="${t.turnIndex}"${filesAttr}${msgAttr}>`,
-      `    <user>${escapePromptData(t.userText)}</user>`,
-      `    <assistant>${escapePromptData(t.assistantText)}</assistant>`,
-      "  </turn>",
-    ].join("\n");
-  });
-  const retryBlock = req.retryFeedback?.trim()
-    ? [
-        `<previous-output-error>\n${escapePromptData(req.retryFeedback.trim())}\n请严格只输出单个合法 JSON 对象：{"noop":true,"candidates":[]} 或 {"noop":false,"candidates":[{"summary":"...","detail":"...","keywords":["..."],"relPath":null,"supersedesId":null}]}。\n</previous-output-error>`,
-      ]
-    : [];
-  return [
-    `<memory-compaction-input topicId="${escapeXmlAttr(req.topicId)}" topicTitle="${escapeXmlAttr(req.topicTitle)}">`,
-    `<existing-experiences count="${existingLines.length}">`,
-    ...existingLines,
-    "</existing-experiences>",
-    ...(dirtyLines.length > 0 ? ["<dirty-files>", ...dirtyLines, "</dirty-files>"] : []),
-    `<settled-turns count="${turnLines.length}">`,
-    ...turnLines,
-    "</settled-turns>",
-    ...retryBlock,
-    "</memory-compaction-input>",
-  ].join("\n");
-}
-
-export const MemoryCompactionPrompt = Object.freeze({
-  SYSTEM_PROMPT: MEMORY_COMPACTION_SYSTEM_PROMPT,
-  buildUserPrompt: buildMemoryCompactionUserPrompt,
-  parseReply: MemoryPolicy.parseCompactionModelOutput,
-  isTransientError: MemoryPolicy.isTransientCompactionNetworkError,
-});

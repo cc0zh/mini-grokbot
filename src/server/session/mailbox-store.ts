@@ -6,7 +6,7 @@ import type {
   UserMessage,
 } from "../../shared/domain.js";
 import type { WorkerAskRelayStatus } from "../../shared/session-state.js";
-import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
+import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
 import { threadMutations } from "./thread-store.js";
 
 export interface QueuedHumanTurnItem {

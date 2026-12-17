@@ -19,10 +19,10 @@ import {
   type WorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../../shared/workspace-schemas.js";
-import { runProperty } from "../session/pbt-harness.js";
+import { runProperty } from "../infra/pbt-test-fixture.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
 import { SessionStore } from "../session/session-store.js";
-import { openDatabase } from "../session/sqlite-executor.js";
 import {
   commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,

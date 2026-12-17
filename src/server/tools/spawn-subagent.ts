@@ -1,8 +1,12 @@
 import { z } from "zod";
 import { agentTypeSchema, capabilityPackIdSchema } from "../../shared/agent-primitives.js";
+import {
+  canonicalizeExecArgv,
+  type ExecArgvErrorCode,
+  parseShellFreeArgv,
+} from "../infra/exec-argv.js";
 import type { SpawnSubagentInput, SpawnSubagentResult } from "../session/receipt-schemas.js";
 import { defineTool, formatJsonToolResult } from "./define-tool.js";
-import { canonicalizeExecArgv, type ExecArgvErrorCode, parseShellFreeArgv } from "./exec-argv.js";
 
 function validateVerifyCommand(
   rawCommand: string,

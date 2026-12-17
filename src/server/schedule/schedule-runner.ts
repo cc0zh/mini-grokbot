@@ -3,12 +3,12 @@ import type { DeskCreateScheduleBody, DeskRunScheduleResponse } from "../../shar
 import type { AttentionItemType, Schedule, Topic } from "../../shared/domain.js";
 import type { DeskUpdateReason } from "../../shared/session-state.js";
 import type { WorkflowPresetId } from "../../shared/workflow-schemas.js";
+import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryStore } from "../memory/memory.js";
 import { dispatchWorker, isTopicFocusLeaseActive } from "../session/desk-actions.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import { AttentionPolicy, type ScheduleAttentionPayload } from "../session/execution-policies.js";
 import type { SessionStore } from "../session/session-store.js";
-import { startUnrefInterval, type UnrefTimer } from "../session/timers.js";
 import { dispatchWorkflowOp } from "../workflow/workflow-runner.js";
 import {
   computeManifestTreeSha256,

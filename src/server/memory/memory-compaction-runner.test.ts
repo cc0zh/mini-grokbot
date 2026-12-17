@@ -10,7 +10,8 @@ import {
   MEMORY_FILE_SOFT_DIRTY_NOTICE,
   type MemoryCompactionCandidateInput,
 } from "../../shared/memory-schemas.js";
-import { MemoryCompactionPrompt } from "../session/desk-context.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import { startUnrefTimer } from "../infra/timers.js";
 import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionDistillResult,
@@ -22,12 +23,11 @@ import {
   commitPreparedTaskCompletionInTx,
   prepareTaskCompletionCheckpoint,
 } from "../session/session-checkpoint.js";
-import { openDatabase } from "../session/sqlite-executor.js";
-import { startUnrefTimer } from "../session/timers.js";
 import { listProjectCheckpoints } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { getMemoryStore } from "./memory.js";
+import { MemoryCompactionPrompt } from "./memory-compaction-policy.js";
 import {
   MemoryCompactionRunner,
   reconcileTopicMemoryWatermarkOp,

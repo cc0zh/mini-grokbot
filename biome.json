@@ -1,34 +1,50 @@
 {
-  "vcs": {
-    "enabled": true,
-    "clientKind": "git",
-    "useIgnoreFile": true
-  },
-  "formatter": {
-    "indentStyle": "space",
-    "lineWidth": 100
-  },
-  "files": {
-    "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"]
-  },
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "formatter": { "indentStyle": "space", "lineWidth": 100 },
+  "files": { "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"] },
   "linter": {
     "enabled": true,
     "rules": {
-      "performance": {
-        "noBarrelFile": "error"
-      },
+      "performance": { "noBarrelFile": "error" },
       "suspicious": {
         "noImportCycles": "error",
         "noFocusedTests": "error",
         "noSkippedTests": "error",
         "noTsIgnore": "error"
       },
-      "nursery": {
-        "noFloatingPromises": "error"
-      }
+      "nursery": { "noFloatingPromises": "error" }
     }
   },
   "overrides": [
+    {
+      "includes": ["src/**", "!src/**/*.test.*", "!src/**/*.spec.*", "!src/**/*fixture*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/*",
+                      "**/*.test*",
+                      "./*.test*",
+                      "**/*.spec*",
+                      "./*.spec*",
+                      "**/*fixture*",
+                      "./*fixture*"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     {
       "includes": ["src/shared/**"],
       "linter": {
@@ -36,12 +52,7 @@
           "style": {
             "noRestrictedGlobals": {
               "level": "error",
-              "options": {
-                "deniedGlobals": {
-                  "Buffer": "SHARED_ISOLATION: Buffer is forbidden in src/shared.",
-                  "process": "SHARED_ISOLATION: process is forbidden in src/shared."
-                }
-              }
+              "options": { "deniedGlobals": { "Buffer": "NO_NODE", "process": "NO_NODE" } }
             },
             "noRestrictedImports": {
               "level": "error",
@@ -49,7 +60,35 @@
                 "patterns": [
                   {
                     "group": ["node:*", "../server/**", "**/server/**", "../web/**", "**/web/**"],
-                    "message": "SHARED_ISOLATION: src/shared must not import node:*, src/server, or src/web."
+                    "message": "SHARED_ISOLATION"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/infra/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "../session/**",
+                      "../workspace/**",
+                      "../workflow/**",
+                      "../memory/**",
+                      "../schedule/**",
+                      "../tools/**",
+                      "../http/**"
+                    ],
+                    "message": "INFRA_ISOLATION"
                   }
                 ]
               }
@@ -69,12 +108,7 @@
           "style": {
             "noRestrictedGlobals": {
               "level": "error",
-              "options": {
-                "deniedGlobals": {
-                  "Buffer": "WEB_ISOLATION: Buffer is forbidden in src/web.",
-                  "process": "WEB_ISOLATION: process is forbidden in src/web."
-                }
-              }
+              "options": { "deniedGlobals": { "Buffer": "NO_NODE", "process": "NO_NODE" } }
             },
             "noRestrictedImports": {
               "level": "error",
@@ -82,7 +116,7 @@
                 "patterns": [
                   {
                     "group": ["node:*", "../server/**", "../../server/**", "**/server/**"],
-                    "message": "WEB_ISOLATION: src/web must not import node:* or src/server."
+                    "message": "WEB_ISOLATION"
                   }
                 ]
               }
@@ -100,51 +134,16 @@
               "level": "error",
               "options": {
                 "entries": [
-                  {
-                    "object": "vi",
-                    "property": "mock",
-                    "message": "NO_MODULE_MOCKING: vi.mock is forbidden."
-                  },
-                  {
-                    "object": "vi",
-                    "property": "doMock",
-                    "message": "NO_MODULE_MOCKING: vi.doMock is forbidden."
-                  },
-                  {
-                    "object": "vi",
-                    "property": "spyOn",
-                    "message": "NO_MODULE_MOCKING: vi.spyOn is forbidden."
-                  },
-                  {
-                    "object": "vi",
-                    "property": "fn",
-                    "message": "NO_MODULE_MOCKING: vi.fn is forbidden."
-                  },
-                  {
-                    "object": "vi",
-                    "property": "resetModules",
-                    "message": "NO_MODULE_MOCKING: vi.resetModules is forbidden."
-                  },
-                  {
-                    "property": "toHaveBeenCalled",
-                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs."
-                  },
-                  {
-                    "property": "toHaveBeenCalledTimes",
-                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs."
-                  },
-                  {
-                    "property": "toHaveBeenCalledWith",
-                    "message": "NO_PROCESS_ASSERTION: assert observable state/outputs."
-                  },
-                  {
-                    "property": "skipIf",
-                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .skipIf is forbidden."
-                  },
-                  {
-                    "property": "runIf",
-                    "message": "NO_FOCUSED_OR_SKIPPED_TEST: .runIf is forbidden."
-                  }
+                  { "object": "vi", "property": "mock", "message": "NO_MODULE_MOCKING" },
+                  { "object": "vi", "property": "doMock", "message": "NO_MODULE_MOCKING" },
+                  { "object": "vi", "property": "spyOn", "message": "NO_MODULE_MOCKING" },
+                  { "object": "vi", "property": "fn", "message": "NO_MODULE_MOCKING" },
+                  { "object": "vi", "property": "resetModules", "message": "NO_MODULE_MOCKING" },
+                  { "property": "toHaveBeenCalled", "message": "NO_PROCESS_ASSERTION" },
+                  { "property": "toHaveBeenCalledTimes", "message": "NO_PROCESS_ASSERTION" },
+                  { "property": "toHaveBeenCalledWith", "message": "NO_PROCESS_ASSERTION" },
+                  { "property": "skipIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" },
+                  { "property": "runIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" }
                 ]
               }
             }
@@ -163,7 +162,7 @@
                 "patterns": [
                   {
                     "group": ["../src/**", "../../src/**", "../../../src/**", "**/src/**"],
-                    "message": "OUTER_VERIFY_BOUNDARY: outer verification scripts must import built dist/ boundaries instead of src/."
+                    "message": "OUTER_VERIFY_BOUNDARY"
                   }
                 ]
               }

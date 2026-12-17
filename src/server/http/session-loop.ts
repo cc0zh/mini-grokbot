@@ -18,18 +18,18 @@ import {
   type SessionActivityType,
   type SessionProgressCause,
 } from "../../shared/domain.js";
-import { extractToolGateDenialCode, type ToolGate } from "../tools/tool-gate.js";
-import type { ToolPolicyRegistryView } from "../tools/tool-spec.js";
-import { hydrateUserMessageContent } from "./desk-context.js";
-import { formatToolDetail } from "./desk-formatters.js";
 import {
   createTurnThinkSplitter,
   type LlmStreamRetryPolicy,
   wrapStreamFnWithTransientRetry,
-} from "./llm-stream-retry.js";
-import type { ToolExecutionCapture } from "./receipt-schemas.js";
-import type { PromptVisionLookup } from "./replay-messages.js";
-import type { TurnTraceCollector } from "./trace-schemas.js";
+} from "../infra/llm-stream-retry.js";
+import type { TurnTraceCollector } from "../infra/trace-store.js";
+import { hydrateUserMessageContent } from "../session/desk-context.js";
+import { formatToolDetail } from "../session/desk-formatters.js";
+import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
+import type { PromptVisionLookup } from "../session/replay-messages.js";
+import { extractToolGateDenialCode, type ToolGate } from "../tools/tool-gate.js";
+import type { ToolPolicyRegistryView } from "../tools/tool-spec.js";
 import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";
 
 export type {

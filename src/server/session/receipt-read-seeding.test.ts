@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { readWorkspaceFileRange } from "../workspace/workspace-fs.js";
 import { extractInspectableText } from "./receipt-analysis.js";
 import type { ToolExecutionCapture } from "./receipt-schemas.js";
 import { SessionStore } from "./session-store.js";
-import { openDatabase } from "./sqlite-executor.js";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 8, retryDelay: 50 };
 

@@ -12,13 +12,13 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import type { TurnTraceBundle } from "../infra/trace-store.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import type { AgentTurnDriver } from "./driver-port.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { resolveOpaqueThreadRole, resolveRoleSpec } from "./role-specs.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import type { TurnTraceBundle } from "./trace-schemas.js";
 import { createTurnTraceSession } from "./turn-trace-recorder.js";
 
 describe("turn-trace-recorder DESK_TRACE_DIR redaction, replay consistency & outcome classification", () => {

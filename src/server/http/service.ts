@@ -13,6 +13,11 @@ import {
   httpEndpoints,
 } from "../../shared/http.js";
 import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-schemas.js";
+import { createAttachmentCasStore } from "../infra/attachment-cas.js";
+import { EventCursorResetError } from "../infra/desk-events.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
+import { type ExternalTapeResolver, resolveTraceDir } from "../infra/trace-store.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { MemoryCompactionRunner } from "../memory/memory-compaction-runner.js";
 import {
@@ -25,8 +30,8 @@ import {
 import {
   createHttpScheduleExternalProbe,
   type HttpScheduleExternalProbeOptions,
+  type ScheduleExternalProbePort,
 } from "../schedule/schedule-external-probe.js";
-import type { ScheduleExternalProbePort } from "../schedule/schedule-probe-port.js";
 import {
   createScheduleOp,
   deleteScheduleOp,
@@ -36,14 +41,10 @@ import {
   updateScheduleOp,
 } from "../schedule/schedule-runner.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
-import { createAgentTurnDriver } from "../session/agent-turn-driver.js";
 import { resolveAttentionItemOp } from "../session/attention-resolution.js";
 import { collectSessionContextData } from "../session/context-snapshot.js";
-import { buildContextWindowTelemetry } from "../session/context-telemetry.js";
 import { dismissCoworkerOp, stopWorkerOp } from "../session/desk-actions.js";
 import { DeskCoordinator } from "../session/desk-coordinator.js";
-import { EventCursorResetError } from "../session/desk-events.js";
-import { parsePositiveIntEnv } from "../session/desk-types.js";
 import {
   createCoworkerSessionOp,
   getDeskSnapshotOp,
@@ -55,9 +56,6 @@ import {
 } from "../session/project-operations.js";
 import { createSkillRuntime } from "../session/skill-loader.js";
 import { SkillSessionManager } from "../session/skill-sessions.js";
-import { openDatabase, type SqliteDatabase } from "../session/sqlite-executor.js";
-import type { ExternalTapeResolver } from "../session/trace-schemas.js";
-import { resolveTraceDir } from "../session/trace-store.js";
 import {
   createTopicCapabilityRegistry,
   type TopicCapabilityRegistry,
@@ -72,7 +70,6 @@ import {
   resumeWorkflowOp,
 } from "../workflow/workflow-runner.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
-import { createAttachmentCasStore } from "../workspace/attachment-cas.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-browse.js";
 import {
   explainFileOp,
@@ -87,7 +84,9 @@ import {
   readWorkspaceRawFile,
   resolveSafeWorkspacePath,
 } from "../workspace/workspace-fs.js";
+import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { registerAttachmentRoutes } from "./attachment-routes.js";
+import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import { createWorkspaceHooks, openInOsApp, parseRoundTripJsonBody } from "./service-helpers.js";
 
 export {

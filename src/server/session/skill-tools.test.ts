@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { estimateTextTokens } from "../../shared/domain.js";
 import { MAX_SKILL_BODY_CHARS } from "../../shared/skill-schemas.js";
-import { tokenizeMemoryText } from "../memory/memory-tokenizer.js";
+import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import {
   discoverControlPlaneSkillCatalog,

@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
-import { runProperty } from "./pbt-harness.js";
+import { runProperty } from "../infra/pbt-test-fixture.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { SessionStore } from "./session-store.js";
-import { openDatabase } from "./sqlite-executor.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||

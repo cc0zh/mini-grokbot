@@ -10,9 +10,9 @@ import type {
   RunFailure,
   WorkerState,
 } from "../../shared/session-state.js";
+import { abortLiveHandleFromLifecycle } from "../infra/live-handles.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { abortLiveHandleFromLifecycle } from "./live-handles.js";
 import type { SessionStore } from "./session-store.js";
 
 export type WorkerLifecycleReason =

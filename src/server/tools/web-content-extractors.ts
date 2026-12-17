@@ -1,4 +1,3 @@
-import type { WebFetchResponse, WebSearchResult } from "./web-capabilities.js";
 import {
   cancelResponseBodySafe,
   guardedWebFetch,
@@ -7,7 +6,8 @@ import {
   type WebFetchFn,
   type WebFetchGuardOptions,
   type WebFetchValidateOptions,
-} from "./web-fetch-guard.js";
+} from "../infra/web-fetch-guard.js";
+import type { WebFetchResponse, WebSearchResult } from "./web-capabilities.js";
 
 export const MAX_WEB_FETCH_BODY_CHARS = 12_000;
 export const MAX_WEB_RESPONSE_BYTES = 512 * 1024;

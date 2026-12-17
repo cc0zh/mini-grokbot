@@ -4,10 +4,24 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import "../workspace/checkpoints.js";
-import { SessionStore } from "./session-store.js";
-import { decodeText, encodeText, hasLoneSurrogateOrNul } from "./sql-primitives.js";
-import { EXPECTED_SCHEMA_TABLES, openDatabase, SCHEMA_VERSION } from "./sqlite-executor.js";
+import {
+  decodeText,
+  encodeText,
+  hasLoneSurrogateOrNul,
+  parsePositiveIntEnv,
+  stmt,
+} from "../infra/sql-primitives.js";
+import {
+  EXPECTED_SCHEMA_TABLES,
+  getSqliteExecutor,
+  openDatabase,
+  SCHEMA_VERSION,
+} from "../infra/sqlite-executor.js";
+import { getMemoryStore } from "../memory/memory.js";
+import { getScheduleStore } from "../schedule/schedule-store.js";
+import { SessionStore } from "../session/session-store.js";
+import { getWorkflowStore } from "../workflow/workflow-store.js";
+import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
 
 const fileSha256 = (filePath: string): string =>
   createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -398,6 +412,178 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
       expect(shifted?.text).toBe(specialBody);
     } finally {
       db.close();
+    }
+  });
+
+  it("evolves an existing persistent disk .sqlite DB from core session tables to full memory/schedule/workflow/workspace modules without data loss while preserving 0-byte rejection on tampered columns or user_version", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-disk-evolve-"));
+    try {
+      const diskDbPath = path.join(tmpDir, "persisted-desk.sqlite");
+      let topicId = "";
+      let workerId = "";
+
+      // Stage 1: Open real disk .sqlite with ONLY core sessions DDL on disk
+      const stage1Db = openDatabase(diskDbPath, { moduleIds: ["sessions"] });
+      try {
+        const tableNamesStage1 = stage1Db
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
+          )
+          .all()
+          .map((r) => String(r.name));
+        expect(tableNamesStage1).toContain("topics");
+        expect(tableNamesStage1).toContain("threads");
+        expect(tableNamesStage1).not.toContain("memory_items");
+        expect(tableNamesStage1).not.toContain("schedules");
+        expect(tableNamesStage1).not.toContain("workflow_runs");
+        expect(tableNamesStage1).not.toContain("snapshots");
+        expect(tableNamesStage1).not.toContain("checkpoints");
+
+        const sessions1 = new SessionStore(stage1Db);
+        sessions1.ensureSecretarySession();
+        const topic = sessions1.createTopic({
+          title: "存量持久化演进项目",
+          capabilityPackIds: ["project_fs"],
+          autoDispatch: true,
+          memoryDoc: "",
+          workspacePath: null,
+        });
+        topicId = topic.id;
+        const worker = sessions1.createWorkerSession({
+          topicId: topic.id,
+          name: "持久化会话同事",
+        });
+        workerId = worker.id;
+        const started = sessions1.startRun({
+          threadId: worker.id,
+          submissionId: "sub-disk-1",
+          userText: "阶段一真实磁盘消息",
+          ownerKind: "human",
+        });
+        sessions1.completeRun({
+          threadId: worker.id,
+          runId: started.runId,
+          replyText: "阶段一真实磁盘回复",
+        });
+      } finally {
+        stage1Db.close();
+      }
+
+      // Stage 2a: Runtime ensureModuleDdl on an already-open persistent disk DB
+      const stage2aDb = openDatabase(diskDbPath, { moduleIds: ["sessions"] });
+      let scheduleId = "";
+      try {
+        const schedules2a = getScheduleStore(stage2aDb);
+        const createdSchedule = schedules2a.create({
+          topicId,
+          workerSessionId: workerId,
+          kind: "recurring",
+          cronExpr: "every 30m",
+          taskPrompt: "增量模块定时巡检",
+        });
+        scheduleId = createdSchedule.id;
+      } finally {
+        stage2aDb.close();
+      }
+
+      // Stage 2b: Reopen the EXACT SAME disk .sqlite file with ALL modules registered
+      const stage2bDb = openDatabase(diskDbPath);
+      try {
+        const sessions2 = new SessionStore(stage2bDb);
+        expect(sessions2.getTopic(topicId)?.title).toBe("存量持久化演进项目");
+        const msgs = sessions2.listMessages(workerId);
+        expect(msgs).toHaveLength(2);
+        expect(msgs[0]?.text).toBe("阶段一真实磁盘消息");
+        expect(msgs[1]?.text).toBe("阶段一真实磁盘回复");
+
+        const schedules2 = getScheduleStore(stage2bDb);
+        expect(schedules2.getById(scheduleId)?.taskPrompt).toBe("增量模块定时巡检");
+
+        const memory2 = getMemoryStore(stage2bDb);
+        const memCreated = memory2.createOwner({
+          scope: "topic",
+          topicId,
+          kind: "rule",
+          summary: "磁盘增量演进后写入记忆规则",
+          detail: "完整保留阶段一会话与阶段二日程",
+        });
+        expect(memCreated.ok).toBe(true);
+        if (memCreated.ok) {
+          expect(memory2.getRecordById(memCreated.item.id)?.item.summary).toBe(
+            "磁盘增量演进后写入记忆规则",
+          );
+        }
+
+        const workspace2 = getWorkspaceEngine(stage2bDb);
+        const rootSnap = workspace2.snapshots.ensureRootSnapshot({
+          topicId,
+          baseManifest: {},
+        });
+        expect(workspace2.snapshots.getById(rootSnap.id)?.topicId).toBe(topicId);
+
+        const workflows2 = getWorkflowStore(stage2bDb);
+        expect(workflows2.listByTopic(topicId)).toEqual([]);
+
+        expect(stage2bDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(stage2bDb.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      } finally {
+        stage2bDb.close();
+      }
+
+      // Tamper guard check: tampered column on evolved disk DB rejects with 0-byte file mutation
+      const tamperDb = new DatabaseSync(diskDbPath);
+      try {
+        tamperDb.exec(
+          "PRAGMA foreign_keys = OFF; DROP INDEX IF EXISTS schedules_by_topic_status; ALTER TABLE schedules DROP COLUMN task_prompt; PRAGMA journal_mode = DELETE;",
+        );
+      } finally {
+        tamperDb.close();
+      }
+      const beforeTamperedColHash = fileSha256(diskDbPath);
+      expect(() => {
+        const leaked = openDatabase(diskDbPath);
+        leaked.close();
+      }).toThrow(/数据库版本 1 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(diskDbPath)).toBe(beforeTamperedColHash);
+
+      const tamperVerDb = new DatabaseSync(diskDbPath);
+      try {
+        tamperVerDb.exec("PRAGMA user_version = 77; PRAGMA journal_mode = DELETE;");
+      } finally {
+        tamperVerDb.close();
+      }
+      const beforeTamperedVerHash = fileSha256(diskDbPath);
+      expect(() => {
+        const leaked = openDatabase(diskDbPath);
+        leaked.close();
+      }).toThrow(/数据库版本 77 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(diskDbPath)).toBe(beforeTamperedVerHash);
+
+      // Verify nested savepoints + afterCommit rollback on inner error
+      const memDb = openDatabase(":memory:", { moduleIds: ["sessions"] });
+      try {
+        const exec = getSqliteExecutor(memDb);
+        const committed: string[] = [];
+        exec.transaction(() => {
+          stmt(
+            memDb,
+            "INSERT INTO topics (id, title, created_at, updated_at) VALUES ('tp-1', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          ).run(encodeText("outer"));
+          exec.afterCommit(() => committed.push("outer"));
+          expect(() =>
+            exec.transaction(() => {
+              exec.afterCommit(() => committed.push("inner"));
+              throw new Error("abort_inner");
+            }),
+          ).toThrow("abort_inner");
+        });
+        expect(committed).toEqual(["outer"]);
+        expect(parsePositiveIntEnv(" 42 ")).toBe(42);
+      } finally {
+        memDb.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

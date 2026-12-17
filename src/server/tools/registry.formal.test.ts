@@ -10,8 +10,8 @@ import {
   type CapabilityPackId,
 } from "../../shared/agent-primitives.js";
 import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";
-import { type PbtRng, runProperty } from "../session/pbt-harness.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
 import { createToolGate, RoleToolPolicy } from "./tool-gate.js";

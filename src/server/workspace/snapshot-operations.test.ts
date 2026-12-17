@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { diffManifests } from "../../shared/workspace-schemas.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createCoworkerSessionOp } from "../session/project-operations.js";
 import {
@@ -12,7 +13,6 @@ import {
   prepareTaskCompletionCheckpoint,
 } from "../session/session-checkpoint.js";
 import { SessionStore } from "../session/session-store.js";
-import { openDatabase } from "../session/sqlite-executor.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";

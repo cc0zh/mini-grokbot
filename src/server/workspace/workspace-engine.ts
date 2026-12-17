@@ -8,13 +8,13 @@ import type {
   RewindCheckpointMode,
   SnapshotRecord,
 } from "../../shared/workspace-schemas.js";
-import { RewindPolicy } from "../session/content-policies.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
 import {
   getSqliteExecutor,
   type SqliteExecutor,
   type SqliteExecutorTarget,
-} from "../session/sqlite-executor.js";
+} from "../infra/sqlite-executor.js";
+import { RewindPolicy } from "../session/content-policies.js";
+import type { DeskRuntimeContext } from "../session/desk-types.js";
 import { collectCascadingRewindSubtreeInTx } from "../session/subagent-settlement.js";
 import { isMessageExcludedByRewind } from "../session/task-meta.js";
 import {

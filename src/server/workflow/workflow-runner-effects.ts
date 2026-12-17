@@ -10,7 +10,9 @@ import type {
   WorkflowVerifyGateNode,
 } from "../../shared/workflow-schemas.js";
 import type { SnapshotRecord, WorkspaceManifest } from "../../shared/workspace-schemas.js";
-import { type DeskRuntimeContext, parsePositiveIntEnv } from "../session/desk-types.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import { createKeyedAsyncMutex } from "../infra/timers.js";
+import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import {
   formatInheritedFileReadsBlock,
@@ -23,10 +25,7 @@ import {
   requireSnapshots,
   resolveSnapshotExecutionDir,
 } from "../workspace/snapshot-operations.js";
-import {
-  createKeyedAsyncMutex,
-  evaluateAndRunVerifyGate,
-} from "../workspace/verify-gate-runner.js";
+import { evaluateAndRunVerifyGate } from "../workspace/verify-gate-runner.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
 import type {

@@ -3,8 +3,8 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import type { CowReadonlyMount } from "../../shared/workspace-schemas.js";
+import { BLOCKED_DESK_PATTERN, TRAVERSAL_PATTERN } from "../infra/exec-argv.js";
 import { isPathInsideActivatedSkillScripts } from "../session/skill-tools.js";
-import { BLOCKED_DESK_PATTERN, TRAVERSAL_PATTERN } from "./exec-argv.js";
 
 export type SafeSpawnOptions = Omit<SpawnOptions, "shell">;
 

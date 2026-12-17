@@ -18,10 +18,10 @@ import type {
   WorkerSession,
 } from "../../shared/domain.js";
 import type { SessionHandoffResult, TaskMeta } from "../../shared/workspace-schemas.js";
+import { ImagePolicy } from "../infra/image-policy.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { ImagePolicy } from "./image-policy.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 import type { SessionStore } from "./session-store.js";
 import { buildStageLoopView } from "./stage-loop-view.js";

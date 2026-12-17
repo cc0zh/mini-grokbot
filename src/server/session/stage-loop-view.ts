@@ -14,9 +14,9 @@ import {
   type StageSubagentSummary,
   type TaskMeta,
 } from "../../shared/workspace-schemas.js";
+import { decodeText, stmt } from "../infra/sql-primitives.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { parseRawThreadMeta, parseTaskMetaFromThreadRow, topicFromRow } from "./row-mappers.js";
-import { decodeText, stmt } from "./sql-primitives.js";
 
 type Row = Record<string, SQLOutputValue>;
 

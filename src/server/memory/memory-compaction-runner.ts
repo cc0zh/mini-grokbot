@@ -9,13 +9,14 @@ import {
   type RejectedCompactionCandidate,
   type SettledMainlineTurnSlice,
 } from "../../shared/memory-schemas.js";
-import { type DeskRuntimeContext, parsePositiveIntEnv } from "../session/desk-types.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
+import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionTurnDigest,
 } from "../session/driver-port.js";
 import type { SessionStore } from "../session/session-store.js";
-import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../session/timers.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
 import { getMemoryStore } from "./memory.js";

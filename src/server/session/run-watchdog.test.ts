@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { createKeepaliveTappedFetch } from "../http/trace-tap.js";
+import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import type { AgentTurnDriver } from "./driver-port.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import { createKeepaliveTappedFetch } from "./trace-tap.js";
-import { createDeterministicVirtualClock } from "./virtual-clock.js";
 
 async function flushMicrotasks(ticks = 6): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {

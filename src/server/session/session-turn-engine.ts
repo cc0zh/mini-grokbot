@@ -10,12 +10,9 @@ import type {
   WorkerReceipt,
 } from "../../shared/domain.js";
 import type { RunFailure, RunOwnerKind } from "../../shared/session-state.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { isTurnLive } from "./desk-actions.js";
-import {
-  type DeskRuntimeContext,
-  parsePositiveIntEnv,
-  resolveMaxCallbackAutoRetries,
-} from "./desk-types.js";
+import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import type { AttentionMutationPlan } from "./execution-policies.js";
 import { type LivenessEvent, LivenessPolicy } from "./liveness-policy.js";

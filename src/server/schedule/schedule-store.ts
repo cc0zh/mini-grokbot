@@ -8,15 +8,21 @@ import {
   scheduleStatusSchema,
 } from "../../shared/domain.js";
 import type { WorkflowPresetId } from "../../shared/workflow-schemas.js";
-import type { Row } from "../session/row-mappers.js";
-import type { SessionStore } from "../session/session-store.js";
-import { decodeText, encodeText, nowIso, sqlEnumList, stmt } from "../session/sql-primitives.js";
+import {
+  decodeText,
+  encodeText,
+  nowIso,
+  type Row,
+  sqlEnumList,
+  stmt,
+} from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
   type SqliteExecutor,
   type SqliteExecutorTarget,
-} from "../session/sqlite-executor.js";
+} from "../infra/sqlite-executor.js";
+import type { SessionStore } from "../session/session-store.js";
 import { SchedulePolicy } from "./schedule-digest-policy.js";
 
 const scheduleKinds = sqlEnumList(scheduleKindSchema.options);

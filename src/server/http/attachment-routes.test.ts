@@ -7,7 +7,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { MAX_IMAGE_BASE64_CHARS, MAX_IMAGE_RAW_BYTES } from "../../shared/attachment-schemas.js";
 import { httpEndpoints } from "../../shared/http.js";
-import { createAttachmentCasStore } from "../workspace/attachment-cas.js";
+import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { registerAttachmentRoutes } from "./attachment-routes.js";
 import { parseRoundTripJsonBody, readProjectFileWithVision } from "./service-helpers.js";
 

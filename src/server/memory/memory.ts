@@ -22,16 +22,27 @@ import {
   type SanitizedCompactionCandidate,
   type StoredMemoryRecord,
 } from "../../shared/memory-schemas.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
-import type { Row } from "../session/row-mappers.js";
-import type { SessionStore } from "../session/session-store.js";
-import { decodeText, encodeText, nowIso, sqlEnumList, stmt } from "../session/sql-primitives.js";
+import {
+  decodeText,
+  encodeText,
+  nowIso,
+  type Row,
+  sqlEnumList,
+  stmt,
+} from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
   type SqliteExecutor,
   type SqliteExecutorTarget,
-} from "../session/sqlite-executor.js";
+} from "../infra/sqlite-executor.js";
+import {
+  buildFtsMatchQuery,
+  tokenizeMemoryText,
+  tokenizeToFtsColumn,
+} from "../infra/text-tokenizer.js";
+import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { SessionStore } from "../session/session-store.js";
 import {
   clearMemoryTombstone,
   getMemoryFunnelStats,
@@ -51,7 +62,6 @@ import {
   syncMirrorsForScope,
   writeTopicRuleForWorkerOp,
 } from "./memory-operations.js";
-import { buildFtsMatchQuery, tokenizeMemoryText, tokenizeToFtsColumn } from "./memory-tokenizer.js";
 
 const memoryScopes = sqlEnumList(memoryScopeSchema.options);
 const memoryKinds = sqlEnumList(memoryKindSchema.options);

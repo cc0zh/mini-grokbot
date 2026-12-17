@@ -3,17 +3,12 @@ import type { AgentType } from "../../shared/agent-primitives.js";
 import type { Message, WorkerReceipt } from "../../shared/domain.js";
 import type { FrozenSessionL1Memory } from "../../shared/memory-schemas.js";
 import type { SessionKind, WorkerState } from "../../shared/session-state.js";
+import { decodeText, type Row, stmt } from "../infra/sql-primitives.js";
+import type { TraceSeedThread } from "../infra/trace-store.js";
 import type { InheritedFileReadBaseline } from "./receipt-schemas.js";
-import {
-  messageFromRow,
-  parseRawThreadMeta,
-  type Row,
-  type StoredThreadMetaJson,
-} from "./row-mappers.js";
-import { decodeText, stmt } from "./sql-primitives.js";
+import { messageFromRow, parseRawThreadMeta, type StoredThreadMetaJson } from "./row-mappers.js";
 import { getTaskMeta } from "./task-meta.js";
 import { threadMutations } from "./thread-store.js";
-import type { TraceSeedThread } from "./trace-schemas.js";
 
 const nowIso = () => new Date().toISOString();
 

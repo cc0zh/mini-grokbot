@@ -13,7 +13,7 @@ import {
   type WorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../../shared/workspace-schemas.js";
-import { type PbtRng, runProperty } from "../session/pbt-harness.js";
+import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { createToolGate, RoleToolPolicy } from "../tools/tool-gate.js";
 import { createToolPolicyRegistryView } from "../tools/tool-spec.js";

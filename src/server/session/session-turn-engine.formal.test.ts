@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterAll, describe, expect, it } from "vitest";
 import type { DeskQueuedUpdate } from "../../shared/domain.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { isNoticeTargetClaimable } from "./control-role-spec.js";
 import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
@@ -11,7 +12,6 @@ import type {
 } from "./driver-port.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
 import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
-import { openDatabase } from "./sqlite-executor.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
 
 const IS_FORMAL_FULL =

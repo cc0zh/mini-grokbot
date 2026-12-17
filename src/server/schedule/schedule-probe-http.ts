@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cancelResponseBodySafe } from "../tools/web-fetch-guard.js";
+import { cancelResponseBodySafe } from "../infra/web-fetch-guard.js";
 
 export const MAX_PROBE_BODY_DIGEST_BYTES = 1024 * 1024;
 export const MAX_RETRY_AFTER_COOLDOWN_MS = 24 * 60 * 60 * 1_000;

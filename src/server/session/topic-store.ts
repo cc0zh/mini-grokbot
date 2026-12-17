@@ -10,8 +10,8 @@ import {
   type Topic,
   topicSchema,
 } from "../../shared/domain.js";
-import { attentionFromRow, nowIso, topicFromRow } from "./row-mappers.js";
-import { encodeText, stmt } from "./sql-primitives.js";
+import { encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
+import { attentionFromRow, topicFromRow } from "./row-mappers.js";
 
 export class TopicStore {
   constructor(private readonly db: DatabaseSync) {}

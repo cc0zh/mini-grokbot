@@ -10,11 +10,11 @@ import {
   type MemoryKind,
   type MemoryScope,
 } from "../../shared/memory-schemas.js";
+import { decodeText, encodeText } from "../infra/sql-primitives.js";
+import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { formatMemoryIndexXml } from "../session/desk-prompt-parts.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import { SessionStore } from "../session/session-store.js";
-import { decodeText, encodeText } from "../session/sql-primitives.js";
-import { openDatabase, SqliteExecutor } from "../session/sqlite-executor.js";
 import { getMemoryStore, MemoryStore } from "./memory.js";
 import {
   readAgentMemoryOp,

@@ -151,9 +151,9 @@ describe("test-changed pure in-process zero-dist routing", () => {
 
   it("bounds in-process Vitest blast radius of all single-domain contract ports to <= 15 files with 0 out-of-process scripts", () => {
     for (const portFile of [
-      "src/server/session/skill-port.ts",
-      "src/server/schedule/schedule-probe-port.ts",
-      "src/server/workspace/attachment-port.ts",
+      "src/server/session/skill-loader.ts",
+      "src/server/schedule/schedule-external-probe.ts",
+      "src/server/infra/attachment-cas.ts",
       "src/server/workspace/workspace-port.ts",
     ]) {
       const plan = planAffectedVerification([portFile], {

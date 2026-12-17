@@ -17,9 +17,10 @@ import {
 import type { MessageSenderKind, WorkerState } from "../../shared/session-state.js";
 import type { WorkflowRunRecord, WorkflowRunSummary } from "../../shared/workflow-schemas.js";
 import type { TaskLifecycleMode } from "../../shared/workspace-schemas.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
-import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "./driver-port.js";
 import {
   AttentionPolicy,

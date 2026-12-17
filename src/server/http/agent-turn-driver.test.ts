@@ -13,15 +13,15 @@ import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { createWorkspaceHooks, readProjectFileWithVision } from "../http/service-helpers.js";
+import { createAttachmentCasStore } from "../infra/attachment-cas.js";
+import { ImagePolicy } from "../infra/image-policy.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import type { TypedToolHandlerMap } from "../session/driver-port.js";
+import { SessionStore } from "../session/session-store.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
-import { createAttachmentCasStore } from "../workspace/attachment-cas.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
-import type { TypedToolHandlerMap } from "./driver-port.js";
-import { ImagePolicy } from "./image-policy.js";
-import { SessionStore } from "./session-store.js";
-import { openDatabase } from "./sqlite-executor.js";
+import { createWorkspaceHooks, readProjectFileWithVision } from "./service-helpers.js";
 
 function makeRealPng(
   width: number,
@@ -1012,8 +1012,8 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
 });
 
 import { utimesSync } from "node:fs";
-import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
+import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
+import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 
 describe("agent-turn-driver Magpie session affinity headers, upstream usage + trace persistence, .env mtime hot-reload & parallel error coalescing", () => {
   it("sends 4 x-magpie-session prefixes + x-magpie-subagent, persists raw cache usage to runs & trace bundle, hot-reloads DESK_ENV_FILE on mtime while honoring explicit env, and coalesces parallel tool errors (streak 1 -> warn 3 -> abort 4)", async () => {

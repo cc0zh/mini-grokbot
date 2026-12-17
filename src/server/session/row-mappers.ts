@@ -1,4 +1,3 @@
-import type { SQLOutputValue } from "node:sqlite";
 import {
   type AttentionItem,
   attentionItemSchema,
@@ -17,8 +16,6 @@ import {
 } from "../../shared/domain.js";
 import type { FrozenSessionL1Memory } from "../../shared/memory-schemas.js";
 import {
-  type SnapshotRecord,
-  snapshotRecordSchema,
   type TaskLifecycleMode,
   type TaskMeta,
   type TaskRewoundMessageGroup,
@@ -26,11 +23,8 @@ import {
   type TaskTodo,
   taskMetaSchema,
 } from "../../shared/workspace-schemas.js";
+import { decodeText, nowIso, type Row } from "../infra/sql-primitives.js";
 import type { InheritedFileReadBaseline } from "./receipt-schemas.js";
-import { decodeText, nowIso } from "./sql-primitives.js";
-
-export type Row = Record<string, SQLOutputValue>;
-export { nowIso };
 
 export interface StoredThreadMetaJson {
   initialized?: boolean;
@@ -183,27 +177,6 @@ export const attentionFromRow = (row: Row): AttentionItem =>
     resolvedAt: row.resolved_at ?? null,
   });
 
-export const snapshotFromRow = (row: Row): SnapshotRecord =>
-  snapshotRecordSchema.parse({
-    id: row.id,
-    topicId: row.topic_id,
-    parentSnapshotId: row.parent_snapshot_id ?? null,
-    ownerThreadId: row.owner_thread_id ?? null,
-    workflowRunId: row.workflow_run_id ?? null,
-    branchKey: row.branch_key ?? "main",
-    sandboxMode: row.sandbox_mode,
-    status: row.status,
-    sandboxRelDir: row.sandbox_rel_dir ?? null,
-    baseManifest: JSON.parse(String(row.base_manifest_json ?? "{}")),
-    headManifest: JSON.parse(String(row.head_manifest_json ?? "{}")),
-    readSet: JSON.parse(String(row.read_set_json ?? "{}")),
-    writeSet: JSON.parse(String(row.write_set_json ?? "[]")),
-    verifyReceiptId: row.verify_receipt_id ?? null,
-    verifySummary: decodeText(row.verify_summary),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  });
-
 function extractRunUsage(row: Row): RawLlmUsage | undefined {
   const hasUsage =
     row.input_tokens != null ||
@@ -232,7 +205,11 @@ export const runFromRow = (row: Row): Run => {
     return runSchema.parse({ ...base, status: "running" });
   }
   if (row.status === "completed") {
-    return runSchema.parse({ ...base, status: "completed", endedAt: row.ended_at });
+    return runSchema.parse({
+      ...base,
+      status: "completed",
+      endedAt: row.ended_at,
+    });
   }
   const rawDetail = row.failure_detail != null ? decodeText(row.failure_detail).trim() : "";
   return runSchema.parse({

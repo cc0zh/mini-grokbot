@@ -1,21 +1,17 @@
 import { createHash } from "node:crypto";
+import type { Schedule, Topic } from "../../shared/domain.js";
 import {
   cancelResponseBodySafe,
   guardedWebFetch,
   isWebFetchDenied,
   type WebFetchFn,
   type WebFetchValidateOptions,
-} from "../tools/web-fetch-guard.js";
+} from "../infra/web-fetch-guard.js";
 import {
   computeBoundedResponseBodySha256,
   MAX_PROBE_BODY_DIGEST_BYTES,
   parseRetryAfterMs,
 } from "./schedule-probe-http.js";
-import type {
-  ScheduleExternalDigests,
-  ScheduleExternalProbeInput,
-  ScheduleExternalProbePort,
-} from "./schedule-probe-port.js";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 const MIN_PROBE_TIMEOUT_MS = 50;
@@ -423,4 +419,22 @@ export function createHttpScheduleExternalProbe(
       return digests;
     },
   };
+}
+
+export type ScheduleExternalDigests = Readonly<Record<string, string | null | undefined>>;
+
+export interface ScheduleExternalProbeInput {
+  readonly schedule: Schedule;
+  readonly topic: Topic | null;
+  readonly signal?: AbortSignal;
+}
+
+export interface ScheduleExternalProbePort {
+  probe(
+    input: ScheduleExternalProbeInput,
+  ):
+    | Promise<ScheduleExternalDigests | null | undefined>
+    | ScheduleExternalDigests
+    | null
+    | undefined;
 }

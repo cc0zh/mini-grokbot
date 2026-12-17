@@ -2,7 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { resolveModelConfig } from "../session/model-config.js";
+import { resolveModelConfig } from "../infra/model-config.js";
 import { createService } from "./service.js";
 
 export function validateServerStartupEnv(env: NodeJS.ProcessEnv = process.env): number {

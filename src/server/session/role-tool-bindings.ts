@@ -1,6 +1,7 @@
 import { mintEpochFenceToken, type Topic, type WorkerSession } from "../../shared/domain.js";
 import type { FrozenSkillCatalog } from "../../shared/skill-schemas.js";
 import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import { ImagePolicy } from "../infra/image-policy.js";
 import {
   dismissCoworkerOp,
   dispatchWorker,
@@ -17,7 +18,6 @@ import type {
   TypedToolHandlerMap,
 } from "./driver-port.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
-import { ImagePolicy } from "./image-policy.js";
 import {
   handleReplyWorkerAskOp,
   handleWorkerAskOp,

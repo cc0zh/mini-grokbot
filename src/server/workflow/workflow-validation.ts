@@ -13,7 +13,7 @@ import {
   type WorkflowVerifyGateNode,
 } from "../../shared/workflow-schemas.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import { canonicalizeExecArgv } from "../tools/exec-argv.js";
+import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import { validateBlueprintAgentAndSandboxConstraints } from "./workflow-yaml.js";
 
 function pushAdj(map: Map<string, string[]>, from: string, to: string): void {

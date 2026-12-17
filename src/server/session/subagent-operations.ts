@@ -16,7 +16,7 @@ import type {
   ChildCapabilityValidationResult,
   SnapshotRecord,
 } from "../../shared/workspace-schemas.js";
-import { canonicalizeExecArgv, parseShellFreeArgv } from "../tools/exec-argv.js";
+import { canonicalizeExecArgv, parseShellFreeArgv } from "../infra/exec-argv.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { SpawnSubagentInput, SpawnSubagentResult } from "./receipt-schemas.js";

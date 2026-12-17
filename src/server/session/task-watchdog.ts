@@ -1,7 +1,7 @@
 import { workerReceiptSchema } from "../../shared/domain.js";
+import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { startUnrefInterval, type UnrefTimer } from "./timers.js";
 import { applyWorkerLifecycleInTx } from "./worker-lifecycle.js";
 
 const DEFAULT_POLL_MS = 15_000;

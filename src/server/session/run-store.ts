@@ -10,8 +10,8 @@ import {
   userMessageSchema,
 } from "../../shared/domain.js";
 import type { MessageSenderKind, RunFailure, RunOwnerKind } from "../../shared/session-state.js";
-import { messageFromRow, nowIso, type Row, runFromRow, workerFromRow } from "./row-mappers.js";
-import { decodeText, encodeText, stmt } from "./sql-primitives.js";
+import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
+import { messageFromRow, runFromRow, workerFromRow } from "./row-mappers.js";
 
 function sqlUsageParams(
   usage?: RawLlmUsage,

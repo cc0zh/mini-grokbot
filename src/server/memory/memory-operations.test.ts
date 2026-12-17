@@ -16,10 +16,10 @@ const MEMORY_POLICY_VIEW = createToolPolicyRegistryView([
   memoryRuleWriteTool.descriptor,
 ]);
 
+import { openDatabase } from "../infra/sqlite-executor.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../session/desk-context.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createCoworkerSessionOp, handoffSessionOp } from "../session/project-operations.js";
-import { openDatabase } from "../session/sqlite-executor.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { getMemoryStore } from "./memory.js";
