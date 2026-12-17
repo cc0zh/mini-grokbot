@@ -1,6 +1,6 @@
 # Mini-Grokbot 开发约定
 
-架构全景见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)，产品不变量见 [`PRODUCT.md`](PRODUCT.md)，界面规范见 [`DESIGN.md`](DESIGN.md)。
+架构全景见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)。
 
 ## 物理三区与垂直业务盒红线
 

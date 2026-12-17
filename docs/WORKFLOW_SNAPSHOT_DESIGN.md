@@ -1,7 +1,7 @@
 # Mini-Grokbot · 声明式事务工作流与分形多模态快照树架构设计 (`WORKFLOW_SNAPSHOT_DESIGN.md`)
 
 > **基线锚点**：基于 `943884f` 立项设计；Slice 1–4 已全部合入 `main`（并随新记忆 V0 与生命周期扇入门禁持续演进；第 6 节早期规划组件名 `StageLoopView` / `StageNodeDrawer` / `FilePreviewPane` / `AttentionRail` 已在前端重构中收敛为 `InlineWorkflowBlock`、`ContextInspector`（`WorkspaceFilesPane` / `WorkspacePreviewViews`）、`InlineChoiceCards`（`ActiveChoiceRail`）与 `DecisionInbox`，现行实时架构见 [`docs/ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md)）。
-> **文档用途**：作为系统架构规范、论文核心机制形式化定义及后续 4 个垂直 Slice 的编码实施蓝图。编码实现须严格遵守根目录 [`AGENTS.md`](../AGENTS.md)、[`PRODUCT.md`](../PRODUCT.md)、[`DESIGN.md`](../DESIGN.md) 与 [`docs/ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md) 中的全部机器门禁。
+> **文档用途**：作为系统架构规范、论文核心机制形式化定义及后续 4 个垂直 Slice 的编码实施蓝图。编码实现须严格遵守根目录 [`AGENTS.md`](../AGENTS.md) 与 [`docs/ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md) 中的全部机器门禁。
 
 ---
 
@@ -211,7 +211,7 @@ CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created ON workflow_runs(topic
 
 ## 6. 前端拓扑自适应画布与交互设计（`src/web/`）
 
-严格遵循 [`DESIGN.md`](../DESIGN.md) 的视觉规范（Daylight Paper `#f8f8f8` / Deep Graphite `#0e0e10`、0.5px 细线、`tabular-nums` 等宽数字、零装饰性渐变、尊重 `prefers-reduced-motion`）：
+严格遵循工作台视觉规范（Daylight Paper `#f8f8f8` / Deep Graphite `#0e0e10`、0.5px 细线、`tabular-nums` 等宽数字、零装饰性渐变、尊重 `prefers-reduced-motion`）：
 
 1. **`StageLoopView.tsx`（通用 DAG 泳道渲染器）**：
    - 当 Topic 仅运行退化单线任务时，保持现有清爽的水平阶段圆点流，零视觉膨胀。
