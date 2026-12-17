@@ -175,8 +175,7 @@ export function evaluateSseCursorFrame(
   if (!parsed) return { accept: true, nextApplied: applied };
   if (
     applied &&
-    applied.eventEpoch === parsed.eventEpoch &&
-    parsed.eventCursor <= applied.eventCursor
+    (applied.eventEpoch !== parsed.eventEpoch || parsed.eventCursor <= applied.eventCursor)
   ) {
     return { accept: false, nextApplied: applied };
   }
