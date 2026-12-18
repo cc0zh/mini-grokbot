@@ -8,7 +8,7 @@ import {
   isFileTargetTool,
   isMultiFileReadTool,
   isTreeHashExecTool,
-} from "../tools/tool-spec.js";
+} from "../tools/tool-core.js";
 import {
   hashFileCached,
   isBoundWorkspaceDir,

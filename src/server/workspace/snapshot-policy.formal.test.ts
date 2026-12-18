@@ -13,9 +13,8 @@ import {
   type WorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../infra/workspace-manifest.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { createToolGate, RoleToolPolicy } from "../tools/tool-gate.js";
-import { createToolPolicyRegistryView } from "../tools/tool-spec.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
 import type { SnapshotMergeBranchInput } from "./snapshot-types.js";
 

@@ -5,13 +5,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
-import { activateSkillTool } from "../tools/activate-skill.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { dispatchWorkerTool } from "../tools/control-tools.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { spawnSubagentTool } from "../tools/spawn-subagent.js";
-import { todoWriteTool } from "../tools/todo-write.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import {
+  activateSkillTool,
+  spawnSubagentTool,
+  todoWriteTool,
+} from "../tools/worker-session-tools.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,

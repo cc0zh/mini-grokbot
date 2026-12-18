@@ -2,24 +2,24 @@ import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
-import { askTool } from "../tools/ask.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { createTopicTool } from "../tools/create-topic.js";
+import { createTopicTool, listTopicsTool } from "../tools/control-tools.js";
+import { runProjectScriptTool } from "../tools/project-exec.js";
+import { readProjectFileTool, writeProjectFileTool } from "../tools/project-file-tools.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
+  createTopicCapabilityRegistry,
   defineToolSet,
-} from "../tools/define-tool.js";
-import { inspectReceiptTool } from "../tools/inspect-receipt.js";
-import { listTopicsTool } from "../tools/list-topics.js";
-import { memoryReadTool } from "../tools/memory-read.js";
-import { memoryRuleWriteTool } from "../tools/memory-rule-write.js";
-import { memorySearchTool } from "../tools/memory-search.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { spawnSubagentTool } from "../tools/spawn-subagent.js";
-import { todoWriteTool } from "../tools/todo-write.js";
-import { writeProjectFileTool } from "../tools/write-project-file.js";
+} from "../tools/tool-core.js";
+import {
+  askTool,
+  inspectReceiptTool,
+  memoryReadTool,
+  memoryRuleWriteTool,
+  memorySearchTool,
+  spawnSubagentTool,
+  todoWriteTool,
+} from "../tools/worker-session-tools.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,

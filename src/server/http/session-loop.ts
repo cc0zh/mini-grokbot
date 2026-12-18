@@ -30,8 +30,8 @@ import type {
   SessionActivityType,
   SessionProgressCause,
 } from "../session/session-types.js";
+import type { ToolPolicyRegistryView } from "../tools/tool-core.js";
 import { extractToolGateDenialCode, type ToolGate } from "../tools/tool-gate.js";
-import type { ToolPolicyRegistryView } from "../tools/tool-spec.js";
 import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";
 
 export type {

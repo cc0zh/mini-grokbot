@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { memorySearchTool } from "../tools/memory-search.js";
+import { memorySearchTool } from "../tools/worker-session-tools.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { createDriverWorker } from "./agent-turn-driver-fixture.js";
 import { serveCompletions, streamDeltas } from "./openai-stream-fixture.js";

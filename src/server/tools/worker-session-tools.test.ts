@@ -1,0 +1,77 @@
+import { describe, expect, it } from "vitest";
+import { ZodError } from "zod";
+import { askTool, memorySearchTool, spawnSubagentTool } from "./worker-session-tools.js";
+
+describe("worker-session-tools", () => {
+  const memoryCtx = { toolHandlers: { memory_search: (input: unknown) => input } };
+
+  it("normalizes memory_search arguments, validates bounds, and reports unavailable handlers", async () => {
+    const emptyRes = await memorySearchTool.execute(memoryCtx, {});
+    expect(emptyRes.details).toStrictEqual({ query: "" });
+
+    const query = "限流".repeat(100);
+    const filters = { scope: "topic", topicId: "t1", includeSuperseded: false, limit: 30 };
+    const args = { query: `  ${query}\n`, ...filters };
+    expect(memorySearchTool.prepareArguments?.(args)).toEqual({ query, ...filters });
+    const fullRes = await memorySearchTool.execute(memoryCtx, args);
+    expect(fullRes.details).toStrictEqual({ query, ...filters });
+
+    for (const invalid of [
+      { query: "x".repeat(201) },
+      { scope: "other" },
+      { topicId: "" },
+      { limit: 0 },
+      { limit: 31 },
+      { limit: 1.5 },
+      { extra: true },
+    ]) {
+      await expect(memorySearchTool.execute(memoryCtx, invalid)).rejects.toThrow(ZodError);
+    }
+
+    const unavail = await memorySearchTool.execute({}, {});
+    expect(unavail.details).toEqual({ ok: false, code: "unavailable" });
+    expect(unavail.isError).toBe(true);
+  });
+
+  it("enforces ask recommended_index bounds and spawn_subagent shell-free verifyCommand rules", async () => {
+    const outOfBoundsAsk = await askTool.execute(
+      {},
+      { question: "Which path?", options: ["A", "B"], recommended_index: 2 },
+    );
+    expect(outOfBoundsAsk.isError).toBe(true);
+    expect(outOfBoundsAsk.details).toMatchObject({
+      accepted: false,
+      code: "invalid_recommended_index",
+    });
+
+    const readonlyVerify = await spawnSubagentTool.execute(
+      {},
+      {
+        agentType: "scout",
+        brief: "Inspect modules",
+        prompt: "Read tools",
+        verifyCommand: "pnpm check",
+      },
+    );
+    expect(readonlyVerify.isError).toBe(true);
+    expect(readonlyVerify.details).toMatchObject({
+      accepted: false,
+      code: "invalid_command",
+    });
+
+    const shellMetaVerify = await spawnSubagentTool.execute(
+      {},
+      {
+        agentType: "worker",
+        brief: "Refactor tools",
+        prompt: "Merge files",
+        verifyCommand: "pnpm check && pnpm test",
+      },
+    );
+    expect(shellMetaVerify.isError).toBe(true);
+    expect(shellMetaVerify.details).toMatchObject({
+      accepted: false,
+      code: "invalid_command",
+    });
+  });
+});

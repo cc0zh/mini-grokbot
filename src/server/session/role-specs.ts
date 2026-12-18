@@ -13,7 +13,7 @@ import type {
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import { isScriptExecTool } from "../tools/tool-spec.js";
+import { isScriptExecTool } from "../tools/tool-core.js";
 import type { WorkspaceManifestEntry } from "../workspace/workspace-fs.js";
 import { ReceiptSynthesisPolicy } from "./content-policies.js";
 import {

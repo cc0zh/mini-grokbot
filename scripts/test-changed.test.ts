@@ -1,170 +1,223 @@
-import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
-  buildRepoImportGraph,
-  extractRelativeImportSpecs,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  collectCowSandboxChangedFiles,
+  collectGitChangedFiles,
+  normalizeRepoRelPath,
+  parseCliArgs,
   planAffectedVerification,
-  resolveRelativeModule,
 } from "./test-changed.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const TEST_CHANGED_SCRIPT = path.join(REPO_ROOT, "scripts", "test-changed.mjs");
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
-describe("test-changed pure in-process zero-dist routing", () => {
-  const graph = buildRepoImportGraph({ rootDir: REPO_ROOT, useCache: false });
+describe("test-changed native vitest related routing & diff collectors", () => {
+  const tempDirs: string[] = [];
+  const makeDir = () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "mgb-tc-"));
+    tempDirs.push(dir);
+    return dir;
+  };
 
-  it("maps dist/<plane>/<mod>.js imports back to src/<plane>/<mod>.ts(x) accurately", () => {
-    expect(
-      resolveRelativeModule(
-        "scripts/verify/cases/openai-wire-roundtrip.mjs",
-        "../../../dist/server/http/service.js",
-        graph.knownCodeSet,
-      ),
-    ).toBe("src/server/http/service.ts");
-
-    expect(
-      resolveRelativeModule(
-        "src/server/session/ask-relay-kernel.formal.test.ts",
-        "./ask-relay-kernel.js",
-        graph.knownCodeSet,
-      ),
-    ).toBe("src/server/session/ask-relay-kernel.ts");
-
-    expect(
-      resolveRelativeModule(
-        "src/web/stores/web-projection-kernel.formal.test.ts",
-        "./web-projection-kernel.js",
-        graph.knownCodeSet,
-      ),
-    ).toBe("src/web/stores/web-projection-kernel.ts");
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      if (!existsSync(dir)) continue;
+      try {
+        unlinkSync(path.join(dir, "node_modules"));
+      } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
-  it("computes complete >2-hop cross-plane runtime reverse closure with zero dist/ build", () => {
-    const plan = planAffectedVerification(["src/server/session/topic-store.ts"], {
-      rootDir: REPO_ROOT,
-      graph,
-    });
+  it("routes config triggers, pure deletions, surviving edits, and gate self-tests", () => {
+    expect(normalizeRepoRelPath(" .\\src\\alpha\\mod.ts ")).toBe("src/alpha/mod.ts");
+    expect(normalizeRepoRelPath("/scripts/test-changed.mjs")).toBe("scripts/test-changed.mjs");
 
-    expect(plan.vitestFiles).toContain("src/server/http/service.test.ts");
-    expect(plan.vitestFiles).toContain("src/server/session/worker-lifecycle.test.ts");
-    expect(plan.vitestFiles).toContain("src/server/session/session-turn-engine.formal.test.ts");
-    expect(plan.vitestFiles).toContain("src/server/session/stateful-dst.formal.test.ts");
-    expect(plan.vitestFiles).toContain("src/server/workspace/workspace-stage.formal.test.ts");
-    expect(plan.vitestFiles).not.toContain("scripts/self-host-worktree.test.ts");
-    expect(plan.buildMode).toBe("none");
-  });
-
-  it("routes Windows backslash paths, co-located *.formal.test.ts, frontend web edits, and gate script self-tests purely in-process", () => {
-    const directFormalPlan = planAffectedVerification(
-      [
-        "src\\server\\session\\ask-relay-kernel.formal.test.ts",
-        "src\\server\\workflow\\workflow-kernel.formal.test.ts",
-      ],
-      { rootDir: REPO_ROOT, graph },
-    );
-    expect(directFormalPlan.vitestFiles).toEqual([
-      "src/server/session/ask-relay-kernel.formal.test.ts",
-      "src/server/workflow/workflow-kernel.formal.test.ts",
+    const live = new Set([
+      "README.md",
+      "src/alpha/mod.ts",
+      "src/alpha/mod.test.ts",
+      "src/alpha/types.d.ts",
+      "scripts/audit-agents.mjs",
+      "scripts/audit-diff.mjs",
+      "scripts/lib/source-test-coverage-guard.mjs",
+      "scripts/self-host-worktree.mjs",
+      "scripts/self-host-worktree.test.ts",
     ]);
-    expect(directFormalPlan.buildMode).toBe("none");
+    const fileExists = (rel: string) => live.has(rel);
 
-    const outerSmokeEditPlan = planAffectedVerification(
-      ["scripts\\verify\\cases\\openai-wire-roundtrip.mjs"],
-      { rootDir: REPO_ROOT, graph },
-    );
-    expect(outerSmokeEditPlan.vitestFiles).toEqual([]);
-    expect(outerSmokeEditPlan.buildMode).toBe("none");
+    for (const trigger of [
+      "package.json",
+      "pnpm-lock.yaml",
+      "tsconfig.json",
+      "tsconfig.server.json",
+      "biome.json",
+      "vitest.config.ts",
+      "scripts/run-vitest.mjs",
+    ]) {
+      const plan = planAffectedVerification([trigger, "src/alpha/mod.ts"], { fileExists });
+      expect(plan).toMatchObject({ vitestMode: "all", fullSuiteReason: trigger, relatedFiles: [] });
+    }
 
-    const kernelPlan = planAffectedVerification(["src\\server\\session\\ask-relay-kernel.ts"], {
-      rootDir: REPO_ROOT,
-      graph,
+    expect(planAffectedVerification(["src/old.ts", "README.md"], { fileExists })).toMatchObject({
+      vitestMode: "all",
+      fullSuiteReason: "deleted:src/old.ts",
+      relatedFiles: [],
     });
-    expect(kernelPlan.vitestFiles).toContain("src/server/session/ask-relay-kernel.formal.test.ts");
-    expect(kernelPlan.buildMode).toBe("none");
-
-    const webPlan = planAffectedVerification(["src\\web\\stores\\web-projection-kernel.ts"], {
-      rootDir: REPO_ROOT,
-      graph,
+    expect(planAffectedVerification(["docs/removed.md"], { fileExists })).toMatchObject({
+      vitestMode: "all",
+      fullSuiteReason: "deleted:docs/removed.md",
     });
-    expect(webPlan.buildMode).toBe("none");
-    expect(webPlan.vitestFiles).toContain("src/web/stores/web-projection-kernel.formal.test.ts");
 
-    const gatePlan = planAffectedVerification(
-      ["scripts\\audit-agents.mjs", "scripts\\audit-diff.mjs", "scripts\\self-host-worktree.mjs"],
-      { rootDir: REPO_ROOT, graph },
+    const mixed = planAffectedVerification(
+      [
+        "src\\old.ts",
+        "src\\alpha\\mod.ts",
+        "src\\alpha\\mod.test.ts",
+        "src\\alpha\\types.d.ts",
+        "README.md",
+      ],
+      { fileExists },
     );
-    expect(gatePlan.gateChecks.map((g) => g.label)).toEqual([
+    expect(mixed).toMatchObject({
+      vitestMode: "related",
+      fullSuiteReason: null,
+      relatedFiles: ["src/alpha/mod.test.ts", "src/alpha/mod.ts"],
+    });
+    expect(planAffectedVerification(["README.md"], { fileExists })).toMatchObject({
+      vitestMode: "none",
+      gateChecks: [],
+    });
+
+    const gates = planAffectedVerification(
+      [
+        "scripts\\audit-agents.mjs",
+        "scripts\\lib\\source-test-coverage-guard.mjs",
+        "scripts\\self-host-worktree.test.ts",
+      ],
+      { fileExists },
+    );
+    expect(gates.gateChecks.map((g) => g.label)).toEqual([
       "audit-agents",
       "audit-diff --self-test",
       "test:self-host",
     ]);
-    expect(gatePlan.buildMode).toBe("none");
+    expect(gates.relatedFiles).toEqual([
+      "scripts/audit-agents.mjs",
+      "scripts/lib/source-test-coverage-guard.mjs",
+    ]);
   });
 
-  it("prunes pure type-only imports/exports via TS AST while retaining mixed value imports, side-effect imports, re-exports, dynamic import(), and biome.json full-suite escalation", () => {
-    const sampleSource = [
-      'import type { Alpha } from "./pure-type-clause.js";',
-      'import type * as PureNs from "./pure-type-ns.js";',
-      'import { type Beta, type Gamma } from "./all-type-specifiers.js";',
-      'export type { Delta } from "./pure-export-type.js";',
-      'export type * from "./pure-export-star-type.js";',
-      'export { type Epsilon, type Zeta } from "./all-type-export-specifiers.js";',
-      'type InlineOnly = import("./inline-type-import.js").InlineThing;',
-      'import { type MixedType, runtimeFn } from "./mixed-import.js";',
-      'import defaultVal, { type OnlyNamedType } from "./default-plus-type.js";',
-      'import "./side-effect.js";',
-      'export * from "./value-export-star.js";',
-      'export { type ExportedType, runtimeConst } from "./mixed-export.js";',
-      'async function load() { return await import("../dist/server/http/service.js"); }',
-    ].join("\n");
+  it("collects Git working-tree, branch-fallback, and explicit --base changes", () => {
+    const repo = makeDir();
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "README.md"), "# base\n");
+    writeFileSync(path.join(repo, "src", "a.ts"), "export const v = 1;\n");
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@local.invalid");
+    git("add", ".");
+    git("commit", "-m", "init");
+    git("checkout", "-b", "feat/x");
+    writeFileSync(path.join(repo, "src", "a.ts"), "export const v = 2;\n");
+    git("commit", "-am", "update");
 
-    const extracted = extractRelativeImportSpecs("src/sample/probe.ts", sampleSource);
-    expect(extracted).toEqual([
-      "./mixed-import.js",
-      "./default-plus-type.js",
-      "./side-effect.js",
-      "./value-export-star.js",
-      "./mixed-export.js",
-      "../dist/server/http/service.js",
+    expect(collectGitChangedFiles(undefined, repo).files).toEqual(["src/a.ts"]);
+
+    writeFileSync(path.join(repo, "README.md"), "# next\n");
+    writeFileSync(path.join(repo, "src", "b.ts"), "export const u = 1;\n");
+    const wt = collectGitChangedFiles(undefined, repo);
+    expect(wt.label).toBe("working tree vs HEAD");
+    expect(wt.files).toEqual(["README.md", "src/b.ts"]);
+    expect(wt.fallback?.().files).toEqual(["README.md", "src/a.ts", "src/b.ts"]);
+    expect(collectGitChangedFiles("main", repo).files).toEqual([
+      "README.md",
+      "src/a.ts",
+      "src/b.ts",
+    ]);
+  });
+
+  it("collects CoW sandbox changes from cow-baseline.json, linked origin, and fallback", () => {
+    const cow = makeDir();
+    mkdirSync(path.join(cow, ".desk"), { recursive: true });
+    mkdirSync(path.join(cow, "src"), { recursive: true });
+    const s = "export const s = 1;\n";
+    writeFileSync(path.join(cow, "src", "stable.ts"), s);
+    writeFileSync(path.join(cow, "src", "changed.ts"), "export const c = 2;\n");
+    writeFileSync(path.join(cow, "src", "added.ts"), "export const a = 1;\n");
+    writeFileSync(path.join(cow, "desk.sqlite"), "db");
+    writeFileSync(path.join(cow, ".env"), "K=V");
+    writeFileSync(
+      path.join(cow, ".desk", "cow-baseline.json"),
+      JSON.stringify({
+        baseManifest: {
+          "src/stable.ts": { size: Buffer.byteLength(s), sha256: sha256(s) },
+          "src/changed.ts": { size: Buffer.byteLength(s), sha256: sha256(s) },
+          "src/deleted.ts": { size: 4, sha256: "00".repeat(32) },
+        },
+      }),
+    );
+    expect(collectCowSandboxChangedFiles(cow).files).toEqual([
+      "src/added.ts",
+      "src/changed.ts",
+      "src/deleted.ts",
     ]);
 
-    const pureTypePortPlan = planAffectedVerification(["src/server/session/driver-port.ts"], {
-      rootDir: REPO_ROOT,
-      graph,
-    });
-    expect(pureTypePortPlan.vitestFiles).toEqual([]);
-
-    const syntheticGraph = {
-      rootDir: REPO_ROOT,
-      knownCodeSet: new Set(["src/server/http/top.ts", "src/server/http/top.test.ts"]),
-      reverseDeps: new Map([["src/server/http/top.ts", new Set(["src/server/http/top.test.ts"])]]),
-      allVitest: ["src/server/http/top.test.ts"],
-    };
-    const biomePlan = planAffectedVerification(["biome.json"], {
-      rootDir: REPO_ROOT,
-      graph: syntheticGraph,
-      checkDeletedCodeFiles: false,
-    });
-    expect(biomePlan.fullSuiteReason).toBe("biome.json");
-    expect(biomePlan.runAllVitest).toBe(true);
-    expect(biomePlan.buildMode).toBe("none");
+    const origin = makeDir();
+    mkdirSync(path.join(origin, "node_modules", "p"), { recursive: true });
+    mkdirSync(path.join(origin, "src"), { recursive: true });
+    writeFileSync(path.join(origin, "src", "stable.ts"), s);
+    const linked = makeDir();
+    mkdirSync(path.join(linked, "src"), { recursive: true });
+    writeFileSync(path.join(linked, "src", "stable.ts"), s);
+    writeFileSync(path.join(linked, "src", "extra.ts"), s);
+    symlinkSync(
+      path.join(origin, "node_modules"),
+      path.join(linked, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(collectCowSandboxChangedFiles(linked).files).toEqual(["src/extra.ts"]);
+    expect(collectCowSandboxChangedFiles(makeDir()).files).toEqual(["package.json"]);
   });
 
-  it("bounds in-process Vitest blast radius of all single-domain contract ports to <= 15 files with 0 out-of-process scripts", () => {
-    for (const portFile of [
-      "src/server/session/skill-loader.ts",
-      "src/server/schedule/schedule-external-probe.ts",
-      "src/server/infra/attachment-cas.ts",
-      "src/server/workspace/workspace-port.ts",
-    ]) {
-      const plan = planAffectedVerification([portFile], {
-        rootDir: REPO_ROOT,
-        graph,
-      });
-      expect(plan.buildMode).toBe("none");
-      expect(
-        plan.vitestFiles.length,
-        `${portFile} hit ${plan.vitestFiles.length} Vitest files: ${plan.vitestFiles.join(", ")}`,
-      ).toBeLessThanOrEqual(15);
-    }
+  it("enforces CLI --base validation and --dry contract", () => {
+    expect(parseCliArgs(["--", "--dry", "--base", "origin/main"])).toEqual({
+      ok: true,
+      dry: true,
+      baseRef: "origin/main",
+    });
+    expect(parseCliArgs(["--base"]).ok).toBe(false);
+    expect(parseCliArgs(["--base", "--dry"]).ok).toBe(false);
+
+    const bad = spawnSync(process.execPath, [TEST_CHANGED_SCRIPT, "--base"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    expect(bad.status).toBe(1);
+
+    const dry = spawnSync(process.execPath, [TEST_CHANGED_SCRIPT, "--dry", "--base", "HEAD"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    expect(dry.status).toBe(0);
+    expect(dry.stdout).toContain("[test:changed] 基准：HEAD");
   });
 });

@@ -9,34 +9,22 @@ import {
   writeWorkspaceFile,
 } from "../workspace/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import type { ProjectToolRuntimeContext } from "./define-tool.js";
-import { editProjectFileTool } from "./edit-project-file.js";
-import { findProjectFilesTool } from "./find-project-files.js";
-import { grepProjectFilesTool } from "./grep-project-files.js";
-import { listProjectFilesTool } from "./list-project-files.js";
-import { readProjectFileTool } from "./read-project-file.js";
-import { runProjectScriptTool } from "./run-project-script.js";
-import { createToolPolicyRegistryView } from "./tool-spec.js";
-import { writeProjectFileTool } from "./write-project-file.js";
+import {
+  editProjectFileTool,
+  findProjectFilesTool,
+  grepProjectFilesTool,
+  listProjectFilesTool,
+  PROJECT_FILE_TOOLS,
+  readProjectFileTool,
+  writeProjectFileTool,
+} from "./project-file-tools.js";
+import { createToolPolicyRegistryView, type ProjectToolRuntimeContext } from "./tool-core.js";
 
-const PROJECT_POLICY_VIEW = createToolPolicyRegistryView([
-  listProjectFilesTool.descriptor,
-  readProjectFileTool.descriptor,
-  writeProjectFileTool.descriptor,
-  editProjectFileTool.descriptor,
-  grepProjectFilesTool.descriptor,
-  findProjectFilesTool.descriptor,
-  runProjectScriptTool.descriptor,
-]);
-const runEditProjectFileTool = editProjectFileTool.execute;
-const runFindProjectFilesTool = findProjectFilesTool.execute;
-const runGrepProjectFilesTool = grepProjectFilesTool.execute;
-const runListProjectFilesTool = listProjectFilesTool.execute;
-const runProjectScriptToolExec = runProjectScriptTool.execute;
-const runReadProjectFileTool = readProjectFileTool.execute;
-const runWriteProjectFileTool = writeProjectFileTool.execute;
+const PROJECT_FS_POLICY_VIEW = createToolPolicyRegistryView(
+  PROJECT_FILE_TOOLS.map((tool) => tool.descriptor),
+);
 
-describe("project-tools surgical workspace operations & CRLF preservation", () => {
+describe("project-file-tools surgical workspace operations & CRLF preservation", () => {
   const tempDirs: string[] = [];
   const makeTempDir = (prefix: string): string => {
     const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -65,12 +53,14 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
 
   it("exposes find/grep/edit/paged-read tools and preserves CRLF across single and atomic multi-hunk edits while rejecting ambiguous matches", async () => {
     for (const toolId of [
+      "list_project_files",
+      "read_project_file",
+      "write_project_file",
       "edit_project_file",
       "grep_project_files",
       "find_project_files",
-      "read_project_file",
     ] as const) {
-      expect(PROJECT_POLICY_VIEW.workerToolIds).toContain(toolId);
+      expect(PROJECT_FS_POLICY_VIEW.workerToolIds).toContain(toolId);
     }
     expect(
       readProjectFileTool.schema.safeParse({
@@ -99,8 +89,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
 
     const ctx = makeBoundProjectContext(ws);
 
-    // 1. find_project_files discovers docs/design.md and notes/sla.md
-    const findRes = await runFindProjectFilesTool(ctx, { pattern: "*.md" });
+    const findRes = await findProjectFilesTool.execute(ctx, { pattern: "*.md" });
     expect(findRes.isError).toBe(false);
     const findDetails = findRes.details as {
       ok: boolean;
@@ -114,8 +103,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
     expect(foundPaths).toContain("docs/design.md");
     expect(foundPaths).toContain("notes/sla.md");
 
-    // 2. grep_project_files locates TARGET_RATE_LIMIT at docs/design.md:52
-    const grepRes = await runGrepProjectFilesTool(ctx, { pattern: "TARGET_RATE_LIMIT" });
+    const grepRes = await grepProjectFilesTool.execute(ctx, { pattern: "TARGET_RATE_LIMIT" });
     expect(grepRes.isError).toBe(false);
     const grepDetails = grepRes.details as {
       ok: boolean;
@@ -126,8 +114,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
       grepDetails.matches.some((m) => m.path === "docs/design.md" && Number(m.line) === 52),
     ).toBe(true);
 
-    // 3. Paged read_project_file(offset: 48, limit: 10) includes line 52 and omits line 1
-    const readRes = await runReadProjectFileTool(ctx, {
+    const readRes = await readProjectFileTool.execute(ctx, {
       path: "docs/design.md",
       offset: 48,
       limit: 10,
@@ -137,8 +124,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
     expect(readBody).toContain("TARGET_RATE_LIMIT = 100");
     expect(readBody).not.toContain("LINE_001");
 
-    // 4. Ambiguous edit_project_file without replaceAll is rejected cleanly
-    const ambRes = await runEditProjectFileTool(ctx, {
+    const ambRes = await editProjectFileTool.execute(ctx, {
       path: "docs/design.md",
       oldText: "TODO: review",
       newText: "DONE: reviewed",
@@ -146,8 +132,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
     expect(ambRes.isError).toBe(true);
     expect((ambRes.details as { ok: boolean }).ok).toBe(false);
 
-    // 5. Unique surgical edit succeeds and preserves untouched lines & CRLF line endings
-    const editRes = await runEditProjectFileTool(ctx, {
+    const editRes = await editProjectFileTool.execute(ctx, {
       path: "docs/design.md",
       oldText: "TARGET_RATE_LIMIT = 100",
       newText: "TARGET_RATE_LIMIT = 250",
@@ -161,13 +146,12 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
     expect(editedDoc).toContain("\r\n");
     expect(editedDoc.split("\r\n").length).toBeGreaterThan(60);
 
-    // 6. Atomic multi-hunk edit_project_file with trailing whitespace + CRLF preservation
     writeFileSync(
       path.join(ws, "math-crlf.mjs"),
       "export const add = (a, b) => a - b;   \r\nexport const mul = (a, b) => a + b;\t\r\n",
       "utf8",
     );
-    const multiRes = await runEditProjectFileTool(ctx, {
+    const multiRes = await editProjectFileTool.execute(ctx, {
       path: "math-crlf.mjs",
       edits: [
         {
@@ -187,21 +171,15 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
     expect(multiText).toContain("\r\n");
   });
 
-  it("routes snapshot reads, image vision envelopes, unbound workspace errors, and script lifecycle hooks accurately", async () => {
-    const unboundList = await runListProjectFilesTool({}, {});
+  it("routes snapshot reads, image vision envelopes, and unbound workspace errors accurately", async () => {
+    const unboundList = await listProjectFilesTool.execute({}, {});
     expect(unboundList.isError).toBe(true);
     expect(unboundList.details).toEqual({ ok: false, code: "workspace_not_bound" });
 
-    const unboundWrite = await runWriteProjectFileTool({}, { path: "a.txt", content: "x" });
+    const unboundWrite = await writeProjectFileTool.execute({}, { path: "a.txt", content: "x" });
     expect(unboundWrite.isError).toBe(true);
     expect(unboundWrite.details).toEqual({ ok: false, code: "workspace_not_bound" });
 
-    const unboundScript = await runProjectScriptToolExec({}, { command: "node", args: ["-v"] });
-    expect(unboundScript.isError).toBe(true);
-    expect(unboundScript.details).toEqual({ ok: false, code: "workspace_not_bound" });
-
-    let execDepth = 0;
-    let maxObservedExecDepth = 0;
     const visionAndSnapCtx: ProjectToolRuntimeContext = {
       supportsVision: true,
       listSnapshotFiles: (snapId) => ({ ok: true, snapshotId: snapId, entries: ["snap.ts"] }),
@@ -215,21 +193,13 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
         __deskToolImage: { mimeType: "image/png", data: "YWJj" },
         meta: { ok: true, kind: "image", path: "ui.png" },
       }),
-      onExecStart: () => {
-        execDepth += 1;
-        maxObservedExecDepth = Math.max(maxObservedExecDepth, execDepth);
-      },
-      onExecEnd: () => {
-        execDepth -= 1;
-      },
-      runProjectScript: async (inp) => ({ ok: true, exitCode: 0, command: inp.command }),
     };
 
-    const snapList = await runListProjectFilesTool(visionAndSnapCtx, { snapshotId: "snap_1" });
+    const snapList = await listProjectFilesTool.execute(visionAndSnapCtx, { snapshotId: "snap_1" });
     expect(snapList.isError).toBe(false);
     expect(snapList.details).toEqual({ ok: true, snapshotId: "snap_1", entries: ["snap.ts"] });
 
-    const snapRead = await runReadProjectFileTool(visionAndSnapCtx, {
+    const snapRead = await readProjectFileTool.execute(visionAndSnapCtx, {
       snapshotId: "snap_1",
       path: "snap.ts",
       offset: 5,
@@ -242,16 +212,11 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
       offset: 5,
     });
 
-    const imgRead = await runReadProjectFileTool(visionAndSnapCtx, { path: "ui.png" });
+    const imgRead = await readProjectFileTool.execute(visionAndSnapCtx, { path: "ui.png" });
     expect(imgRead.isError).toBe(false);
     expect(imgRead.content).toEqual([
       { type: "text", text: JSON.stringify({ ok: true, kind: "image", path: "ui.png" }) },
       { type: "image", mimeType: "image/png", data: "YWJj" },
     ]);
-
-    const scriptOk = await runProjectScriptToolExec(visionAndSnapCtx, { command: "node" });
-    expect(scriptOk.isError).toBe(false);
-    expect(maxObservedExecDepth).toBe(1);
-    expect(execDepth).toBe(0);
   });
 });

@@ -8,9 +8,8 @@ import {
   createTurnThinkSplitter,
   isTransientLlmStreamError,
 } from "../infra/llm-stream-retry.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { runProjectScriptTool } from "../tools/project-exec.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import {
   createKeepaliveTappedFetch,

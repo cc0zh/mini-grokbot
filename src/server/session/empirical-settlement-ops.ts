@@ -5,7 +5,7 @@ import {
   workerReceiptSchema,
 } from "../../shared/session-protocol.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
-import { isFileWriteTool, isTreeHashExecTool } from "../tools/tool-spec.js";
+import { isFileWriteTool, isTreeHashExecTool } from "../tools/tool-core.js";
 import {
   computeManifestTreeSha256,
   isBoundWorkspaceDir,

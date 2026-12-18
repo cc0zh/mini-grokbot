@@ -13,18 +13,18 @@ import {
   prepareTaskCompletionCheckpoint,
 } from "../session/session-checkpoint.js";
 import { createSessionStore } from "../session/session-store.js";
-import { askTool } from "../tools/ask.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { editProjectFileTool } from "../tools/edit-project-file.js";
-import { findProjectFilesTool } from "../tools/find-project-files.js";
-import { grepProjectFilesTool } from "../tools/grep-project-files.js";
-import { listProjectFilesTool } from "../tools/list-project-files.js";
-import { runProjectScript } from "../tools/project-exec.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { webSearchTool } from "../tools/web-search.js";
-import { writeProjectFileTool } from "../tools/write-project-file.js";
+import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import {
+  editProjectFileTool,
+  findProjectFilesTool,
+  grepProjectFilesTool,
+  listProjectFilesTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+} from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import { webSearchTool } from "../tools/web-tools.js";
+import { askTool } from "../tools/worker-session-tools.js";
 import {
   discardForkOp,
   forkCheckpointOp,

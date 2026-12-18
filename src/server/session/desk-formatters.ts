@@ -1,5 +1,5 @@
 import { MAX_WORKER_RECEIPT_SUMMARY } from "../../shared/session-protocol.js";
-import type { ToolDescriptor } from "../tools/tool-spec.js";
+import type { ToolDescriptor } from "../tools/tool-core.js";
 
 export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {
   const withoutCode = text.replace(/```[\s\S]*?```/g, " ").replace(/```+/g, " ");

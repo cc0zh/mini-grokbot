@@ -8,7 +8,7 @@ import type {
 } from "../infra/trace-store.js";
 import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
 import type { SessionActivityEvent } from "../session/session-types.js";
-import { isTreeHashExecTool } from "../tools/tool-spec.js";
+import { isTreeHashExecTool } from "../tools/tool-core.js";
 
 export const DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS = 5_000;
 

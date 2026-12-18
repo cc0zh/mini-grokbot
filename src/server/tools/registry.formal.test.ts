@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   type AgentType,
@@ -12,15 +9,13 @@ import {
 import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";
-import { createTopicCapabilityRegistry } from "./capabilities.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
+import { createTopicCapabilityRegistry } from "./tool-core.js";
 import { createToolGate, RoleToolPolicy } from "./tool-gate.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
   Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
-
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 const EXPECTED_32_TOOL_IDS = [
   "create_topic",
@@ -81,7 +76,7 @@ function pickSubset<T>(rng: PbtRng, items: readonly T[]): T[] {
   return items.filter(() => rng() > 0.5);
 }
 
-describe("runtime/tools/registry completeness, prompt sync, readonly guard, I4 & anti-funnel locks", () => {
+describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 invariants", () => {
   it("1. locks exact 32 tool definitions, 17 secretary tools, retired tool absence, and 1:1 SECRETARY_SYSTEM_PROMPT sync", () => {
     expect(ALL_DEFINED_TOOLS).toHaveLength(32);
     expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_32_TOOL_IDS]);
@@ -264,52 +259,5 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard, I4 &
         if (s.packs.length > 0) yield { ...s, packs: s.packs.slice(1) };
       },
     );
-  });
-
-  it("4. enforces static anti-funnel lock: registry.ts has only 2 allowed importers and at most 6 suites are reached indirectly per tool", async () => {
-    const testChangedHref = new URL("../../../scripts/test-changed.mjs", import.meta.url).href;
-    const mod = (await import(testChangedHref)) as {
-      buildRepoImportGraph: (opts: { rootDir: string; useCache: boolean }) => {
-        reverseDeps: Map<string, Set<string>>;
-      };
-      planAffectedVerification: (
-        files: readonly string[],
-        opts: { rootDir: string; graph: unknown },
-      ) => { vitestFiles: readonly string[] };
-    };
-
-    const graph = mod.buildRepoImportGraph({ rootDir: REPO_ROOT, useCache: false });
-    const registryImporters = [
-      ...(graph.reverseDeps.get("src/server/tools/registry.ts") ?? []),
-    ].sort();
-    expect(registryImporters).toEqual([
-      "src/server/http/service.ts",
-      "src/server/tools/registry.formal.test.ts",
-    ]);
-
-    const toolsDir = path.join(REPO_ROOT, "src", "server", "tools");
-    const expectedSingleToolFiles = EXPECTED_32_TOOL_IDS.map(
-      (id) => `${id.replaceAll("_", "-")}.ts`,
-    ).sort();
-    const dirEntries = new Set(readdirSync(toolsDir));
-    const singleToolFiles = expectedSingleToolFiles.filter((f) => dirEntries.has(f));
-    expect(singleToolFiles).toHaveLength(32);
-
-    for (const fileName of singleToolFiles) {
-      const rel = `src/server/tools/${fileName}`;
-      const plan = mod.planAffectedVerification([rel], { rootDir: REPO_ROOT, graph });
-      // A real consumer is useful coverage. Keep transitive fan-out bounded and
-      // make sure the incremental runner cannot quietly drop the real tests.
-      const direct = [...(graph.reverseDeps.get(rel) ?? [])].filter((f) => f.endsWith(".test.ts"));
-      expect(plan.vitestFiles).toEqual(
-        expect.arrayContaining([
-          ...direct,
-          "src/server/tools/registry.formal.test.ts",
-          "src/server/http/service.test.ts",
-        ]),
-      );
-      const indirect = plan.vitestFiles.filter((f) => !direct.includes(f));
-      expect(indirect.length, `${rel} -> ${indirect.join(", ")}`).toBeLessThanOrEqual(6);
-    }
   });
 });

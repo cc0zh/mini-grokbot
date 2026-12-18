@@ -1,72 +1,73 @@
-import { activateSkillTool } from "./activate-skill.js";
-import { askTool } from "./ask.js";
-import { cancelWorkflowTool } from "./cancel-workflow.js";
-import { createTopicTool } from "./create-topic.js";
-import { defineToolSet } from "./define-tool.js";
-import { dismissCoworkerTool } from "./dismiss-coworker.js";
-import { dispatchWorkerTool } from "./dispatch-worker.js";
-import { dispatchWorkflowTool } from "./dispatch-workflow.js";
-import { editProjectFileTool } from "./edit-project-file.js";
-import { findProjectFilesTool } from "./find-project-files.js";
-import { getWorkerReceiptTool } from "./get-worker-receipt.js";
-import { grepProjectFilesTool } from "./grep-project-files.js";
-import { inspectReceiptTool } from "./inspect-receipt.js";
-import { listProjectFilesTool } from "./list-project-files.js";
-import { listTopicsTool } from "./list-topics.js";
-import { manageScheduleTool } from "./manage-schedule.js";
-import { memoryReadTool } from "./memory-read.js";
-import { memoryRuleWriteTool } from "./memory-rule-write.js";
-import { memorySearchTool } from "./memory-search.js";
-import { readProjectFileTool } from "./read-project-file.js";
-import { replyWorkerAskTool } from "./reply-worker-ask.js";
-import { resumeWorkflowTool } from "./resume-workflow.js";
-import { runProjectScriptTool } from "./run-project-script.js";
-import { sessionActivityTool } from "./session-activity.js";
-import { sessionReadTool } from "./session-read.js";
-import { sessionStatsTool } from "./session-stats.js";
-import { spawnSubagentTool } from "./spawn-subagent.js";
-import { steerWorkerTool } from "./steer-worker.js";
-import { stopWorkerTool } from "./stop-worker.js";
-import { todoWriteTool } from "./todo-write.js";
-import { webFetchTool } from "./web-fetch.js";
-import { webSearchTool } from "./web-search.js";
-import { writeProjectFileTool } from "./write-project-file.js";
+import { CONTROL_TOOLS } from "./control-tools.js";
+import { runProjectScriptTool } from "./project-exec.js";
+import { PROJECT_FILE_TOOLS } from "./project-file-tools.js";
+import { type DefinedTool, defineToolSet } from "./tool-core.js";
+import { WEB_TOOLS } from "./web-tools.js";
+import { WORKER_SESSION_TOOLS } from "./worker-session-tools.js";
 
-/**
- * Top-level tool assembly root.
- * Strict anti-funnel invariant: only src/server/http/service.ts and src/server/tools/registry.formal.test.ts may import this file.
- */
-export const { tools: ALL_DEFINED_TOOLS, policyView: ALL_TOOL_POLICY_VIEW } = defineToolSet([
-  createTopicTool,
-  dispatchWorkerTool,
-  dispatchWorkflowTool,
-  cancelWorkflowTool,
-  resumeWorkflowTool,
-  steerWorkerTool,
-  stopWorkerTool,
-  dismissCoworkerTool,
-  getWorkerReceiptTool,
-  sessionStatsTool,
-  sessionActivityTool,
-  sessionReadTool,
-  inspectReceiptTool,
-  replyWorkerAskTool,
-  manageScheduleTool,
-  listTopicsTool,
-  memorySearchTool,
-  memoryReadTool,
-  memoryRuleWriteTool,
-  webSearchTool,
-  webFetchTool,
-  listProjectFilesTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-  editProjectFileTool,
-  grepProjectFilesTool,
-  findProjectFilesTool,
-  runProjectScriptTool,
-  askTool,
-  spawnSubagentTool,
-  activateSkillTool,
-  todoWriteTool,
-]);
+const CANONICAL_TOOL_ORDER = [
+  "create_topic",
+  "dispatch_worker",
+  "dispatch_workflow",
+  "cancel_workflow",
+  "resume_workflow",
+  "steer_worker",
+  "stop_worker",
+  "dismiss_coworker",
+  "get_worker_receipt",
+  "session_stats",
+  "session_activity",
+  "session_read",
+  "inspect_receipt",
+  "reply_worker_ask",
+  "manage_schedule",
+  "list_topics",
+  "memory_search",
+  "memory_read",
+  "memory_rule_write",
+  "web_search",
+  "web_fetch",
+  "list_project_files",
+  "read_project_file",
+  "write_project_file",
+  "edit_project_file",
+  "grep_project_files",
+  "find_project_files",
+  "run_project_script",
+  "ask",
+  "spawn_subagent",
+  "activate_skill",
+  "todo_write",
+] as const;
+
+function assembleCanonicalTools(registered: readonly DefinedTool[]): DefinedTool[] {
+  const byId = new Map<string, DefinedTool>();
+  for (const tool of registered) {
+    if (byId.has(tool.descriptor.id)) {
+      throw new Error(`Duplicate tool registration: ${tool.descriptor.id}`);
+    }
+    byId.set(tool.descriptor.id, tool);
+  }
+  const ordered = CANONICAL_TOOL_ORDER.map((id) => {
+    const tool = byId.get(id);
+    if (!tool) throw new Error(`Missing registered tool for canonical id: ${id}`);
+    byId.delete(id);
+    return tool;
+  });
+  if (byId.size > 0) {
+    throw new Error(
+      `Unlisted tool(s) missing from CANONICAL_TOOL_ORDER: ${[...byId.keys()].join(", ")}`,
+    );
+  }
+  return ordered;
+}
+
+export const { tools: ALL_DEFINED_TOOLS, policyView: ALL_TOOL_POLICY_VIEW } = defineToolSet(
+  assembleCanonicalTools([
+    ...CONTROL_TOOLS,
+    ...WORKER_SESSION_TOOLS,
+    ...WEB_TOOLS,
+    ...PROJECT_FILE_TOOLS,
+    runProjectScriptTool,
+  ]),
+);

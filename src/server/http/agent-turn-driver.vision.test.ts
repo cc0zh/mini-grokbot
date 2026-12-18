@@ -4,9 +4,8 @@ import { expect, it } from "vitest";
 import { type AttachmentCasPort, createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import { makeRealPng } from "../infra/png-fixture.js";
-import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
-import { listProjectFilesTool } from "../tools/list-project-files.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
+import { dispatchWorkerTool } from "../tools/control-tools.js";
+import { listProjectFilesTool, readProjectFileTool } from "../tools/project-file-tools.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { createDriverTempDir, createDriverWorker } from "./agent-turn-driver-fixture.js";
 import {

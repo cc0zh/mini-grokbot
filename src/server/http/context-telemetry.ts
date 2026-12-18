@@ -26,8 +26,8 @@ import type {
   RawSessionContextData,
   RawWorkerContextData,
 } from "../session/driver-port.js";
-import type { TopicCapabilityRegistry } from "../tools/capabilities.js";
-import { type DefinedTool, getToolSchemaMeta } from "../tools/define-tool.js";
+import type { TopicCapabilityRegistry } from "../tools/tool-core.js";
+import { type DefinedTool, getToolSchemaMeta } from "../tools/tool-core.js";
 
 function resolveContextWindow(env: NodeJS.ProcessEnv): number {
   const raw = env.OPENAI_CONTEXT_WINDOW?.trim();

@@ -11,8 +11,11 @@ import type {
   TypedToolHandlerMap,
 } from "../session/driver-port.js";
 import { createSessionStore } from "../session/session-store.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { type DefinedTool, defineToolSet } from "../tools/define-tool.js";
+import {
+  createTopicCapabilityRegistry,
+  type DefinedTool,
+  defineToolSet,
+} from "../tools/tool-core.js";
 
 export function createDriverTempDir() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "mgb-driver-"));

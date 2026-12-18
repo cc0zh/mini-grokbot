@@ -14,17 +14,16 @@ import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import { createSkillRuntime } from "../session/skill-loader.js";
 import { SkillSessionManager } from "../session/skill-sessions.js";
 import { settleSubagentTurnOp } from "../session/subagent-operations.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { dispatchWorkflowTool } from "../tools/dispatch-workflow.js";
-import { editProjectFileTool } from "../tools/edit-project-file.js";
-import { grepProjectFilesTool } from "../tools/grep-project-files.js";
-import { inspectReceiptTool } from "../tools/inspect-receipt.js";
-import { listTopicsTool } from "../tools/list-topics.js";
-import { runProjectScript } from "../tools/project-exec.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { writeProjectFileTool } from "../tools/write-project-file.js";
+import { dispatchWorkflowTool, listTopicsTool } from "../tools/control-tools.js";
+import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import {
+  editProjectFileTool,
+  grepProjectFilesTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+} from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import { inspectReceiptTool } from "../tools/worker-session-tools.js";
 import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operations.js";
 import { getSnapshotStore } from "../workspace/snapshot-store.js";
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";

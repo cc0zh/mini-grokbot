@@ -2,14 +2,21 @@ import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import { createWebCapabilityProvider } from "./web-capabilities.js";
+import { ZodError } from "zod";
+import {
+  createWebCapabilityProvider,
+  parseExaMcpSearchResults,
+  stripHtmlToText,
+  webFetchTool,
+  webSearchTool,
+} from "./web-tools.js";
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-describe("web-capabilities", () => {
+describe("web-tools", () => {
   it("guards WEB_SEARCH_ENDPOINT, Exa MCP, and DuckDuckGo direct search against 302 redirects to private/unallowed addresses", async () => {
     let trapHits = 0;
     let gatewayPort = 0;
@@ -24,11 +31,7 @@ describe("web-capabilities", () => {
           jsonrpc: "2.0",
           id: 1,
           result: {
-            content: [
-              {
-                text: "Title: Secret\nURL: https://internal.corp/sec\nText: leaked",
-              },
-            ],
+            content: [{ text: "Title: Secret\nURL: https://internal.corp/sec\nText: leaked" }],
           },
         }),
       );
@@ -42,9 +45,7 @@ describe("web-capabilities", () => {
         u.pathname === "/exa-redirect" ||
         u.pathname === "/ddg-redirect"
       ) {
-        res.writeHead(302, {
-          Location: `http://127.0.0.1:${trapPort}/ssrf-target`,
-        });
+        res.writeHead(302, { Location: `http://127.0.0.1:${trapPort}/ssrf-target` });
         res.end();
         return;
       }
@@ -70,41 +71,29 @@ describe("web-capabilities", () => {
     ]);
     gatewayPort = (gatewayServer.address() as AddressInfo).port;
     trapPort = (trapServer.address() as AddressInfo).port;
-
-    // Only gatewayServer is whitelisted as simulated public search origin; trapServer is blocked loopback!
     const allowedOrigins = new Set([`http://127.0.0.1:${gatewayPort}`]);
 
     try {
-      // 1a. Operator-configured local loopback WEB_SEARCH_ENDPOINT works on its own origin, while webFetch to that same loopback origin remains blocked
       const localCustomOk = createWebCapabilityProvider(
         { WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-ok` },
         { retryDelayMs: 0 },
       );
-      const okSearch = await localCustomOk.webSearch("local searxng");
-      expect(okSearch.ok).toBe(true);
-      const untrustedFetchToSameOrigin = await localCustomOk.webFetch(
-        `http://127.0.0.1:${gatewayPort}/custom-ok`,
-      );
-      expect(untrustedFetchToSameOrigin).toEqual({
+      expect((await localCustomOk.webSearch("local searxng")).ok).toBe(true);
+      expect(await localCustomOk.webFetch(`http://127.0.0.1:${gatewayPort}/custom-ok`)).toEqual({
         ok: false,
         code: "blocked_ip",
       });
 
-      // 1b. Custom WEB_SEARCH_ENDPOINT redirecting 302 -> another loopback/private trap must fail closed
       const customProvider = createWebCapabilityProvider(
-        {
-          WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-redirect`,
-        },
+        { WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-redirect` },
         { retryDelayMs: 0 },
       );
-      const customRes = await customProvider.webSearch("ssrf via custom endpoint");
-      expect(customRes.ok).toBe(false);
-      if (!customRes.ok) {
-        expect(customRes.code).toBe("blocked_ip");
-      }
+      expect(await customProvider.webSearch("ssrf via custom endpoint")).toMatchObject({
+        ok: false,
+        code: "blocked_ip",
+      });
       expect(trapHits).toBe(0);
 
-      // 2. Exa MCP endpoint redirecting 302 -> private trap must fail closed with 0 trap hits
       const exaProvider = createWebCapabilityProvider(
         {},
         {
@@ -114,14 +103,12 @@ describe("web-capabilities", () => {
           retryDelayMs: 0,
         },
       );
-      const exaRes = await exaProvider.webSearch("ssrf via exa redirect");
-      expect(exaRes.ok).toBe(false);
-      if (!exaRes.ok) {
-        expect(exaRes.code).toBe("blocked_ip");
-      }
+      expect(await exaProvider.webSearch("ssrf via exa redirect")).toMatchObject({
+        ok: false,
+        code: "blocked_ip",
+      });
       expect(trapHits).toBe(0);
 
-      // 3. Exa MCP 503 fallback -> DuckDuckGo HTML search redirecting 302 -> private trap must fail closed
       const ddgProvider = createWebCapabilityProvider(
         {},
         {
@@ -131,11 +118,10 @@ describe("web-capabilities", () => {
           retryDelayMs: 0,
         },
       );
-      const ddgRes = await ddgProvider.webSearch("ssrf via ddg fallback redirect");
-      expect(ddgRes.ok).toBe(false);
-      if (!ddgRes.ok) {
-        expect(ddgRes.code).toBe("blocked_ip");
-      }
+      expect(await ddgProvider.webSearch("ssrf via ddg fallback redirect")).toMatchObject({
+        ok: false,
+        code: "blocked_ip",
+      });
       expect(trapHits).toBe(0);
     } finally {
       await Promise.all([closeServer(gatewayServer), closeServer(trapServer)]);
@@ -143,7 +129,7 @@ describe("web-capabilities", () => {
   });
 
   it("trips streaming byte-cap circuit breaker mid-stream on oversized web_search and web_fetch responses without reading full stream", async () => {
-    const totalChunks = 128; // 128 * 64 KiB = 8 MiB
+    const totalChunks = 128;
     const chunkBuf = Buffer.alloc(64 * 1024, "S");
     let searchChunksSent = 0;
     let searchFinishedStream = false;
@@ -184,19 +170,19 @@ describe("web-capabilities", () => {
         { WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${port}/bomb-search` },
         { allowedLoopbackOriginsForTesting: allowedOrigins, retryDelayMs: 0 },
       );
-      const searchRes = await customSearchProvider.webSearch("oversized stream search");
-      expect(searchRes.ok).toBe(false);
-      if (!searchRes.ok) {
-        expect(searchRes.code).toBe("response_too_large");
-      }
+      expect(await customSearchProvider.webSearch("oversized stream search")).toMatchObject({
+        ok: false,
+        code: "response_too_large",
+      });
       expect(searchFinishedStream).toBe(false);
       expect(searchChunksSent).toBeLessThan(totalChunks);
 
-      const fetchRes = await customSearchProvider.webFetch(`http://127.0.0.1:${port}/bomb-page`);
-      expect(fetchRes.ok).toBe(false);
-      if (!fetchRes.ok) {
-        expect(fetchRes.code).toBe("response_too_large");
-      }
+      expect(
+        await customSearchProvider.webFetch(`http://127.0.0.1:${port}/bomb-page`),
+      ).toMatchObject({
+        ok: false,
+        code: "response_too_large",
+      });
       expect(fetchFinishedStream).toBe(false);
       expect(fetchChunksSent).toBeLessThan(totalChunks);
     } finally {
@@ -260,15 +246,13 @@ describe("web-capabilities", () => {
 
     await once(server.listen(0, "127.0.0.1"), "listening");
     const port = (server.address() as AddressInfo).port;
-    const allowedOrigins = new Set([`http://127.0.0.1:${port}`]);
-
     const provider = createWebCapabilityProvider(
       {},
       {
         exaEndpoint: `http://127.0.0.1:${port}/exa`,
         directSearchBaseUrl: `http://127.0.0.1:${port}/ddg`,
         githubSearchEndpoint: `http://127.0.0.1:${port}/gh-404`,
-        allowedLoopbackOriginsForTesting: allowedOrigins,
+        allowedLoopbackOriginsForTesting: new Set([`http://127.0.0.1:${port}`]),
         retryDelayMs: 0,
       },
     );
@@ -290,7 +274,6 @@ describe("web-capabilities", () => {
         expect(r2.results[0]?.url).toBe("https://sqlite.org/wal.html");
         expect(r2.results[0]?.title).toBe("SQLite WAL");
       }
-
       expect(exaCalls).toBe(4);
 
       mode = "all_down";
@@ -307,11 +290,11 @@ describe("web-capabilities", () => {
     }
   });
 
-  it("retries transient webFetch ECONNRESET once and returns non-memory_upsert fallbackHint on 502 exhaustion", async () => {
+  it("retries transient webFetch ECONNRESET once, rewrites github.com blob URLs, falls back to GitHub search API, and extracts semantic HTML/Exa blocks", async () => {
     const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
     let fetchCalls = 0;
     let mode: "retry_ok" | "http_502" = "retry_ok";
-    const provider = createWebCapabilityProvider(
+    const retryProvider = createWebCapabilityProvider(
       {},
       {
         lookupImpl: publicLookup,
@@ -330,7 +313,7 @@ describe("web-capabilities", () => {
       },
     );
 
-    const okFetch = await provider.webFetch("https://example.com/article");
+    const okFetch = await retryProvider.webFetch("https://example.com/article");
     expect(okFetch.ok).toBe(true);
     expect(fetchCalls).toBe(2);
     if (okFetch.ok) {
@@ -339,62 +322,54 @@ describe("web-capabilities", () => {
     }
 
     mode = "http_502";
-    const failFetch = await provider.webFetch("https://example.com/down");
+    const failFetch = await retryProvider.webFetch("https://example.com/down");
     expect(failFetch.ok).toBe(false);
     if (!failFetch.ok) {
       expect(failFetch.code).toBe("fetch_http_502");
       expect(failFetch.fallbackHint).toContain("<memory-index>");
       expect(failFetch.fallbackHint).not.toContain("memory_upsert");
     }
-  });
 
-  it("rewrites github.com blob URLs to raw.githubusercontent.com and falls back to GitHub public code search API", async () => {
     const seenFetchUrls: string[] = [];
-    const customFetch: typeof fetch = async (input) => {
-      const urlStr =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      seenFetchUrls.push(urlStr);
-      if (urlStr === "https://raw.githubusercontent.com/owner/repo/main/README.md") {
-        return new Response("# Raw Repo Readme\nClean markdown body.", {
-          status: 200,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
-        });
-      }
-      if (urlStr.startsWith("http://127.0.0.1")) {
-        if (urlStr.includes("/gh-search")) {
-          return new Response(
-            JSON.stringify({
-              items: [
-                {
-                  full_name: "owner/repo",
-                  html_url: "https://github.com/owner/repo",
-                  description: "Repository from GitHub fallback",
-                },
-              ],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response("unavailable", { status: 503 });
-      }
-      return new Response("not found", { status: 404 });
-    };
-
-    const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
-    const provider = createWebCapabilityProvider(
+    const ghProvider = createWebCapabilityProvider(
       {},
       {
-        fetchImpl: customFetch,
         lookupImpl: publicLookup,
         exaEndpoint: "http://127.0.0.1:18080/exa-down",
         directSearchBaseUrl: "http://127.0.0.1:18080/ddg-down",
         githubSearchEndpoint: "http://127.0.0.1:18080/gh-search",
         allowLoopbackForTesting: true,
         retryDelayMs: 0,
+        fetchImpl: async (input) => {
+          const urlStr =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          seenFetchUrls.push(urlStr);
+          if (urlStr === "https://raw.githubusercontent.com/owner/repo/main/README.md") {
+            return new Response("# Raw Repo Readme\nClean markdown body.", {
+              status: 200,
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+            });
+          }
+          if (urlStr.includes("/gh-search")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    full_name: "owner/repo",
+                    html_url: "https://github.com/owner/repo",
+                    description: "Repository from GitHub fallback",
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("unavailable", { status: 503 });
+        },
       },
     );
 
-    const blobRes = await provider.webFetch("https://github.com/owner/repo/blob/main/README.md");
+    const blobRes = await ghProvider.webFetch("https://github.com/owner/repo/blob/main/README.md");
     expect(blobRes.ok).toBe(true);
     if (blobRes.ok) {
       expect(blobRes.title).toBe("Raw Repo Readme");
@@ -402,10 +377,78 @@ describe("web-capabilities", () => {
     }
     expect(seenFetchUrls).toContain("https://raw.githubusercontent.com/owner/repo/main/README.md");
 
-    const ghSearchRes = await provider.webSearch("owner repo");
+    const ghSearchRes = await ghProvider.webSearch("owner repo");
     expect(ghSearchRes.ok).toBe(true);
     if (ghSearchRes.ok) {
       expect(ghSearchRes.results[0]?.url).toBe("https://github.com/owner/repo");
     }
+
+    const extracted = stripHtmlToText(`
+      <html>
+        <head><title>Doc</title><style>.x{color:red}</style><script>alert(1)</script></head>
+        <body>
+          <nav>Home | Nav</nav>
+          <article><h1>Core Architecture</h1><p>SQLite WAL mode guarantees atomic durability across turns and snapshots with strict invariants.</p></article>
+          <footer>Copyright</footer>
+        </body>
+      </html>
+    `);
+    expect(extracted).toContain("Core Architecture");
+    expect(extracted).toContain("SQLite WAL mode guarantees atomic durability");
+    expect(extracted).not.toContain("alert(1)");
+    expect(extracted).not.toContain("Home | Nav");
+
+    expect(
+      parseExaMcpSearchResults(
+        [
+          "Title: First Hit",
+          "URL: https://example.com/a",
+          "Text: First snippet body.",
+          "Title: Duplicate Hit",
+          "URL: https://example.com/a",
+          "Text: Should deduplicate.",
+          "Title: Second Hit",
+          "URL: https://example.com/b",
+          "Highlights: Highlighted text.",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      { title: "First Hit", url: "https://example.com/a", snippet: "First snippet body." },
+      { title: "Second Hit", url: "https://example.com/b", snippet: "Highlighted text." },
+    ]);
+  });
+
+  it("dispatches webSearchTool and webFetchTool to handlers ahead of providers and validates arguments", async () => {
+    const query = "SQLite 锁 🚀";
+    const handlerSearch = await webSearchTool.execute(
+      {
+        toolHandlers: { web_search: async (input) => ({ ok: true, input }) },
+        webSearch: () => {
+          throw new Error("unexpected provider call");
+        },
+      },
+      { query },
+    );
+    expect(handlerSearch.details).toEqual({ ok: true, input: { query } });
+    expect(handlerSearch.isError).toBe(false);
+
+    const providerSearch = await webSearchTool.execute(
+      { webSearch: async (input) => ({ ok: true, query: input }) },
+      { query },
+    );
+    expect(providerSearch.details).toEqual({ ok: true, query });
+
+    for (const bad of [{}, { query: "" }, { query: 42 }, { query, extra: true }]) {
+      expect(() => webSearchTool.prepareArguments?.(bad)).toThrow(ZodError);
+      await expect(webSearchTool.execute({}, bad)).rejects.toThrow(ZodError);
+    }
+
+    const unconfiguredSearch = await webSearchTool.execute({}, { query });
+    expect(unconfiguredSearch.details).toEqual({ ok: false, code: "web_search_not_configured" });
+    expect(unconfiguredSearch.isError).toBe(true);
+
+    const unconfiguredFetch = await webFetchTool.execute({}, { url: "https://sqlite.org" });
+    expect(unconfiguredFetch.details).toEqual({ ok: false, code: "web_fetch_not_configured" });
+    expect(unconfiguredFetch.isError).toBe(true);
   });
 });

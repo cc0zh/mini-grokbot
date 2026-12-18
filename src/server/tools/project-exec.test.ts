@@ -11,18 +11,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  acquireExecPermit,
   buildSanitizedExecEnv,
   resolveWindowsNodeCliShim,
   runProjectScript,
+  runProjectScriptTool,
   spawnSafeChild,
   unwrapWindowsCmdShim,
 } from "./project-exec.js";
-import {
-  acquireExecPermit,
-  isPathInsideExecRoot,
-  resolveExecutionCwd,
-  validateTokenSafety,
-} from "./project-exec-guard.js";
+import type { ProjectToolRuntimeContext } from "./tool-core.js";
 
 describe("project-exec", () => {
   const tempDirs: string[] = [];
@@ -43,17 +40,11 @@ describe("project-exec", () => {
     const ws = makeTempDir("mgb-exec-guard-");
     writeFileSync(path.join(ws, "ok.mjs"), 'console.log("SAFE_OK");\n', "utf8");
 
-    const shellRes = await runProjectScript({
-      rootDir: ws,
-      command: "bash -c echo",
-    });
+    const shellRes = await runProjectScript({ rootDir: ws, command: "bash -c echo" });
     expect(shellRes.ok).toBe(false);
     expect(shellRes.code).toBe("invalid_command");
 
-    const metaRes = await runProjectScript({
-      rootDir: ws,
-      command: "node ok.mjs && node ok.mjs",
-    });
+    const metaRes = await runProjectScript({ rootDir: ws, command: "node ok.mjs && node ok.mjs" });
     expect(metaRes.ok).toBe(false);
     expect(metaRes.code).toBe("invalid_command");
 
@@ -92,7 +83,7 @@ describe("project-exec", () => {
     expect(sanitized.DESK_PROJECT_ROOT).toBe(ws);
   });
 
-  it("unwraps Windows npm/pnpm .cmd shims, honors .exe precedence, and permits CoW readonlyMounts", () => {
+  it("unwraps Windows npm/pnpm .cmd shims, honors .exe precedence, and permits CoW readonlyMounts in real execution", async () => {
     const ws = makeTempDir("mgb-win-shim-");
     const binDir = path.join(ws, "node_modules", ".bin");
     const pkgDir = path.join(ws, "node_modules", "vitest");
@@ -133,7 +124,6 @@ describe("project-exec", () => {
     expect(resolved?.execBin).toBe(process.execPath);
     expect(resolved?.execArgs).toEqual([path.resolve(entryJs), "--run", "src/a.test.ts"]);
 
-    // Native .exe in same binDir takes precedence over .cmd wrapper
     writeFileSync(path.join(binDir, "vitest.exe"), "MZ", "utf8");
     const preferExe = resolveWindowsNodeCliShim({
       rawBin: "vitest",
@@ -145,12 +135,11 @@ describe("project-exec", () => {
     });
     expect(preferExe).toBeNull();
 
-    // CoW readonlyMounts allow read-only shared node_modules outside CoW workspace dir
     const sharedOrigin = makeTempDir("mgb-shared-nm-");
     const sharedNm = path.join(sharedOrigin, "node_modules");
     const sharedScript = path.join(sharedNm, "tool", "cli.mjs");
     mkdirSync(path.dirname(sharedScript), { recursive: true });
-    writeFileSync(sharedScript, 'console.log("ok");\n', "utf8");
+    writeFileSync(sharedScript, 'console.log("COW_MOUNT_OK");\n', "utf8");
 
     const mounts = [
       {
@@ -159,9 +148,22 @@ describe("project-exec", () => {
         targetRealPath: sharedNm,
       },
     ];
-    expect(isPathInsideExecRoot(ws, sharedScript, mounts)).toBe(true);
-    expect(validateTokenSafety(sharedScript, ws, ws, undefined, mounts)).toBeNull();
-    expect(resolveExecutionCwd(ws, "..", mounts).ok).toBe(false);
+    const unmountedRes = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: [sharedScript],
+    });
+    expect(unmountedRes.ok).toBe(false);
+    expect(unmountedRes.code).toBe("invalid_path");
+
+    const mountedRes = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: [sharedScript],
+      readonlyMounts: mounts,
+    });
+    expect(mountedRes.ok).toBe(true);
+    expect(mountedRes.stdout).toContain("COW_MOUNT_OK");
   });
 
   it("spills >50KB script output to .mgb-tmp/tool-outputs, allows activated skill scripts, and enforces bounded concurrency permits", async () => {
@@ -185,7 +187,6 @@ describe("project-exec", () => {
     expect(existsSync(spilledAbs)).toBe(true);
     expect(readFileSync(spilledAbs, "utf8").length).toBeGreaterThan(60_000);
 
-    // Activated global skill scripts/ is allowed, while non-activated global dir is blocked
     const skillDir = makeTempDir("mgb-global-skill-");
     const scriptsDir = path.join(skillDir, "scripts");
     mkdirSync(scriptsDir, { recursive: true });
@@ -209,7 +210,6 @@ describe("project-exec", () => {
     expect(allowedSkill.ok).toBe(true);
     expect(allowedSkill.stdout).toContain("SKILL_HELPER_OK");
 
-    // Symlink inside skill scripts/ escaping to outside directory is rejected
     const outsideDir = makeTempDir("mgb-outside-");
     const outsideScript = path.join(outsideDir, "secret.mjs");
     writeFileSync(outsideScript, 'console.log("ESCAPED");\n', "utf8");
@@ -232,7 +232,6 @@ describe("project-exec", () => {
       expect(escapedRes.code).toBe("invalid_path");
     }
 
-    // Bounded concurrency permit queue & queued abort cleanup (zero real timers)
     const p1 = await acquireExecPermit(2);
     const p2 = await acquireExecPermit(2);
     expect(p1.acquired).toBe(true);
@@ -249,7 +248,6 @@ describe("project-exec", () => {
     await Promise.resolve();
     expect(p4Resolved).toBe(false);
 
-    // Aborting queued p3 resolves p3 immediately with { acquired: false } without leaking permit slot
     abortQueued.abort();
     const p3 = await p3Promise;
     expect(p3.acquired).toBe(false);
@@ -262,7 +260,7 @@ describe("project-exec", () => {
     if (p4.acquired) p4.release();
   });
 
-  it("enforces shell:false in spawnSafeChild even when passed shell metacharacters or untyped options", async () => {
+  it("enforces shell:false in spawnSafeChild and runs runProjectScriptTool lifecycle hooks", async () => {
     const rawArg = "literal && echo PWNED | cat";
     const untypedOpts = {
       stdio: ["ignore", "pipe", "pipe"],
@@ -283,6 +281,27 @@ describe("project-exec", () => {
       });
     });
     expect(out).toBe(rawArg);
+
+    const unboundScript = await runProjectScriptTool.execute({}, { command: "node", args: ["-v"] });
+    expect(unboundScript.isError).toBe(true);
+    expect(unboundScript.details).toEqual({ ok: false, code: "workspace_not_bound" });
+
+    let execDepth = 0;
+    let maxObservedExecDepth = 0;
+    const ctx: ProjectToolRuntimeContext = {
+      onExecStart: () => {
+        execDepth += 1;
+        maxObservedExecDepth = Math.max(maxObservedExecDepth, execDepth);
+      },
+      onExecEnd: () => {
+        execDepth -= 1;
+      },
+      runProjectScript: async (inp) => ({ ok: true, exitCode: 0, command: inp.command }),
+    };
+    const scriptOk = await runProjectScriptTool.execute(ctx, { command: "node" });
+    expect(scriptOk.isError).toBe(false);
+    expect(maxObservedExecDepth).toBe(1);
+    expect(execDepth).toBe(0);
   });
 
   it("executes in subdirectory cwd, rejects ../outside cwd, strips secret env vars in real child processes, drains leaked grandchild stdio within grace window, and force-kills hung scripts on timeout", async () => {
@@ -322,7 +341,6 @@ describe("project-exec", () => {
     );
     writeFileSync(path.join(ws, "hang.mjs"), "setInterval(() => {}, 1000);\n", "utf8");
 
-    // 1. Subdirectory cwd resolves inside workspace root
     const subRes = await runProjectScript({
       rootDir: ws,
       command: "node",
@@ -334,7 +352,6 @@ describe("project-exec", () => {
     expect(subRes.stdout).toContain("packages");
     expect(subRes.stdout).toContain("app");
 
-    // 2. Out-of-bounds ../outside cwd is rejected with invalid_path
     const outsideCwd = await runProjectScript({
       rootDir: ws,
       command: "node",
@@ -344,7 +361,6 @@ describe("project-exec", () => {
     expect(outsideCwd.ok).toBe(false);
     expect(outsideCwd.code).toBe("invalid_path");
 
-    // 3. Real spawned child process receives stripped env without OPENAI_API_KEY / DESK_ACCESS_TOKEN / CUSTOM_APP_SECRET while preserving DESK_PROJECT_ROOT
     const syntheticApiKey = ["s", "k", "-canary-must-not-leak"].join("");
     const secretProbe = await runProjectScript({
       rootDir: ws,
@@ -365,7 +381,6 @@ describe("project-exec", () => {
       rootSet: true,
     });
 
-    // 4. Grandchild holding inherited stdout/stderr drains via 250ms post-exit grace without hanging 12s
     const drainRes = await runProjectScript({
       rootDir: ws,
       command: "node",
@@ -383,7 +398,6 @@ describe("project-exec", () => {
     expect(drainRes.stdout).toContain("PARENT_EXITED");
     expect(drainRes.durationMs ?? 99_999).toBeLessThan(4_000);
 
-    // 5. Hung child process is forcefully terminated on timeoutMs
     const hangRes = await runProjectScript({
       rootDir: ws,
       command: "node",
