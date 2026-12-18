@@ -358,9 +358,10 @@ describe("src/web/desk/DeskNavigation, DeskDialogs & ContextInspector zero-mock 
     // 1. Touch count badge & reverse locate-turn button
     expect(dom.getByTestId("file-touch-count-src/app.ts").textContent).toContain("1");
     const findTreeRow = (label: string) => {
-      const rows =
-        dom?.getByTestId("workspace-sidebar").querySelectorAll("button.ui-tvc__row") ?? [];
-      const hit = rows.find((r) => r.textContent.includes(label));
+      const rows = Array.from(
+        dom?.getByTestId("workspace-sidebar").querySelectorAll("button.ui-tvc__row") ?? [],
+      );
+      const hit = rows.find((r) => (r.textContent ?? "").includes(label));
       if (!hit) throw new Error(`Missing tree row: ${label}`);
       return hit;
     };
@@ -387,7 +388,7 @@ describe("src/web/desk/DeskNavigation, DeskDialogs & ContextInspector zero-mock 
     expect(backend.rawFetches.some((u) => u.startsWith("/raw/diagram.png?_ts="))).toBe(true);
     expect(
       dom.getByTestId("workspace-file-preview").querySelector("img")?.getAttribute("src"),
-    ).toMatch(/^blob:vitest-/);
+    ).toMatch(/^blob:/);
 
     await dom.click(findTreeRow("report.html"));
     const iframe = dom.getByTestId("workspace-file-preview").querySelector("iframe");
@@ -452,10 +453,9 @@ describe("src/web/desk/DeskNavigation, DeskDialogs & ContextInspector zero-mock 
     if (mirrorBtn) {
       await dom.click(mirrorBtn);
     } else {
-      const fallbackMirror = dom
-        .getByTestId("memory-drawer")
-        .querySelectorAll("button")
-        .find((b) => b.textContent.includes("全局 RULES.md"));
+      const fallbackMirror = Array.from(
+        dom.getByTestId("memory-drawer").querySelectorAll("button"),
+      ).find((b) => (b.textContent ?? "").includes("全局 RULES.md"));
       if (fallbackMirror) await dom.click(fallbackMirror);
     }
     expect(dom.getByTestId("memory-mirror-preview-content").textContent).toContain("只读镜像");

@@ -12,7 +12,9 @@ const extraArgs = strippedDash.filter((arg) => arg !== "--full");
 const hasExplicitProject = extraArgs.some(
   (arg) => arg === "--project" || arg.startsWith("--project="),
 );
-const projectArgs = hasExplicitProject ? [] : ["--project", "unit", "--project", "isolated"];
+const projectArgs = hasExplicitProject
+  ? []
+  : ["--project", "unit", "--project", "web", "--project", "isolated"];
 
 const exitCode = await withFullTestLock("vitest:full", () => {
   const res = spawnSync(

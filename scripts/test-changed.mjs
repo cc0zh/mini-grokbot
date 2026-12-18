@@ -7,7 +7,7 @@ import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VITEST_CLI = path.join(ROOT, "node_modules", "vitest", "vitest.mjs");
-const VITEST_PROJECT_ARGS = ["--project", "unit", "--project", "isolated"];
+const VITEST_PROJECT_ARGS = ["--project", "unit", "--project", "web", "--project", "isolated"];
 const WIN_MAX_RELATED_ARG_CHARS = 20_000;
 
 const FULL_SUITE_RE =
