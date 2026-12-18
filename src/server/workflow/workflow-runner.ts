@@ -22,18 +22,20 @@ import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { createKeyedAsyncMutex } from "../infra/timers.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import { type SkillAssignmentTracker, SkillPolicy } from "../session/session-skills.js";
-import { isMessageExcludedByRewind, type SessionStore } from "../session/session-store.js";
-import type { SessionEnvironment } from "../session/session-types.js";
 import {
   evaluateAndRunVerifyGate,
   forkSnapshotOp,
-  formatInheritedFileReadsBlock,
-  INHERITED_READS_MAX_CHARS,
   mergeSnapshotsOp,
   promoteSnapshotOp,
   refreshSnapshotStateOp,
   requireSnapshots,
   resolveSnapshotExecutionDir,
+} from "../session/session-snapshots.js";
+import { isMessageExcludedByRewind, type SessionStore } from "../session/session-store.js";
+import type { SessionEnvironment } from "../session/session-types.js";
+import {
+  formatInheritedFileReadsBlock,
+  INHERITED_READS_MAX_CHARS,
 } from "../session/subagent-operations.js";
 import { enqueueParentNotice, transitionWorkerLifecycle } from "../session/worker-lifecycle.js";
 import { snapshotBaselineBlobs } from "../workspace/checkpoints.js";

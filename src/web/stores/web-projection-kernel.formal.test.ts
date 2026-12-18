@@ -3,15 +3,16 @@ import type { AttentionItem } from "../../shared/attention-protocol.js";
 import type { DeskSessionSnapshot, DeskSnapshot } from "../../shared/http.js";
 import type { Run } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import { collectVisibleWorkflows, resolveChoiceShortcutAction } from "./desk-update-router.js";
 import {
+  collectVisibleWorkflows,
   createInitialDeskProjectionState,
   type DeskProjectionState,
   type DeskSseCursor,
   evaluateSseCursorFrame,
   reduceDeskProjection,
+  resolveChoiceShortcutAction,
   type SessionSyncRequestMeta,
-} from "./web-projection-kernel.js";
+} from "./desk-projection.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||

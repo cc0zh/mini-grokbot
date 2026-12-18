@@ -1,65 +1,370 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import type { WorkflowNode, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
-import type { DeskRewindPreview } from "../stores/desk-api.js";
-import type { CheckpointAnchorView } from "../stores/desk-view-model.js";
+import { type ReactNode, useMemo, useState } from "react";
+import type {
+  WorkflowBlueprint,
+  WorkflowNode,
+  WorkflowNodeRuntimeState,
+  WorkflowNodeStatus,
+  WorkflowRunStatus,
+  WorkflowRunSummary,
+} from "../../shared/workflow-protocol.js";
 import { stripInternalTaskJargon } from "../stores/parsers.js";
-import {
-  aggregateNodeDisplayStatus,
-  computeBounceSumForEdge,
-  computeNodeDurationText,
-  computeWorkflowLayout,
-  extractNodeStatesForNode,
-} from "../stores/workflow-layout.js";
-import { Badge } from "../ui/badge.js";
-import { Button } from "../ui/button.js";
+import { Badge, type BadgeTone, Button } from "../ui/controls.js";
 import { Icon } from "../ui/icons.js";
-import { CheckpointAnchorBar } from "./CheckpointAnchorBar.js";
-import {
-  formatBranchOptionLabel,
-  WORKFLOW_NODE_STATUS_LABEL,
-  WORKFLOW_STATUS_META,
-} from "./meta.js";
 
-export interface InlineWorkflowBlockProps {
-  readonly run: WorkflowRunSummary;
-  readonly checkpointAnchor: CheckpointAnchorView | null;
-  readonly highlighted: boolean;
-  readonly busyActionId: string | null;
-  readonly onPromoteBranch: (workflowRunId: string, branchKey: string) => void;
-  readonly onDeriveBranch?:
-    | ((params: {
-        topicId: string;
-        workflowTitle: string;
-        branchKey: string;
-        branchLabel: string;
-        snapshotId: string;
-        files: readonly string[];
-      }) => void)
-    | undefined;
-  readonly onCancelWorkflow: (workflowRunId: string) => void;
-  readonly onResumeWorkflow: (workflowRunId: string) => void;
-  readonly onInspectSnapshotDiff: (params: {
-    topicId: string;
-    snapshotId: string;
-    path: string;
-    branchLabel: string;
-  }) => void;
-  readonly onInspectFile: (relPath: string, topicId: string) => void;
-  readonly onPreviewRewind: (
-    checkpointId: string,
-    options?: { mode?: RewindCheckpointMode },
-  ) => Promise<DeskRewindPreview>;
-  readonly onConfirmRewind: (
-    checkpointId: string,
-    options?: {
-      mode?: RewindCheckpointMode;
-      revertMemoryIds?: readonly string[];
-    },
-  ) => Promise<void>;
+const WORKFLOW_STATUS_META: Readonly<
+  Record<WorkflowRunStatus, { readonly label: string; readonly tone: BadgeTone }>
+> = {
+  running: { label: "运行中", tone: "blue" },
+  waiting_human: { label: "待选分支", tone: "amber" },
+  completed: { label: "已合入", tone: "green" },
+  failed: { label: "执行失败", tone: "red" },
+  cancelled: { label: "已取消", tone: "neutral" },
+  dropped: { label: "静默丢弃", tone: "outline" },
+};
+
+const WORKFLOW_NODE_STATUS_LABEL: Readonly<Record<WorkflowNodeStatus, string>> = {
+  pending: "待执行",
+  running: "执行中",
+  waiting_human: "待选分支",
+  passed: "通过",
+  failed: "未通过",
+  skipped: "已跳过",
+  cancelled: "已取消",
+  dropped: "已丢弃",
+};
+
+function formatBranchOptionLabel(branchKey: string, index: number, explicitLabel?: string): string {
+  const letters = ["A", "B", "C", "D"];
+  const suffix = letters[index] ?? String(index + 1);
+  if (branchKey === "branch_1" || branchKey === "a" || branchKey === "plan_a") return "方案 A";
+  if (branchKey === "branch_2" || branchKey === "b" || branchKey === "plan_b") return "方案 B";
+  if (explicitLabel?.trim()) return explicitLabel.trim();
+  return `方案 ${suffix} (${branchKey})`;
 }
+
+type WorkflowRuntimeLike = {
+  readonly blueprint: WorkflowBlueprint;
+  readonly nodeStates: Readonly<Record<string, WorkflowNodeRuntimeState>>;
+  readonly edgeBounces: Readonly<Record<string, number>>;
+};
+
+type WorkflowNodeBox = {
+  readonly nodeId: string;
+  readonly node: WorkflowNode;
+  readonly col: number;
+  readonly lane: number;
+  readonly laneCount: number;
+  readonly branchHint: string | null;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+};
+
+type WorkflowForwardPath = {
+  readonly key: string;
+  readonly fromNodeId: string;
+  readonly toNodeId: string;
+  readonly branchLabel: string | null;
+  readonly d: string;
+};
+
+type WorkflowLoopArc = {
+  readonly edgeId: string;
+  readonly fromNodeId: string;
+  readonly toNodeId: string;
+  readonly maxBounces: number;
+  readonly conditionLabel: string;
+  readonly d: string;
+  readonly badgeX: number;
+  readonly badgeY: number;
+};
+
+type WorkflowTopologyLayout = {
+  readonly width: number;
+  readonly height: number;
+  readonly nodes: readonly WorkflowNodeBox[];
+  readonly forwardPaths: readonly WorkflowForwardPath[];
+  readonly loopArcs: readonly WorkflowLoopArc[];
+};
+
+const NODE_WIDTH = 126;
+const NODE_HEIGHT = 48;
+const COL_GAP = 28;
+const LANE_GAP = 16;
+const PAD_X = 12;
+const PAD_TOP = 18;
+const LOOP_PAD_BOTTOM = 34;
+
+function buildForwardAdjacency(blueprint: WorkflowBlueprint): {
+  readonly adj: Map<string, string[]>;
+  readonly branchHintByNode: Map<string, string>;
+} {
+  const adj = new Map<string, string[]>();
+  const branchHintByNode = new Map<string, string>();
+  for (const n of blueprint.nodes) adj.set(n.nodeId, []);
+
+  for (const edge of blueprint.edges) {
+    if (edge.kind === "next") {
+      adj.get(edge.fromNodeId)?.push(edge.toNodeId);
+    } else if (edge.kind === "fork") {
+      const list = adj.get(edge.fromNodeId);
+      for (const br of edge.branches) {
+        list?.push(br.targetNodeId);
+        branchHintByNode.set(br.targetNodeId, br.label || br.branchKey);
+      }
+    }
+  }
+  return { adj, branchHintByNode };
+}
+
+function propagateBranchHints(
+  blueprint: WorkflowBlueprint,
+  adj: ReadonlyMap<string, readonly string[]>,
+  hints: Map<string, string>,
+): void {
+  const nodeMap = new Map(blueprint.nodes.map((n) => [n.nodeId, n]));
+  for (let pass = 0; pass < blueprint.nodes.length; pass += 1) {
+    for (const [fromId, targets] of adj.entries()) {
+      const hint = hints.get(fromId);
+      if (!hint) continue;
+      for (const toId of targets) {
+        const targetNode = nodeMap.get(toId);
+        if (targetNode && targetNode.kind !== "join" && !hints.has(toId)) {
+          hints.set(toId, hint);
+        }
+      }
+    }
+  }
+}
+
+function computeTopologicalColumns(
+  blueprint: WorkflowBlueprint,
+  adj: ReadonlyMap<string, readonly string[]>,
+): Map<string, number> {
+  const colById = new Map<string, number>();
+  for (const n of blueprint.nodes) colById.set(n.nodeId, 0);
+  const entryCol = colById.get(blueprint.entryNodeId) ?? 0;
+  colById.set(blueprint.entryNodeId, entryCol);
+
+  for (let pass = 0; pass < blueprint.nodes.length; pass += 1) {
+    for (const [fromId, targets] of adj.entries()) {
+      const base = colById.get(fromId) ?? 0;
+      for (const toId of targets) {
+        const prev = colById.get(toId) ?? 0;
+        if (base + 1 > prev) colById.set(toId, base + 1);
+      }
+    }
+  }
+  return colById;
+}
+
+function buildForwardBezier(from: WorkflowNodeBox, to: WorkflowNodeBox): string {
+  const x1 = from.x + from.width;
+  const y1 = from.y + from.height / 2;
+  const x2 = to.x;
+  const y2 = to.y + to.height / 2;
+  const cpx = Math.round((x1 + x2) / 2);
+  return `M ${x1} ${y1} C ${cpx} ${y1}, ${cpx} ${y2}, ${x2} ${y2}`;
+}
+
+function computeWorkflowLayout(blueprint: WorkflowBlueprint): WorkflowTopologyLayout {
+  if (blueprint.nodes.length === 0) {
+    return {
+      width: 584,
+      height: 96,
+      nodes: [],
+      forwardPaths: [],
+      loopArcs: [],
+    };
+  }
+
+  const { adj, branchHintByNode } = buildForwardAdjacency(blueprint);
+  propagateBranchHints(blueprint, adj, branchHintByNode);
+  const colById = computeTopologicalColumns(blueprint, adj);
+
+  const byCol = new Map<number, WorkflowNode[]>();
+  let maxCol = 0;
+  for (const node of blueprint.nodes) {
+    const col = colById.get(node.nodeId) ?? 0;
+    if (col > maxCol) maxCol = col;
+    const bucket = byCol.get(col) ?? [];
+    bucket.push(node);
+    byCol.set(col, bucket);
+  }
+
+  let maxLanes = 1;
+  for (const bucket of byCol.values()) {
+    if (bucket.length > maxLanes) maxLanes = bucket.length;
+  }
+
+  const loopEdges = blueprint.edges.filter((e) => e.kind === "loop");
+  const contentHeight = maxLanes * NODE_HEIGHT + Math.max(0, maxLanes - 1) * LANE_GAP;
+  const totalHeight = PAD_TOP * 2 + contentHeight + (loopEdges.length > 0 ? LOOP_PAD_BOTTOM : 0);
+  const naturalWidth = PAD_X * 2 + (maxCol + 1) * NODE_WIDTH + maxCol * COL_GAP;
+  const totalWidth = Math.max(548, naturalWidth);
+
+  const nodes: WorkflowNodeBox[] = [];
+  const boxById = new Map<string, WorkflowNodeBox>();
+
+  for (let col = 0; col <= maxCol; col += 1) {
+    const bucket = byCol.get(col) ?? [];
+    const colHeight = bucket.length * NODE_HEIGHT + Math.max(0, bucket.length - 1) * LANE_GAP;
+    const startY = PAD_TOP + (contentHeight - colHeight) / 2;
+    const x = PAD_X + col * (NODE_WIDTH + COL_GAP);
+
+    bucket.forEach((node, lane) => {
+      const box: WorkflowNodeBox = {
+        nodeId: node.nodeId,
+        node,
+        col,
+        lane,
+        laneCount: bucket.length,
+        branchHint: branchHintByNode.get(node.nodeId) ?? null,
+        x: Math.round(x),
+        y: Math.round(startY + lane * (NODE_HEIGHT + LANE_GAP)),
+        width: NODE_WIDTH,
+        height: NODE_HEIGHT,
+      };
+      nodes.push(box);
+      boxById.set(node.nodeId, box);
+    });
+  }
+
+  const forwardPaths: WorkflowForwardPath[] = [];
+  for (const edge of blueprint.edges) {
+    if (edge.kind === "next") {
+      const from = boxById.get(edge.fromNodeId);
+      const to = boxById.get(edge.toNodeId);
+      if (from && to) {
+        forwardPaths.push({
+          key: edge.edgeId,
+          fromNodeId: from.nodeId,
+          toNodeId: to.nodeId,
+          branchLabel: null,
+          d: buildForwardBezier(from, to),
+        });
+      }
+    } else if (edge.kind === "fork") {
+      const from = boxById.get(edge.fromNodeId);
+      for (const br of edge.branches) {
+        const to = boxById.get(br.targetNodeId);
+        if (from && to) {
+          forwardPaths.push({
+            key: `${edge.edgeId}:${br.branchKey}`,
+            fromNodeId: from.nodeId,
+            toNodeId: to.nodeId,
+            branchLabel: br.label || br.branchKey,
+            d: buildForwardBezier(from, to),
+          });
+        }
+      }
+    }
+  }
+
+  const loopArcs: WorkflowLoopArc[] = loopEdges.flatMap((edge, idx) => {
+    if (edge.kind !== "loop") return [];
+    const from = boxById.get(edge.fromNodeId);
+    const to = boxById.get(edge.toNodeId);
+    if (!from || !to) return [];
+    const bottomY = Math.max(from.y + from.height, to.y + to.height) + 20 + idx * 10;
+    const x1 = from.x + from.width / 2;
+    const y1 = from.y + from.height;
+    const x2 = to.x + to.width / 2;
+    const y2 = to.y + to.height;
+    const d = `M ${x1} ${y1} C ${x1} ${bottomY}, ${x2} ${bottomY}, ${x2} ${y2}`;
+    return [
+      {
+        edgeId: edge.edgeId,
+        fromNodeId: from.nodeId,
+        toNodeId: to.nodeId,
+        maxBounces: edge.maxBounces,
+        conditionLabel: edge.onCondition === "review_rejected" ? "挑刺打回" : "门禁打回",
+        d,
+        badgeX: Math.round((x1 + x2) / 2),
+        badgeY: Math.round(bottomY - 4),
+      },
+    ];
+  });
+
+  return {
+    width: totalWidth,
+    height: Math.round(totalHeight),
+    nodes,
+    forwardPaths,
+    loopArcs,
+  };
+}
+
+function extractNodeStatesForNode(
+  run: WorkflowRuntimeLike,
+  nodeId: string,
+): WorkflowNodeRuntimeState[] {
+  return Object.values(run.nodeStates).filter((st) => st.nodeId === nodeId);
+}
+
+const STATUS_PRIORITY: Readonly<Record<WorkflowNodeStatus, number>> = {
+  running: 7,
+  waiting_human: 6,
+  failed: 5,
+  passed: 4,
+  pending: 3,
+  skipped: 2,
+  cancelled: 1,
+  dropped: 0,
+};
+
+function aggregateNodeDisplayStatus(
+  states: readonly WorkflowNodeRuntimeState[],
+): WorkflowNodeStatus {
+  if (states.length === 0) return "pending";
+  let best: WorkflowNodeStatus = "pending";
+  let bestRank = -1;
+  for (const st of states) {
+    const rank = STATUS_PRIORITY[st.status];
+    if (rank > bestRank) {
+      bestRank = rank;
+      best = st.status;
+    }
+  }
+  return best;
+}
+
+function computeBounceSumForEdge(run: WorkflowRuntimeLike, edgeId: string): number {
+  let sum = 0;
+  for (const [key, count] of Object.entries(run.edgeBounces)) {
+    if (key === edgeId || key.startsWith(`${edgeId}__`)) sum += count;
+  }
+  return sum;
+}
+
+function computeNodeDurationText(state: WorkflowNodeRuntimeState | undefined): string | null {
+  if (!state?.startedAt) return null;
+  const startMs = Date.parse(state.startedAt);
+  const endMs = state.endedAt ? Date.parse(state.endedAt) : Date.now();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return null;
+  const delta = endMs - startMs;
+  if (delta < 1000) return `${Math.max(1, Math.round(delta))}ms`;
+  return `${(delta / 1000).toFixed(1)}s`;
+}
+
+type DeriveBranchCallback = (params: {
+  topicId: string;
+  workflowTitle: string;
+  branchKey: string;
+  branchLabel: string;
+  snapshotId: string;
+  files: readonly string[];
+}) => void;
+
+type InspectSnapshotDiffCallback = (params: {
+  topicId: string;
+  snapshotId: string;
+  path: string;
+  branchLabel: string;
+}) => void;
 
 function CandidateBranchesDeck({
   run,
@@ -71,8 +376,8 @@ function CandidateBranchesDeck({
   readonly run: WorkflowRunSummary;
   readonly busyActionId: string | null;
   readonly onPromoteBranch: (workflowRunId: string, branchKey: string) => void;
-  readonly onDeriveBranch?: InlineWorkflowBlockProps["onDeriveBranch"];
-  readonly onInspectSnapshotDiff: InlineWorkflowBlockProps["onInspectSnapshotDiff"];
+  readonly onDeriveBranch?: DeriveBranchCallback | undefined;
+  readonly onInspectSnapshotDiff: InspectSnapshotDiffCallback;
 }) {
   if (run.status !== "waiting_human" || run.branches.length === 0) return null;
 
@@ -233,7 +538,17 @@ function SelectedNodeTray({
   );
 }
 
-export function InlineWorkflowBlock(props: InlineWorkflowBlockProps) {
+export function InlineWorkflowBlock(props: {
+  readonly run: WorkflowRunSummary;
+  readonly highlighted: boolean;
+  readonly busyActionId: string | null;
+  readonly checkpointBar?: ReactNode | undefined;
+  readonly onPromoteBranch: (workflowRunId: string, branchKey: string) => void;
+  readonly onDeriveBranch?: DeriveBranchCallback | undefined;
+  readonly onCancelWorkflow: (workflowRunId: string) => void;
+  readonly onResumeWorkflow: (workflowRunId: string) => void;
+  readonly onInspectSnapshotDiff: InspectSnapshotDiffCallback;
+}) {
   const { run } = props;
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const layout = useMemo(() => computeWorkflowLayout(run.blueprint), [run.blueprint]);
@@ -250,7 +565,7 @@ export function InlineWorkflowBlock(props: InlineWorkflowBlockProps) {
       className="ui-alpc"
     >
       <style href="ui-inline-workflow-clean" precedence="default">
-        {css}
+        {workflowCss}
       </style>
       <div className="ui-alpc__head">
         <div className="ui-alpc__title-row">
@@ -367,22 +682,12 @@ export function InlineWorkflowBlock(props: InlineWorkflowBlockProps) {
         onInspectSnapshotDiff={props.onInspectSnapshotDiff}
       />
 
-      {props.checkpointAnchor ? (
-        <div className="ui-alpc__cp">
-          <CheckpointAnchorBar
-            anchor={props.checkpointAnchor}
-            busyActionId={props.busyActionId}
-            onInspectFile={props.onInspectFile}
-            onPreviewRewind={props.onPreviewRewind}
-            onConfirmRewind={props.onConfirmRewind}
-          />
-        </div>
-      ) : null}
+      {props.checkpointBar ? <div className="ui-alpc__cp">{props.checkpointBar}</div> : null}
     </article>
   );
 }
 
-const css = /* css */ `
+const workflowCss = /* css */ `
 .ui-alpc { width: 100%; max-width: 620px; border-radius: var(--aui-radius-lg, 10px); background: var(--aui-surface); box-shadow: var(--aui-shadow-card); overflow: hidden; }
 .ui-alpc[data-highlighted] { box-shadow: 0 0 0 1.5px var(--aui-blue); }
 .ui-alpc__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 13px; border-bottom: 0.5px solid var(--aui-border); }

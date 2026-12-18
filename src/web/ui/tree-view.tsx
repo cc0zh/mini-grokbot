@@ -11,16 +11,6 @@ export type TreeNode = {
   readonly children?: readonly TreeNode[] | undefined;
 };
 
-export type TreeViewProps = {
-  readonly items: readonly TreeNode[];
-  readonly selected?: string | null | undefined;
-  readonly defaultExpanded?: readonly string[] | undefined;
-  readonly onSelect?: ((id: string, node: TreeNode) => void) | undefined;
-  readonly emptyText?: string | undefined;
-  readonly "aria-label"?: string | undefined;
-  readonly className?: string | undefined;
-};
-
 export function TreeView({
   items,
   selected = null,
@@ -29,7 +19,15 @@ export function TreeView({
   emptyText = "空目录",
   "aria-label": ariaLabel,
   className,
-}: TreeViewProps) {
+}: {
+  readonly items: readonly TreeNode[];
+  readonly selected?: string | null | undefined;
+  readonly defaultExpanded?: readonly string[] | undefined;
+  readonly onSelect?: ((id: string, node: TreeNode) => void) | undefined;
+  readonly emptyText?: string | undefined;
+  readonly "aria-label"?: string | undefined;
+  readonly className?: string | undefined;
+}) {
   const [closedIds, setClosedIds] = useState<ReadonlySet<string>>(() => new Set());
   const defaultOpenSet = useMemo(() => new Set(defaultExpanded), [defaultExpanded]);
   const [extraOpenIds, setExtraOpenIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -105,14 +103,14 @@ export function TreeView({
   return (
     <nav aria-label={ariaLabel} className={className}>
       <style href="ui-tree-view-clean" precedence="default">
-        {css}
+        {treeViewCss}
       </style>
       <ul className="ui-tvc">{renderNodes(items, 0)}</ul>
     </nav>
   );
 }
 
-const css = /* css */ `
+const treeViewCss = /* css */ `
 .ui-tvc, .ui-tvc__group { margin: 0; padding: 0; list-style: none; }
 .ui-tvc__group { position: relative; }
 .ui-tvc__group::before { content: ""; position: absolute; top: 2px; bottom: 4px; left: var(--tree-guide-x, 11px); width: 0.5px; background: var(--aui-border-strong); pointer-events: none; }

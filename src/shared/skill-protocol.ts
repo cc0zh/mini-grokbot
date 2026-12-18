@@ -3,7 +3,7 @@ import { z } from "zod";
 export const MAX_NODE_SKILLS = 32;
 const SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
-export const skillOriginSchema = z.enum(["repo", "global", "builtin"]);
+const skillOriginSchema = z.enum(["repo", "global", "builtin"]);
 export type SkillOrigin = z.infer<typeof skillOriginSchema>;
 
 export const skillNameSchema = z

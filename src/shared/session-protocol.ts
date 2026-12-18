@@ -24,7 +24,7 @@ export const MESSAGE_SENDER_KINDS = [
   "workflow",
   "subagent",
 ] as const;
-export const messageSenderKindSchema = z.enum(MESSAGE_SENDER_KINDS);
+const messageSenderKindSchema = z.enum(MESSAGE_SENDER_KINDS);
 export type MessageSenderKind = z.infer<typeof messageSenderKindSchema>;
 
 export const WORKER_STATES = [
@@ -35,7 +35,7 @@ export const WORKER_STATES = [
   "done",
   "stalled",
 ] as const;
-export const workerStateSchema = z.enum(WORKER_STATES);
+const workerStateSchema = z.enum(WORKER_STATES);
 export type WorkerState = z.infer<typeof workerStateSchema>;
 
 export const WORKER_RECEIPT_STATUSES = [
@@ -48,17 +48,17 @@ export const WORKER_RECEIPT_STATUSES = [
 export const workerReceiptStatusSchema = z.enum(WORKER_RECEIPT_STATUSES);
 export type WorkerReceiptStatus = z.infer<typeof workerReceiptStatusSchema>;
 
-export const DESK_RUN_FINISHED_STATUSES = [
+const DESK_RUN_FINISHED_STATUSES = [
   "completed",
   "waiting_user",
   "stalled",
   "error",
   "interrupted",
 ] as const;
-export const deskRunFinishedStatusSchema = z.enum(DESK_RUN_FINISHED_STATUSES);
+const deskRunFinishedStatusSchema = z.enum(DESK_RUN_FINISHED_STATUSES);
 export type DeskRunFinishedStatus = z.infer<typeof deskRunFinishedStatusSchema>;
 
-export const VERIFICATION_STATUSES = ["passed", "failed", "unverified"] as const;
+const VERIFICATION_STATUSES = ["passed", "failed", "unverified"] as const;
 export const verificationStatusSchema = z.enum(VERIFICATION_STATUSES);
 export type VerificationStatus = z.infer<typeof verificationStatusSchema>;
 
@@ -74,14 +74,14 @@ export const RUN_FAILURES = [
   "internal_error",
   "context_overflow",
 ] as const;
-export const runFailureSchema = z.enum(RUN_FAILURES);
+const runFailureSchema = z.enum(RUN_FAILURES);
 export type RunFailure = z.infer<typeof runFailureSchema>;
 
 export const RUN_OWNER_KINDS = ["human", "secretary", "schedule", "system"] as const;
-export const runOwnerKindSchema = z.enum(RUN_OWNER_KINDS);
+const runOwnerKindSchema = z.enum(RUN_OWNER_KINDS);
 export type RunOwnerKind = z.infer<typeof runOwnerKindSchema>;
 
-export const deskUpdateReasonSchema = z.enum([
+const deskUpdateReasonSchema = z.enum([
   "topic_created",
   "topic_updated",
   "message_committed",
@@ -98,8 +98,8 @@ export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
 export const taskLifecycleModeSchema = z.enum(["ephemeral", "long_running"]);
 export type TaskLifecycleMode = z.infer<typeof taskLifecycleModeSchema>;
 
-export const taskTodoStatusSchema = z.enum(["pending", "in_progress", "done"]);
-export type TaskTodoStatus = z.infer<typeof taskTodoStatusSchema>;
+const taskTodoStatusSchema = z.enum(["pending", "in_progress", "done"]);
+type TaskTodoStatus = z.infer<typeof taskTodoStatusSchema>;
 
 export const taskTodoSchema = z.strictObject({
   id,
@@ -109,9 +109,8 @@ export const taskTodoSchema = z.strictObject({
 export type TaskTodo = z.infer<typeof taskTodoSchema>;
 
 export const taskStageVisitStatusSchema = z.enum(["active", "passed", "bounced", "done"]);
-export type TaskStageVisitStatus = z.infer<typeof taskStageVisitStatusSchema>;
 
-export const taskStageVisitSchema = z.strictObject({
+const taskStageVisitSchema = z.strictObject({
   stage: safeNonblankText,
   enteredAt: timestamp,
   status: taskStageVisitStatusSchema,
@@ -120,7 +119,7 @@ export const taskStageVisitSchema = z.strictObject({
 });
 export type TaskStageVisit = z.infer<typeof taskStageVisitSchema>;
 
-export const taskRewoundMessageGroupSchema = z.strictObject({
+const taskRewoundMessageGroupSchema = z.strictObject({
   checkpointId: id,
   anchorMessageId: id.nullable().default(null),
   excludedMessageIds: z.array(id),
@@ -196,7 +195,7 @@ export const messageSchema = z.discriminatedUnion("author", [
   assistantMessageSchema,
 ]);
 
-export const rawLlmUsageSchema = z.strictObject({
+const rawLlmUsageSchema = z.strictObject({
   inputTokens: z.int().nonnegative(),
   outputTokens: z.int().nonnegative(),
   cacheReadTokens: z.int().nonnegative(),
@@ -365,7 +364,6 @@ export type Topic = z.infer<typeof topicSchema>;
 export type WorkerSession = z.infer<typeof workerSessionSchema>;
 export type SecretarySession = z.infer<typeof secretarySessionSchema>;
 export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
-export type DeskRuntimeInfo = z.infer<typeof deskRuntimeInfoSchema>;
 export type DeskBlockedToolAttempt = z.infer<typeof deskBlockedToolAttemptSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
 export type DeskSseDataMap = {

@@ -15,9 +15,9 @@ const safeText = z.string().refine((text) => !text.includes("\0"));
 export const MAX_WORKFLOW_NODES = 24;
 export const MAX_FORK_BRANCHES = 6;
 export const MAX_LOOP_BOUNCES = 5;
-export const SESSION_SLOT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const SESSION_SLOT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const BRANCH_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
-export const WORKFLOW_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const WORKFLOW_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export const workflowPresetIdSchema = z
   .string()
@@ -35,18 +35,16 @@ export const workflowRunStatusSchema = z.enum([
   "cancelled",
 ]);
 
-export const workflowNodeKindSchema = z.enum(["task", "verify_gate", "join"]);
-export const workflowEdgeKindSchema = z.enum(["next", "fork", "loop"]);
-export const workflowVerifyGateOnFailSchema = z.enum(["loop", "silent_drop", "escalate"]);
-export const workflowJoinModeSchema = z.enum([
+const workflowVerifyGateOnFailSchema = z.enum(["loop", "silent_drop", "escalate"]);
+const workflowJoinModeSchema = z.enum([
   "auto_disjoint_merge",
   "human_compare_pick",
   "single_review_promote",
   "silent_drop_if_unverified",
 ]);
-export const workflowWaitPolicySchema = z.enum(["all_settled"]);
-export const workflowLoopConditionSchema = z.enum(["gate_failed", "review_rejected"]);
-export const workflowNodeStatusSchema = z.enum([
+const workflowWaitPolicySchema = z.enum(["all_settled"]);
+const workflowLoopConditionSchema = z.enum(["gate_failed", "review_rejected"]);
+const workflowNodeStatusSchema = z.enum([
   "pending",
   "running",
   "passed",
@@ -57,7 +55,7 @@ export const workflowNodeStatusSchema = z.enum([
   "cancelled",
 ]);
 
-export const workflowSessionSlotSchema = z
+const workflowSessionSlotSchema = z
   .string()
   .regex(SESSION_SLOT_RE, "sessionSlot must match /^[a-z][a-z0-9_-]{0,31}$/");
 
@@ -65,14 +63,14 @@ export const workflowBranchKeySchema = z
   .string()
   .regex(BRANCH_KEY_RE, "branchKey must match /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/");
 
-export const workflowNodeTitleSchema = z
+const workflowNodeTitleSchema = z
   .string()
   .trim()
   .refine((text) => [...text].length >= 2 && [...text].length <= 16 && !text.includes("\0"), {
     message: "workflow node title must be 2 to 16 characters without NUL",
   });
 
-export const workflowVerifyGatePredicateSchema = z.discriminatedUnion("kind", [
+const workflowVerifyGatePredicateSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("script_exit_zero"),
     command: nonblankText,
@@ -88,7 +86,7 @@ export const workflowVerifyGatePredicateSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-export const workflowTaskNodeSchema = z.strictObject({
+const workflowTaskNodeSchema = z.strictObject({
   kind: z.literal("task"),
   nodeId: id,
   title: workflowNodeTitleSchema,
@@ -101,7 +99,7 @@ export const workflowTaskNodeSchema = z.strictObject({
   skills: skillNameListSchema.optional(),
 });
 
-export const workflowVerifyGateNodeSchema = z.strictObject({
+const workflowVerifyGateNodeSchema = z.strictObject({
   kind: z.literal("verify_gate"),
   nodeId: id,
   title: workflowNodeTitleSchema,
@@ -109,7 +107,7 @@ export const workflowVerifyGateNodeSchema = z.strictObject({
   onFail: workflowVerifyGateOnFailSchema.default("escalate"),
 });
 
-export const workflowJoinNodeSchema = z.strictObject({
+const workflowJoinNodeSchema = z.strictObject({
   kind: z.literal("join"),
   nodeId: id,
   title: workflowNodeTitleSchema,
@@ -117,34 +115,34 @@ export const workflowJoinNodeSchema = z.strictObject({
   waitPolicy: workflowWaitPolicySchema.default("all_settled"),
 });
 
-export const workflowNodeSchema = z.discriminatedUnion("kind", [
+const workflowNodeSchema = z.discriminatedUnion("kind", [
   workflowTaskNodeSchema,
   workflowVerifyGateNodeSchema,
   workflowJoinNodeSchema,
 ]);
 
-export const workflowForkBranchSchema = z.strictObject({
+const workflowForkBranchSchema = z.strictObject({
   branchKey: workflowBranchKeySchema,
   label: workflowNodeTitleSchema,
   targetNodeId: id,
   promptOverride: safeText.optional(),
 });
 
-export const workflowNextEdgeSchema = z.strictObject({
+const workflowNextEdgeSchema = z.strictObject({
   kind: z.literal("next"),
   edgeId: id,
   fromNodeId: id,
   toNodeId: id,
 });
 
-export const workflowForkEdgeSchema = z.strictObject({
+const workflowForkEdgeSchema = z.strictObject({
   kind: z.literal("fork"),
   edgeId: id,
   fromNodeId: id,
   branches: z.array(workflowForkBranchSchema).min(2).max(MAX_FORK_BRANCHES),
 });
 
-export const workflowLoopEdgeSchema = z.strictObject({
+const workflowLoopEdgeSchema = z.strictObject({
   kind: z.literal("loop"),
   edgeId: id,
   fromNodeId: id,
@@ -153,7 +151,7 @@ export const workflowLoopEdgeSchema = z.strictObject({
   onCondition: workflowLoopConditionSchema.optional(),
 });
 
-export const workflowEdgeSchema = z.discriminatedUnion("kind", [
+const workflowEdgeSchema = z.discriminatedUnion("kind", [
   workflowNextEdgeSchema,
   workflowForkEdgeSchema,
   workflowLoopEdgeSchema,
@@ -188,7 +186,7 @@ export const workflowNodeRuntimeStateSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
-export const workflowBranchCompareItemSchema = z.strictObject({
+const workflowBranchCompareItemSchema = z.strictObject({
   branchKey: nonblankText,
   label: nonblankText,
   snapshotId: id,
@@ -203,7 +201,7 @@ export const workflowBranchCompareItemSchema = z.strictObject({
   writeSet: z.array(checkpointFileChangeSchema).default([]),
 });
 
-export const workflowDerivedFromSchema = z.strictObject({
+const workflowDerivedFromSchema = z.strictObject({
   snapshotId: id,
   branchKey: nonblankText,
   workflowRunId: id.nullable().default(null),
@@ -240,17 +238,12 @@ export const deskWorkflowActionResponseSchema = z.strictObject({
   backupCheckpointId: id.nullable().optional(),
 });
 
-export type WorkflowDerivedFrom = z.infer<typeof workflowDerivedFromSchema>;
 export type WorkflowPresetId = z.infer<typeof workflowPresetIdSchema>;
 export type WorkflowTriggerSource = z.infer<typeof workflowTriggerSourceSchema>;
 export type WorkflowPresetSource = z.infer<typeof workflowPresetSourceSchema>;
 export type WorkflowRunStatus = z.infer<typeof workflowRunStatusSchema>;
-export type WorkflowNodeKind = z.infer<typeof workflowNodeKindSchema>;
-export type WorkflowEdgeKind = z.infer<typeof workflowEdgeKindSchema>;
 export type WorkflowVerifyGateOnFail = z.infer<typeof workflowVerifyGateOnFailSchema>;
 export type WorkflowJoinMode = z.infer<typeof workflowJoinModeSchema>;
-export type WorkflowWaitPolicy = z.infer<typeof workflowWaitPolicySchema>;
-export type WorkflowLoopCondition = z.infer<typeof workflowLoopConditionSchema>;
 export type WorkflowNodeStatus = z.infer<typeof workflowNodeStatusSchema>;
 export type WorkflowVerifyGatePredicate = z.infer<typeof workflowVerifyGatePredicateSchema>;
 export type WorkflowTaskNode = z.infer<typeof workflowTaskNodeSchema>;
@@ -266,5 +259,3 @@ export type WorkflowBlueprint = z.infer<typeof workflowBlueprintSchema>;
 export type WorkflowNodeRuntimeState = z.infer<typeof workflowNodeRuntimeStateSchema>;
 export type WorkflowBranchCompareItem = z.infer<typeof workflowBranchCompareItemSchema>;
 export type WorkflowRunSummary = z.infer<typeof workflowRunSummarySchema>;
-export type DeskListWorkflowsResponse = z.infer<typeof deskListWorkflowsResponseSchema>;
-export type DeskWorkflowActionResponse = z.infer<typeof deskWorkflowActionResponseSchema>;

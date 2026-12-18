@@ -11,12 +11,7 @@ export const ATTACHMENT_TAG_SOURCE = "\\[attachment:\\s*([0-9a-f]{64})\\s*\\]";
 
 export const sha256HexSchema = z.string().regex(SHA256_HEX_REGEX);
 
-export const rasterImageMimeTypeSchema = z.enum([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-]);
+const rasterImageMimeTypeSchema = z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 export type RasterImageMimeType = z.infer<typeof rasterImageMimeTypeSchema>;
 
 export const deskAttachmentMetaSchema = z.strictObject({

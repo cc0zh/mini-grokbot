@@ -8,17 +8,17 @@ export type SafeWorkspaceRelPath = string & {
   readonly [SAFE_WORKSPACE_REL_PATH_BRAND]: true;
 };
 
-export type NormalizeWorkspacePathResult =
-  | { ok: true; relPath: SafeWorkspaceRelPath }
-  | { ok: false; code: "invalid_path" | "desk_meta_forbidden" };
-
 const DRIVE_PREFIX = /^[a-zA-Z]:/;
 
 /**
  * Normalizes a workspace-relative POSIX path and blocks traversal, absolute paths,
  * drive prefixes, NUL bytes, and reserved `.desk/` metadata paths.
  */
-export function normalizeWorkspaceRelPath(input: string): NormalizeWorkspacePathResult {
+export function normalizeWorkspaceRelPath(
+  input: string,
+):
+  | { ok: true; relPath: SafeWorkspaceRelPath }
+  | { ok: false; code: "invalid_path" | "desk_meta_forbidden" } {
   if (typeof input !== "string" || input.includes("\0")) {
     return { ok: false, code: "invalid_path" };
   }

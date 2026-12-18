@@ -12,7 +12,7 @@ export const memoryKindSchema = z.enum(["rule", "experience"]);
 export const memorySourceSchema = z.enum(["owner", "agent_inferred"]);
 export const memoryStatusSchema = z.enum(["active", "staged", "superseded", "dropped"]);
 export const mainlineMemoryStatusSchema = z.enum(["active", "superseded"]);
-export const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
+const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
 
 export const memorySummaryTextSchema = z
   .string()
@@ -22,7 +22,7 @@ export const memorySummaryTextSchema = z
     message: `summary must be at most ${MAX_MEMORY_SUMMARY_CHARS} characters without NUL`,
   });
 
-export const memoryDetailTextSchema = z
+const memoryDetailTextSchema = z
   .string()
   .refine((text) => [...text].length <= MAX_MEMORY_DETAIL_CHARS && !text.includes("\0"), {
     message: `detail must be at most ${MAX_MEMORY_DETAIL_CHARS} characters without NUL`,

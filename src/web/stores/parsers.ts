@@ -5,15 +5,16 @@ import {
 } from "../../shared/attachment-schemas.js";
 import { DESK_DISPATCH_END_MARKER, DESK_DISPATCH_MARKER } from "../../shared/session-protocol.js";
 import type { WorkspaceEntry } from "../../shared/workspace-protocol.js";
+
 export type ThemeMode = "light" | "dark" | "system";
 export type InspectorTab = "files" | "memory";
 
-interface StoredNavState {
+type StoredNavState = {
   readonly activeThreadId: string;
   readonly selectedTopicId: string;
   readonly inspectorOpen: boolean;
   readonly inspectorTab: InspectorTab;
-}
+};
 
 export interface ParsedDeskDispatch {
   readonly topicId: string;
@@ -23,14 +24,14 @@ export interface ParsedDeskDispatch {
   readonly prompt: string;
 }
 
-interface ParsedDeskUpdateItem {
+type ParsedDeskUpdateItem = {
   readonly kind: string;
   readonly topicId: string;
   readonly topicTitle: string;
   readonly workerSessionId: string;
   readonly content: string;
   readonly checkpointId?: string | undefined;
-}
+};
 
 export interface ParsedDeskUpdates {
   readonly count: number;
@@ -38,14 +39,14 @@ export interface ParsedDeskUpdates {
   readonly summary: string;
 }
 
-interface ParsedDiffLine {
+type ParsedDiffLine = {
   readonly key: string;
   readonly kind: "meta" | "hunk" | "add" | "del" | "ctx";
   readonly oldNum: string;
   readonly newNum: string;
   readonly sigil: string;
   readonly text: string;
-}
+};
 
 export interface WorkspaceHierarchyNode {
   readonly id: string;
@@ -58,6 +59,7 @@ export interface WorkspaceHierarchyNode {
 
 const THEME_STORAGE_KEY = "desk.theme.mode.v1";
 const NAV_STORAGE_KEY = "desk.nav.v3";
+const INSPECTOR_WIDTH_STORAGE_KEY = "desk.inspector.width.v1";
 
 const DISPATCH_ENVELOPE_RE = /^<desk-dispatch\s+([^>]*)>([\s\S]*?)<\/desk-dispatch>$/;
 const UPDATES_ENVELOPE_RE = /^<desk-updates(\b[^>]*)>([\s\S]*?)<\/desk-updates>$/;
@@ -91,8 +93,6 @@ function stripUntrustedEnvelope(raw: string): string {
 function readStr(val: unknown, fallback = ""): string {
   return typeof val === "string" ? val : fallback;
 }
-
-const INSPECTOR_WIDTH_STORAGE_KEY = "desk.inspector.width.v1";
 
 export function parseMessageAttachments(rawText: string): {
   readonly cleanText: string;
@@ -135,15 +135,6 @@ export function stripInternalTaskJargon(text: string): string {
     .replace(/#r_[a-zA-Z0-9_-]+/g, "")
     .replace(/\n\n【审批补充要求】/g, "\n\n补充要求：")
     .trim();
-}
-
-export function formatOpeningDispatchText(raw: string): string {
-  const briefMatch = /^<desk-brief\b[^>]*>([\s\S]*?)<\/desk-brief>\s*([\s\S]*)$/i.exec(raw.trim());
-  if (!briefMatch) return stripInternalTaskJargon(raw);
-  const briefBody = stripInternalTaskJargon(briefMatch[1] ?? "");
-  const taskBody = stripInternalTaskJargon(briefMatch[2] ?? "");
-  if (briefBody && taskBody) return `${briefBody}\n\n${taskBody}`;
-  return taskBody || briefBody;
 }
 
 function parseDispatchJsonObject(

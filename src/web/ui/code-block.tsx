@@ -2,18 +2,6 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-export type CodeBlockProps = {
-  readonly code: string;
-  readonly filename?: string | undefined;
-  readonly showLineNumbers?: boolean | undefined;
-  readonly maxHeight?: number | undefined;
-  readonly highlightLine?: number | undefined;
-  readonly highlightEndLine?: number | undefined;
-  readonly highlightNonce?: number | undefined;
-  readonly testId?: string | undefined;
-  readonly className?: string | undefined;
-};
-
 export function CodeBlock({
   code,
   filename,
@@ -24,13 +12,30 @@ export function CodeBlock({
   highlightNonce,
   testId,
   className,
-}: CodeBlockProps) {
+}: {
+  readonly code: string;
+  readonly filename?: string | undefined;
+  readonly showLineNumbers?: boolean | undefined;
+  readonly maxHeight?: number | undefined;
+  readonly highlightLine?: number | undefined;
+  readonly highlightEndLine?: number | undefined;
+  readonly highlightNonce?: number | undefined;
+  readonly testId?: string | undefined;
+  readonly className?: string | undefined;
+}) {
   const [copied, setCopied] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lines = useMemo(() => {
     const raw = code.split("\n");
     return raw.map((text, idx) => ({ num: idx + 1, text }));
   }, [code]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!highlightLine || !bodyRef.current) return;
@@ -41,14 +46,18 @@ export function CodeBlock({
   const handleCopy = () => {
     void navigator.clipboard?.writeText(code).then(() => {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1300);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1300);
     });
   };
 
   return (
     <div data-testid={testId} className={["ui-cbkc", className].filter(Boolean).join(" ")}>
       <style href="ui-code-block-clean" precedence="default">
-        {css}
+        {codeBlockCss}
       </style>
       <div className="ui-cbkc__head">
         <span className="ui-cbkc__file">{filename ?? "源码"}</span>
@@ -87,7 +96,7 @@ export function CodeBlock({
   );
 }
 
-const css = /* css */ `
+const codeBlockCss = /* css */ `
 .ui-cbkc {
   border-radius: var(--aui-radius-lg, 10px);
   background: var(--surface-1);

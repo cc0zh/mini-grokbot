@@ -59,12 +59,12 @@ export const deskListSchedulesResponseSchema = z.strictObject({
   schedules: z.array(scheduleSchema),
 });
 
-export const deskDeleteScheduleResponseSchema = z.strictObject({
+const deskDeleteScheduleResponseSchema = z.strictObject({
   deleted: z.literal(true),
   scheduleId: id,
 });
 
-export const deskRunScheduleResponseSchema = z.strictObject({
+const deskRunScheduleResponseSchema = z.strictObject({
   schedule: scheduleSchema,
   executed: z.boolean(),
   changed: z.boolean().optional(),

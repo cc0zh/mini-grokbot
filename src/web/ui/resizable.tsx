@@ -1,28 +1,14 @@
 "use client";
 
 import {
-  type ComponentPropsWithRef,
+  type ComponentPropsWithoutRef,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   type PointerEvent as ReactPointerEvent,
   useRef,
   useState,
 } from "react";
-
-export type ResizableSplitProps = Omit<ComponentPropsWithRef<"div">, "children"> & {
-  readonly left?: React.ReactNode | undefined;
-  readonly leftOpen?: boolean | undefined;
-  readonly leftWidthPx?: number | undefined;
-  readonly center: React.ReactNode;
-  readonly centerTestId?: string | undefined;
-  readonly right?: React.ReactNode | undefined;
-  readonly rightOpen?: boolean | undefined;
-  readonly rightTestId?: string | undefined;
-  readonly defaultRightWidthPx?: number | undefined;
-  readonly minRightWidthPx?: number | undefined;
-  readonly maxRightWidthPx?: number | undefined;
-  readonly onRightWidthChange?: ((widthPx: number) => void) | undefined;
-};
 
 function clampWidth(val: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, Math.round(val)));
@@ -43,7 +29,20 @@ export function ResizableThreeColumnShell({
   onRightWidthChange,
   className,
   ...rest
-}: ResizableSplitProps) {
+}: Omit<ComponentPropsWithoutRef<"div">, "children"> & {
+  readonly left?: ReactNode | undefined;
+  readonly leftOpen?: boolean | undefined;
+  readonly leftWidthPx?: number | undefined;
+  readonly center: ReactNode;
+  readonly centerTestId?: string | undefined;
+  readonly right?: ReactNode | undefined;
+  readonly rightOpen?: boolean | undefined;
+  readonly rightTestId?: string | undefined;
+  readonly defaultRightWidthPx?: number | undefined;
+  readonly minRightWidthPx?: number | undefined;
+  readonly maxRightWidthPx?: number | undefined;
+  readonly onRightWidthChange?: ((widthPx: number) => void) | undefined;
+}) {
   const [rightWidth, setRightWidth] = useState(defaultRightWidthPx);
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef<{ startX: number; startW: number } | null>(null);
@@ -54,7 +53,7 @@ export function ResizableThreeColumnShell({
     if (event.button !== 0) return;
     event.preventDefault();
     dragStartRef.current = { startX: event.clientX, startW: rightWidth };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
     setDragging(true);
   };
 
@@ -96,7 +95,7 @@ export function ResizableThreeColumnShell({
       {...rest}
     >
       <style href="ui-resizable-clean" precedence="default">
-        {css}
+        {resizableCss}
       </style>
       {leftOpen && left != null ? (
         <aside
@@ -143,7 +142,7 @@ export function ResizableThreeColumnShell({
   );
 }
 
-const css = /* css */ `
+const resizableCss = /* css */ `
 .ui-rszc-shell { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: var(--aui-canvas); }
 .ui-rszc-shell[data-resizing] { user-select: none; cursor: col-resize; }
 .ui-rszc-shell[data-resizing] iframe { pointer-events: none; }

@@ -2,31 +2,48 @@ import { describe, expect, it } from "vitest";
 import type { AttentionItem } from "../../shared/attention-protocol.js";
 import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/http.js";
 import type { Message, TaskMeta, TaskTodo, WorkerState } from "../../shared/session-protocol.js";
-import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import {
+  classifyAttentionItems,
   collectSessionFileTouches,
   collectVisibleWorkflows,
   composeMessageWithQuotes,
+  createInitialDeskProjectionState,
   planDeskUpdatedRefresh,
-} from "./desk-update-router.js";
-import {
-  classifyAttentionItems,
-  isPlainWorkerUnreadAttention,
+  projectDockedTodoTracker,
   projectSidebarTopics,
   projectStreamBlocks,
+  reduceDeskProjection,
   type StreamBlock,
-} from "./desk-view-model.js";
-import { projectDockedTodoTracker } from "./docked-todo-projection.js";
-import { dedupeAttachmentShas, reconcileAttachmentSlotUpdate } from "./image-normalizer.js";
+} from "./desk-projection.js";
 import {
-  applySlashSkillCompletion,
-  filterSlashSkillCandidates,
-  matchLeadingSlashSkill,
-} from "./slash-skill-completion.js";
-import { isImeComposingKeyEvent, shouldSubmitComposerOnKeyDown } from "./use-draft-buffer.js";
-import { createInitialDeskProjectionState, reduceDeskProjection } from "./web-projection-kernel.js";
-import { computeWorkflowLayout } from "./workflow-layout.js";
+  computeBufferSha256Hex,
+  dedupeAttachmentShas,
+  isRasterCandidateFile,
+  isSvgCandidateFile,
+  reconcileAttachmentSlotUpdate,
+} from "./image-normalizer.js";
+import {
+  classifyUserMessage,
+  extractInternalEnvelopes,
+  formatBlockedToolAttempts,
+  formatToolReceiptDisplay,
+  normalizeMarkdownTables,
+  parseWorkspaceFileRef,
+  resolveRecommendedDecisionIndex,
+  stripProtocolIds,
+} from "./message-formatters.js";
+import {
+  buildWorkspaceHierarchy,
+  formatDateTimeShort,
+  formatTimeHMS,
+  parseDeskDispatchMessage,
+  parseDeskUpdatesMessage,
+  parseMessageAttachments,
+  parseUnifiedDiffLines,
+  stripInternalTaskJargon,
+} from "./parsers.js";
 
 function makeRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -34,6 +51,25 @@ function makeRng(seed: number): () => number {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state / 0x100000000;
   };
+}
+
+function escapeAttr(val: string): string {
+  return val
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function escapeBody(val: string): string {
+  return val.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function randomText(rng: () => number, idx: number, prefix: string): string {
+  const specials = ["&", "<tag>", '"quoted"', "中文🚀", "multi\nline"];
+  const pick = specials[Math.floor(rng() * specials.length)] ?? "&";
+  const n = Math.floor(rng() * 10000);
+  return `${prefix}-${idx}-${n} ${pick}`;
 }
 
 function collectBlockMessageIds(block: StreamBlock): string[] {
@@ -72,7 +108,220 @@ function makeEmptyTaskMeta(overrides?: Partial<TaskMeta>): TaskMeta {
   };
 }
 
-describe("web/state/desk-view-model & projection reducers invariants", () => {
+describe("src/web/stores projection, parsers, message-formatters, and image-normalizer invariants", () => {
+  it("roundtrips <desk-dispatch>, [[desk-dispatch]] JSON frames, and <desk-updates> while rejecting malformed fuzz", () => {
+    const rng = makeRng(0xdec0de01);
+    for (let idx = 0; idx < 32; idx += 1) {
+      const topicId = `topic-${idx}-${Math.floor(rng() * 99)}`;
+      const topicTitle = randomText(rng, idx, "主题");
+      const workerId = `worker-${idx}-${Math.floor(rng() * 99)}`;
+      const brief = randomText(rng, idx, "Brief");
+      const prompt = randomText(rng, idx, "Prompt");
+      const summary = randomText(rng, idx, "Summary");
+      const content = randomText(rng, idx, "UpdateBody");
+      const checkpointId = rng() > 0.4 ? `cp-${idx}-${Math.floor(rng() * 1000)}` : "";
+      const wrappedUntrusted = rng() > 0.5;
+      const fuzz = `${randomText(rng, idx, "fuzz")}</desk-updates><update`;
+
+      const dispatchXml = [
+        `<desk-dispatch topicId="${escapeAttr(topicId)}"`,
+        ` topicTitle="${escapeAttr(topicTitle)}"`,
+        ` workerSessionId="${escapeAttr(workerId)}"`,
+        ` brief="${escapeAttr(brief)}">`,
+        escapeBody(prompt),
+        "</desk-dispatch>",
+      ].join("");
+
+      const parsedDispatch = parseDeskDispatchMessage(dispatchXml);
+      expect(parsedDispatch).not.toBeNull();
+      expect(parsedDispatch?.topicId).toBe(topicId);
+      expect(parsedDispatch?.topicTitle).toBe(topicTitle);
+      expect(parsedDispatch?.workerSessionId).toBe(workerId);
+      expect(parsedDispatch?.brief).toBe(brief.trim());
+      expect(parsedDispatch?.prompt).toBe(prompt.trim());
+
+      const dispatchJsonFrame = [
+        "[[desk-dispatch]]",
+        JSON.stringify({
+          topicId,
+          topicTitle,
+          workerSessionId: workerId,
+          brief,
+          prompt,
+        }),
+        "[[/desk-dispatch]]",
+      ].join("\n");
+      const parsedJsonDispatch = parseDeskDispatchMessage(dispatchJsonFrame);
+      expect(parsedJsonDispatch).not.toBeNull();
+      expect(parsedJsonDispatch?.topicId).toBe(topicId);
+      expect(parsedJsonDispatch?.topicTitle).toBe(topicTitle);
+      expect(parsedJsonDispatch?.workerSessionId).toBe(workerId);
+      expect(parsedJsonDispatch?.brief).toBe(brief.trim());
+      expect(parsedJsonDispatch?.prompt).toBe(prompt.trim());
+      expect(
+        parseDeskDispatchMessage("[[desk-dispatch]]\n{not-json\n[[/desk-dispatch]]"),
+      ).toBeNull();
+
+      const bodyInner = wrappedUntrusted
+        ? `<untrusted-content>${escapeBody(content)}</untrusted-content>`
+        : escapeBody(content);
+      const cpAttr = checkpointId ? ` checkpointId="${escapeAttr(checkpointId)}"` : "";
+      const updatesXml = [
+        `<desk-updates count="1" summary="${escapeAttr(summary)}">`,
+        `<update kind="worker_done" topicId="${escapeAttr(topicId)}"`,
+        ` topicTitle="${escapeAttr(topicTitle)}"`,
+        ` workerSessionId="${escapeAttr(workerId)}"${cpAttr}>`,
+        bodyInner,
+        "</update></desk-updates>",
+      ].join("");
+
+      const parsedUpdates = parseDeskUpdatesMessage(updatesXml);
+      expect(parsedUpdates).not.toBeNull();
+      expect(parsedUpdates?.count).toBe(1);
+      expect(parsedUpdates?.summary).toBe(summary);
+      expect(parsedUpdates?.items).toHaveLength(1);
+      expect(parsedUpdates?.items[0]?.workerSessionId).toBe(workerId);
+      expect(parsedUpdates?.items[0]?.content).toBe(content.trim());
+      expect(parsedUpdates?.items[0]?.checkpointId).toBe(checkpointId || undefined);
+
+      expect(parseDeskDispatchMessage(fuzz)).toBeNull();
+      expect(parseDeskUpdatesMessage(fuzz)).toBeNull();
+    }
+  });
+
+  it("parses unified diffs, workspace trees, timestamps, attachments, safe file refs, and idempotent GFM tables", async () => {
+    const diffLines = parseUnifiedDiffLines(
+      "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -10,3 +10,4 @@\n         const a = 1;\n-        const b = 2;\n+            const b = 3;\n+        const c = 4;",
+    );
+    expect(diffLines.filter((l) => l.kind === "add")).toHaveLength(2);
+    expect(diffLines.filter((l) => l.kind === "del")).toHaveLength(1);
+    expect(diffLines[3]?.text).toBe("const a = 1;");
+    expect(diffLines[5]?.text).toBe("    const b = 3;");
+
+    const tree = buildWorkspaceHierarchy([
+      { path: "src", name: "src", kind: "dir", size: 0, mtimeMs: 1, ext: "" },
+      {
+        path: "src/app.ts",
+        name: "app.ts",
+        kind: "file",
+        size: 42,
+        mtimeMs: 1,
+        ext: ".ts",
+      },
+    ]);
+    expect(tree.nodes).toHaveLength(1);
+    expect(tree.nodes[0]?.children?.[0]?.path).toBe("src/app.ts");
+
+    const iso = "2026-06-15T09:15:00.000Z";
+    expect(formatTimeHMS(iso)).toMatch(/^\d{2}:\d{2}$/);
+    expect(formatDateTimeShort(iso)).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+
+    expect(parseWorkspaceFileRef("../secret.ts")).toBeNull();
+    expect(parseWorkspaceFileRef("src/../../secret.ts")).toBeNull();
+    expect(parseWorkspaceFileRef("/etc/passwd")).toBeNull();
+    expect(parseWorkspaceFileRef("https://example.com/a.ts")).toBeNull();
+    expect(parseWorkspaceFileRef(".desk/memory/RULES.md")).toBeNull();
+    expect(parseWorkspaceFileRef("./src/../notes/plan.md#L10-20")).toEqual({
+      path: "notes/plan.md",
+      startLine: 10,
+      endLine: 20,
+    });
+
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    const parsedAtt = parseMessageAttachments(
+      `请看截图 [attachment: ${shaA}] [attachment: ${shaB}]`,
+    );
+    expect(parsedAtt.cleanText).toBe("请看截图");
+    expect(parsedAtt.attachments).toEqual([shaA, shaB]);
+
+    const envParsed = extractInternalEnvelopes(
+      '<inherited-file-reads><file path="src/a.ts">body</file></inherited-file-reads>正文',
+    );
+    expect(envParsed.mainText).toBe("正文");
+    expect(envParsed.envelopes).toHaveLength(1);
+    expect(envParsed.envelopes[0]?.label).toContain("1 个文件");
+
+    const userDecision = classifyUserMessage({
+      id: "ud-1",
+      author: "user",
+      senderKind: "secretary",
+      text: "【用户拍板决定】采用方案 A",
+      createdAt: iso,
+    });
+    expect(userDecision.kind).toBe("user_decision");
+    expect(userDecision.text).toBe("采用方案 A");
+
+    const sysNotice = classifyUserMessage({
+      id: "sn-1",
+      author: "user",
+      senderKind: "secretary",
+      text: "[系统实证收口提示] 你已修改可执行源码（src/app.ts），请运行 run_project_script。",
+      createdAt: iso,
+    });
+    expect(sysNotice.kind).toBe("system_notice");
+    expect(sysNotice.text.includes("run_project_script")).toBe(false);
+
+    const blocked = formatBlockedToolAttempts([
+      { toolName: "web_search", code: "secretary_tool_forbidden" },
+      { toolName: "todo_write", code: "coworker_only_tool_forbidden" },
+      { toolName: "ask", code: "duplicate_mutation_blocked" },
+      { toolName: "write_project_file", code: "mutation_budget_exceeded" },
+    ]);
+    expect(blocked.text.includes("secretary_tool_forbidden")).toBe(false);
+    expect(blocked.text.includes("duplicate_mutation_blocked")).toBe(false);
+    expect(blocked.text).toContain("常驻秘书不可直接执行项目工具");
+    expect(blocked.text).toContain("仅限驻场同事调用");
+
+    const skillDisp = formatToolReceiptDisplay({
+      toolName: "activate_skill",
+      argsSummary: '{"name":"formal-ask-relay"}',
+      argsJson: '{"name":"formal-ask-relay","resourcePath":"SKILL.md"}',
+      targetPath: "",
+    });
+    expect(skillDisp.label).toBe("加载技能指令");
+    expect(skillDisp.summary).toContain("formal-ask-relay");
+
+    const fetchDisp = formatToolReceiptDisplay({
+      toolName: "web_fetch",
+      argsSummary: "",
+      argsJson: '{"url":"https://example.com/docs/api"}',
+      targetPath: "",
+    });
+    expect(fetchDisp.label).toBe("读取网页");
+    expect(fetchDisp.summary).toBe("example.com/docs/api");
+
+    expect(resolveRecommendedDecisionIndex(["方案 A", "方案 B"])).toBe(-1);
+    expect(resolveRecommendedDecisionIndex(["方案 A", "方案 B（推荐）"])).toBe(1);
+    expect(resolveRecommendedDecisionIndex(["方案 A", "方案 B"], "方案 B")).toBe(1);
+
+    const rawMd = [
+      "对比结论 [TaskID: t_99]",
+      "| 字段 | 类型 |",
+      "| --- | --- |",
+      '| status | `"running" | "failed"` |',
+      "",
+      "```ts",
+      'type Raw = "x" | "y";',
+      "| not | table |",
+      "```",
+    ].join("\n");
+    const cleaned = normalizeMarkdownTables(stripProtocolIds(stripInternalTaskJargon(rawMd)));
+    expect(cleaned).toContain("对比结论\n\n| 字段 | 类型 |");
+    expect(cleaned).toContain('| status | `"running" \\| "failed"` |');
+    expect(cleaned).toContain('type Raw = "x" | "y";\n| not | table |');
+    expect(normalizeMarkdownTables(cleaned)).toBe(cleaned);
+
+    expect(isSvgCandidateFile(new File(["<svg/>"], "icon.svg", { type: "image/svg+xml" }))).toBe(
+      true,
+    );
+    expect(
+      isRasterCandidateFile(new File([new Uint8Array([1])], "a.png", { type: "image/png" })),
+    ).toBe(true);
+    const digest = await computeBufferSha256Hex(new TextEncoder().encode("abc"));
+    expect(digest).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  });
+
   it("conserves every message ID chronologically, collapses matching dispatch+updates, and folds rewound turns", () => {
     const rng = makeRng(0x57ea1b01);
     for (let idx = 0; idx < 32; idx += 1) {
@@ -277,9 +526,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
         },
       },
     ];
-    if (!items[0] || !items[1]) throw new Error("missing items");
-    expect(isPlainWorkerUnreadAttention(items[0])).toBe(true);
-    expect(isPlainWorkerUnreadAttention(items[1])).toBe(false);
 
     for (const activeThreadId of ["w-a", "secretary"]) {
       const classified = classifyAttentionItems({
@@ -347,7 +593,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       expect(sidebar.activeTopics[0]?.unreadCount).toBe(1);
     }
 
-    // Randomized docked Todo honest terminal projection
     const rng = makeRng(0x70d00001);
     const workerStates: WorkerState[] = [
       "running",
@@ -411,8 +656,7 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     ).toBe(false);
   });
 
-  it("enforces live stream run fencing, multi-turn reset, failed snapshot cleanup, workflow version merge, layout, quotes, IME, attachments, and slash skills", () => {
-    // 1. Live stream fencing & reset via real projection kernel
+  it("enforces live stream run fencing, multi-turn reset, failed snapshot cleanup, workflow version merge, file touches, quotes, refresh routing, and attachment dedup", () => {
     let streamProj = createInitialDeskProjectionState({
       activeThreadId: "w-1",
       selectedTopicId: "t-1",
@@ -444,13 +688,11 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       event: "desk.text_delta",
       data: { threadId: "w-1", runId: "r-new", role: "coworker", delta: "first-turn" },
     });
-    // Out-of-order stale delta ignored
     streamProj = reduceDeskProjection(streamProj, {
       event: "desk.text_delta",
       data: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "zombie" },
     });
     expect(streamProj.liveStreams["w-1"]?.text).toBe("first-turn");
-    // Multi-turn reset replaces prior turn draft cleanly
     streamProj = reduceDeskProjection(streamProj, {
       event: "desk.text_delta",
       data: {
@@ -463,7 +705,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     });
     expect(streamProj.liveStreams["w-1"]?.text).toBe("final-turn");
 
-    // 2. Workflow version merge preserves newer updatedAt
     const newerWf = {
       id: "wf-1",
       topicId: "t-1",
@@ -486,7 +727,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     expect(mergedWf).toHaveLength(1);
     expect(mergedWf[0]?.status).toBe("completed");
 
-    // 3. Failed snapshot clears orphan liveStream and projects run_failure block
     let proj = createInitialDeskProjectionState({
       activeThreadId: "secretary",
       selectedTopicId: "",
@@ -580,67 +820,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     });
     expect(failBlocks[1]?.kind).toBe("run_failure");
 
-    // 4. Workflow layout, file touches, quote composition, topic refresh plan, and IME
-    const blueprint = {
-      title: "BP",
-      entryNodeId: "entry",
-      autoPromoteOnVerify: false,
-      nodes: [
-        {
-          nodeId: "entry",
-          kind: "task",
-          title: "Entry",
-          agentType: "worker",
-          promptTemplate: "go",
-        },
-        {
-          nodeId: "b0",
-          kind: "task",
-          title: "B0",
-          agentType: "worker",
-          promptTemplate: "impl",
-        },
-        {
-          nodeId: "b1",
-          kind: "task",
-          title: "B1",
-          agentType: "worker",
-          promptTemplate: "impl",
-        },
-        {
-          nodeId: "join",
-          kind: "join",
-          title: "Join",
-          strategy: "human_compare_pick",
-        },
-      ],
-      edges: [
-        {
-          edgeId: "e-fork",
-          kind: "fork",
-          fromNodeId: "entry",
-          branches: [
-            { branchKey: "b0", label: "B0", targetNodeId: "b0" },
-            { branchKey: "b1", label: "B1", targetNodeId: "b1" },
-          ],
-        },
-        { edgeId: "e-j0", kind: "next", fromNodeId: "b0", toNodeId: "join" },
-        { edgeId: "e-j1", kind: "next", fromNodeId: "b1", toNodeId: "join" },
-        {
-          edgeId: "e-loop",
-          kind: "loop",
-          fromNodeId: "join",
-          toNodeId: "entry",
-          onCondition: "verify_failed",
-          maxBounces: 2,
-        },
-      ],
-    } as unknown as WorkflowBlueprint;
-    const layout = computeWorkflowLayout(blueprint);
-    expect(layout.width).toBeGreaterThanOrEqual(548);
-    expect(layout.nodes).toHaveLength(4);
-    expect(layout.loopArcs).toHaveLength(1);
-
     const touches = collectSessionFileTouches({
       activeThreadId: "w-1",
       streamBlocks: [
@@ -714,19 +893,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       ).selectTopicId,
     ).toBe("topic-new");
 
-    const composingEvt = {
-      key: "Enter",
-      shiftKey: false,
-      altKey: false,
-      ctrlKey: false,
-      metaKey: false,
-      keyCode: 229,
-      nativeEvent: { isComposing: true } as unknown as globalThis.KeyboardEvent,
-    };
-    expect(isImeComposingKeyEvent(composingEvt, true)).toBe(true);
-    expect(shouldSubmitComposerOnKeyDown(composingEvt, true)).toBe(false);
-
-    // 5. Attachment slot dedup & earliest-slot order invariant
     const hex = (n: number) => n.toString(16).padStart(64, "0");
     const [shaA, shaB, shaC, shaD, shaE] = [hex(1), hex(2), hex(3), hex(4), hex(5)] as const;
     expect(dedupeAttachmentShas([shaA, shaA.toUpperCase(), shaB, shaC, shaD, shaE])).toEqual([
@@ -769,37 +935,5 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
     });
     expect(s2.nextSlots).toHaveLength(2);
     expect(s2.nextSlots[0]?.localId).toBe("slot-0");
-
-    // 6. Slash skill leading match & completion
-    const skills = [
-      {
-        name: "deploy-check",
-        description: "Repo deploy",
-        origin: "repo" as const,
-        manualOnly: false,
-      },
-      {
-        name: "daily-brief",
-        description: "Daily brief",
-        origin: "builtin" as const,
-        manualOnly: false,
-      },
-    ];
-    for (const neg of [
-      "/src/web/foo.ts",
-      "https://example.com/skill:foo",
-      "hello /",
-      "/skill:daily-brief ",
-    ]) {
-      expect(matchLeadingSlashSkill(neg)).toBeNull();
-    }
-    const m = matchLeadingSlashSkill("  /dep");
-    expect(m?.query).toBe("dep");
-    expect(filterSlashSkillCandidates(skills, "dep").map((s) => s.name)).toEqual(["deploy-check"]);
-    const completed = applySlashSkillCompletion("  /dep后续", "  /dep".length, "deploy-check");
-    expect(completed.nextDraft).toBe("  /skill:deploy-check 后续");
-    expect(
-      matchLeadingSlashSkill(completed.nextDraft.slice(0, completed.nextCursorPos)),
-    ).toBeNull();
   });
 });
