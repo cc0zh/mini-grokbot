@@ -3,6 +3,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -10,40 +11,29 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
   type Checkpoint,
   type CheckpointFileChange,
   type CheckpointKind,
   checkpointSchema,
-  deskRewindCheckpointPreviewSchema,
   type FileExplainEntry,
   fileExplainEntrySchema,
-  type RewindThreadCut,
 } from "../../shared/workspace-protocol.js";
-import { decodeText, encodeText, stmt } from "../infra/sql-primitives.js";
+import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
-import { diffManifests } from "../infra/workspace-manifest.js";
+import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import {
-  getTaskMeta,
-  isMessageExcludedByRewind,
-  listWorkerThreadIdsByTopic,
-} from "../session/session-store.js";
-import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";
-import { filterManifestByWorkspaceIgnore } from "./workspace-ignore.js";
-import {
-  applyStagedTreeFs,
-  cleanupStageDir,
   ensureWorkspaceDeskDirs,
-  type PreparedTreeStagePlan,
-  prepareManifestTreeStage,
+  filterManifestByWorkspaceIgnore,
   pruneEmptyParents,
   removePathWithRetry,
+  scanWorkspaceManifest,
   storeWorkspaceBlob,
-} from "./workspace-stage.js";
+} from "./workspace-fs.js";
 
-export const CHECKPOINT_SCHEMA_DDL = `
+const CHECKPOINT_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS checkpoints (
     id TEXT PRIMARY KEY NOT NULL,
     topic_id TEXT NOT NULL REFERENCES topics(id),
@@ -78,15 +68,12 @@ export function ensureCheckpointsDdl(db: DatabaseSync): void {
   getSqliteExecutor(db).ensureModuleDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
 }
 
-type Row = Record<string, SQLOutputValue>;
-const nowIso = () => new Date().toISOString();
-
-interface PersistedCheckpointManifest {
+type PersistedCheckpointManifest = {
   id: string;
   topicId: string;
   createdAt: string;
   treeManifest: Record<string, WorkspaceManifestEntry>;
-}
+};
 
 export function snapshotBaselineBlobs(
   rootDir: string | null | undefined,
@@ -119,7 +106,7 @@ function rowToCheckpoint(row: Row): Checkpoint {
   });
 }
 
-function insertCheckpointRow(db: DatabaseSync, cp: Checkpoint): Checkpoint {
+export function insertCheckpoint(db: DatabaseSync, cp: Checkpoint): Checkpoint {
   ensureCheckpointsDdl(db);
   stmt(
     db,
@@ -177,7 +164,7 @@ function cleanCheckpointIntentSummary(text: string, maxChars = 140): string {
     : `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
-interface PreparedCheckpointInput {
+type PreparedCheckpointInput = {
   topicId: string;
   workspacePath?: string | null;
   blobSourceDir?: string | null;
@@ -191,11 +178,8 @@ interface PreparedCheckpointInput {
   intentSummary: string;
   decisionNotes?: string;
   transcript?: unknown;
-}
+};
 
-/**
- * Phase 1 (outside SQLite tx): compute diff, copy CAS blobs, write transcript & manifest JSON.
- */
 export function prepareCheckpointDiffAssets(input: PreparedCheckpointInput): Checkpoint {
   const id = randomUUID();
   const createdAt = nowIso();
@@ -245,13 +229,6 @@ export function prepareCheckpointDiffAssets(input: PreparedCheckpointInput): Che
     transcriptRelPath,
     createdAt,
   });
-}
-
-/**
- * Phase 2 (inside SQLite tx): insert the prepared checkpoint row synchronously.
- */
-export function commitPreparedCheckpoint(db: DatabaseSync, cp: Checkpoint): Checkpoint {
-  return insertCheckpointRow(db, cp);
 }
 
 export function getCheckpointById(db: DatabaseSync, checkpointId: string): Checkpoint | null {
@@ -345,54 +322,48 @@ export function explainProjectFile(
   return { ok: true, path: normalized.relPath, history };
 }
 
-interface PreparedRewindPlan extends PreparedTreeStagePlan {
-  readonly target: Checkpoint;
-}
-
-export function prepareCheckpointRewind(
+export function readCheckpointTreeManifest(
   target: Checkpoint,
   workspacePath: string | null | undefined,
-  precomputedManifest?: Record<string, WorkspaceManifestEntry>,
 ):
-  | { ok: true; plan: PreparedRewindPlan }
+  | { ok: true; treeManifest: Record<string, WorkspaceManifestEntry> }
   | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
-  const loaded = readCheckpointTreeManifest(target, workspacePath);
-  if (!loaded.ok) return loaded;
-  const staged = prepareManifestTreeStage({
-    workspacePath,
-    targetTree: loaded.treeManifest,
-    ...(precomputedManifest ? { currentManifest: precomputedManifest } : {}),
-  });
-  if (!staged.ok) return staged;
-  return { ok: true, plan: { ...staged.plan, target } };
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${target.id}.json`);
+  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
+  try {
+    const parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+      treeManifest?: Record<string, WorkspaceManifestEntry>;
+    };
+    return {
+      ok: true,
+      treeManifest: filterManifestByWorkspaceIgnore(workspacePath, parsed.treeManifest ?? {}),
+    };
+  } catch {
+    return { ok: false, code: "manifest_missing" };
+  }
 }
 
-export function applyPreparedRewindFs(plan: PreparedRewindPlan): {
-  restoredFiles: string[];
-  postRewindManifest: Record<string, WorkspaceManifestEntry>;
-} {
-  const { restoredFiles, postApplyManifest } = applyStagedTreeFs(plan);
-  return { restoredFiles, postRewindManifest: postApplyManifest };
-}
+/* -------------------------------------------------------------------------- */
+/* Two-Phase Rewind / Promotion Crash-Recovery Journal                        */
+/* -------------------------------------------------------------------------- */
 
-export function cleanupPreparedRewindStage(plan: PreparedRewindPlan): void {
-  cleanupStageDir(plan.stageDir);
-}
-
-interface RewindJournalStagedWrite {
+type RewindJournalStagedWrite = {
   readonly relPath: string;
   readonly stageAbs: string;
   readonly targetAbs: string;
   readonly sha256?: string;
-}
+};
 
-interface RewindJournalDeleteItem {
+type RewindJournalDeleteItem = {
   readonly relPath?: string;
   readonly absPath: string;
   readonly rootRealPath: string;
-}
+};
 
-interface RewindCheckpointRecoverySpec {
+type RewindCheckpointRecoverySpec = {
   readonly baselineManifest: Record<string, WorkspaceManifestEntry>;
   readonly targetTree: Record<string, WorkspaceManifestEntry>;
   readonly taskId: string | null;
@@ -400,16 +371,16 @@ interface RewindCheckpointRecoverySpec {
   readonly stage: string | null;
   readonly intentSummary: string;
   readonly decisionNotes: string;
-}
+};
 
-interface RewindJournalPayload {
+type RewindJournalPayload = {
   readonly operation?: "promote" | "rewind";
   readonly workspacePath?: string;
   readonly blobsDir?: string;
   readonly stagedWrites?: ReadonlyArray<RewindJournalStagedWrite>;
   readonly toDelete?: ReadonlyArray<RewindJournalDeleteItem>;
   readonly rewindCheckpointSpec?: RewindCheckpointRecoverySpec;
-}
+};
 
 export function recordRewindJournal(
   db: DatabaseSync,
@@ -441,7 +412,7 @@ export function deleteRewindJournal(db: DatabaseSync, id: string): void {
   stmt(db, "DELETE FROM rewind_journal WHERE id = ?").run(id);
 }
 
-export function listPendingRewindStageDirs(db: DatabaseSync): string[] {
+function listPendingRewindStageDirs(db: DatabaseSync): string[] {
   ensureCheckpointsDdl(db);
   return stmt(db, "SELECT stage_dir FROM rewind_journal")
     .all()
@@ -535,6 +506,24 @@ function applySingleJournalWrite(
   }
 }
 
+function refreshAppliedManifestStats(
+  workspacePath: string,
+  targetTree: Record<string, WorkspaceManifestEntry>,
+): Record<string, WorkspaceManifestEntry> {
+  const refreshed: Record<string, WorkspaceManifestEntry> = { ...targetTree };
+  for (const [relPath, entry] of Object.entries(targetTree)) {
+    const abs = path.join(workspacePath, ...relPath.split("/"));
+    if (!existsSync(abs)) continue;
+    const st = statSync(abs);
+    refreshed[relPath] = {
+      sha256: entry.sha256,
+      size: st.size,
+      mtimeMs: Math.round(st.mtimeMs),
+    };
+  }
+  return refreshed;
+}
+
 function buildRecoveredRewindCheckpoint(
   db: DatabaseSync,
   input: {
@@ -590,24 +579,6 @@ function buildRecoveredRewindCheckpoint(
   });
 }
 
-function refreshAppliedManifestStats(
-  workspacePath: string,
-  targetTree: Record<string, WorkspaceManifestEntry>,
-): Record<string, WorkspaceManifestEntry> {
-  const refreshed: Record<string, WorkspaceManifestEntry> = { ...targetTree };
-  for (const [relPath, entry] of Object.entries(targetTree)) {
-    const abs = path.join(workspacePath, ...relPath.split("/"));
-    if (!existsSync(abs)) continue;
-    const st = statSync(abs);
-    refreshed[relPath] = {
-      sha256: entry.sha256,
-      size: st.size,
-      mtimeMs: Math.round(st.mtimeMs),
-    };
-  }
-  return refreshed;
-}
-
 export function rollForwardRewindJournals(db: DatabaseSync): number {
   ensureCheckpointsDdl(db);
   const rows = stmt(
@@ -648,7 +619,7 @@ export function rollForwardRewindJournals(db: DatabaseSync): number {
       const spName = `rf_journal_${rolled}`;
       db.exec(`SAVEPOINT ${spName}`);
       try {
-        if (recoveredRewindCp) commitPreparedCheckpoint(db, recoveredRewindCp);
+        if (recoveredRewindCp) insertCheckpoint(db, recoveredRewindCp);
         deleteRewindJournal(db, id);
         db.exec(`RELEASE SAVEPOINT ${spName}`);
       } catch (txErr) {
@@ -672,241 +643,40 @@ export function rollForwardRewindJournals(db: DatabaseSync): number {
   return rolled;
 }
 
-export function previewCheckpointRewind(
-  db: DatabaseSync,
-  workspacePath: string | null | undefined,
-  checkpointId: string,
-  precomputedManifest?: Record<string, WorkspaceManifestEntry>,
-):
-  | {
-      ok: true;
-      preview: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
-      anchorMessageId: string | null;
-      keptMessageIds: string[];
-      excludedMessageIds: string[];
-      perThreadCuts: TopicThreadConsistentCut[];
-    }
-  | { ok: false; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
-  const target = getCheckpointById(db, checkpointId);
-  if (!target) return { ok: false, code: "checkpoint_not_found" };
-  if (!workspacePath || !existsSync(workspacePath)) {
-    return { ok: false, code: "workspace_not_bound" };
-  }
-  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${checkpointId}.json`);
-  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
-  let parsed: PersistedCheckpointManifest;
-  try {
-    parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
-  } catch {
-    return { ok: false, code: "manifest_missing" };
-  }
-  const targetTree = parsed.treeManifest ?? {};
-  const currentManifest = precomputedManifest ?? scanWorkspaceManifest(workspacePath);
-  const fileChanges = diffManifests(currentManifest, targetTree).map((f) => ({
-    path: f.path,
-    change: f.change,
-  }));
+function normalizeStagePathForCompare(dirPath: string): string {
+  const resolved = path.resolve(dirPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
-  const perThreadCuts = computeTopicConsistentCut(db, workspacePath, target);
-  const targetCut = target.taskId
-    ? perThreadCuts.find((cut) => cut.threadId === target.taskId)
-    : undefined;
-  const anchorMessageId = targetCut?.anchorMessageId ?? null;
-  const keptMessageIds = targetCut?.keptMessageIds ?? [];
-  const excludedMessageIds = targetCut?.excludedMessageIds ?? [];
-  const totalExcludedCount = perThreadCuts.reduce(
-    (sum, cut) => sum + cut.excludedMessageIds.length,
-    0,
+function cleanupOrphanRewindStages(
+  workspaces: readonly (string | null)[],
+  pendingStageDirs: ReadonlySet<string>,
+): void {
+  for (const ws of workspaces) {
+    if (!ws) continue;
+    const deskDir = path.join(ws, ".desk");
+    if (!existsSync(deskDir)) continue;
+    try {
+      for (const entry of readdirSync(deskDir)) {
+        if (!entry.startsWith(".rewind_stage_")) continue;
+        const full = path.join(deskDir, entry);
+        if (pendingStageDirs.has(normalizeStagePathForCompare(full))) continue;
+        rmSync(full, { recursive: true, force: true });
+      }
+    } catch {
+      // Best-effort cleanup of orphaned staging directories.
+    }
+  }
+}
+
+export function reconcileWorkspaceJournalsAndStages(
+  db: DatabaseSync,
+  workspacePaths: readonly (string | null)[],
+): number {
+  const rolled = rollForwardRewindJournals(db);
+  const pendingStageDirs = new Set(
+    listPendingRewindStageDirs(db).map(normalizeStagePathForCompare),
   );
-  const orderedCuts = targetCut
-    ? [targetCut, ...perThreadCuts.filter((cut) => cut.threadId !== targetCut.threadId)]
-    : perThreadCuts;
-  const excludedSnippets: string[] = [];
-  for (const cut of orderedCuts) {
-    for (const snippet of cut.snippets) {
-      if (excludedSnippets.length >= 6) break;
-      excludedSnippets.push(snippet);
-    }
-    if (excludedSnippets.length >= 6) break;
-  }
-
-  const agentMemories: Array<{ id: string; summary: string; createdAt: string }> = [];
-
-  return {
-    ok: true,
-    anchorMessageId,
-    keptMessageIds,
-    excludedMessageIds,
-    perThreadCuts,
-    preview: deskRewindCheckpointPreviewSchema.parse({
-      dryRun: true,
-      targetCheckpoint: target,
-      fileChanges,
-      excludedMessageCount: totalExcludedCount,
-      excludedMessageSnippets: excludedSnippets,
-      perThreadCuts,
-      agentMemoriesToRevert: agentMemories,
-    }),
-  };
-}
-
-export function readCheckpointTreeManifest(
-  target: Checkpoint,
-  workspacePath: string | null | undefined,
-):
-  | { ok: true; treeManifest: Record<string, WorkspaceManifestEntry> }
-  | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
-  if (!workspacePath || !existsSync(workspacePath)) {
-    return { ok: false, code: "workspace_not_bound" };
-  }
-  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${target.id}.json`);
-  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
-  try {
-    const parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as {
-      treeManifest?: Record<string, WorkspaceManifestEntry>;
-    };
-    return {
-      ok: true,
-      treeManifest: filterManifestByWorkspaceIgnore(workspacePath, parsed.treeManifest ?? {}),
-    };
-  } catch {
-    return { ok: false, code: "manifest_missing" };
-  }
-}
-
-export type TopicThreadConsistentCut = RewindThreadCut;
-
-function formatCutSnippet(
-  role: SQLOutputValue | undefined,
-  rawText: SQLOutputValue | undefined,
-): string | null {
-  const prefix = role === "assistant" ? "[AI]" : "[你]";
-  const clean = String(decodeText(rawText)).replace(/\s+/g, " ").trim().slice(0, 80);
-  return clean ? `${prefix} ${clean}` : null;
-}
-
-function expandKeptWithCompletedTurnReplies(
-  db: DatabaseSync,
-  threadId: string,
-  seedIds: readonly string[],
-): { keptIds: Set<string>; anchorMessageId: string | null } {
-  const seedSet = new Set(seedIds);
-  if (seedSet.size === 0) return { keptIds: seedSet, anchorMessageId: null };
-  const findPairedAsst = stmt(
-    db,
-    `SELECT m.id FROM messages m
-     JOIN runs r ON r.thread_id = m.thread_id AND r.id = m.run_id
-     WHERE m.thread_id = ? AND m.role = 'assistant' AND r.input_message_id = ?`,
-  );
-  for (const msgId of seedIds) {
-    for (const row of findPairedAsst.all(threadId, msgId)) {
-      seedSet.add(String(row.id));
-    }
-  }
-  const ordered = stmt(db, "SELECT id FROM messages WHERE thread_id = ? ORDER BY position ASC")
-    .all(threadId)
-    .map((r) => String(r.id))
-    .filter((id) => seedSet.has(id));
-  return { keptIds: new Set(ordered), anchorMessageId: ordered.at(-1) ?? null };
-}
-
-export function resolveCheckpointKeptMessageIds(
-  db: DatabaseSync,
-  workspacePath: string,
-  target: Checkpoint,
-): { keptIds: Set<string>; anchorMessageId: string | null } {
-  if (!target.taskId) return { keptIds: new Set(), anchorMessageId: null };
-  if (target.transcriptRelPath) {
-    const abs = path.join(workspacePath, ...target.transcriptRelPath.split("/"));
-    if (existsSync(abs)) {
-      try {
-        const raw = JSON.parse(readFileSync(abs, "utf8")) as {
-          messages?: Array<{ id?: unknown }>;
-        };
-        if (Array.isArray(raw.messages)) {
-          const ids = raw.messages
-            .map((m) => (typeof m?.id === "string" ? m.id : null))
-            .filter((id): id is string => Boolean(id));
-          if (ids.length > 0) {
-            return expandKeptWithCompletedTurnReplies(db, target.taskId, ids);
-          }
-        }
-      } catch {
-        // Fallback to DB timestamp lookup below
-      }
-    }
-  }
-  const rows = stmt(
-    db,
-    "SELECT id FROM messages WHERE thread_id = ? AND created_at <= ? ORDER BY position ASC",
-  ).all(target.taskId, target.createdAt);
-  const ids = rows.map((r) => String(r.id));
-  return expandKeptWithCompletedTurnReplies(db, target.taskId, ids);
-}
-
-export function computeTopicConsistentCut(
-  db: DatabaseSync,
-  workspacePath: string,
-  targetCheckpoint: Checkpoint,
-): TopicThreadConsistentCut[] {
-  const workerThreadIds = listWorkerThreadIdsByTopic(db, targetCheckpoint.topicId);
-  const cuts: TopicThreadConsistentCut[] = [];
-
-  for (const threadId of workerThreadIds) {
-    const meta = getTaskMeta(db, threadId);
-    const rows = stmt(
-      db,
-      "SELECT id, text, role, created_at FROM messages WHERE thread_id = ? ORDER BY position ASC",
-    ).all(threadId);
-
-    const excludedMessageIds: string[] = [];
-    const snippets: string[] = [];
-
-    if (targetCheckpoint.taskId && threadId === targetCheckpoint.taskId) {
-      const kept = resolveCheckpointKeptMessageIds(db, workspacePath, targetCheckpoint);
-      for (const row of rows) {
-        const msgId = String(row.id);
-        if (kept.keptIds.has(msgId)) continue;
-        if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
-        excludedMessageIds.push(msgId);
-        if (snippets.length < 6) {
-          const snippet = formatCutSnippet(row.role, row.text);
-          if (snippet) snippets.push(snippet);
-        }
-      }
-      cuts.push({
-        threadId,
-        anchorMessageId: kept.anchorMessageId,
-        keptMessageIds: [...kept.keptIds],
-        excludedMessageIds,
-        snippets,
-      });
-      continue;
-    }
-
-    const keptMessageIds: string[] = [];
-    for (const row of rows) {
-      const msgId = String(row.id);
-      const createdAt = String(row.created_at);
-      if (createdAt <= targetCheckpoint.createdAt) {
-        keptMessageIds.push(msgId);
-        continue;
-      }
-      if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
-      excludedMessageIds.push(msgId);
-      if (snippets.length < 6) {
-        const snippet = formatCutSnippet(row.role, row.text);
-        if (snippet) snippets.push(snippet);
-      }
-    }
-    cuts.push({
-      threadId,
-      anchorMessageId: keptMessageIds.at(-1) ?? null,
-      keptMessageIds,
-      excludedMessageIds,
-      snippets,
-    });
-  }
-
-  return cuts;
+  cleanupOrphanRewindStages(workspacePaths, pendingStageDirs);
+  return rolled;
 }

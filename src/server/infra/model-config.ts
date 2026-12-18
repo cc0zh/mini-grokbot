@@ -119,8 +119,6 @@ function resolveEffectiveEnvView(
   return merged;
 }
 
-export const resolveVisionSupport = ImagePolicy.resolveVisionSupport;
-
 export async function resolveModelConfig(
   rawEnv: NodeJS.ProcessEnv,
   options?: { readonly envFilePath?: string | undefined },

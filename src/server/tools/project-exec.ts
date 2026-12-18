@@ -1,4 +1,4 @@
-import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -14,17 +14,25 @@ import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
   BLOCKED_DESK_PATTERN,
   isForbiddenShellBinary,
+  isPathInsideActivatedSkillScripts,
   parseShellFreeArgv,
+  spawnSafeChild,
+  TOOL_OUTPUT_SPILL_MAX_BYTES,
+  TOOL_OUTPUT_SPILL_REL_DIR,
   TRAVERSAL_PATTERN,
 } from "../infra/exec-argv.js";
 import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import { isPathInsideActivatedSkillScripts } from "../session/session-skills.js";
 import {
+  computeManifestTreeSha256,
+  isBoundWorkspaceDir,
+  resolveVerifiedCowSandboxMounts,
+  scanWorkspaceManifest,
+} from "../workspace/workspace-fs.js";
+import {
+  type DefinedTool,
   defineTool,
   formatJsonToolResult,
-  TOOL_OUTPUT_SPILL_MAX_BYTES,
-  TOOL_OUTPUT_SPILL_REL_DIR,
   truncateToolOutputText,
 } from "./tool-core.js";
 
@@ -71,7 +79,7 @@ const CMD_SKIPPED_TARGETS = new Set(["node", "node.exe", "npm-prefix.js"]);
 const CMD_SKIPPED_VARS = new Set(["NODE_PATH", "PATHEXT", "NODE_EXE", "_PROG"]);
 const UNSAFE_PREFIX_TOKEN_RE = /[%&|<>^();]/;
 
-export interface ProjectExecResult {
+type ProjectExecResult = {
   ok: boolean;
   code?: "workspace_not_bound" | "invalid_command" | "desk_meta_forbidden" | "invalid_path";
   exitCode: number | null;
@@ -85,16 +93,7 @@ export interface ProjectExecResult {
   timedOut: boolean;
   durationMs: number;
   postExecTreeSha256?: string;
-}
-
-export function spawnSafeChild(
-  command: string,
-  args: readonly string[],
-  options?: Omit<SpawnOptions, "shell">,
-): ChildProcess {
-  const { shell: _ignored, ...rest } = (options ?? {}) as SpawnOptions;
-  return spawn(command, args, { ...rest, shell: false });
-}
+};
 
 function isInsideCanonicalDir(canonicalBase: string, canonicalTarget: string): boolean {
   const rel = path.relative(canonicalBase, canonicalTarget);
@@ -131,10 +130,7 @@ function isPathInsideExecRoot(
   return false;
 }
 
-export function buildSanitizedExecEnv(
-  baseEnv: NodeJS.ProcessEnv,
-  projectRoot: string,
-): NodeJS.ProcessEnv {
+function buildSanitizedExecEnv(baseEnv: NodeJS.ProcessEnv, projectRoot: string): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
@@ -279,7 +275,7 @@ function makeExecPermit(): { acquired: true; release: () => void } {
   };
 }
 
-export function acquireExecPermit(
+function acquireExecPermit(
   limit: number,
   signal?: AbortSignal,
 ): Promise<{ acquired: true; release: () => void } | { acquired: false }> {
@@ -416,7 +412,7 @@ function isCandidateTargetFile(resolvedPath: string): boolean {
   return existsSync(resolvedPath) && statSync(resolvedPath).isFile();
 }
 
-export function unwrapWindowsCmdShim(
+function unwrapWindowsCmdShim(
   shimPath: string,
   content: string,
 ): {
@@ -500,7 +496,7 @@ function findWindowsCmdCandidate(
   return null;
 }
 
-export function resolveWindowsNodeCliShim(input: {
+function resolveWindowsNodeCliShim(input: {
   rawBin: string;
   argList: readonly string[];
   rootDir: string;
@@ -1056,7 +1052,7 @@ export async function runProjectScript(input: {
   });
 }
 
-export const runProjectScriptTool = defineTool({
+const runProjectScriptTool = defineTool({
   descriptor: {
     id: "run_project_script",
     label: "运行项目脚本",
@@ -1078,34 +1074,71 @@ export const runProjectScriptTool = defineTool({
     cwd: z.string().trim().min(1).max(260).optional(),
     timeoutMs: z.number().int().min(MIN_EXEC_TIMEOUT_MS).max(MAX_EXEC_TIMEOUT_MS).optional(),
   }),
-  select: ({ runProjectScript, onExecStart, executionRootDir, readonlyMounts, onExecEnd }) => ({
-    runProjectScript,
-    onExecStart,
-    executionRootDir,
-    readonlyMounts,
-    onExecEnd,
+  select: (ctx) => ({
+    workspacePath: ctx.workspacePath ?? null,
+    executionRootDir: ctx.executionRootDir ?? null,
+    readonlyMounts: ctx.readonlyMounts,
+    env: ctx.env,
+    signal: ctx.signal,
+    activatedGlobalSkillDirs: ctx.activatedGlobalSkillDirs,
+    isTurnStale: ctx.isTurnStale,
+    runTappedProjectScript: ctx.runTappedProjectScript,
+    recordObservedScriptRun: ctx.recordObservedScriptRun,
+    onExecStart: ctx.onExecStart,
+    onExecEnd: ctx.onExecEnd,
   }),
-  async execute(
-    { runProjectScript, onExecStart, executionRootDir, readonlyMounts, onExecEnd },
-    parsed,
-  ) {
-    if (!runProjectScript) {
+  async execute(cap, parsed) {
+    const execRoot =
+      cap.executionRootDir && cap.executionRootDir.length > 0
+        ? cap.executionRootDir
+        : cap.workspacePath;
+    if (!execRoot && !cap.runTappedProjectScript) {
       return formatJsonToolResult({ ok: false, code: "workspace_not_bound" });
     }
-    onExecStart?.();
+    cap.onExecStart?.();
     try {
-      return formatJsonToolResult(
-        await runProjectScript({
-          command: parsed.command,
-          ...(parsed.args ? { args: parsed.args } : {}),
-          ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
-          ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
-          ...(executionRootDir ? { executionRootDir } : {}),
-          ...(readonlyMounts ? { readonlyMounts } : {}),
-        }),
-      );
+      if (cap.isTurnStale?.()) {
+        return formatJsonToolResult({ ok: false, code: "stale_epoch" });
+      }
+      const scriptInput = {
+        command: parsed.command,
+        ...(parsed.args ? { args: parsed.args } : {}),
+        ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
+        ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+      };
+      const liveExec = async () => {
+        if (!execRoot) return { ok: false, code: "workspace_not_bound" };
+        const mounts =
+          cap.readonlyMounts ??
+          resolveVerifiedCowSandboxMounts(execRoot, cap.workspacePath ?? execRoot);
+        const skillDirs = cap.activatedGlobalSkillDirs
+          ? [...cap.activatedGlobalSkillDirs]
+          : undefined;
+        const result = await runProjectScript({
+          rootDir: execRoot,
+          ...(mounts.length > 0 ? { readonlyMounts: mounts } : {}),
+          ...scriptInput,
+          ...(cap.signal ? { signal: cap.signal } : {}),
+          ...(skillDirs && skillDirs.length > 0 ? { activatedGlobalSkillDirs: skillDirs } : {}),
+          ...(cap.env ? { env: cap.env } : {}),
+        });
+        if (isBoundWorkspaceDir(execRoot) && result.code !== "workspace_not_bound") {
+          return {
+            ...result,
+            postExecTreeSha256: computeManifestTreeSha256(scanWorkspaceManifest(execRoot)),
+          };
+        }
+        return result;
+      };
+      const res = cap.runTappedProjectScript
+        ? await cap.runTappedProjectScript(scriptInput, liveExec)
+        : await liveExec();
+      cap.recordObservedScriptRun?.(parsed.command, parsed.args, res);
+      return formatJsonToolResult(res);
     } finally {
-      onExecEnd?.();
+      cap.onExecEnd?.();
     }
   },
 });
+
+export const PROJECT_EXEC_TOOLS: readonly DefinedTool[] = Object.freeze([runProjectScriptTool]);

@@ -5,31 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { WORKER_RECEIPT_STATUSES } from "../../shared/session-protocol.js";
-import {
-  dispatchWorkerTool,
-  dispatchWorkflowTool,
-  listTopicsTool,
-  replyWorkerAskTool,
-} from "../tools/control-tools.js";
-import { runProjectScriptTool } from "../tools/project-exec.js";
-import {
-  editProjectFileTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-} from "../tools/project-file-tools.js";
+import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import {
-  askTool,
-  inspectReceiptTool,
-  memoryReadTool,
-  sessionActivityTool,
-  sessionReadTool,
-  sessionStatsTool,
-  spawnSubagentTool,
-} from "../tools/worker-session-tools.js";
-import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
+import { SnapshotMergePolicy } from "../workspace/snapshots.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import { createAgentTurnDriver } from "./session-driver.js";
 import { DispatchPolicy } from "./session-policies.js";
 import {
   createInitialAskRelayState,
@@ -56,23 +36,26 @@ function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean
   return store.mailbox.listWorkerAskRelays(threadId, true).length === 0;
 }
 
-const { tools: unifiedTools, policyView: unifiedPolicyView } = defineToolSet([
-  dispatchWorkerTool,
-  dispatchWorkflowTool,
-  listTopicsTool,
-  replyWorkerAskTool,
-  sessionStatsTool,
-  sessionActivityTool,
-  sessionReadTool,
-  inspectReceiptTool,
-  memoryReadTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-  editProjectFileTool,
-  runProjectScriptTool,
-  spawnSubagentTool,
-  askTool,
+const SETTLEMENT_TOOL_IDS = new Set([
+  "dispatch_worker",
+  "dispatch_workflow",
+  "list_topics",
+  "reply_worker_ask",
+  "session_stats",
+  "session_activity",
+  "session_read",
+  "inspect_receipt",
+  "memory_read",
+  "read_project_file",
+  "write_project_file",
+  "edit_project_file",
+  "run_project_script",
+  "spawn_subagent",
+  "ask",
 ]);
+const { tools: unifiedTools, policyView: unifiedPolicyView } = defineToolSet(
+  ALL_DEFINED_TOOLS.filter((t) => SETTLEMENT_TOOL_IDS.has(t.descriptor.id)),
+);
 
 import {
   makeSseChunksResponse,
@@ -82,8 +65,6 @@ import {
   sseTools,
   type WireReq,
 } from "./driver-test-fixture.js";
-
-const buildRealWorkspaceHooks = (env: NodeJS.ProcessEnv) => createWorkspaceHooks(env);
 
 async function waitForEventPredicate(
   fx: ReturnType<typeof createNarrowRuntimeContextFixture>,
@@ -1118,8 +1099,6 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       return sseText("已完成子代理回执汇总。");
     };
 
-    const workspaceHooks = buildRealWorkspaceHooks(env);
-
     const spawnHarness = () => {
       let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
       let engine!: ReturnType<typeof createSessionTurnEngine>;
@@ -1130,12 +1109,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           unifiedPolicyView,
         ),
         tools: unifiedTools,
-        workspaceHooks,
       });
       fx = createNarrowRuntimeContextFixture({
         driver,
         env,
-        workspaceHooks,
         onDrainMailbox: (target) => engine.drainMailbox(target),
         onSpawnDelegatedTurn: (wid, task, owner, opts) =>
           engine.spawnDelegatedTurn(wid, task, owner, opts),
@@ -1939,7 +1916,6 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       return sseText("默认完成。");
     };
 
-    const workspaceHooks = buildRealWorkspaceHooks(env);
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = createAgentTurnDriver({
@@ -1949,12 +1925,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         unifiedPolicyView,
       ),
       tools: unifiedTools,
-      workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({
       driver,
       env,
-      workspaceHooks,
       onDrainMailbox: (t) => engine.drainMailbox(t),
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),

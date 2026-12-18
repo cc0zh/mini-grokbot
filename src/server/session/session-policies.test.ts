@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { TodoPolicy } from "../../shared/session-protocol.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
@@ -14,7 +15,6 @@ import {
   LivenessPolicy,
   RewindPolicy,
   TextSanitizationPolicy,
-  TodoPolicy,
 } from "./session-policies.js";
 import { ReceiptSynthesisPolicy } from "./session-settlement.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";

@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { ZodError } from "zod";
-import { askTool, memorySearchTool, spawnSubagentTool } from "./worker-session-tools.js";
+import { WORKER_SESSION_TOOLS } from "./worker-session-tools.js";
+
+function requireWorkerSessionTool(id: string) {
+  const tool = WORKER_SESSION_TOOLS.find((t) => t.descriptor.id === id);
+  if (!tool) throw new Error(`Missing worker session tool: ${id}`);
+  return tool;
+}
+const askTool = requireWorkerSessionTool("ask");
+const memorySearchTool = requireWorkerSessionTool("memory_search");
+const spawnSubagentTool = requireWorkerSessionTool("spawn_subagent");
 
 describe("worker-session-tools", () => {
   const memoryCtx = { toolHandlers: { memory_search: (input: unknown) => input } };

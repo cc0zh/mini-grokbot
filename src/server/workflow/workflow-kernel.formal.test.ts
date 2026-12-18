@@ -21,10 +21,15 @@ import {
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import type { WorkspaceManifest, WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
-import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
-import { WorkflowKernel } from "./workflow-kernel.js";
-import { WORKFLOW_PRESETS } from "./workflow-presets.js";
-import type { WorkflowJoinBranchResult, WorkflowVerifyGateReceiptInput } from "./workflow-types.js";
+import {
+  SnapshotMergePolicy,
+  type WorkflowVerifyGateReceiptInput,
+} from "../workspace/snapshots.js";
+import {
+  WORKFLOW_PRESETS,
+  type WorkflowJoinBranchResult,
+  WorkflowKernel,
+} from "./workflow-kernel.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -155,7 +160,10 @@ function* shrinkDagSample<T extends object>(rawSample: T): Iterable<T> {
     yield { ...rawSample, maxBounces: s.maxBounces - 1 };
   }
   if (typeof s.summaryRepeat === "number" && s.summaryRepeat > 10) {
-    yield { ...rawSample, summaryRepeat: Math.max(10, Math.floor(s.summaryRepeat / 2)) };
+    yield {
+      ...rawSample,
+      summaryRepeat: Math.max(10, Math.floor(s.summaryRepeat / 2)),
+    };
   }
   for (const flag of [
     "useScriptGate",
@@ -235,7 +243,14 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
         const targetKind = pickOne(rng, ["entry", "branch_task", "branch_verify"] as const);
         const sourceKind = pickOne(rng, ["join", "post_verify"] as const);
         const maxBounces = 1 + Math.floor(rng() * MAX_LOOP_BOUNCES);
-        return { idx, branchCount, targetBranch, targetKind, sourceKind, maxBounces };
+        return {
+          idx,
+          branchCount,
+          targetBranch,
+          targetKind,
+          sourceKind,
+          maxBounces,
+        };
       },
       (s) => {
         const nodes: WorkflowNode[] = [
@@ -255,7 +270,9 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
           });
           nodes.push(
             makeTaskNode(taskId, `实现${b + 1}`),
-            makeVerifyNode(verifyId, `验核${b + 1}`, { kind: "receipt_status" }),
+            makeVerifyNode(verifyId, `验核${b + 1}`, {
+              kind: "receipt_status",
+            }),
           );
           edges.push(
             {
@@ -312,7 +329,12 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
               fromNodeId: "join_main",
               toNodeId: "post_verify",
             },
-            { kind: "next", edgeId: "e_pf_to_pv", fromNodeId: "post_fix", toNodeId: "post_verify" },
+            {
+              kind: "next",
+              edgeId: "e_pf_to_pv",
+              fromNodeId: "post_fix",
+              toNodeId: "post_verify",
+            },
             {
               kind: "loop",
               edgeId: "e_bad_loop",
@@ -345,7 +367,12 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
               fromNodeId: "join_main",
               toNodeId: "post_verify",
             },
-            { kind: "next", edgeId: "e_pf_to_pv", fromNodeId: "post_fix", toNodeId: "post_verify" },
+            {
+              kind: "next",
+              edgeId: "e_pf_to_pv",
+              fromNodeId: "post_fix",
+              toNodeId: "post_verify",
+            },
             {
               kind: "loop",
               edgeId: "e_post_fix_loop",
@@ -376,7 +403,14 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
         if (secondBranch === firstBranch) secondBranch = (firstBranch + 1) % branchCount;
         const deepInSecond = rng() > 0.5;
         const slotName = `slot_${idx % 7}`;
-        return { idx, branchCount, firstBranch, secondBranch, deepInSecond, slotName };
+        return {
+          idx,
+          branchCount,
+          firstBranch,
+          secondBranch,
+          deepInSecond,
+          slotName,
+        };
       },
       (s) => {
         const nodes: WorkflowNode[] = [
@@ -395,19 +429,38 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
               : {};
           const t2Slot = b === s.secondBranch && s.deepInSecond ? { sessionSlot: s.slotName } : {};
 
-          branches.push({ branchKey, label: `并发分支${b + 1}`, targetNodeId: t1 });
+          branches.push({
+            branchKey,
+            label: `并发分支${b + 1}`,
+            targetNodeId: t1,
+          });
           nodes.push(
             makeTaskNode(t1, `初段${b + 1}`, t1Slot),
             makeTaskNode(t2, `次段${b + 1}`, t2Slot),
           );
           edges.push(
-            { kind: "next", edgeId: `e_${t1}_${t2}`, fromNodeId: t1, toNodeId: t2 },
-            { kind: "next", edgeId: `e_${t2}_join`, fromNodeId: t2, toNodeId: "join_slots" },
+            {
+              kind: "next",
+              edgeId: `e_${t1}_${t2}`,
+              fromNodeId: t1,
+              toNodeId: t2,
+            },
+            {
+              kind: "next",
+              edgeId: `e_${t2}_join`,
+              fromNodeId: t2,
+              toNodeId: "join_slots",
+            },
           );
         }
 
         nodes.push(makeJoinNode("join_slots", "汇流节点", "human_compare_pick"));
-        edges.unshift({ kind: "fork", edgeId: "e_fork_slots", fromNodeId: "entry", branches });
+        edges.unshift({
+          kind: "fork",
+          edgeId: "e_fork_slots",
+          fromNodeId: "entry",
+          branches,
+        });
 
         const conflictRes = WorkflowKernel.validateBlueprint(
           makeBlueprint({
@@ -444,9 +497,24 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
             makeJoinNode("join_seq", "验收汇流", "single_review_promote"),
           ],
           edges: [
-            { kind: "next", edgeId: "e_ab", fromNodeId: "step_a", toNodeId: "step_b" },
-            { kind: "next", edgeId: "e_bc", fromNodeId: "step_b", toNodeId: "step_c" },
-            { kind: "next", edgeId: "e_cj", fromNodeId: "step_c", toNodeId: "join_seq" },
+            {
+              kind: "next",
+              edgeId: "e_ab",
+              fromNodeId: "step_a",
+              toNodeId: "step_b",
+            },
+            {
+              kind: "next",
+              edgeId: "e_bc",
+              fromNodeId: "step_b",
+              toNodeId: "step_c",
+            },
+            {
+              kind: "next",
+              edgeId: "e_cj",
+              fromNodeId: "step_c",
+              toNodeId: "join_seq",
+            },
           ],
         });
         assert.equal(WorkflowKernel.validateBlueprint(sequentialBp).ok, true);
@@ -503,7 +571,10 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
             entryNodeId: "t1",
             nodes: [
               makeTaskNode("t1", "实现任务"),
-              makeVerifyNode("v1", "脚本验核", { kind: "script_exit_zero", command: cmd }),
+              makeVerifyNode("v1", "脚本验核", {
+                kind: "script_exit_zero",
+                command: cmd,
+              }),
             ],
             edges: [{ kind: "next", edgeId: "e1", fromNodeId: "t1", toNodeId: "v1" }],
           });
@@ -523,7 +594,10 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
           entryNodeId: "t1",
           nodes: [
             makeTaskNode("t1", "实现任务"),
-            makeVerifyNode("v1", "文件验核", { kind: "files_exist", paths: [s.badPath] }),
+            makeVerifyNode("v1", "文件验核", {
+              kind: "files_exist",
+              paths: [s.badPath],
+            }),
           ],
           edges: [{ kind: "next", edgeId: "e1", fromNodeId: "t1", toNodeId: "v1" }],
         });
@@ -561,7 +635,14 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
         const maxBounces = 1 + Math.floor(rng() * MAX_LOOP_BOUNCES);
         const branchCount = 2 + Math.floor(rng() * 3);
         const deniedIdx = Math.floor(rng() * CAPABILITY_PACK_IDS.length);
-        return { idx, presetId, useScriptGate, maxBounces, branchCount, deniedIdx };
+        return {
+          idx,
+          presetId,
+          useScriptGate,
+          maxBounces,
+          branchCount,
+          deniedIdx,
+        };
       },
       (s) => {
         const allPacks = [...CAPABILITY_PACK_IDS];
@@ -593,7 +674,11 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
           id: `unauth-pack-${s.idx}`,
           title: `Unauthorized pack ${s.idx}`,
           entryNodeId: "t_unauth",
-          nodes: [makeTaskNode("t_unauth", "越权任务", { capabilityPacks: [deniedPack] })],
+          nodes: [
+            makeTaskNode("t_unauth", "越权任务", {
+              capabilityPacks: [deniedPack],
+            }),
+          ],
           edges: [],
         });
         const unauthRes = WorkflowKernel.validateBlueprint(unauthBp, allowedSubset);
@@ -886,8 +971,18 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
                 makeJoinNode("join_heal", "静默汇流", "silent_drop_if_unverified"),
               ],
               edges: [
-                { kind: "next", edgeId: "e1", fromNodeId: "shadow_fix", toNodeId: "verify_heal" },
-                { kind: "next", edgeId: "e2", fromNodeId: "verify_heal", toNodeId: "join_heal" },
+                {
+                  kind: "next",
+                  edgeId: "e1",
+                  fromNodeId: "shadow_fix",
+                  toNodeId: "verify_heal",
+                },
+                {
+                  kind: "next",
+                  edgeId: "e2",
+                  fromNodeId: "verify_heal",
+                  toNodeId: "join_heal",
+                },
               ],
             });
 
@@ -974,7 +1069,11 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
             sessionSlot: s.sharedCriticSlot,
           }),
           ...(s.insertMidGate
-            ? [makeVerifyNode("gate_pre_impl", "前置门禁", { kind: "receipt_status" })]
+            ? [
+                makeVerifyNode("gate_pre_impl", "前置门禁", {
+                  kind: "receipt_status",
+                }),
+              ]
             : []),
           makeTaskNode("worker_step", "编写实现", {
             agentType: "worker",
@@ -1087,7 +1186,11 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
             sandboxMode: "readonly_shared",
           }),
           ...(s.insertPreForkGate
-            ? [makeVerifyNode("gate_prep", "探查门禁", { kind: "receipt_status" })]
+            ? [
+                makeVerifyNode("gate_prep", "探查门禁", {
+                  kind: "receipt_status",
+                }),
+              ]
             : []),
         ];
         const forkEdges: WorkflowEdge[] = [];
@@ -1113,14 +1216,30 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
           const bk = `branch_${b + 1}`;
           const implId = `impl_${bk}`;
           const gateId = `gate_${bk}`;
-          branches.push({ branchKey: bk, label: `分支${b + 1}`, targetNodeId: implId });
+          branches.push({
+            branchKey: bk,
+            label: `分支${b + 1}`,
+            targetNodeId: implId,
+          });
           forkNodes.push(
             makeTaskNode(implId, `分支实现${b + 1}`, { agentType: "worker" }),
-            makeVerifyNode(gateId, `分支验核${b + 1}`, { kind: "receipt_status" }),
+            makeVerifyNode(gateId, `分支验核${b + 1}`, {
+              kind: "receipt_status",
+            }),
           );
           forkEdges.push(
-            { kind: "next", edgeId: `e_${implId}_${gateId}`, fromNodeId: implId, toNodeId: gateId },
-            { kind: "next", edgeId: `e_${gateId}_join`, fromNodeId: gateId, toNodeId: "join_all" },
+            {
+              kind: "next",
+              edgeId: `e_${implId}_${gateId}`,
+              fromNodeId: implId,
+              toNodeId: gateId,
+            },
+            {
+              kind: "next",
+              edgeId: `e_${gateId}_join`,
+              fromNodeId: gateId,
+              toNodeId: "join_all",
+            },
           );
           forkStates[WorkflowKernel.makeNodeStateKey(implId, bk)] = {
             ...workerState,

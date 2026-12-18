@@ -8,11 +8,10 @@ import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import { TraceStore } from "../infra/trace-store.js";
 import type { MemoryStore } from "../memory/memory.js";
-import type { ScheduleStore } from "../schedule/schedule-store.js";
+import { createScheduleRunner, type ScheduleStore } from "../schedule/schedule-runner.js";
+import { createWorkflowRunner } from "../workflow/workflow-runner.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
-import type { SnapshotStore } from "../workspace/snapshot-store.js";
-import type { VerifyGateWorkspaceHooks } from "../workspace/verify-gate-runner.js";
-import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
+import type { SnapshotStore } from "../workspace/snapshots.js";
 import { createDeskOperations } from "./desk-operations.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { sessionEnvironment } from "./session-policies.js";
@@ -40,12 +39,10 @@ export interface NarrowRuntimeFixtureOptions {
   readonly defaultWorkspacesDir?: string | null;
   readonly traceDir?: string | null;
   readonly skillSessions?: SkillAssignmentTracker;
-  readonly workspace?: WorkspaceEngine;
   readonly snapshots?: SnapshotStore;
   readonly workflows?: WorkflowStore;
   readonly memory?: MemoryStore;
   readonly schedules?: ScheduleStore;
-  readonly workspaceHooks?: VerifyGateWorkspaceHooks;
   readonly attachments?: { has(sha256: string): boolean };
   readonly onDrainMailbox?: (targetThreadId?: string) => void;
   readonly onSpawnDelegatedTurn?: (
@@ -76,7 +73,7 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
   const liveHandles = new LiveHandleRegistry();
   const driver = options.driver ?? createInertTurnDriver();
   const skillSessions = options.skillSessions ?? createInMemorySkillAssignmentTracker();
-  const snapshots = options.snapshots ?? options.workspace?.snapshots;
+  const snapshots = options.snapshots;
   const globalMemoryDir = options.globalMemoryDir ?? env.DESK_GLOBAL_MEMORY_DIR?.trim() ?? null;
   const defaultWorkspacesDir =
     options.defaultWorkspacesDir ?? env.DESK_WORKSPACES_DIR?.trim() ?? null;
@@ -110,14 +107,42 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     }
   };
 
+  const workflowRunner = createWorkflowRunner({
+    store,
+    workflows: options.workflows,
+    snapshots,
+    liveHandles,
+    emitUpdate: events.emitUpdate,
+    env: cleanEnv,
+    skillSessions,
+    isClosed,
+    drainMailbox,
+    runGuarded,
+    spawnDelegatedTurn,
+  });
+
+  const scheduleRunner = createScheduleRunner({
+    store,
+    schedules: options.schedules,
+    memory: options.memory,
+    emitUpdate: events.emitUpdate,
+    isClosed,
+    dispatchWorkflow: workflowRunner.dispatch,
+    spawnScheduledWorkerTurn: (wid, prompt) =>
+      runGuarded("schedule_worker_dispatch", () => spawnDelegatedTurn(wid, prompt, "schedule")),
+  });
+
   const deskOps = createDeskOperations({
     store,
     events,
     emitUpdate: events.emitUpdate,
     env: cleanEnv,
     defaultWorkspacesDir,
+    globalMemoryDir,
+    liveHandles,
     memory: options.memory,
     workflows: options.workflows,
+    getWorkflowController: () => workflowRunner,
     schedules: options.schedules,
     snapshots,
     skillSessions,
@@ -135,7 +160,6 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     snapshots,
     skillSessions,
     workflows: options.workflows,
-    workspaceHooks: options.workspaceHooks,
     isClosed,
     drainMailbox,
     runGuarded,
@@ -149,14 +173,13 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     emitUpdate: events.emitUpdate,
     globalMemoryDir,
     defaultWorkspacesDir,
-    workspace: options.workspace,
     snapshots,
     workflows: options.workflows,
+    createWorkflowController: () => workflowRunner,
     memory: options.memory,
     schedules: options.schedules,
     skillSessions,
     hasAttachment,
-    workspaceHooks: options.workspaceHooks,
   });
 
   const ctx = {
@@ -170,12 +193,12 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     traces,
     liveHandles,
     skillSessions,
-    ...(options.workspace ? { workspace: options.workspace } : {}),
+    workflowRunner,
+    scheduleRunner,
     ...(snapshots ? { snapshots } : {}),
     ...(options.workflows ? { workflows: options.workflows } : {}),
     ...(options.memory ? { memory: options.memory } : {}),
     ...(options.schedules ? { schedules: options.schedules } : {}),
-    ...(options.workspaceHooks ? { workspaceHooks: options.workspaceHooks } : {}),
     hasAttachment,
     admitHuman: (
       threadId: string,
@@ -222,6 +245,13 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     getDeskSnapshot: deskOps.getDeskSnapshot,
     getSessionSnapshot: deskOps.getSessionSnapshot,
     getStageLoopView: deskOps.getStageLoopView,
+    listCheckpoints: deskOps.listCheckpoints,
+    explainFile: deskOps.explainFile,
+    getSnapshotFileDiff: deskOps.getSnapshotFileDiff,
+    rewindCheckpoint: deskOps.rewindCheckpoint,
+    forkCheckpoint: deskOps.forkCheckpoint,
+    promoteFork: deskOps.promoteFork,
+    discardFork: deskOps.discardFork,
     collectSessionContext: deskOps.collectSessionContext,
     listTopicsSummary: deskOps.listTopicsSummary,
     buildSituationSnapshot: deskOps.buildSituationSnapshot,
@@ -253,6 +283,8 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     events,
     liveHandles,
     driver,
+    workflowRunner,
+    scheduleRunner,
     deskOps,
     subagentOps,
     ctx,
@@ -267,7 +299,8 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     },
     close: () => {
       closed = true;
-      options.workflows?.queue.close();
+      scheduleRunner.stop();
+      workflowRunner.close();
       liveHandles.abortAll(new Error("fixture_closed"));
       if (ownsDb) db.close();
     },

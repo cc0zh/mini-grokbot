@@ -13,32 +13,30 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
+import { isPathInsideActivatedSkillScripts } from "../infra/exec-argv.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
-import { dispatchWorkerTool } from "../tools/control-tools.js";
 import { runProjectScript } from "../tools/project-exec.js";
+import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import {
-  activateSkillTool,
-  spawnSubagentTool,
-  todoWriteTool,
-} from "../tools/worker-session-tools.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import { createAgentTurnDriver } from "./session-driver.js";
 import {
   type DiscoveredSkillMeta,
   expandLeadingSkillsForPrompt,
-  isPathInsideActivatedSkillScripts,
   SkillPolicy,
   SkillSessionManager,
 } from "./session-skills.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 
-const { tools, policyView } = defineToolSet([
-  dispatchWorkerTool,
-  spawnSubagentTool,
-  activateSkillTool,
-  todoWriteTool,
+const SKILL_TEST_TOOL_IDS = new Set([
+  "dispatch_worker",
+  "spawn_subagent",
+  "activate_skill",
+  "todo_write",
 ]);
+const { tools, policyView } = defineToolSet(
+  ALL_DEFINED_TOOLS.filter((t) => SKILL_TEST_TOOL_IDS.has(t.descriptor.id)),
+);
 
 import {
   extractLastUserDecoded,
@@ -568,8 +566,6 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       DESK_LLM_RETRY_BASE_MS: "0",
     };
 
-    const workspaceHooks = createWorkspaceHooks(env);
-
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     let engine!: ReturnType<typeof createSessionTurnEngine>;
 
@@ -780,12 +776,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
         policyView,
       ),
       tools,
-      workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({
       driver,
       env,
-      workspaceHooks,
       skillSessions,
       onDrainMailbox: (target) => engine.drainMailbox(target),
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>

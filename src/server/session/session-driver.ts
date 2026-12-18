@@ -17,8 +17,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { DeskBlockedToolAttempt, RawLlmUsage } from "../../shared/session-protocol.js";
-import type { AttachmentCasPort } from "../infra/attachment-cas.js";
-import { ImagePolicy } from "../infra/image-policy.js";
+import type { AttachmentCasStore } from "../infra/attachment-cas.js";
+import { isTreeHashExecTool } from "../infra/exec-argv.js";
 import {
   createTurnThinkSplitter,
   type LlmStreamRetryPolicy,
@@ -36,15 +36,15 @@ import type {
   TraceRawToolCall,
   TurnTraceCollector,
 } from "../infra/trace-store.js";
-import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import { MemoryCompactionPrompt } from "../memory/memory-compaction-policy.js";
-
-import { runProjectScript } from "../tools/project-exec.js";
+import {
+  type MemoryCompactionDistillRequest,
+  type MemoryCompactionDistillResult,
+  MemoryCompactionPrompt,
+} from "../memory/memory-compaction.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
   type DefinedTool,
-  isTreeHashExecTool,
   type ToolContext,
   type ToolPolicyRegistryView,
   type TopicCapabilityRegistry,
@@ -61,21 +61,6 @@ import {
   type WebCapabilityProvider,
   type WebCapabilityProviderOptions,
 } from "../tools/web-tools.js";
-import { resolveVerifiedCowSandboxMounts } from "../workspace/workspace-cow-sandbox.js";
-import type { EditProjectFileInput } from "../workspace/workspace-edit-types.js";
-import {
-  computeManifestTreeSha256,
-  editWorkspaceFile,
-  isBoundWorkspaceDir,
-  listWorkspaceTree,
-  previewWorkspaceFile,
-  readWorkspaceFileRange,
-  readWorkspaceRawFile,
-  scanWorkspaceManifest,
-  writeWorkspaceFile,
-} from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -90,8 +75,6 @@ import type {
   AgentTurnExecutionResult,
   DeskToolActivityEvent,
   EmpiricalTurnEvidence,
-  MemoryCompactionDistillRequest,
-  MemoryCompactionDistillResult,
   ObservedFileMutation,
   ObservedScriptRun,
   PromptVisionLookup,
@@ -101,7 +84,6 @@ import type {
   ToolExecutionCapture,
   TurnPromptContextSpec,
   TurnToolBindingSpec,
-  PromptVisionLookup as VisionHydrationOptions,
 } from "./session-types.js";
 
 const DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS = 5_000;
@@ -926,218 +908,6 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     : { ...base, status: "error", errorMessage: "empty_model_response" };
 }
 
-const RASTER_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
-const MAX_SVG_PREVIEW_BYTES = 256 * 1024;
-const HEADER_PROBE_BYTES = 65_536;
-
-function readSvgTextPreview(wp: string, relPath: string): unknown {
-  const raw = readWorkspaceRawFile(wp, relPath, { maxBytes: MAX_SVG_PREVIEW_BYTES + 1 });
-  if (!raw.ok) return raw;
-  const truncated = raw.size > MAX_SVG_PREVIEW_BYTES;
-  const content = (truncated ? raw.bytes.subarray(0, MAX_SVG_PREVIEW_BYTES) : raw.bytes).toString(
-    "utf8",
-  );
-  return {
-    ok: true,
-    preview: {
-      previewKind: "text" as const,
-      path: raw.path,
-      size: raw.size,
-      mtimeMs: raw.mtimeMs,
-      content,
-      truncated,
-    },
-    totalLines: content.length === 0 ? 0 : content.split(/\r?\n/).length,
-  };
-}
-
-function readRasterProjectImage(params: {
-  readonly wp: string;
-  readonly relPath: string;
-  readonly supportsVision: boolean;
-  readonly attachmentCas?: AttachmentCasPort | undefined;
-  readonly head: Extract<ReturnType<typeof readWorkspaceRawFile>, { ok: true }>;
-  readonly raster: ReturnType<typeof ImagePolicy.inspectRasterImage>;
-}): unknown {
-  const { wp, relPath, supportsVision, attachmentCas, head, raster } = params;
-  const baseMeta = {
-    ok: true,
-    kind: "image",
-    path: head.path,
-    mimeType: raster.mimeType,
-    width: raster.width,
-    height: raster.height,
-    bytes: head.size,
-  };
-  if (!supportsVision) {
-    return { ...baseMeta, visionInjected: false, note: "Current model has vision disabled" };
-  }
-  if (!raster.ok) {
-    return {
-      ...baseMeta,
-      visionInjected: false,
-      limitExceeded: raster.code,
-      note: `Image (${raster.width}x${raster.height}, ${head.size} bytes) exceeds vision limits (max 2000x2000px, <=32MP, <=3538944 bytes). Adjust viewport or downscale via script before reading.`,
-    };
-  }
-  const raw = readWorkspaceRawFile(wp, relPath);
-  if (!raw.ok) return raw;
-  const verified = ImagePolicy.inspectRasterImage(raw.bytes);
-  if (!verified.ok) {
-    return {
-      ok: true,
-      kind: "image",
-      path: raw.path,
-      mimeType: verified.mimeType,
-      width: verified.width,
-      height: verified.height,
-      bytes: raw.bytes.byteLength,
-      visionInjected: false,
-      limitExceeded: verified.code,
-      note: verified.reason,
-    };
-  }
-  const sha256 = attachmentCas
-    ? attachmentCas.putVerifiedImage({
-        bytes: raw.bytes,
-        mimeType: verified.mimeType,
-        width: verified.width,
-        height: verified.height,
-      }).sha256
-    : createHash("sha256").update(raw.bytes).digest("hex");
-  return {
-    __deskToolImage: { mimeType: verified.mimeType, data: raw.bytes.toString("base64") },
-    meta: {
-      ok: true,
-      kind: "image",
-      path: raw.path,
-      mimeType: verified.mimeType,
-      width: verified.width,
-      height: verified.height,
-      bytes: raw.bytes.byteLength,
-      casSha256: sha256,
-      casRef: `cas:${sha256}`,
-      visionInjected: true,
-    },
-  };
-}
-
-function readProjectFileWithVision(params: {
-  readonly topicId: string;
-  readonly wp: string | null;
-  readonly relPath: string;
-  readonly env: NodeJS.ProcessEnv;
-  readonly attachmentCas?: AttachmentCasPort | undefined;
-  readonly options?: { offset?: number; limit?: number; supportsVision?: boolean } | undefined;
-}): unknown {
-  const { topicId, wp, relPath, env, attachmentCas, options } = params;
-  if (!wp) return { ok: false, code: "workspace_not_bound" };
-  const head = readWorkspaceRawFile(wp, relPath, { maxBytes: HEADER_PROBE_BYTES });
-  if (!head.ok) return head;
-  const raster = ImagePolicy.inspectRasterImage(head.bytes, head.size);
-  if (raster.matchedRasterHeader) {
-    return readRasterProjectImage({
-      wp,
-      relPath,
-      supportsVision: options?.supportsVision ?? ImagePolicy.resolveVisionSupport(env),
-      attachmentCas,
-      head,
-      raster,
-    });
-  }
-  if (!raster.isSvgText && RASTER_IMAGE_EXTS.has(head.ext)) {
-    return {
-      ok: false,
-      code: "unsupported_image_format",
-      path: head.path,
-      bytes: head.size,
-      note: raster.reason,
-    };
-  }
-  if (options?.offset !== undefined || options?.limit !== undefined) {
-    return readWorkspaceFileRange(wp, relPath, options);
-  }
-  if (head.ext === ".svg" || raster.isSvgText) return readSvgTextPreview(wp, relPath);
-  const res = previewWorkspaceFile(wp, topicId, relPath);
-  if (res.ok && "content" in res.preview) {
-    const c = res.preview.content;
-    return { ...res, totalLines: c.length === 0 ? 0 : c.split(/\r?\n/).length };
-  }
-  return res;
-}
-
-export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: AttachmentCasPort) {
-  return {
-    listProjectFiles: (_topicId: string, wp: string | null) =>
-      isBoundWorkspaceDir(wp)
-        ? { ok: true, entries: listWorkspaceTree(wp) }
-        : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (
-      topicId: string,
-      wp: string | null,
-      relPath: string,
-      options?: { offset?: number; limit?: number; supportsVision?: boolean },
-    ) => readProjectFileWithVision({ topicId, wp, relPath, env, attachmentCas, options }),
-    writeProjectFile: (_topicId: string, wp: string | null, relPath: string, content: string) =>
-      wp ? writeWorkspaceFile(wp, relPath, content) : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (_topicId: string, wp: string | null, input: EditProjectFileInput) =>
-      wp ? editWorkspaceFile(wp, input.path, input) : { ok: false, code: "workspace_not_bound" },
-    grepProjectFiles: (
-      _topicId: string,
-      wp: string | null,
-      input: {
-        pattern: string;
-        path?: string;
-        glob?: string;
-        caseSensitive?: boolean;
-        maxResults?: number;
-      },
-    ) => (wp ? grepWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" }),
-    findProjectFiles: (
-      _topicId: string,
-      wp: string | null,
-      input: { pattern?: string; path?: string; maxResults?: number },
-    ) => (wp ? findWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" }),
-    runProjectScript: async (
-      wp: string | null,
-      input: {
-        command: string;
-        args?: string[];
-        cwd?: string;
-        timeoutMs?: number;
-        signal?: AbortSignal;
-        executionRootDir?: string | null;
-        readonlyMounts?: readonly CowReadonlyMount[];
-        activatedGlobalSkillDirs?: readonly string[];
-      },
-    ) => {
-      const execRoot =
-        input.executionRootDir && input.executionRootDir.length > 0 ? input.executionRootDir : wp;
-      const readonlyMounts = input.readonlyMounts ?? resolveVerifiedCowSandboxMounts(execRoot, wp);
-      const result = await runProjectScript({
-        rootDir: execRoot,
-        ...(readonlyMounts.length > 0 ? { readonlyMounts } : {}),
-        command: input.command,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-        ...(input.activatedGlobalSkillDirs
-          ? { activatedGlobalSkillDirs: input.activatedGlobalSkillDirs }
-          : {}),
-        env,
-      });
-      if (execRoot && isBoundWorkspaceDir(execRoot) && result.code !== "workspace_not_bound") {
-        return {
-          ...result,
-          postExecTreeSha256: computeManifestTreeSha256(scanWorkspaceManifest(execRoot)),
-        };
-      }
-      return result;
-    },
-  };
-}
-
 interface WorkspaceObservationCollector {
   opSeq: number;
   changedFiles: Set<string>;
@@ -1229,127 +999,14 @@ function resolveMagpieHeadersForRequest(
   };
 }
 
-function buildWorkspaceToolContext(
-  topicId: string,
-  executionRootDir: string | null,
-  signal: AbortSignal,
-  livenessCheck: (() => boolean) | undefined,
-  workspaceHooks: WorkspaceToolHooks | undefined,
-  collector: WorkspaceObservationCollector,
-  externalTape: ExternalTapeResolver | undefined,
-  traceCollector: TurnTraceCollector | undefined,
-  supportsVision: boolean,
-  activatedGlobalSkillDirs?: Set<string>,
-  checkFileWriteFreshness?: Extract<
-    TurnToolBindingSpec,
-    { plane: "data" }
-  >["checkFileWriteFreshness"],
-  readonlyMounts?: Extract<TurnToolBindingSpec, { plane: "data" }>["readonlyMounts"],
-  scriptReadReconciler?: {
-    readonly capturePreScriptReadState?: (() => unknown) | undefined;
-    readonly reconcilePostScriptReadState?: ((preState: unknown) => readonly string[]) | undefined;
-  },
-): Partial<ToolContext> {
-  const unbound = { ok: false, code: "workspace_not_bound" };
-  const stale = { ok: false, code: "stale_epoch" };
-  const isTurnStale = () => signal.aborted || (livenessCheck !== undefined && !livenessCheck());
-  const guardFileMutation = (relPath: string) => {
-    if (isTurnStale()) return stale;
-    const f = checkFileWriteFreshness?.(relPath);
-    return f && !f.ok
-      ? {
-          ok: false,
-          code: f.code,
-          path: f.path,
-          reason: f.reason,
-          receiptId: f.receiptId,
-          error: f.message,
-        }
-      : null;
-  };
-  return {
-    executionRootDir,
-    ...(readonlyMounts ? { readonlyMounts } : {}),
-    supportsVision,
-    listProjectFiles: () =>
-      workspaceHooks ? workspaceHooks.listProjectFiles(topicId, executionRootDir) : unbound,
-    readProjectFile: (relPath, options) =>
-      workspaceHooks
-        ? workspaceHooks.readProjectFile(topicId, executionRootDir, relPath, {
-            ...options,
-            supportsVision: options?.supportsVision ?? supportsVision,
-          })
-        : unbound,
-    writeProjectFile: (relPath, content) => {
-      const blocked = guardFileMutation(relPath);
-      if (blocked) return blocked;
-      const res = workspaceHooks
-        ? workspaceHooks.writeProjectFile(topicId, executionRootDir, relPath, content)
-        : unbound;
-      recordObservedFileChange(collector, relPath, res);
-      return res;
-    },
-    editProjectFile: (editInput) => {
-      const blocked = guardFileMutation(editInput.path);
-      if (blocked) return blocked;
-      const res = workspaceHooks?.editProjectFile
-        ? workspaceHooks.editProjectFile(topicId, executionRootDir, editInput)
-        : unbound;
-      recordObservedFileChange(collector, editInput.path, res);
-      return res;
-    },
-    grepProjectFiles: (grepInput) =>
-      workspaceHooks?.grepProjectFiles
-        ? workspaceHooks.grepProjectFiles(topicId, executionRootDir, grepInput)
-        : unbound,
-    findProjectFiles: (findInput) =>
-      workspaceHooks?.findProjectFiles
-        ? workspaceHooks.findProjectFiles(topicId, executionRootDir, findInput)
-        : unbound,
-    runProjectScript: async (args) => {
-      if (isTurnStale()) return stale;
-      const scriptRoot =
-        args.executionRootDir && args.executionRootDir.length > 0
-          ? args.executionRootDir
-          : executionRootDir;
-      const scriptInput = {
-        command: args.command,
-        ...(args.args ? { args: args.args } : {}),
-        ...(args.cwd ? { cwd: args.cwd } : {}),
-        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-      };
-      const res = await runTappedProjectScript(
-        scriptInput,
-        async () => {
-          if (!workspaceHooks) return unbound;
-          const skillDirs = activatedGlobalSkillDirs?.size
-            ? [...activatedGlobalSkillDirs]
-            : undefined;
-          const effectiveMounts = args.readonlyMounts ?? readonlyMounts;
-          return workspaceHooks.runProjectScript(scriptRoot, {
-            ...scriptInput,
-            signal,
-            ...(effectiveMounts ? { readonlyMounts: effectiveMounts } : {}),
-            ...(skillDirs ? { activatedGlobalSkillDirs: skillDirs } : {}),
-          });
-        },
-        externalTape,
-        traceCollector,
-        { ...scriptReadReconciler, isStale: isTurnStale },
-      );
-      recordObservedScriptRun(collector, args.command, args.args, res);
-      return res;
-    },
-  };
-}
-
 function bindGatedTurnTools(params: {
   request: AgentTurnExecutionRequest;
   toolSpec: TurnToolBindingSpec;
   definedTools: readonly DefinedTool[];
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
-  workspaceHooks: WorkspaceToolHooks | undefined;
+  env: NodeJS.ProcessEnv;
+  attachmentCas: AttachmentCasStore | undefined;
   collector: WorkspaceObservationCollector;
   externalTape: ExternalTapeResolver | undefined;
   supportsVision: boolean;
@@ -1364,7 +1021,8 @@ function bindGatedTurnTools(params: {
     definedTools,
     capabilityRegistry,
     webProvider,
-    workspaceHooks,
+    env,
+    attachmentCas,
     collector,
     externalTape,
     supportsVision,
@@ -1415,7 +1073,46 @@ function bindGatedTurnTools(params: {
     onDecisionLog: (line) => console.log(line),
     ...toolOptions,
   });
+  const stale = { ok: false, code: "stale_epoch" };
+  const isTurnStale = () =>
+    request.signal.aborted || (request.livenessCheck !== undefined && !request.livenessCheck());
+  const guardFileMutation = (relPath: string): Record<string, unknown> | null => {
+    if (isTurnStale()) return stale;
+    const f = toolSpec.checkFileWriteFreshness?.(relPath);
+    return f && !f.ok
+      ? {
+          ok: false,
+          code: f.code,
+          path: f.path,
+          reason: f.reason,
+          receiptId: f.receiptId,
+          error: f.message,
+        }
+      : null;
+  };
   const dataContext: ToolContext = {
+    topicId: toolSpec.topic.id,
+    workspacePath: toolSpec.topic.workspacePath,
+    executionRootDir,
+    ...(toolSpec.readonlyMounts ? { readonlyMounts: toolSpec.readonlyMounts } : {}),
+    supportsVision,
+    ...(attachmentCas ? { attachmentCas } : {}),
+    env,
+    signal: request.signal,
+    ...(toolSpec.activatedGlobalSkillDirs
+      ? { activatedGlobalSkillDirs: toolSpec.activatedGlobalSkillDirs }
+      : {}),
+    isTurnStale,
+    guardFileMutation,
+    recordObservedFileChange: (fallbackPath, res) =>
+      recordObservedFileChange(collector, fallbackPath, res),
+    runTappedProjectScript: (scriptInput, liveExec) =>
+      runTappedProjectScript(scriptInput, liveExec, externalTape, request.traceCollector, {
+        capturePreScriptReadState: toolSpec.capturePreScriptReadState,
+        reconcilePostScriptReadState: toolSpec.reconcilePostScriptReadState,
+        isStale: isTurnStale,
+      }),
+    recordObservedScriptRun: (cmd, args, res) => recordObservedScriptRun(collector, cmd, args, res),
     toolHandlers: toolSpec.toolHandlers,
     ...(toolSpec.listSnapshotFiles && {
       listSnapshotFiles: toolSpec.listSnapshotFiles.bind(toolSpec),
@@ -1437,24 +1134,6 @@ function bindGatedTurnTools(params: {
         externalTape,
         request.traceCollector,
       ),
-    ...buildWorkspaceToolContext(
-      toolSpec.topic.id,
-      executionRootDir,
-      request.signal,
-      request.livenessCheck,
-      workspaceHooks,
-      collector,
-      externalTape,
-      request.traceCollector,
-      supportsVision,
-      toolSpec.activatedGlobalSkillDirs,
-      toolSpec.checkFileWriteFreshness,
-      toolSpec.readonlyMounts,
-      {
-        capturePreScriptReadState: toolSpec.capturePreScriptReadState,
-        reconcilePostScriptReadState: toolSpec.reconcilePostScriptReadState,
-      },
-    ),
     ...(toolSpec.onExecStart && { onExecStart: toolSpec.onExecStart.bind(toolSpec) }),
     ...(toolSpec.onExecEnd && { onExecEnd: toolSpec.onExecEnd.bind(toolSpec) }),
   };
@@ -1473,7 +1152,7 @@ function assembleEnvelopeForSpec(params: {
   promptSpec: TurnPromptContextSpec;
   tools: readonly AgentTool[];
   model: Model<Api>;
-  vision: VisionHydrationOptions;
+  vision: PromptVisionLookup;
 }) {
   const { request, promptSpec, tools, model, vision } = params;
   const modelMeta = { api: model.api, provider: model.provider, id: model.id };
@@ -1549,7 +1228,6 @@ export function createAgentTurnDriver({
   env,
   capabilityRegistry,
   tools: definedTools = [],
-  workspaceHooks,
   attachmentCas,
   externalTape,
   webCapabilityOptions,
@@ -1557,8 +1235,7 @@ export function createAgentTurnDriver({
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   tools?: readonly DefinedTool[] | undefined;
-  workspaceHooks?: WorkspaceToolHooks;
-  attachmentCas?: VisionHydrationOptions["attachmentCas"];
+  attachmentCas?: AttachmentCasStore | undefined;
   externalTape?: ExternalTapeResolver;
   webCapabilityOptions?: WebCapabilityProviderOptions;
 }): AgentTurnDriver {
@@ -1703,7 +1380,7 @@ export function createAgentTurnDriver({
         extraHeaders: magpieHeaders,
       });
       const supportsVision = model.input.includes("image");
-      const vision: VisionHydrationOptions = {
+      const vision: PromptVisionLookup = {
         supportsVision,
         ...(attachmentCas ? { attachmentCas } : {}),
       };
@@ -1713,7 +1390,8 @@ export function createAgentTurnDriver({
         definedTools,
         capabilityRegistry,
         webProvider,
-        workspaceHooks,
+        env,
+        attachmentCas,
         collector,
         externalTape,
         supportsVision,

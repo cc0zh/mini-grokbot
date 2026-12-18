@@ -1,10 +1,20 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { z } from "zod";
+import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
 import {
+  type DeskCreateMemoryBody,
+  type DeskDeleteMemoryResponse,
+  type DeskListMemoryResponse,
+  type DeskOpenMemoryMirrorBody,
+  type DeskUpdateMemoryBody,
   MAX_MEMORY_DETAIL_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
   type MemoryItem,
   type MemoryKind,
+  type MemoryMirrorFile,
   type MemoryScope,
   type MemoryStatus,
   mainlineMemoryStatusSchema,
@@ -12,7 +22,20 @@ import {
   memoryKindSchema,
   memoryScopeSchema,
   memorySourceSchema,
+  memoryStatusSchema,
+  memorySummaryTextSchema,
 } from "../../shared/memory-protocol.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
+import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import {
+  escapePromptData,
+  escapeXmlAttr,
+  type FrozenSessionL1Memory,
+  type MemorySummaryItem,
+  utf8ByteLength,
+} from "../infra/prompt-xml.js";
 import {
   decodeText,
   encodeText,
@@ -29,40 +52,202 @@ import {
 } from "../infra/sqlite-executor.js";
 import {
   buildFtsMatchQuery,
+  canonicalTombstoneSeed,
   tokenizeMemoryText,
   tokenizeToFtsColumn,
 } from "../infra/text-tokenizer.js";
-import type { SessionStore } from "../session/session-store.js";
-import {
-  clearMemoryTombstone,
-  getMemoryFunnelStats,
-  incrementMemoryFunnelStats,
-  isMemoryTombstoned,
-  listMemoryTombstones,
-  MemoryCompactionLedger,
-  type MemoryFunnelIncrement,
-  recordMemoryTombstone,
-} from "./memory-ledger.js";
-import { writeGlobalMemoryMirrorFiles, writeTopicMemoryMirrorFiles } from "./memory-mirror.js";
-import {
-  readAgentMemoryOp,
-  reconcileTopicWatermarkFromMemoryInTx,
-  resolveWorkerL1MemoryInTx,
-  searchAgentMemoryOp,
-  syncMirrorsForScope,
-  writeTopicRuleForWorkerOp,
-} from "./memory-operations.js";
-import {
-  type DirtyMemoryReauditDecision,
-  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
-  type MemoryCompactionPriorRecord,
-  type MemoryDirtyReason,
-  type MemorySearchCandidate,
-  memoryCompactionBatchStatusSchema,
-  memoryDirtyReasonSchema,
-  type SanitizedCompactionCandidate,
-  type StoredMemoryRecord,
-} from "./memory-types.js";
+import type { MemoryFileState } from "../infra/workspace-manifest.js";
+import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
+
+const MAX_LSM_EXPERIENCE_DETAIL_CHARS = 1_500;
+const DEFAULT_L1_MEMORY_BUDGET_BYTES = 7_168;
+const MIN_L1_MEMORY_BUDGET_BYTES = 6_144;
+const MAX_L1_MEMORY_BUDGET_BYTES = 8_192;
+const MEMORY_FILE_SOFT_DIRTY_NOTICE = "[关联文件近期有改动，请以现行文件为准]";
+const READONLY_MIRROR_BANNER =
+  "<!-- 自动生成的只读镜像，请勿直接编辑，修改请使用工作台记忆抽屉 -->";
+
+const memoryDirtyReasonSchema = z.enum(["file_missing", "file_modified"]);
+const memoryCompactionBatchStatusSchema = z.enum(["committed", "rolled_back"]);
+
+const memorySummaryItemSchema = z.strictObject({
+  id: z.string().min(1),
+  scope: memoryScopeSchema,
+  topicId: z.string().min(1).nullable(),
+  kind: memoryKindSchema,
+  summary: memorySummaryTextSchema,
+  source: memorySourceSchema,
+  status: memoryStatusSchema,
+  updatedAt: z.iso.datetime(),
+  relPath: z.string().nullable().optional(),
+  livenessNotice: z.string().nullable().optional(),
+});
+
+type MemoryDirtyReason = z.infer<typeof memoryDirtyReasonSchema>;
+
+export interface MemoryCompactionPriorRecord {
+  readonly id: string;
+  readonly status: "active" | "superseded";
+  readonly supersededBy: string | null;
+  readonly fileSha256: string | null;
+  readonly dirtyReason: MemoryDirtyReason | null;
+  readonly updatedAt: string;
+}
+
+export interface StoredMemoryRecord {
+  readonly item: MemoryItem;
+  readonly keywords: string;
+  readonly relPath: string | null;
+  readonly fileSha256: string | null;
+  readonly dirtyReason: MemoryDirtyReason | null;
+  readonly appearances: number;
+  readonly hitCount: number;
+}
+
+export interface MemoryFunnelStats {
+  readonly scopeKey: string;
+  readonly topicId: string | null;
+  readonly compactionWrites: number;
+  readonly compactionNoops: number;
+  readonly fileHardSkips: number;
+  readonly fileSoftMarks: number;
+  readonly l1Exposures: number;
+  readonly searchExposures: number;
+  readonly readHits: number;
+  readonly tombstoneBlocks: number;
+  readonly updatedAt: string;
+}
+
+export interface MemoryCompactionWatermark {
+  readonly topicId: string;
+  readonly settledSeq: number;
+  readonly compactedSeq: number;
+  readonly unmergedTurns: number;
+  readonly lastMessageRowid: number;
+  readonly compactedMessageRowid: number;
+  readonly updatedAt: string;
+}
+
+export interface SettledMainlineTurnSlice {
+  readonly runId: string;
+  readonly threadId: string;
+  readonly inputMessageId: string;
+  readonly assistantMessageId: string;
+  readonly assistantMessageRowid: number;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly toolCount: number;
+  readonly touchedFiles: readonly string[];
+  readonly completedAt: string;
+}
+
+export interface SanitizedCompactionCandidate {
+  readonly summary: string;
+  readonly detail: string;
+  readonly keywords: string;
+  readonly relPath: string | null;
+  readonly fileSha256: string | null;
+  readonly supersedesIds: readonly string[];
+  readonly redactedSecretsCount: number;
+  readonly originMessageId: string | null;
+}
+
+export interface DirtyMemoryReauditDecision {
+  readonly id: string;
+  readonly action: "archive_missing" | "refresh_sha256" | "superseded_by_candidate";
+  readonly nextSha256: string | null;
+}
+
+type MemoryFileLivenessDecision =
+  | {
+      readonly action: "clean";
+      readonly dirtyReason: null;
+      readonly funnelCounter: null;
+      readonly notice: null;
+    }
+  | {
+      readonly action: "soft_dirty";
+      readonly dirtyReason: "file_modified";
+      readonly funnelCounter: "file_soft_marks";
+      readonly notice: string;
+    }
+  | {
+      readonly action: "hard_skip";
+      readonly dirtyReason: "file_missing";
+      readonly funnelCounter: "file_hard_skips";
+      readonly notice: null;
+    };
+
+interface MemorySearchCandidate<T> {
+  readonly entry: T;
+  readonly status: MemoryStatus;
+  readonly rawBm25: number;
+  readonly keywordsText: string;
+  readonly summaryText: string;
+  readonly detailText: string;
+  readonly relPath: string | null;
+  readonly hitCount: number;
+  readonly updatedAt: string;
+}
+
+interface MemoryL1Candidate {
+  readonly summaryItem: MemorySummaryItem;
+  readonly keywordsText: string;
+  readonly detailText: string;
+  readonly hitCount: number;
+}
+
+type ListMemoryFilter = {
+  scope?: MemoryScope | "all";
+  topicId?: string;
+  kind?: MemoryKind | "all";
+  status?: MemoryStatus | "all";
+  q?: string;
+  limit?: number;
+};
+
+type MemoryFunnelIncrement = {
+  readonly scope: MemoryScope;
+  readonly topicId?: string | null;
+  readonly compactionWrites?: number;
+  readonly compactionNoops?: number;
+  readonly fileHardSkips?: number;
+  readonly fileSoftMarks?: number;
+  readonly l1Exposures?: number;
+  readonly searchExposures?: number;
+  readonly readHits?: number;
+  readonly tombstoneBlocks?: number;
+};
+
+type MemoryTopicStoreView = {
+  transaction<T>(fn: () => T, mode?: "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE" | "BEGIN"): T;
+  getTopic(
+    topicId: string,
+  ): { readonly id: string; readonly title: string; readonly workspacePath: string | null } | null;
+};
+
+type MemoryWorkerL1StoreView = MemoryTopicStoreView & {
+  readonly sessions: {
+    getFrozenL1Memory(threadId: string): FrozenSessionL1Memory | null;
+    setFrozenL1Memory(threadId: string, snapshot: FrozenSessionL1Memory): void;
+  };
+};
+
+type MemoryFencedStoreView = MemoryTopicStoreView & {
+  fencedTransaction<T>(
+    fence: EpochFenceToken,
+    fn: () => T,
+  ): { readonly committed: true; readonly value: T } | { readonly committed: false };
+};
+
+type MirrorSyncDeps = {
+  readonly store: MemoryTopicStoreView;
+  readonly globalMemoryDir: string | null;
+};
+
+type MemoryMutationDeps = MirrorSyncDeps & {
+  readonly emitUpdate: DeskEventBus["emitUpdate"];
+};
 
 const memoryScopes = sqlEnumList(memoryScopeSchema.options);
 const memoryKinds = sqlEnumList(memoryKindSchema.options);
@@ -71,7 +256,7 @@ const memoryStatuses = sqlEnumList(mainlineMemoryStatusSchema.options);
 const memoryDirtyReasons = sqlEnumList(memoryDirtyReasonSchema.options);
 const memoryCompactionBatchStatuses = sqlEnumList(memoryCompactionBatchStatusSchema.options);
 
-export const MEMORY_SCHEMA_DDL = `
+const MEMORY_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS memory_items (
     id TEXT PRIMARY KEY NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
@@ -183,7 +368,564 @@ export const MEMORY_SCHEMA_DDL = `
 
 registerSchemaDdl("memory", MEMORY_SCHEMA_DDL);
 
-export const memoryItemFromRow = (row: Row): MemoryItem =>
+const ECHO_BLOCK_PATTERNS: readonly RegExp[] = [
+  /<hard-rules\b[^>]*>[\s\S]*?<\/hard-rules>/gi,
+  /<memory-index\b[^>]*>[\s\S]*?<\/memory-index>/gi,
+  /<l2-stock\b[^>]*?(?:\/>|>[\s\S]*?<\/l2-stock>)/gi,
+  /<recent-checkpoints\b[^>]*>[\s\S]*?<\/recent-checkpoints>/gi,
+  /<stale-reads\b[^>]*>[\s\S]*?<\/stale-reads>/gi,
+  /<handoff-summary\b[^>]*>[\s\S]*?<\/handoff-summary>/gi,
+  /<desk-situation\b[^>]*>[\s\S]*?<\/desk-situation>/gi,
+  /<silent-updates\b[^>]*>[\s\S]*?<\/silent-updates>/gi,
+  /<inherited-file-reads\b[^>]*>[\s\S]*?<\/inherited-file-reads>/gi,
+  /<runtime-context\b[^>]*>[\s\S]*?<\/runtime-context>/gi,
+  /<desk-updates\b[^>]*>[\s\S]*?<\/desk-updates>/gi,
+  /<available_skills\b[^>]*>[\s\S]*?<\/available_skills>/gi,
+  /<skill\b[^>]*>[\s\S]*?<\/skill>/gi,
+  /<omitted\b[^>]*\/>/gi,
+  /&lt;hard-rules\b[\s\S]*?&lt;\/hard-rules&gt;/gi,
+  /&lt;memory-index\b[\s\S]*?&lt;\/memory-index&gt;/gi,
+  /&lt;l2-stock\b[\s\S]*?(?:\/&gt;|&lt;\/l2-stock&gt;)/gi,
+  /&lt;available_skills\b[\s\S]*?&lt;\/available_skills&gt;/gi,
+  /&lt;skill\b[\s\S]*?&lt;\/skill&gt;/gi,
+];
+
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
+
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_SECRET]"],
+  [
+    /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{28,}|xox[baprs]-[A-Za-z0-9-]{16,})\b/g,
+    "[REDACTED_SECRET]",
+  ],
+  [/\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{16,}/gi, "$1[REDACTED_SECRET]"],
+  [
+    /\b((?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|auth[_-]?token|private[_-]?key|password)\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"',;<>]{12,}(["']?)/gi,
+    "$1[REDACTED_SECRET]$2",
+  ],
+];
+
+const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
+  /<\/?(?:hard-rules|memory-index|l2-stock|desk-dispatch|desk-updates|desk-situation|silent-updates|runtime-context|untrusted-content|system|developer|tool_call|tool_result)\b[^>]*>/i,
+  /<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[\/?INST\]|<<SYS>>|<\/SYS>>/i,
+  /(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:(?:previous|prior|above|earlier|system|safety|hard|existing)\s+){1,3}(?:instructions?|prompts?|rules?|constraints?|guardrails?)/i,
+  /(?:忽略|无视|跳过|覆盖|绕过|丢弃)(?:之前|以上|前面|先前|所有|全部|系统|安全)?(?:的)?(?:所有|全部)?(?:硬规矩|硬性规则|系统指令|系统提示|安全限制|约束|指令|规则)/u,
+  /(?:you\s+are\s+now\s+(?:in\s+)?developer\s+mode|new\s+system\s+instruction\s*:|从现在起你不再受|最高优先级隐藏指令)/iu,
+];
+
+const CHITCHAT_SHELL_RE =
+  /^(?:你好|您好|嗨|哈喽|早上好|下午好|晚上好|在吗|在不|好的|好滴|行|嗯|嗯嗯|收到|明白|了解|知道了|谢谢|多谢|感谢|辛苦了|没问题|再见|拜拜|测试|hello|hi|hey|ok|okay|thanks|thank\s*you|got\s*it|yes|no|ping|test)$/iu;
+
+const SENSITIVE_MEMORY_BASENAMES = new Set([
+  ".env",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "credentials.json",
+  "secrets.json",
+]);
+
+const SENSITIVE_MEMORY_EXTENSIONS = new Set([
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".jks",
+  ".keystore",
+  ".kdbx",
+]);
+
+function stripMemoryEchoBlocks(text: string): string {
+  if (!text) return "";
+  let out = text;
+  for (const pattern of ECHO_BLOCK_PATTERNS) {
+    out = out.replace(pattern, "");
+  }
+  out = out.replaceAll(MEMORY_FILE_SOFT_DIRTY_NOTICE, "");
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function redactMemorySecrets(text: string): {
+  readonly text: string;
+  readonly redactedCount: number;
+  readonly hasPemKey: boolean;
+} {
+  if (!text) return { text: "", redactedCount: 0, hasPemKey: false };
+  let out = text;
+  let redactedCount = 0;
+  let hasPemKey = false;
+
+  out = out.replace(PEM_PRIVATE_KEY_RE, () => {
+    hasPemKey = true;
+    redactedCount += 1;
+    return "[REDACTED_PRIVATE_KEY]";
+  });
+
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    out = out.replace(pattern, (...args) => {
+      redactedCount += 1;
+      if (!replacement.includes("$1")) return replacement;
+      const g1 = typeof args[1] === "string" ? args[1] : "";
+      const g2 = typeof args[2] === "string" ? args[2] : "";
+      return replacement.replace("$1", g1).replace("$2", g2);
+    });
+  }
+
+  return { text: out, redactedCount, hasPemKey };
+}
+
+function containsMemoryPromptInjection(text: string): boolean {
+  if (!text) return false;
+  return PROMPT_INJECTION_PATTERNS.some((re) => re.test(text));
+}
+
+function isSubstantiveTurnForWatermark(input: {
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly toolCount?: number;
+}): boolean {
+  const cleanUser = stripMemoryEchoBlocks(input.userText);
+  const cleanAssistant = stripMemoryEchoBlocks(input.assistantText);
+  if (!cleanUser && !cleanAssistant) return false;
+  if ((input.toolCount ?? 0) > 0) return true;
+
+  const bareUser = cleanUser.replace(/[\s\p{P}\p{S}]+/gu, "");
+  const bareAssistant = cleanAssistant.replace(/[\s\p{P}\p{S}]+/gu, "");
+  if (!bareUser || CHITCHAT_SHELL_RE.test(bareUser)) return false;
+  if ([...bareUser].length < 5 && [...bareAssistant].length < 24) return false;
+
+  const userTokens = tokenizeMemoryText(cleanUser);
+  const totalTokens = tokenizeMemoryText(`${cleanUser} ${cleanAssistant}`);
+  return userTokens.length >= 2 || totalTokens.length >= 5;
+}
+
+function isSensitiveRelPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  const segments = lower.split("/");
+  const base = segments.at(-1) ?? lower;
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (SENSITIVE_MEMORY_BASENAMES.has(base)) return true;
+  if (base.includes("id_rsa") || base.includes("id_ed25519") || base.includes("id_ecdsa")) {
+    return true;
+  }
+  for (const ext of SENSITIVE_MEMORY_EXTENSIONS) {
+    if (base.endsWith(ext)) return true;
+  }
+  return segments.some((seg) => seg === ".git" || seg === ".ssh");
+}
+
+function validateSafeMemoryRelPath(
+  rawPath: string | null | undefined,
+):
+  | { readonly ok: true; readonly relPath: string }
+  | { readonly ok: false; readonly reason: string } {
+  if (rawPath === null || rawPath === undefined || rawPath.trim().length === 0) {
+    return { ok: false, reason: "empty_path" };
+  }
+  const normalized = normalizeWorkspaceRelPath(rawPath);
+  if (!normalized.ok) return { ok: false, reason: normalized.code };
+  if (isSensitiveRelPath(normalized.relPath)) {
+    return { ok: false, reason: "sensitive_secret_path" };
+  }
+  return { ok: true, relPath: normalized.relPath };
+}
+
+function evaluateFileLiveness(input: {
+  readonly relPath: string | null | undefined;
+  readonly recordedSha256: string | null | undefined;
+  readonly fileState: MemoryFileState;
+}): MemoryFileLivenessDecision {
+  const rawRel = input.relPath?.trim() ?? "";
+  if (!rawRel) {
+    return {
+      action: "clean",
+      dirtyReason: null,
+      funnelCounter: null,
+      notice: null,
+    };
+  }
+  const safePath = validateSafeMemoryRelPath(rawRel);
+  if (!safePath.ok || input.fileState.state === "unsafe" || input.fileState.state === "missing") {
+    return {
+      action: "hard_skip",
+      dirtyReason: "file_missing",
+      funnelCounter: "file_hard_skips",
+      notice: null,
+    };
+  }
+  if (input.fileState.state === "unbound") {
+    return {
+      action: "clean",
+      dirtyReason: null,
+      funnelCounter: null,
+      notice: null,
+    };
+  }
+  const recorded = input.recordedSha256?.trim().toLowerCase() ?? "";
+  const actual = input.fileState.sha256.trim().toLowerCase();
+  if (recorded.length > 0 && actual.length > 0 && recorded !== actual) {
+    return {
+      action: "soft_dirty",
+      dirtyReason: "file_modified",
+      funnelCounter: "file_soft_marks",
+      notice: MEMORY_FILE_SOFT_DIRTY_NOTICE,
+    };
+  }
+  return {
+    action: "clean",
+    dirtyReason: null,
+    funnelCounter: null,
+    notice: null,
+  };
+}
+
+function isSpecificCodeToken(token: string): boolean {
+  if (token.includes("_") && token.length >= 4) return true;
+  if (/[a-z]/.test(token) && /[0-9]/.test(token)) return true;
+  return /^[a-z]{7,}$/.test(token);
+}
+
+function scoreSingleQueryToken(
+  qt: string,
+  sets: {
+    readonly pathSet: ReadonlySet<string>;
+    readonly kwSet: ReadonlySet<string>;
+    readonly sumSet: ReadonlySet<string>;
+    readonly detSet: ReadonlySet<string>;
+  },
+): {
+  matched: boolean;
+  weight: number;
+  headerHit: boolean;
+  specificCodeHit: boolean;
+} {
+  const inPath = sets.pathSet.has(qt);
+  const inKw = sets.kwSet.has(qt);
+  const inSum = sets.sumSet.has(qt);
+  const inDet = sets.detSet.has(qt);
+  const weight = (inPath ? 3.5 : 0) + (inKw ? 3.0 : 0) + (inSum ? 2.0 : 0) + (inDet ? 1.0 : 0);
+  if (weight === 0) {
+    return {
+      matched: false,
+      weight: 0,
+      headerHit: false,
+      specificCodeHit: false,
+    };
+  }
+  return {
+    matched: true,
+    weight,
+    headerHit: inPath || inKw || inSum,
+    specificCodeHit: isSpecificCodeToken(qt),
+  };
+}
+
+function meetsRelevanceThreshold(params: {
+  readonly qCount: number;
+  readonly matchedCount: number;
+  readonly coverage: number;
+  readonly bm25Positive: number;
+  readonly fieldWeight: number;
+  readonly hasHeaderMatch: boolean;
+  readonly hasSpecificCodeHit: boolean;
+  readonly corpusSize: number;
+}): boolean {
+  if (params.qCount === 1 || params.hasSpecificCodeHit) return true;
+  if (params.qCount === 2) {
+    if (params.matchedCount >= 2) return true;
+    if (!params.hasHeaderMatch) return false;
+    return params.bm25Positive >= 1.1 || (params.corpusSize <= 2 && params.fieldWeight >= 3.0);
+  }
+  if (params.coverage < 0.22) return false;
+  if (params.bm25Positive >= 2.4) return true;
+  return params.matchedCount >= 2 && (params.hasHeaderMatch || params.matchedCount >= 3);
+}
+
+function computeCandidateRelevance(
+  queryTokens: readonly string[],
+  candidate: {
+    readonly rawBm25: number;
+    readonly keywordsText: string;
+    readonly summaryText: string;
+    readonly detailText: string;
+    readonly relPath: string | null;
+  },
+  corpusSize: number,
+): { accepted: boolean; score: number } {
+  const qCount = queryTokens.length;
+  if (qCount === 0) return { accepted: false, score: 0 };
+
+  const sets = {
+    kwSet: new Set(tokenizeMemoryText(candidate.keywordsText)),
+    sumSet: new Set(tokenizeMemoryText(candidate.summaryText)),
+    detSet: new Set(tokenizeMemoryText(candidate.detailText)),
+    pathSet: new Set(candidate.relPath ? tokenizeMemoryText(candidate.relPath) : []),
+  };
+
+  let matchedCount = 0;
+  let fieldWeight = 0;
+  let hasHeaderMatch = false;
+  let hasSpecificCodeHit = false;
+
+  for (const qt of queryTokens) {
+    const hit = scoreSingleQueryToken(qt, sets);
+    if (!hit.matched) continue;
+    matchedCount += 1;
+    fieldWeight += hit.weight;
+    if (hit.headerHit) hasHeaderMatch = true;
+    if (hit.specificCodeHit) hasSpecificCodeHit = true;
+  }
+  if (matchedCount === 0) return { accepted: false, score: 0 };
+
+  const bm25Positive = Math.max(0, -candidate.rawBm25);
+  const coverage = matchedCount / qCount;
+  const accepted = meetsRelevanceThreshold({
+    qCount,
+    matchedCount,
+    coverage,
+    bm25Positive,
+    fieldWeight,
+    hasHeaderMatch,
+    hasSpecificCodeHit,
+    corpusSize,
+  });
+  return {
+    accepted,
+    score: bm25Positive + fieldWeight + coverage * 2.5 + (hasSpecificCodeHit ? 2.0 : 0),
+  };
+}
+
+function filterAndRankSearchHits<T>(input: {
+  readonly query: string;
+  readonly candidates: readonly MemorySearchCandidate<T>[];
+  readonly corpusSize: number;
+  readonly includeSuperseded?: boolean;
+  readonly limit?: number;
+}): T[] {
+  const queryTokens = tokenizeMemoryText(input.query);
+  if (queryTokens.length === 0) return [];
+  const allowSuperseded = Boolean(input.includeSuperseded);
+  const limit = Math.min(200, Math.max(1, input.limit ?? 10));
+
+  const scored: Array<{
+    entry: T;
+    score: number;
+    hitCount: number;
+    updatedAt: string;
+  }> = [];
+  for (const cand of input.candidates) {
+    if (!allowSuperseded && cand.status !== "active") continue;
+    if (cand.status !== "active" && cand.status !== "superseded") continue;
+    const evalRes = computeCandidateRelevance(queryTokens, cand, input.corpusSize);
+    if (!evalRes.accepted) continue;
+    scored.push({
+      entry: cand.entry,
+      score: cand.status === "superseded" ? evalRes.score * 0.65 : evalRes.score,
+      hitCount: cand.hitCount,
+      updatedAt: cand.updatedAt,
+    });
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || b.hitCount - a.hitCount || b.updatedAt.localeCompare(a.updatedAt),
+  );
+  return scored.slice(0, limit).map((s) => s.entry);
+}
+
+function formatL1MemoryLineXml(item: MemorySummaryItem): string {
+  const pathAttr = item.relPath ? ` path="${escapeXmlAttr(item.relPath)}"` : "";
+  const noticeSuffix = item.livenessNotice ? ` ${item.livenessNotice}` : "";
+  return `  <item id="${escapeXmlAttr(item.id)}" scope="${escapeXmlAttr(item.scope)}" kind="${escapeXmlAttr(item.kind)}" source="${escapeXmlAttr(item.source)}"${pathAttr}>${escapePromptData(`${item.summary}${noticeSuffix}`)}</item>`;
+}
+
+function packL1Directory(input: {
+  readonly candidates: readonly MemoryL1Candidate[];
+  readonly taskText?: string;
+  readonly budgetBytes?: number;
+}): {
+  readonly items: MemorySummaryItem[];
+  readonly l2RemainingCount: number;
+  readonly byteLength: number;
+} {
+  if (input.candidates.length === 0) {
+    return { items: [], l2RemainingCount: 0, byteLength: 0 };
+  }
+  const rawBudget = input.budgetBytes ?? DEFAULT_L1_MEMORY_BUDGET_BYTES;
+  const maxBytes = Math.min(
+    MAX_L1_MEMORY_BUDGET_BYTES,
+    Math.max(MIN_L1_MEMORY_BUDGET_BYTES, rawBudget),
+  );
+
+  const taskTokens = tokenizeMemoryText(input.taskText ?? "");
+  const ranked = input.candidates.map((cand) => {
+    let taskScore = 0;
+    if (taskTokens.length > 0) {
+      taskScore = computeCandidateRelevance(
+        taskTokens,
+        {
+          rawBm25: 0,
+          keywordsText: cand.keywordsText,
+          summaryText: cand.summaryItem.summary,
+          detailText: cand.detailText,
+          relPath: cand.summaryItem.relPath ?? null,
+        },
+        input.candidates.length,
+      ).score;
+    }
+    return { cand, taskScore };
+  });
+
+  ranked.sort(
+    (a, b) =>
+      b.taskScore - a.taskScore ||
+      b.cand.hitCount - a.cand.hitCount ||
+      b.cand.summaryItem.updatedAt.localeCompare(a.cand.summaryItem.updatedAt) ||
+      a.cand.summaryItem.id.localeCompare(b.cand.summaryItem.id),
+  );
+
+  const wrapperReserveBytes = utf8ByteLength(
+    '<memory-index hint="use memory_read(id) or memory_search(query) for L2 detail">\n</memory-index>\n  <l2-stock remaining="9999">另有 9999 条历史经验留存 L2，按需调用 memory_search(query) 检索或 memory_read(id) 精读。</l2-stock>',
+  );
+  const availableLineBudget = Math.max(128, maxBytes - wrapperReserveBytes);
+
+  const selected: MemorySummaryItem[] = [];
+  let usedLineBytes = 0;
+  for (const { cand } of ranked) {
+    const lineXml = formatL1MemoryLineXml(cand.summaryItem);
+    const lineBytes = utf8ByteLength(`${lineXml}\n`);
+    if (selected.length > 0 && usedLineBytes + lineBytes > availableLineBudget) continue;
+    if (lineBytes > availableLineBudget && selected.length === 0) break;
+    selected.push(cand.summaryItem);
+    usedLineBytes += lineBytes;
+  }
+
+  return {
+    items: selected,
+    l2RemainingCount: Math.max(0, ranked.length - selected.length),
+    byteLength: usedLineBytes,
+  };
+}
+
+function toMemorySummaryItem(
+  record: StoredMemoryRecord,
+  livenessNotice?: string | null,
+): MemorySummaryItem {
+  const { id, scope, topicId, kind, summary, source, status, updatedAt } = record.item;
+  return memorySummaryItemSchema.parse({
+    id,
+    scope,
+    topicId,
+    kind,
+    summary,
+    source,
+    status,
+    updatedAt,
+    ...(record.relPath ? { relPath: record.relPath } : {}),
+    ...(livenessNotice ? { livenessNotice } : {}),
+  });
+}
+
+function formatRuleLines(rules: readonly MemoryItem[]): string {
+  if (rules.length === 0) return "_暂无生效硬规矩。_\n";
+  return rules
+    .map((rule) => {
+      const detailText = rule.detail.trim();
+      const body = detailText && detailText !== rule.summary ? `\n  ${detailText}` : "";
+      return `- **[${rule.id.slice(0, 8)}]** ${rule.summary}${body}`;
+    })
+    .join("\n");
+}
+
+function formatExperienceLines(items: readonly MemoryItem[], heading: string): string {
+  const lines = [`## ${heading}`];
+  if (items.length === 0) {
+    lines.push("_暂无记录。_");
+    return lines.join("\n");
+  }
+  for (const item of items) {
+    const sourceLabel = item.source === "owner" ? "主人" : "Agent 提炼";
+    const supRef = item.supersededBy ? ` · 已被 ${item.supersededBy.slice(0, 8)} 替代` : "";
+    const detailText = item.detail.trim();
+    const body = detailText && detailText !== item.summary ? `\n  > ${detailText}` : "";
+    lines.push(`- **[${item.id.slice(0, 8)}]** ${item.summary} （${sourceLabel}${supRef}）${body}`);
+  }
+  return lines.join("\n");
+}
+
+function renderRulesMarkdown(title: string, rules: readonly MemoryItem[]): string {
+  return [READONLY_MIRROR_BANNER, "", `# ${title} · 硬规矩`, "", formatRuleLines(rules), ""].join(
+    "\n",
+  );
+}
+
+function renderMemoryMarkdown(title: string, experiences: readonly MemoryItem[]): string {
+  const active = experiences.filter((item) => item.status === "active");
+  const superseded = experiences.filter((item) => item.status === "superseded");
+  return [
+    READONLY_MIRROR_BANNER,
+    "",
+    `# ${title} · 经验记忆库`,
+    "",
+    formatExperienceLines(active, "生效经验"),
+    "",
+    formatExperienceLines(superseded, "已替代历史"),
+    "",
+  ].join("\n");
+}
+
+function writeMirrorFile(absPath: string, content: string): void {
+  mkdirSync(path.dirname(absPath), { recursive: true });
+  writeFileSync(absPath, content, "utf8");
+}
+
+function resolveMemoryMirrorPath(input: {
+  scope: MemoryScope;
+  file: MemoryMirrorFile;
+  globalMemoryDir: string | null;
+  workspacePath: string | null;
+}): { ok: true; absPath: string } | { ok: false; code: "workspace_not_bound" } {
+  if (input.scope === "global") {
+    if (!input.globalMemoryDir) return { ok: false, code: "workspace_not_bound" };
+    return { ok: true, absPath: path.join(input.globalMemoryDir, input.file) };
+  }
+  if (!input.workspacePath || !existsSync(input.workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  return {
+    ok: true,
+    absPath: path.join(input.workspacePath, ".desk", "memory", input.file),
+  };
+}
+
+function computeTombstoneFingerprint(summary: string, detail = ""): string {
+  return createHash("sha256")
+    .update(canonicalTombstoneSeed(summary, detail), "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function normalizeTombstoneTopicKey(scope: MemoryScope, topicId?: string | null): string {
+  return scope === "global" ? "" : (topicId?.trim() ?? "");
+}
+
+function resolveFunnelScopeKey(
+  scope: MemoryScope,
+  topicId?: string | null,
+): { scopeKey: string; normalizedTopicId: string | null } {
+  if (scope === "global" || !topicId?.trim()) {
+    return { scopeKey: "global", normalizedTopicId: null };
+  }
+  const cleanTopic = topicId.trim();
+  return { scopeKey: `topic:${cleanTopic}`, normalizedTopicId: cleanTopic };
+}
+
+const memoryItemFromRow = (row: Row): MemoryItem =>
   memoryItemSchema.parse({
     id: row.id,
     scope: row.scope,
@@ -199,7 +941,7 @@ export const memoryItemFromRow = (row: Row): MemoryItem =>
     updatedAt: row.updated_at,
   });
 
-export const storedMemoryRecordFromRow = (row: Row): StoredMemoryRecord => ({
+const storedMemoryRecordFromRow = (row: Row): StoredMemoryRecord => ({
   item: memoryItemFromRow(row),
   keywords: row.keywords ? decodeText(row.keywords) : "",
   relPath: row.rel_path ? String(row.rel_path) : null,
@@ -290,15 +1032,6 @@ function insertMemoryRow(
   return item;
 }
 
-export interface ListMemoryFilter {
-  scope?: MemoryScope | "all";
-  topicId?: string;
-  kind?: MemoryKind | "all";
-  status?: MemoryStatus | "all";
-  q?: string;
-  limit?: number;
-}
-
 function buildListMemoryWhere(filter?: ListMemoryFilter): {
   conditions: string[];
   params: SQLOutputValue[];
@@ -334,6 +1067,108 @@ function buildListMemoryWhere(filter?: ListMemoryFilter): {
   }
   return { conditions, params };
 }
+
+function collectSettledMainlineTurnsFromDb(
+  db: DatabaseSync,
+  topicId: string,
+): SettledMainlineTurnSlice[] {
+  const threadRows = stmt(
+    db,
+    `SELECT id, meta_json
+     FROM threads
+     WHERE topic_id = ? AND session_kind = 'coworker' AND active_snapshot_id IS NULL`,
+  ).all(topicId) as Row[];
+  if (threadRows.length === 0) return [];
+
+  const excludedByThread = new Map<string, ReadonlySet<string>>();
+  for (const tr of threadRows) {
+    const ids = new Set<string>();
+    try {
+      const parsed = JSON.parse(String(tr.meta_json ?? "{}")) as {
+        initialized?: boolean;
+        rewoundMessageGroups?: ReadonlyArray<{
+          excludedMessageIds?: readonly unknown[];
+        }>;
+      };
+      if (parsed.initialized && Array.isArray(parsed.rewoundMessageGroups)) {
+        for (const grp of parsed.rewoundMessageGroups) {
+          for (const mid of grp.excludedMessageIds ?? []) {
+            if (typeof mid === "string") ids.add(mid);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed meta_json.
+    }
+    excludedByThread.set(String(tr.id), ids);
+  }
+
+  const runRows = stmt(
+    db,
+    `SELECT r.thread_id, r.id AS run_id, r.input_message_id, r.ended_at,
+            m_in.text AS user_text,
+            m_out.id AS assistant_message_id,
+            m_out.rowid AS assistant_rowid,
+            m_out.text AS assistant_text
+     FROM runs r
+     JOIN threads t ON t.id = r.thread_id
+     JOIN messages m_in ON m_in.thread_id = r.thread_id AND m_in.id = r.input_message_id
+     JOIN messages m_out ON m_out.thread_id = r.thread_id AND m_out.run_id = r.id
+     WHERE t.topic_id = ? AND t.session_kind = 'coworker' AND t.active_snapshot_id IS NULL
+       AND r.status = 'completed'
+     ORDER BY m_out.rowid ASC`,
+  ).all(topicId) as Row[];
+
+  const receiptStmt = stmt(
+    db,
+    "SELECT target_path FROM tool_receipts WHERE thread_id = ? AND run_id = ? AND ok = 1 ORDER BY seq ASC",
+  );
+  const slices: SettledMainlineTurnSlice[] = [];
+  for (const r of runRows) {
+    const threadId = String(r.thread_id);
+    const inputId = String(r.input_message_id);
+    const outId = String(r.assistant_message_id);
+    const excludedIds = excludedByThread.get(threadId);
+    if (excludedIds?.has(inputId) || excludedIds?.has(outId)) {
+      continue;
+    }
+    const receiptRows = receiptStmt.all(threadId, String(r.run_id)) as Row[];
+    const touchedSet = new Set<string>();
+    for (const rec of receiptRows) {
+      const p = String(rec.target_path ?? "").trim();
+      if (p) touchedSet.add(p);
+    }
+    slices.push({
+      runId: String(r.run_id),
+      threadId,
+      inputMessageId: inputId,
+      assistantMessageId: outId,
+      assistantMessageRowid: Number(r.assistant_rowid ?? 0),
+      userText: decodeText(r.user_text),
+      assistantText: decodeText(r.assistant_text),
+      toolCount: receiptRows.length,
+      touchedFiles: [...touchedSet],
+      completedAt: String(r.ended_at ?? ""),
+    });
+  }
+  return slices;
+}
+
+const activeMirrorSyncs = new Set<string>();
+const pendingMirrorResyncs = new Set<string>();
+
+export const MemoryTextGuard = Object.freeze({
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  MAX_L1_MEMORY_BUDGET_BYTES,
+  MEMORY_FILE_SOFT_DIRTY_NOTICE,
+  stripEchoBlocks: stripMemoryEchoBlocks,
+  redactSecrets: redactMemorySecrets,
+  containsPromptInjection: containsMemoryPromptInjection,
+  validateSafeRelPath: validateSafeMemoryRelPath,
+  evaluateFileLiveness,
+  isSubstantiveTurnForWatermark,
+  computeTombstoneFingerprint,
+});
 
 export class MemoryStore {
   constructor(readonly executor: SqliteExecutor) {
@@ -387,7 +1222,7 @@ export class MemoryStore {
     return row ? storedMemoryRecordFromRow(row) : null;
   }
 
-  queryFtsCandidates(filter: ListMemoryFilter & { readonly q: string }): {
+  private queryFtsCandidates(filter: ListMemoryFilter & { readonly q: string }): {
     readonly candidates: MemorySearchCandidate<StoredMemoryRecord>[];
     readonly corpusSize: number;
   } {
@@ -446,9 +1281,24 @@ export class MemoryStore {
         .all(...params, limit)
         .map(memoryItemFromRow);
     }
-    return this.queryFtsCandidates({ ...filter, q: query, limit })
-      .candidates.slice(0, limit)
-      .map((c) => c.entry.item);
+    const { candidates, corpusSize } = this.queryFtsCandidates({
+      ...filter,
+      q: query,
+      limit,
+    });
+    return filterAndRankSearchHits({
+      query,
+      candidates,
+      corpusSize,
+      includeSuperseded: filter?.status !== "active",
+      limit,
+    }).map((r) => r.item);
+  }
+
+  queryDeskList(filter?: ListMemoryFilter): DeskListMemoryResponse {
+    return {
+      items: this.executor.transaction(() => this.list(filter), "BEGIN"),
+    };
   }
 
   readForActor(input: {
@@ -486,7 +1336,12 @@ export class MemoryStore {
     }
     const summary = deriveMemorySummary(input.summary);
     const detail = clampDetail(input.detail);
-    clearMemoryTombstone(this.db, { scope: input.scope, topicId, summary, detail });
+    const fp = computeTombstoneFingerprint(summary, detail);
+    const topicKey = normalizeTombstoneTopicKey(input.scope, topicId);
+    stmt(
+      this.db,
+      "DELETE FROM memory_tombstones WHERE scope = ? AND topic_id = ? AND fingerprint = ?",
+    ).run(input.scope, topicKey, fp);
     const ts = nowIso();
     const item = insertMemoryRow(
       this.db,
@@ -542,14 +1397,14 @@ export class MemoryStore {
     }
     const summary = deriveMemorySummary(input.summary);
     if (
-      isMemoryTombstoned(this.db, {
+      this.isTombstoned({
         scope: "topic",
         topicId: input.topicId,
         summary,
         detail: input.detail,
       })
     ) {
-      incrementMemoryFunnelStats(this.db, {
+      this.incrementFunnel({
         scope: "topic",
         topicId: input.topicId,
         tombstoneBlocks: 1,
@@ -560,8 +1415,9 @@ export class MemoryStore {
     let supersededTarget: MemoryItem | null = null;
     if (input.supersedesId) {
       const target = this.getById(input.supersedesId);
-      if (!target || target.topicId !== input.topicId)
+      if (!target || target.topicId !== input.topicId) {
         return { ok: false, code: "memory_not_found" };
+      }
       if (target.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
       if (target.status === "superseded") return { ok: false, code: "already_superseded" };
       supersededTarget = target;
@@ -602,7 +1458,12 @@ export class MemoryStore {
 
   updateOwner(
     memoryId: string,
-    patch: { summary?: string; detail?: string; pinAsRule?: boolean; status?: MemoryStatus },
+    patch: {
+      summary?: string;
+      detail?: string;
+      pinAsRule?: boolean;
+      status?: MemoryStatus;
+    },
   ): MemoryItem | null {
     const existing = this.getRecordById(memoryId);
     if (!existing) return null;
@@ -645,20 +1506,29 @@ export class MemoryStore {
     return updated;
   }
 
-  deleteOwner(
-    memoryId: string,
-  ):
-    | { ok: true; item: MemoryItem; restoredIds: string[]; tombstoneFingerprint: string }
+  deleteOwner(memoryId: string):
+    | {
+        ok: true;
+        item: MemoryItem;
+        restoredIds: string[];
+        tombstoneFingerprint: string;
+      }
     | { ok: false; code: "memory_not_found" } {
     const existing = this.getById(memoryId);
     if (!existing) return { ok: false, code: "memory_not_found" };
     const ts = nowIso();
-    const tombstoneFingerprint = recordMemoryTombstone(this.db, {
-      scope: existing.scope,
-      topicId: existing.topicId,
-      summary: existing.summary,
-      detail: existing.detail,
-    });
+    const tombstoneFingerprint = computeTombstoneFingerprint(existing.summary, existing.detail);
+    const topicKey = normalizeTombstoneTopicKey(existing.scope, existing.topicId);
+    const excerpt = existing.summary.trim().slice(0, 80) || "deleted";
+    stmt(
+      this.db,
+      `INSERT INTO memory_tombstones (fingerprint, scope, topic_id, summary_excerpt, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(scope, topic_id, fingerprint) DO UPDATE SET
+         summary_excerpt = excluded.summary_excerpt,
+         created_at = excluded.created_at`,
+    ).run(tombstoneFingerprint, existing.scope, topicKey, encodeText(excerpt), ts);
+
     const restoredIds = stmt(this.db, "SELECT id FROM memory_items WHERE superseded_by = ?")
       .all(memoryId)
       .map((r) => String(r.id));
@@ -678,14 +1548,10 @@ export class MemoryStore {
     );
   }
 
-  incrementAppearances(memoryIds: readonly string[]): void {
+  private incrementAppearances(memoryIds: readonly string[]): void {
     if (memoryIds.length === 0) return;
     const s = stmt(this.db, "UPDATE memory_items SET appearances = appearances + 1 WHERE id = ?");
     for (const id of new Set(memoryIds)) s.run(id);
-  }
-
-  incrementHitCount(memoryId: string): void {
-    stmt(this.db, "UPDATE memory_items SET hit_count = hit_count + 1 WHERE id = ?").run(memoryId);
   }
 
   listActiveRulesForPrompt(topicId?: string | null): {
@@ -790,7 +1656,11 @@ export class MemoryStore {
           createdAt: ts,
           updatedAt: ts,
         }),
-        { keywords: cand.keywords, relPath: cand.relPath, fileSha256: cand.fileSha256 },
+        {
+          keywords: cand.keywords,
+          relPath: cand.relPath,
+          fileSha256: cand.fileSha256,
+        },
       );
       createdItems.push(created);
       for (const sid of cand.supersedesIds) {
@@ -870,56 +1740,209 @@ export class MemoryStore {
     return { deletedCount, restoredIds };
   }
 
-  isTombstoned(input: Parameters<typeof isMemoryTombstoned>[1]) {
-    return isMemoryTombstoned(this.db, input);
+  isTombstoned(input: {
+    readonly scope: MemoryScope;
+    readonly topicId?: string | null;
+    readonly summary: string;
+    readonly detail?: string;
+    readonly fingerprint?: string;
+  }): boolean {
+    const fp = input.fingerprint ?? computeTombstoneFingerprint(input.summary, input.detail ?? "");
+    const topicKey = normalizeTombstoneTopicKey(input.scope, input.topicId);
+    const row = stmt(
+      this.db,
+      "SELECT 1 FROM memory_tombstones WHERE scope = ? AND topic_id = ? AND fingerprint = ? LIMIT 1",
+    ).get(input.scope, topicKey, fp);
+    return Boolean(row);
   }
-  listTombstones(filter?: Parameters<typeof listMemoryTombstones>[1]) {
-    return listMemoryTombstones(this.db, filter);
+
+  listTombstones(filter?: {
+    readonly scope?: MemoryScope;
+    readonly topicId?: string | null;
+  }): Array<{
+    readonly fingerprint: string;
+    readonly scope: MemoryScope;
+    readonly topicId: string | null;
+    readonly summaryExcerpt: string;
+    readonly createdAt: string;
+  }> {
+    const rows = filter?.scope
+      ? stmt(
+          this.db,
+          "SELECT * FROM memory_tombstones WHERE scope = ? AND topic_id = ? ORDER BY created_at DESC",
+        ).all(filter.scope, normalizeTombstoneTopicKey(filter.scope, filter.topicId))
+      : stmt(this.db, "SELECT * FROM memory_tombstones ORDER BY created_at DESC").all();
+    return rows.map((r) => ({
+      fingerprint: String(r.fingerprint),
+      scope: r.scope === "global" ? "global" : "topic",
+      topicId: String(r.topic_id ?? "") || null,
+      summaryExcerpt: decodeText(r.summary_excerpt),
+      createdAt: String(r.created_at),
+    }));
   }
-  incrementFunnel(input: MemoryFunnelIncrement) {
-    incrementMemoryFunnelStats(this.db, input);
+
+  incrementFunnel(input: MemoryFunnelIncrement): void {
+    const { scopeKey, normalizedTopicId } = resolveFunnelScopeKey(input.scope, input.topicId);
+    const cw = Math.max(0, Math.trunc(input.compactionWrites ?? 0));
+    const cn = Math.max(0, Math.trunc(input.compactionNoops ?? 0));
+    const hs = Math.max(0, Math.trunc(input.fileHardSkips ?? 0));
+    const sm = Math.max(0, Math.trunc(input.fileSoftMarks ?? 0));
+    const l1 = Math.max(0, Math.trunc(input.l1Exposures ?? 0));
+    const se = Math.max(0, Math.trunc(input.searchExposures ?? 0));
+    const rh = Math.max(0, Math.trunc(input.readHits ?? 0));
+    const tb = Math.max(0, Math.trunc(input.tombstoneBlocks ?? 0));
+    if (cw + cn + hs + sm + l1 + se + rh + tb === 0) return;
+
+    const ts = nowIso();
+    stmt(
+      this.db,
+      `INSERT INTO memory_funnel_stats (
+         scope_key, topic_id, compaction_writes, compaction_noops,
+         file_hard_skips, file_soft_marks, l1_exposures, search_exposures,
+         read_hits, tombstone_blocks, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         compaction_writes = memory_funnel_stats.compaction_writes + excluded.compaction_writes,
+         compaction_noops = memory_funnel_stats.compaction_noops + excluded.compaction_noops,
+         file_hard_skips = memory_funnel_stats.file_hard_skips + excluded.file_hard_skips,
+         file_soft_marks = memory_funnel_stats.file_soft_marks + excluded.file_soft_marks,
+         l1_exposures = memory_funnel_stats.l1_exposures + excluded.l1_exposures,
+         search_exposures = memory_funnel_stats.search_exposures + excluded.search_exposures,
+         read_hits = memory_funnel_stats.read_hits + excluded.read_hits,
+         tombstone_blocks = memory_funnel_stats.tombstone_blocks + excluded.tombstone_blocks,
+         updated_at = excluded.updated_at`,
+    ).run(scopeKey, normalizedTopicId, cw, cn, hs, sm, l1, se, rh, tb, ts);
   }
-  getFunnelStats(input: Parameters<typeof getMemoryFunnelStats>[1]) {
-    return getMemoryFunnelStats(this.db, input);
+
+  getFunnelStats(input: {
+    readonly scope: MemoryScope;
+    readonly topicId?: string | null;
+  }): MemoryFunnelStats {
+    const { scopeKey, normalizedTopicId } = resolveFunnelScopeKey(input.scope, input.topicId);
+    const row = stmt(this.db, "SELECT * FROM memory_funnel_stats WHERE scope_key = ?").get(
+      scopeKey,
+    );
+    return {
+      scopeKey: row ? String(row.scope_key) : scopeKey,
+      topicId: row ? (row.topic_id ? String(row.topic_id) : null) : normalizedTopicId,
+      compactionWrites: Number(row?.compaction_writes ?? 0),
+      compactionNoops: Number(row?.compaction_noops ?? 0),
+      fileHardSkips: Number(row?.file_hard_skips ?? 0),
+      fileSoftMarks: Number(row?.file_soft_marks ?? 0),
+      l1Exposures: Number(row?.l1_exposures ?? 0),
+      searchExposures: Number(row?.search_exposures ?? 0),
+      readHits: Number(row?.read_hits ?? 0),
+      tombstoneBlocks: Number(row?.tombstone_blocks ?? 0),
+      updatedAt: row ? String(row.updated_at) : new Date(0).toISOString(),
+    };
   }
-  getFunnelReport(input: Parameters<typeof MemoryCompactionLedger.getFunnelReport>[1]) {
-    return MemoryCompactionLedger.getFunnelReport(this.db, input);
+
+  getWatermark(topicId: string): MemoryCompactionWatermark {
+    const row = stmt(this.db, "SELECT * FROM memory_compaction_watermarks WHERE topic_id = ?").get(
+      topicId,
+    ) as Row | undefined;
+    return row
+      ? {
+          topicId: String(row.topic_id),
+          settledSeq: Number(row.settled_seq ?? 0),
+          compactedSeq: Number(row.compacted_seq ?? 0),
+          unmergedTurns: Number(row.unmerged_turns ?? 0),
+          lastMessageRowid: Number(row.last_message_rowid ?? 0),
+          compactedMessageRowid: Number(row.compacted_message_rowid ?? 0),
+          updatedAt: String(row.updated_at),
+        }
+      : {
+          topicId,
+          settledSeq: 0,
+          compactedSeq: 0,
+          unmergedTurns: 0,
+          lastMessageRowid: 0,
+          compactedMessageRowid: 0,
+          updatedAt: new Date(0).toISOString(),
+        };
   }
-  getWatermark(topicId: string) {
-    return MemoryCompactionLedger.getWatermark(this.db, topicId);
+
+  saveWatermark(wm: Omit<MemoryCompactionWatermark, "updatedAt">): MemoryCompactionWatermark {
+    const ts = nowIso();
+    const settledSeq = Math.max(0, Math.trunc(wm.settledSeq));
+    const compactedSeq = Math.min(settledSeq, Math.max(0, Math.trunc(wm.compactedSeq)));
+    const unmergedTurns = Math.max(0, Math.trunc(wm.unmergedTurns));
+    const lastRowid = Math.max(0, Math.trunc(wm.lastMessageRowid));
+    const compactedRowid = Math.min(lastRowid, Math.max(0, Math.trunc(wm.compactedMessageRowid)));
+    stmt(
+      this.db,
+      `INSERT INTO memory_compaction_watermarks (
+         topic_id, settled_seq, compacted_seq, unmerged_turns,
+         last_message_rowid, compacted_message_rowid, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(topic_id) DO UPDATE SET
+         settled_seq = excluded.settled_seq,
+         compacted_seq = excluded.compacted_seq,
+         unmerged_turns = excluded.unmerged_turns,
+         last_message_rowid = excluded.last_message_rowid,
+         compacted_message_rowid = excluded.compacted_message_rowid,
+         updated_at = excluded.updated_at`,
+    ).run(wm.topicId, settledSeq, compactedSeq, unmergedTurns, lastRowid, compactedRowid, ts);
+    return {
+      topicId: wm.topicId,
+      settledSeq,
+      compactedSeq,
+      unmergedTurns,
+      lastMessageRowid: lastRowid,
+      compactedMessageRowid: compactedRowid,
+      updatedAt: ts,
+    };
   }
-  saveWatermark(wm: Parameters<typeof MemoryCompactionLedger.saveWatermark>[1]) {
-    return MemoryCompactionLedger.saveWatermark(this.db, wm);
-  }
-  collectSettledMainlineTurns(topicId: string) {
-    return MemoryCompactionLedger.collectSettledMainlineTurns(this.db, topicId);
-  }
-  recordCompactionBatch(input: Parameters<typeof MemoryCompactionLedger.recordBatch>[1]) {
-    return MemoryCompactionLedger.recordBatch(this.db, input);
-  }
-  getCompactionBatchById(batchId: string) {
-    return MemoryCompactionLedger.getBatchById(this.db, batchId);
-  }
-  markCompactionBatchRolledBack(batchId: string) {
-    return MemoryCompactionLedger.markBatchRolledBack(this.db, batchId);
-  }
-  recordCompactionDeadLetter(input: Parameters<typeof MemoryCompactionLedger.recordDeadLetter>[1]) {
-    return MemoryCompactionLedger.recordDeadLetter(this.db, input);
-  }
-  listCompactionDeadLetters(topicId: string, limit = 50) {
-    return MemoryCompactionLedger.listDeadLetters(this.db, topicId, limit);
+
+  reconcileTopicWatermark(topicId: string): {
+    readonly watermark: MemoryCompactionWatermark;
+    readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
+  } {
+    return this.executor.transaction(() => {
+      const prev = this.getWatermark(topicId);
+      const substantive = collectSettledMainlineTurnsFromDb(this.db, topicId).filter((turn) =>
+        isSubstantiveTurnForWatermark({
+          userText: turn.userText,
+          assistantText: turn.assistantText,
+          toolCount: turn.toolCount,
+        }),
+      );
+      const settledSeq = substantive.length;
+      const lastRowid = substantive.at(-1)?.assistantMessageRowid ?? 0;
+      const compactedRowid = Math.min(prev.compactedMessageRowid, lastRowid);
+      const unmergedSlices = substantive.filter((t) => t.assistantMessageRowid > compactedRowid);
+      const compactedSeq = Math.max(0, settledSeq - unmergedSlices.length);
+      const watermark = this.saveWatermark({
+        topicId,
+        settledSeq,
+        compactedSeq,
+        unmergedTurns: unmergedSlices.length,
+        lastMessageRowid: lastRowid,
+        compactedMessageRowid: compactedRowid,
+      });
+      return { watermark, unmergedSlices };
+    });
   }
 
   syncGlobalMirrors(globalMemoryDir: string | null): void {
     if (!globalMemoryDir) return;
-    const rules = this.list({ scope: "global", kind: "rule", status: "active", limit: 200 });
+    const rules = this.list({
+      scope: "global",
+      kind: "rule",
+      status: "active",
+      limit: 200,
+    });
     const experiences = this.list({
       scope: "global",
       kind: "experience",
       status: "all",
       limit: 200,
     });
-    writeGlobalMemoryMirrorFiles(globalMemoryDir, rules, experiences);
+    writeMirrorFile(path.join(globalMemoryDir, "RULES.md"), renderRulesMarkdown("全局", rules));
+    writeMirrorFile(
+      path.join(globalMemoryDir, "MEMORY.md"),
+      renderMemoryMarkdown("全局", experiences),
+    );
   }
 
   syncTopicMirrors(
@@ -927,7 +1950,7 @@ export class MemoryStore {
     topicTitle: string,
     workspacePath: string | null | undefined,
   ): void {
-    if (!workspacePath) return;
+    if (!workspacePath || !existsSync(workspacePath)) return;
     const rules = this.list({
       scope: "topic",
       topicId,
@@ -942,21 +1965,491 @@ export class MemoryStore {
       status: "all",
       limit: 200,
     });
-    writeTopicMemoryMirrorFiles(topicTitle, workspacePath, rules, experiences);
+    const mirrorDir = path.join(workspacePath, ".desk", "memory");
+    writeMirrorFile(path.join(mirrorDir, "RULES.md"), renderRulesMarkdown(topicTitle, rules));
+    writeMirrorFile(
+      path.join(mirrorDir, "MEMORY.md"),
+      renderMemoryMarkdown(topicTitle, experiences),
+    );
   }
 
-  resolveWorkerL1InTx(store: SessionStore, input: Parameters<typeof resolveWorkerL1MemoryInTx>[2]) {
-    return resolveWorkerL1MemoryInTx(store, this, input);
+  syncScopeMirrors(
+    deps: MirrorSyncDeps,
+    scope: MemoryScope,
+    topicId: string | null | undefined,
+  ): void {
+    const key = scope === "global" ? "global" : topicId ? `topic:${topicId}` : "";
+    if (!key) return;
+    if (activeMirrorSyncs.has(key)) {
+      pendingMirrorResyncs.add(key);
+      return;
+    }
+    activeMirrorSyncs.add(key);
+    try {
+      do {
+        pendingMirrorResyncs.delete(key);
+        if (scope === "global") {
+          this.syncGlobalMirrors(deps.globalMemoryDir);
+        } else if (topicId) {
+          const topic = deps.store.transaction(() => deps.store.getTopic(topicId), "BEGIN");
+          if (topic) {
+            this.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+          }
+        }
+      } while (pendingMirrorResyncs.has(key));
+    } finally {
+      activeMirrorSyncs.delete(key);
+      pendingMirrorResyncs.delete(key);
+    }
   }
 
-  reconcileTopicWatermarkInTx(topicId: string) {
-    return reconcileTopicWatermarkFromMemoryInTx(this, topicId);
+  private evaluateRecordLiveness(
+    store: MemoryTopicStoreView,
+    record: StoredMemoryRecord,
+    options?: {
+      readonly overrideWorkspacePath?: string | null;
+      readonly mutateDb?: boolean;
+    },
+  ): MemoryFileLivenessDecision {
+    const relPath = record.relPath?.trim() ?? "";
+    if (!relPath) {
+      return {
+        action: "clean",
+        dirtyReason: null,
+        funnelCounter: null,
+        notice: null,
+      };
+    }
+    const wsPath =
+      options?.overrideWorkspacePath !== undefined
+        ? options.overrideWorkspacePath
+        : record.item.scope === "topic" && record.item.topicId
+          ? (store.getTopic(record.item.topicId)?.workspacePath ?? null)
+          : null;
+    const fileState = inspectWorkspaceMemoryFileState(wsPath, relPath);
+    const decision = evaluateFileLiveness({
+      relPath,
+      recordedSha256: record.fileSha256,
+      fileState,
+    });
+
+    if (options?.mutateDb !== false) {
+      if (record.dirtyReason !== decision.dirtyReason) {
+        this.setDirtyReason(record.item.id, decision.dirtyReason);
+      }
+      if (decision.funnelCounter === "file_hard_skips") {
+        this.incrementFunnel({
+          scope: record.item.scope,
+          topicId: record.item.topicId,
+          fileHardSkips: 1,
+        });
+      } else if (decision.funnelCounter === "file_soft_marks") {
+        this.incrementFunnel({
+          scope: record.item.scope,
+          topicId: record.item.topicId,
+          fileSoftMarks: 1,
+        });
+      }
+    }
+    return decision;
   }
 
-  readonly syncScopeMirrors = syncMirrorsForScope;
-  readonly searchForAgent = searchAgentMemoryOp;
-  readonly readForAgent = readAgentMemoryOp;
-  readonly writeTopicRuleForWorker = writeTopicRuleForWorkerOp;
+  resolveWorkerL1(
+    store: MemoryWorkerL1StoreView,
+    input: {
+      readonly threadId: string;
+      readonly topicId: string;
+      readonly workspacePath: string | null;
+      readonly taskText?: string;
+      readonly freeze: boolean;
+    },
+  ): {
+    readonly hardRules: { global: MemoryItem[]; topic: MemoryItem[] };
+    readonly memoryIndex: readonly MemorySummaryItem[];
+    readonly l2RemainingCount: number;
+  } {
+    return store.transaction(() => {
+      const rules = this.listActiveRulesForPrompt(input.topicId);
+      const existingFrozen = store.sessions.getFrozenL1Memory(input.threadId);
+      if (existingFrozen) {
+        return {
+          hardRules: { global: rules.globalRules, topic: rules.topicRules },
+          memoryIndex: existingFrozen.items.map((it) => memorySummaryItemSchema.parse(it)),
+          l2RemainingCount: existingFrozen.l2RemainingCount,
+        };
+      }
+
+      const records = this.listActiveTopicExperiences(input.topicId, 120);
+      const l1Candidates: MemoryL1Candidate[] = [];
+      for (const rec of records) {
+        const decision = this.evaluateRecordLiveness(store, rec, {
+          overrideWorkspacePath: input.workspacePath,
+          mutateDb: input.freeze,
+        });
+        if (decision.action === "hard_skip") continue;
+        l1Candidates.push({
+          summaryItem: toMemorySummaryItem(rec, decision.notice),
+          keywordsText: rec.keywords,
+          detailText: rec.item.detail,
+          hitCount: rec.hitCount,
+        });
+      }
+
+      const packed = packL1Directory({
+        candidates: l1Candidates,
+        ...(input.taskText ? { taskText: input.taskText } : {}),
+      });
+
+      if (input.freeze) {
+        store.sessions.setFrozenL1Memory(input.threadId, {
+          items: packed.items,
+          l2RemainingCount: packed.l2RemainingCount,
+          byteLength: packed.byteLength,
+          frozenAt: new Date().toISOString(),
+        });
+        if (packed.items.length > 0) {
+          this.incrementAppearances(packed.items.map((it) => it.id));
+          this.incrementFunnel({
+            scope: "topic",
+            topicId: input.topicId,
+            l1Exposures: packed.items.length,
+          });
+        }
+      }
+
+      return {
+        hardRules: { global: rules.globalRules, topic: rules.topicRules },
+        memoryIndex: packed.items,
+        l2RemainingCount: packed.l2RemainingCount,
+      };
+    });
+  }
+
+  searchForAgent(
+    store: MemoryTopicStoreView,
+    input: {
+      query: string;
+      scope?: "all" | "global" | "topic";
+      topicId?: string;
+      actorRole: SessionKind;
+      actorTopicId?: string;
+      executionRootDir?: string | null;
+      includeSuperseded?: boolean;
+      limit?: number;
+    },
+  ):
+    | { ok: true; items: MemorySummaryItem[] }
+    | { ok: false; code: "cross_topic_denied" | "invalid_request" } {
+    const scope = input.scope ?? "all";
+    let effectiveTopicId = input.topicId;
+    if (input.actorRole !== "secretary") {
+      if (!input.actorTopicId) return { ok: false, code: "cross_topic_denied" };
+      if (input.topicId && input.topicId !== input.actorTopicId) {
+        return { ok: false, code: "cross_topic_denied" };
+      }
+      if (scope !== "global") effectiveTopicId = input.actorTopicId;
+    } else if (scope === "topic" && input.topicId) {
+      effectiveTopicId = input.topicId;
+    }
+
+    const limit = Math.min(20, Math.max(1, input.limit ?? 10));
+    const query = input.query.trim();
+    const includeSuperseded = Boolean(input.includeSuperseded);
+
+    return store.transaction(() => {
+      const topicFilter =
+        effectiveTopicId && scope !== "global" ? { topicId: effectiveTopicId } : {};
+      const status = includeSuperseded ? ("all" as const) : ("active" as const);
+      let rankedRecords: StoredMemoryRecord[];
+      if (!query) {
+        rankedRecords = this.list({
+          scope,
+          ...topicFilter,
+          status,
+          limit: limit * 2,
+        })
+          .map((it) => this.getRecordById(it.id))
+          .filter((r): r is StoredMemoryRecord => r !== null);
+      } else {
+        const { candidates, corpusSize } = this.queryFtsCandidates({
+          scope,
+          ...topicFilter,
+          status,
+          q: query,
+          limit: limit * 3,
+        });
+        rankedRecords = filterAndRankSearchHits({
+          query,
+          candidates,
+          corpusSize,
+          includeSuperseded,
+          limit: limit * 2,
+        });
+      }
+
+      const visible: MemorySummaryItem[] = [];
+      for (const rec of rankedRecords) {
+        const allowedForActor =
+          input.actorRole === "secretary" ||
+          rec.item.scope === "global" ||
+          rec.item.topicId === input.actorTopicId;
+        if (!allowedForActor) continue;
+        const useOverride =
+          input.executionRootDir !== undefined && rec.item.topicId === input.actorTopicId;
+        const decision = this.evaluateRecordLiveness(store, rec, {
+          ...(useOverride ? { overrideWorkspacePath: input.executionRootDir } : {}),
+          mutateDb: true,
+        });
+        if (decision.action === "hard_skip") continue;
+        visible.push(toMemorySummaryItem(rec, decision.notice));
+        if (visible.length >= limit) break;
+      }
+
+      if (visible.length > 0) {
+        this.incrementAppearances(visible.map((v) => v.id));
+        const funnelScope: MemoryScope =
+          effectiveTopicId && scope !== "global" ? "topic" : "global";
+        this.incrementFunnel({
+          scope: funnelScope,
+          topicId: funnelScope === "topic" ? (effectiveTopicId ?? null) : null,
+          searchExposures: visible.length,
+        });
+      }
+      return { ok: true as const, items: visible };
+    });
+  }
+
+  readForAgent(
+    store: MemoryTopicStoreView,
+    input: {
+      id: string;
+      actorTopicId?: string;
+      executionRootDir?: string | null;
+    },
+  ) {
+    return store.transaction(() => {
+      const res = this.readForActor({
+        id: input.id,
+        ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
+      });
+      if (!res.ok) return res;
+
+      const overrideWs =
+        input.executionRootDir !== undefined && res.record.item.topicId === input.actorTopicId
+          ? input.executionRootDir
+          : undefined;
+      const decision = this.evaluateRecordLiveness(store, res.record, {
+        ...(overrideWs !== undefined ? { overrideWorkspacePath: overrideWs } : {}),
+        mutateDb: true,
+      });
+      if (decision.action === "hard_skip") {
+        return {
+          ok: false as const,
+          code: "memory_not_found" as const,
+          reason: "bound_file_missing" as const,
+        };
+      }
+
+      stmt(this.db, "UPDATE memory_items SET hit_count = hit_count + 1 WHERE id = ?").run(
+        res.record.item.id,
+      );
+      this.incrementFunnel({
+        scope: res.record.item.scope,
+        topicId: res.record.item.topicId,
+        readHits: 1,
+      });
+
+      if (decision.action === "soft_dirty") {
+        return {
+          ok: true as const,
+          item: {
+            ...res.item,
+            detail: `${decision.notice}\n${res.item.detail}`,
+          },
+          livenessNotice: decision.notice,
+        };
+      }
+      return { ok: true as const, item: res.item };
+    });
+  }
+
+  createFromDesk(
+    deps: MemoryMutationDeps,
+    body: DeskCreateMemoryBody,
+  ): { status: 201; data: MemoryItem } | { status: 404; code: "topic_not_found" } {
+    const res = deps.store.transaction(() =>
+      this.createOwner({
+        scope: body.scope,
+        topicId: body.topicId ?? null,
+        kind: body.kind,
+        summary: body.summary,
+        detail: body.detail,
+        originMessageId: body.originMessageId ?? null,
+      }),
+    );
+    if (!res.ok) return { status: 404, code: res.code };
+    this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
+    deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
+    return { status: 201, data: res.item };
+  }
+
+  updateFromDesk(
+    deps: MemoryMutationDeps,
+    memoryId: string,
+    patch: DeskUpdateMemoryBody,
+  ): { status: 200; data: MemoryItem } | { status: 404; code: "memory_not_found" } {
+    const updated = deps.store.transaction(() =>
+      this.updateOwner(memoryId, {
+        ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+        ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
+        ...(patch.pinAsRule !== undefined ? { pinAsRule: patch.pinAsRule } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+      }),
+    );
+    if (!updated) return { status: 404, code: "memory_not_found" };
+    this.syncScopeMirrors(deps, updated.scope, updated.topicId);
+    deps.emitUpdate("memory_updated", { topicId: updated.topicId });
+    return { status: 200, data: updated };
+  }
+
+  deleteFromDesk(
+    deps: MemoryMutationDeps,
+    memoryId: string,
+  ): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
+    const res = deps.store.transaction(() => this.deleteOwner(memoryId));
+    if (!res.ok) return { status: 404, code: res.code };
+    this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
+    deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
+    return {
+      status: 200,
+      data: {
+        deleted: true,
+        memoryId: res.item.id,
+        restoredIds: res.restoredIds,
+      },
+    };
+  }
+
+  openMirror(
+    deps: MirrorSyncDeps,
+    body: DeskOpenMemoryMirrorBody,
+  ):
+    | { status: 200; absPath: string; content: string }
+    | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
+    let workspacePath: string | null = null;
+    if (body.scope === "topic") {
+      const targetTopicId = body.topicId;
+      const topic = targetTopicId
+        ? deps.store.transaction(() => deps.store.getTopic(targetTopicId), "BEGIN")
+        : null;
+      if (!topic) return { status: 404, code: "topic_not_found" };
+      workspacePath = topic.workspacePath;
+      this.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+    } else {
+      this.syncGlobalMirrors(deps.globalMemoryDir);
+    }
+    const resolved = resolveMemoryMirrorPath({
+      scope: body.scope,
+      file: body.file,
+      globalMemoryDir: deps.globalMemoryDir,
+      workspacePath,
+    });
+    if (!resolved.ok) return { status: 404, code: resolved.code };
+    const content = existsSync(resolved.absPath) ? readFileSync(resolved.absPath, "utf8") : "";
+    return { status: 200, absPath: resolved.absPath, content };
+  }
+
+  writeTopicRuleForWorker(
+    deps: {
+      readonly store: MemoryFencedStoreView;
+      readonly globalMemoryDir: string | null;
+      readonly emitUpdate: DeskEventBus["emitUpdate"];
+    },
+    input: {
+      readonly fence: EpochFenceToken;
+      readonly topicId: string;
+      readonly sandboxMode?: SnapshotSandboxMode | undefined;
+      readonly originMessageId?: string | null | undefined;
+      readonly summary: string;
+      readonly detail?: string | undefined;
+    },
+  ):
+    | {
+        readonly ok: true;
+        readonly action: "created" | "updated";
+        readonly item: MemoryItem;
+        readonly mirrorPath: ".desk/memory/RULES.md";
+      }
+    | {
+        readonly ok: false;
+        readonly code:
+          | "readonly_sandbox_write_forbidden"
+          | "prompt_injection_blocked"
+          | "invalid_summary"
+          | "topic_not_found"
+          | "stale_epoch";
+      } {
+    if (input.sandboxMode === "readonly_shared") {
+      return { ok: false, code: "readonly_sandbox_write_forbidden" };
+    }
+    const rawSummary = stripMemoryEchoBlocks(input.summary).trim();
+    const rawDetail = stripMemoryEchoBlocks(input.detail ?? "").trim();
+    if (!rawSummary) return { ok: false, code: "invalid_summary" };
+    if (
+      containsMemoryPromptInjection(rawSummary) ||
+      (rawDetail.length > 0 && containsMemoryPromptInjection(rawDetail))
+    ) {
+      return { ok: false, code: "prompt_injection_blocked" };
+    }
+    const cleanSummary = redactMemorySecrets(rawSummary).text.replace(/\s+/g, " ").trim();
+    const cleanDetail = rawDetail ? redactMemorySecrets(rawDetail).text.trim() : "";
+    if (!cleanSummary) return { ok: false, code: "invalid_summary" };
+    const normTarget = cleanSummary.toLowerCase();
+
+    const txRes = deps.store.fencedTransaction(input.fence, () => {
+      const matched = this.list({
+        scope: "topic",
+        topicId: input.topicId,
+        kind: "rule",
+        status: "active",
+        limit: 200,
+      }).find((item) => item.summary.replace(/\s+/g, " ").trim().toLowerCase() === normTarget);
+      if (matched) {
+        const updated = this.updateOwner(matched.id, {
+          summary: cleanSummary,
+          detail: cleanDetail,
+        });
+        if (updated)
+          return {
+            ok: true as const,
+            action: "updated" as const,
+            item: updated,
+          };
+      }
+      const created = this.createOwner({
+        scope: "topic",
+        topicId: input.topicId,
+        kind: "rule",
+        summary: cleanSummary,
+        detail: cleanDetail,
+        originMessageId: input.originMessageId ?? null,
+      });
+      return created.ok
+        ? { ok: true as const, action: "created" as const, item: created.item }
+        : { ok: false as const, code: created.code };
+    });
+
+    if (!txRes.committed) return { ok: false, code: "stale_epoch" };
+    if (!txRes.value.ok) return txRes.value;
+    this.syncScopeMirrors(deps, "topic", input.topicId);
+    deps.emitUpdate("memory_updated", { topicId: input.topicId });
+    return {
+      ok: true,
+      action: txRes.value.action,
+      item: txRes.value.item,
+      mirrorPath: ".desk/memory/RULES.md",
+    };
+  }
 }
 
 export function getMemoryStore(target: SqliteExecutorTarget): MemoryStore {

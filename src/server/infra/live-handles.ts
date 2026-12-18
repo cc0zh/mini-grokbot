@@ -1,11 +1,11 @@
-export interface LiveHandleEntry {
+type LiveHandleEntry = {
   readonly threadId: string;
   readonly runId: string;
   readonly epoch: number;
   readonly controller: AbortController;
   steerFn?: ((text: string) => boolean) | undefined;
   disposeTimer?: (() => void) | undefined;
-}
+};
 
 /**
  * Purely derived in-memory runtime handle registry.
@@ -17,12 +17,12 @@ const LIFECYCLE_ABORT_CAP = Symbol("lifecycleAbortCap");
  * Narrowed runtime handle view exposed on DeskRuntimeContext.
  * Raw abort/abortAll methods are hidden so lifecycle fan-in goes exclusively through worker-lifecycle.ts.
  */
-interface HandleStatus {
+type HandleStatus = {
   readonly epoch: number;
   readonly runId: string;
   readonly signal: AbortSignal;
   readonly canSteer: boolean;
-}
+};
 
 export interface ScopedLiveHandles {
   register(entry: LiveHandleEntry): void;

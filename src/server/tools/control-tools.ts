@@ -10,7 +10,7 @@ import {
   workflowBlueprintSchema,
   workflowPresetIdSchema,
 } from "../../shared/workflow-protocol.js";
-import { extractBrief } from "../session/session-prompts.js";
+import { extractBrief } from "../infra/prompt-xml.js";
 import { type DefinedTool, defineHandlerTool, type ToolDescriptor } from "./tool-core.js";
 
 const UNAVAILABLE_OK = { ok: false, code: "unavailable" } as const;
@@ -36,7 +36,7 @@ function controlMutationDescriptor<Id extends string>(
   };
 }
 
-export const createTopicTool = defineHandlerTool({
+const createTopicTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "create_topic",
     label: "创建新项目",
@@ -77,7 +77,7 @@ function resolvePromptAndBrief(parsed: z.output<typeof dispatchWorkerSchema>, st
   return { prompt, brief };
 }
 
-export const dispatchWorkerTool = defineHandlerTool({
+const dispatchWorkerTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "dispatch_worker",
     label: "派发驻场同事",
@@ -120,7 +120,7 @@ function assertWorkflowTarget(parsed: z.output<typeof dispatchWorkflowSchema>) {
   return parsed;
 }
 
-export const dispatchWorkflowTool = defineHandlerTool({
+const dispatchWorkflowTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "dispatch_workflow",
     label: "启动事务工作流",
@@ -161,7 +161,7 @@ const resumeWorkflowTool = defineHandlerTool({
   schema: workflowRunOnlySchema,
 });
 
-export const steerWorkerTool = defineHandlerTool({
+const steerWorkerTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "steer_worker",
     label: "中场纠偏同事",
@@ -218,7 +218,7 @@ const getWorkerReceiptTool = defineHandlerTool({
   unavailableResult: null,
 });
 
-export const replyWorkerAskTool = defineHandlerTool({
+const replyWorkerAskTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "reply_worker_ask",
     label: "回复或升级提问",
@@ -245,7 +245,7 @@ export const replyWorkerAskTool = defineHandlerTool({
   }),
 });
 
-export const manageScheduleTool = defineHandlerTool({
+const manageScheduleTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "manage_schedule",
     label: "管理定时",
@@ -268,7 +268,7 @@ export const manageScheduleTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const listTopicsTool = defineHandlerTool({
+const listTopicsTool = defineHandlerTool({
   descriptor: {
     id: "list_topics",
     label: "列出主题",

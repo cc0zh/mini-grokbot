@@ -5,33 +5,33 @@ import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { DeskTurnToolReceipt } from "../../shared/http.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
-import type { SnapshotReadSet, WorkspaceManifest } from "../infra/workspace-manifest.js";
 import {
   isFileReadTool,
   isFileTargetTool,
   isFileWriteTool,
   isMultiFileReadTool,
   isTreeHashExecTool,
-} from "../tools/tool-core.js";
+} from "../infra/exec-argv.js";
+import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
+import type { SnapshotReadSet, WorkspaceManifest } from "../infra/workspace-manifest.js";
+import type { InspectReceiptInput } from "../tools/tool-core.js";
 import {
+  createWorkspaceIgnoreMatcher,
   hashFileCached,
   isBoundWorkspaceDir,
   readWorkspaceFileRange,
   resolveSafeWorkspacePath,
 } from "../workspace/workspace-fs.js";
-import { createWorkspaceIgnoreMatcher } from "../workspace/workspace-ignore.js";
 import type {
   FileWriteFreshnessCheckResult,
   InheritedFileReadBaseline,
   InheritedReadSlice,
-  InspectReceiptInput,
   StaleReadNotice,
   ToolExecutionCapture,
   ToolReceiptReplayRow,
 } from "./session-types.js";
 
-interface ToolReceiptRecord {
+type ToolReceiptRecord = {
   readonly receiptId: string;
   readonly threadId: string;
   readonly runId: string;
@@ -47,11 +47,11 @@ interface ToolReceiptRecord {
   readonly fileSha256: string;
   readonly isReadTool: boolean;
   readonly createdAt: string;
-}
+};
 
 type SessionStatsAnomaly = "repeated_failure_streak" | "same_target_loop" | "high_reread_churn";
 
-interface CollectInheritedReadSlicesInput {
+type CollectInheritedReadSlicesInput = {
   readonly threadId?: string;
   readonly threadIds?: readonly string[];
   readonly validRunIds: ReadonlySet<string>;
@@ -61,7 +61,7 @@ interface CollectInheritedReadSlicesInput {
   readonly sourceManifestByThread?: ReadonlyMap<string, Readonly<WorkspaceManifest>>;
   readonly includeWrittenFiles?: boolean;
   readonly maxTotalChars?: number;
-}
+};
 
 const DELETED_FILE_SENTINEL = "__deleted__";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;

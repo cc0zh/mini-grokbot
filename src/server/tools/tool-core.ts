@@ -9,31 +9,200 @@ import {
   type CapabilityPackId,
   type SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
-import type { SessionKind } from "../../shared/session-protocol.js";
+import type { approvalDispatchPayloadSchema } from "../../shared/attention-protocol.js";
+import type { ScheduleKind } from "../../shared/schedule-protocol.js";
+import type { SessionKind, TaskLifecycleMode, TaskTodo } from "../../shared/session-protocol.js";
+import type { ActivateSkillInput } from "../../shared/skill-protocol.js";
+import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
 import { CAPABILITY_PACK_CATALOG, MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
+import type { AttachmentCasStore } from "../infra/attachment-cas.js";
+import {
+  TOOL_OUTPUT_MAX_BYTES,
+  TOOL_OUTPUT_MAX_LINES,
+  TOOL_OUTPUT_SPILL_REL_DIR,
+} from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import type {
-  DataTurnRuntimeHooks,
-  ToolHandlerInputMap,
-  TypedToolHandlerMap,
-} from "../session/session-types.js";
-import type { EditProjectFileInput } from "../workspace/workspace-edit-types.js";
 
-export const TOOL_OUTPUT_MAX_LINES = 2_000;
-export const TOOL_OUTPUT_MAX_BYTES = 51_200;
-export const TOOL_OUTPUT_SPILL_MAX_BYTES = 2 * 1024 * 1024;
-export const TOOL_OUTPUT_SPILL_REL_DIR = ".mgb-tmp/tool-outputs";
-export const DEFAULT_TREE_HASH_EXEC_TOOL_ID = "run_project_script";
+export interface TodoWriteInput {
+  todos: Array<{
+    id?: string | undefined;
+    text: string;
+    status: "pending" | "in_progress" | "done" | "completed";
+  }>;
+}
 
-export const isFileReadTool = (toolName: string): boolean => toolName === "read_project_file";
-export const isFileWriteTool = (toolName: string): boolean =>
-  toolName === "write_project_file" || toolName === "edit_project_file";
-export const isFileTargetTool = (toolName: string): boolean =>
-  isFileReadTool(toolName) || isFileWriteTool(toolName);
-export const isMultiFileReadTool = (toolName: string): boolean => toolName === "grep_project_files";
-export const isTreeHashExecTool = (toolName: string): boolean =>
-  toolName === DEFAULT_TREE_HASH_EXEC_TOOL_ID;
-export const isScriptExecTool = isTreeHashExecTool;
+export interface TodoWriteResult {
+  readonly ok: boolean;
+  readonly todos: readonly TaskTodo[];
+  readonly summary: string;
+  readonly code?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface InspectReceiptInput {
+  readonly receiptId: string;
+  readonly offsetLine?: number;
+  readonly limitLines?: number;
+  readonly tailLines?: number;
+  readonly grep?: string;
+}
+
+export interface WorkerAskInput {
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly recommendedIndex?: number;
+  readonly receiptIds?: readonly string[];
+  readonly mustAskHuman?: boolean;
+}
+
+export interface ReplyWorkerAskInput {
+  readonly workerSessionId: string;
+  readonly askId?: string;
+  readonly action: "answer" | "escalate_to_human";
+  readonly answer?: string;
+  readonly escalationNote?: string;
+  readonly recommendedIndex?: number;
+}
+
+type SubagentMode = "scout" | "subworker";
+export type AwaitedSubagentStatus = "completed" | "failed" | "cancelled";
+
+export interface SpawnSubagentInput {
+  readonly mode?: SubagentMode;
+  readonly agentType?: AgentType;
+  readonly brief: string;
+  readonly prompt: string;
+  readonly packs?: readonly CapabilityPackId[];
+  readonly verifyCommand?: string;
+  readonly writeScope?: readonly string[];
+  readonly wait?: boolean;
+}
+
+export type SpawnSubagentResult =
+  | {
+      readonly accepted: true;
+      readonly mode: SubagentMode;
+      readonly agentType: Exclude<AgentType, "general">;
+      readonly subagentSessionId: string;
+      readonly snapshotId: string | null;
+      readonly allowedPacks: readonly CapabilityPackId[];
+      readonly waited?: boolean;
+      readonly status?: AwaitedSubagentStatus;
+      readonly report?: string;
+      readonly verifiedFiles?: readonly string[];
+    }
+  | {
+      readonly accepted: false;
+      readonly code:
+        | "unavailable"
+        | "depth_limit_exceeded"
+        | "capability_pack_escalation"
+        | "invalid_command"
+        | "desk_meta_forbidden"
+        | "invalid_path"
+        | "fanout_limit_reached"
+        | "parent_not_found"
+        | "snapshot_fork_failed"
+        | "workflow_subagent_forbidden"
+        | "agent_type_forbidden"
+        | "readonly_sandbox_violation";
+      readonly reason?: string;
+    };
+
+export interface NormalizedDispatchWorkerInput {
+  readonly topicId: string;
+  readonly brief?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly task: string;
+  readonly requiresApproval?: boolean | undefined;
+  readonly workerSessionId?: string | undefined;
+  readonly agentType?: AgentType | undefined;
+  readonly lifecycleMode?: TaskLifecycleMode | undefined;
+  readonly stage?: string | undefined;
+  readonly originSessionId?: string | undefined;
+  readonly originMessageId?: string | undefined;
+  readonly originText?: string | undefined;
+  readonly skills?: readonly string[] | undefined;
+  readonly attachments?: readonly string[] | undefined;
+  readonly extraPayload?: Partial<z.infer<typeof approvalDispatchPayloadSchema>> | undefined;
+}
+
+type NormalizedMemorySearchInput = {
+  readonly query: string;
+  readonly scope?: "all" | "global" | "topic";
+  readonly topicId?: string;
+  readonly includeSuperseded?: boolean;
+  readonly limit?: number;
+};
+
+export interface ToolHandlerInputMap {
+  readonly create_topic: {
+    title: string;
+    workspacePath?: string | undefined;
+    autoDispatch?: boolean | undefined;
+  };
+  readonly dispatch_worker: NormalizedDispatchWorkerInput;
+  readonly dispatch_workflow: {
+    topicId?: string | undefined;
+    baseSnapshotId?: string | undefined;
+    presetId?: WorkflowPresetId | undefined;
+    blueprint?: WorkflowBlueprint | undefined;
+    title?: string | undefined;
+    prompt?: string | undefined;
+    verifyCommand?: string | undefined;
+    branches?: string[] | undefined;
+    maxBounces?: number | undefined;
+    args?: Record<string, unknown> | undefined;
+    skills?: string[] | undefined;
+  };
+  readonly cancel_workflow: { workflowRunId: string };
+  readonly resume_workflow: { workflowRunId: string };
+  readonly steer_worker: {
+    workerSessionId: string;
+    instruction: string;
+    attachments?: string[] | undefined;
+  };
+  readonly stop_worker: { workerSessionId: string };
+  readonly dismiss_coworker: { workerSessionId: string };
+  readonly get_worker_receipt: { workerSessionId: string };
+  readonly manage_schedule: {
+    action: "create" | "pause" | "resume" | "delete" | "list";
+    topicId?: string | undefined;
+    scheduleId?: string | undefined;
+    kind?: ScheduleKind | undefined;
+    cronExpr?: string | undefined;
+    runAt?: string | undefined;
+    taskPrompt?: string | undefined;
+    workflowPresetId?: WorkflowPresetId | undefined;
+    workflowArgs?: Record<string, unknown> | undefined;
+  };
+  readonly list_topics: Record<string, never>;
+  readonly memory_search: NormalizedMemorySearchInput;
+  readonly memory_read: { id: string };
+  readonly memory_rule_write: { summary: string; detail?: string | undefined };
+  readonly web_search: { query: string };
+  readonly web_fetch: { url: string };
+  readonly inspect_receipt: InspectReceiptInput;
+  readonly ask: WorkerAskInput;
+  readonly spawn_subagent: SpawnSubagentInput;
+  readonly session_stats: { threadId: string };
+  readonly session_activity: { threadId: string; limit?: number | undefined };
+  readonly session_read: {
+    threadId: string;
+    limit?: number | undefined;
+    messageId?: string | undefined;
+    offset?: number | undefined;
+  };
+  readonly reply_worker_ask: ReplyWorkerAskInput;
+  readonly activate_skill: ActivateSkillInput;
+  readonly todo_write: TodoWriteInput;
+}
+
+export type TypedToolHandlerMap = {
+  readonly [K in keyof ToolHandlerInputMap]?: (
+    input: ToolHandlerInputMap[K],
+  ) => Promise<unknown> | unknown;
+};
 
 export interface ToolDescriptor {
   readonly id: string;
@@ -127,12 +296,12 @@ export interface WorkerToolResolutionOptions {
   readonly workflowRunId?: string | null | undefined;
 }
 
-interface CapabilityPackEntry {
+type CapabilityPackEntry = {
   readonly id: CapabilityPackId;
   readonly description: string;
   readonly tools: readonly string[];
   readonly topicScoped: true;
-}
+};
 
 export interface TopicCapabilityRegistry {
   readonly policyView: ToolPolicyRegistryView;
@@ -424,45 +593,41 @@ export function truncateToolOutputText(
   };
 }
 
-export interface ProjectToolRuntimeContext
-  extends Pick<
-    DataTurnRuntimeHooks,
-    "listSnapshotFiles" | "readSnapshotFile" | "onExecStart" | "onExecEnd"
-  > {
+export interface ToolContext {
+  topicId?: string | null;
+  workspacePath?: string | null;
   executionRootDir?: string | null;
   readonlyMounts?: readonly CowReadonlyMount[];
   supportsVision?: boolean;
+  attachmentCas?: AttachmentCasStore;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  activatedGlobalSkillDirs?: ReadonlySet<string> | readonly string[];
   beforeToolExecution?: (toolName: string) => Promise<void>;
-  listProjectFiles?(): unknown;
-  readProjectFile?(
-    path: string,
-    options?: { offset?: number; limit?: number; supportsVision?: boolean },
-  ): unknown;
-  writeProjectFile?(path: string, content: string): unknown;
-  editProjectFile?(input: EditProjectFileInput): unknown;
-  grepProjectFiles?(input: {
-    pattern: string;
-    path?: string;
-    glob?: string;
-    caseSensitive?: boolean;
-    maxResults?: number;
-  }): unknown;
-  findProjectFiles?(input: { pattern?: string; path?: string; maxResults?: number }): unknown;
-  runProjectScript?(input: {
-    command: string;
-    args?: string[];
-    cwd?: string;
-    timeoutMs?: number;
-    executionRootDir?: string | null;
-    readonlyMounts?: readonly CowReadonlyMount[];
-    activatedGlobalSkillDirs?: readonly string[];
-  }): Promise<unknown> | unknown;
-}
-
-export interface ToolContext extends ProjectToolRuntimeContext {
+  isTurnStale?: () => boolean;
+  guardFileMutation?: (relPath: string) => Record<string, unknown> | null;
+  recordObservedFileChange?: (fallbackPath: string, result: unknown) => void;
+  runTappedProjectScript?: (
+    input: { command: string; args?: string[]; cwd?: string; timeoutMs?: number },
+    liveExec: () => Promise<unknown>,
+  ) => Promise<unknown>;
+  recordObservedScriptRun?: (
+    command: string,
+    args: readonly string[] | undefined,
+    result: unknown,
+  ) => void;
+  onExecStart?: () => void;
+  onExecEnd?: () => void;
+  listSnapshotFiles?: (snapshotId: string) => unknown;
+  readSnapshotFile?: (input: {
+    readonly snapshotId: string;
+    readonly path: string;
+    readonly offset?: number | undefined;
+    readonly limit?: number | undefined;
+  }) => unknown;
   toolHandlers?: TypedToolHandlerMap;
-  webSearch?(query: string): Promise<unknown> | unknown;
-  webFetch?(url: string): Promise<unknown> | unknown;
+  webSearch?: (query: string) => Promise<unknown> | unknown;
+  webFetch?: (url: string) => Promise<unknown> | unknown;
 }
 
 type ToolExecResult = Awaited<ReturnType<AgentTool["execute"]>>;
@@ -609,7 +774,7 @@ async function executeWithWriteTimeBounds(
     modified = true;
     const spillRelPath = spillOversizedToolText(
       tool.descriptor.id,
-      context.executionRootDir,
+      context.executionRootDir ?? context.workspacePath,
       part.text,
     );
     const bounded = spillRelPath

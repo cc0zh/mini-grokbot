@@ -21,8 +21,9 @@ import { abortLiveHandleFromLifecycle, type ScopedLiveHandles } from "../infra/l
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 
-import { teardownSandboxDirsSafe } from "../workspace/snapshot-operations.js";
-import type { SnapshotStore } from "../workspace/snapshot-store.js";
+import { reconcileWorkspaceJournalsAndStages } from "../workspace/checkpoints.js";
+import type { SnapshotStore } from "../workspace/snapshots.js";
+import { teardownSandboxDirsSafe } from "../workspace/workspace-fs.js";
 import {
   AttentionPolicy,
   DispatchPolicy,
@@ -47,7 +48,7 @@ type WorkerLifecycleReason =
   | "workflow_cancel"
   | "workflow_startup_abort";
 
-interface WorkerLifecyclePolicy {
+type WorkerLifecyclePolicy = {
   readonly failRunningReason: RunFailure | null;
   readonly nextWorkerState: WorkerState | null;
   readonly resetAutoRetry: boolean;
@@ -60,9 +61,9 @@ interface WorkerLifecyclePolicy {
   readonly releaseSkillSession: boolean;
   readonly abortReason: string | null;
   readonly childAbortReason: string | null;
-}
+};
 
-interface WorkerLifecycleEffects {
+type WorkerLifecycleEffects = {
   readonly fence: EpochFenceToken;
   readonly affectedThreadIds: readonly string[];
   readonly childThreadIds: readonly string[];
@@ -75,7 +76,7 @@ interface WorkerLifecycleEffects {
     readonly reason: string;
   }>;
   readonly skillThreadsToRelease: readonly string[];
-}
+};
 
 const ALL_WORKER_ATTENTION_TYPES: readonly AttentionItemType[] = Object.freeze([
   ...attentionItemTypeSchema.options,
@@ -1213,20 +1214,9 @@ export function admitHumanMessage(
 
 export function reconcileOrphansOnStartupOp(ctx: {
   readonly store: SessionStore;
-  readonly workspace?:
+  readonly workflowRunner?:
     | {
-        reconcileStartup(
-          workspacePaths: readonly (string | null)[],
-          sandboxDirsToCleanup: readonly (string | null | undefined)[],
-        ): void;
-      }
-    | undefined;
-  readonly workflows?:
-    | {
-        reconcileOnStartupInTx(
-          store: SessionStore,
-          snapshots?: SnapshotStore,
-        ): {
+        reconcileOnStartup(): {
           readonly handledWorkerIds: ReadonlySet<string>;
           readonly sandboxDirs: readonly string[];
         };
@@ -1238,8 +1228,8 @@ export function reconcileOrphansOnStartupOp(ctx: {
   let workflowSandboxDirs: readonly string[] = [];
   ctx.store.transaction(() => {
     reconcileStartupControlPlaneInTx(ctx.store);
-    const wfReconciled = ctx.workflows
-      ? ctx.workflows.reconcileOnStartupInTx(ctx.store, ctx.snapshots)
+    const wfReconciled = ctx.workflowRunner
+      ? ctx.workflowRunner.reconcileOnStartup()
       : { handledWorkerIds: new Set<string>(), sandboxDirs: [] as string[] };
     workflowSandboxDirs = wfReconciled.sandboxDirs;
     workspacePaths = ctx.store.listTopics().map((t) => t.workspacePath);
@@ -1295,9 +1285,8 @@ export function reconcileOrphansOnStartupOp(ctx: {
       });
     }
   });
-  if (ctx.workspace) {
-    ctx.workspace.reconcileStartup(workspacePaths, workflowSandboxDirs);
-  } else if (workflowSandboxDirs.length > 0) {
+  reconcileWorkspaceJournalsAndStages(ctx.store.executor.db, workspacePaths);
+  if (workflowSandboxDirs.length > 0) {
     teardownSandboxDirsSafe(workflowSandboxDirs);
   }
 }

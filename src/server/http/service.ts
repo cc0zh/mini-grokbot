@@ -15,26 +15,14 @@ import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import { type ExternalTapeResolver, resolveTraceDir, TraceStore } from "../infra/trace-store.js";
 import { getMemoryStore } from "../memory/memory.js";
-import { MemoryCompactionRunner } from "../memory/memory-compaction-runner.js";
+import { createMemoryCompactionRunner } from "../memory/memory-compaction.js";
 import {
-  createMemoryOp,
-  deleteMemoryOp,
-  listMemoryOp,
-  openMemoryMirrorOp,
-  updateMemoryOp,
-} from "../memory/memory-operations.js";
-import {
-  createHttpScheduleExternalProbe,
-  type HttpScheduleExternalProbeOptions,
-  type ScheduleExternalProbePort,
-} from "../schedule/schedule-external-probe.js";
-import {
-  runDueSchedulesOp,
-  runScheduleWithContextOp,
-  ScheduleRunner,
-} from "../schedule/schedule-runner.js";
-import { getScheduleStore } from "../schedule/schedule-store.js";
-import { createAgentTurnDriver, createWorkspaceHooks } from "../session/session-driver.js";
+  type HttpScheduleProbeOptions,
+  resolveConfiguredScheduleProbe,
+  type ScheduleProbeFn,
+} from "../schedule/schedule-probes.js";
+import { createScheduleRunner, getScheduleStore } from "../schedule/schedule-runner.js";
+import { createAgentTurnDriver } from "../session/session-driver.js";
 import { sessionEnvironment } from "../session/session-policies.js";
 import { createSessionRuntime } from "../session/session-runtime.js";
 import { SkillSessionManager } from "../session/session-skills.js";
@@ -42,20 +30,10 @@ import { createSessionStore } from "../session/session-store.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import type { WebCapabilityProviderOptions } from "../tools/web-tools.js";
-import {
-  cancelWorkflowOp,
-  dispatchWorkflowOp,
-  promoteWorkflowBranchOp,
-  resumeWorkflowOp,
-} from "../workflow/workflow-runner.js";
+import { createWorkflowRunner } from "../workflow/workflow-runner.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
-import {
-  discardForkOp,
-  forkCheckpointOp,
-  promoteForkOp,
-} from "../workspace/checkpoint-fork-operations.js";
-import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-browse.js";
-import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
+import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-fs.js";
 import {
   openInOsApp,
   openWorkspaceAction,
@@ -71,23 +49,6 @@ const errPayload = (code: string) => ({ error: { code } });
 const isValidWsPath = (p?: string | null) => !p?.trim() || isSafeWorkspaceRootPath(p);
 const pickAllowed = <T extends string>(v: string | undefined, list: readonly T[]): T | undefined =>
   v !== undefined && (list as readonly string[]).includes(v) ? (v as T) : undefined;
-
-function resolveConfiguredExternalProbe(
-  env: NodeJS.ProcessEnv,
-  externalProbe?: ScheduleExternalProbePort,
-  externalProbeOptions?: HttpScheduleExternalProbeOptions,
-): ScheduleExternalProbePort | undefined {
-  if (externalProbe) return externalProbe;
-  if (externalProbeOptions) return createHttpScheduleExternalProbe(externalProbeOptions);
-  const rawUrls = env.DESK_SCHEDULE_PROBE_URLS?.trim() ?? "";
-  if (!rawUrls && env.DESK_ENABLE_HTTP_EXTERNAL_PROBE?.trim() !== "1") return undefined;
-  const urls = rawUrls ? rawUrls.split(/[\s,]+/).filter(Boolean) : undefined;
-  const timeoutMs = parsePositiveIntEnv(env.DESK_SCHEDULE_PROBE_TIMEOUT_MS);
-  return createHttpScheduleExternalProbe({
-    ...(urls?.length ? { urls } : {}),
-    ...(timeoutMs ? { timeoutMs } : {}),
-  });
-}
 
 type ActionReply =
   | { status: 200; body: unknown }
@@ -118,8 +79,8 @@ type CreateServiceOptions = {
   externalTape?: ExternalTapeResolver;
   globalSkillsDir?: string | null;
   builtinSkillsDir?: string | null;
-  externalProbe?: ScheduleExternalProbePort;
-  externalProbeOptions?: HttpScheduleExternalProbeOptions;
+  externalProbe?: ScheduleProbeFn;
+  externalProbeOptions?: HttpScheduleProbeOptions;
   webCapabilityOptions?: WebCapabilityProviderOptions;
   onSeedDatabase?: (db: SqliteDatabase) => void;
 };
@@ -149,15 +110,14 @@ export function createService(opts: CreateServiceOptions) {
       env.DESK_WORKSPACES_DIR?.trim() || (baseDir ? path.join(baseDir, "workspaces") : null);
     const effectiveTraceDir =
       opts.traceDir !== undefined ? opts.traceDir : resolveTraceDir(dbPath, env);
-    const effectiveExternalProbe = resolveConfiguredExternalProbe(
+    const effectiveExternalProbe = resolveConfiguredScheduleProbe(
       env,
       opts.externalProbe,
       opts.externalProbeOptions,
     );
 
     const store = createSessionStore(db, effectiveTraceDir ?? null, env);
-    const workspace = getWorkspaceEngine(db, effectiveTraceDir ?? defaultWorkspacesDir);
-    const { snapshots } = workspace;
+    const snapshots = getSnapshotStore(db, effectiveTraceDir ?? defaultWorkspacesDir);
     const workflows = getWorkflowStore(db);
     const memory = getMemoryStore(db);
     const schedules = getScheduleStore(db);
@@ -171,17 +131,16 @@ export function createService(opts: CreateServiceOptions) {
       ALL_TOOL_POLICY_VIEW,
     );
     const attachments = createAttachmentCasStore({ dbPath, env });
-    const workspaceHooks = createWorkspaceHooks(env, attachments);
     const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
       tools: ALL_DEFINED_TOOLS,
-      workspaceHooks,
       attachmentCas: attachments,
       ...(opts.externalTape ? { externalTape: opts.externalTape } : {}),
       ...(opts.webCapabilityOptions ? { webCapabilityOptions: opts.webCapabilityOptions } : {}),
     });
 
+    let workflowRunner!: ReturnType<typeof createWorkflowRunner>;
     const desk = createSessionRuntime({
       store,
       events,
@@ -191,44 +150,49 @@ export function createService(opts: CreateServiceOptions) {
       globalMemoryDir,
       defaultWorkspacesDir,
       ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
-      workspace,
       snapshots,
       workflows,
+      createWorkflowController: (hooks) => {
+        workflowRunner = createWorkflowRunner({
+          store,
+          workflows,
+          snapshots,
+          liveHandles,
+          emitUpdate,
+          env: cleanEnv,
+          skillSessions,
+          ...hooks,
+        });
+        return workflowRunner;
+      },
       memory,
       schedules,
       skillSessions,
       hasAttachment: attachments.has.bind(attachments),
-      workspaceHooks,
       isClosed: () => shutdown.signal.aborted,
     });
 
-    const { drainMailbox, runGuarded, spawnDelegatedTurn, isClosed } = desk;
-    const workflowExec = {
-      store,
-      workflows,
-      snapshots,
-      emitUpdate,
-      drainMailbox,
-      env: cleanEnv,
-      runGuarded,
-      spawnDelegatedTurn,
-      isClosed,
-      skillSessions,
-      workspaceHooks,
-    };
-    const scheduleExec = { ...workflowExec, schedules, memory };
-    const memWriter = { store, memory, globalMemoryDir, emitUpdate };
-    const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
+    const { runGuarded, spawnDelegatedTurn, isClosed } = desk;
+    const memDeps = { store, globalMemoryDir, emitUpdate };
 
-    const scheduleRunner = new ScheduleRunner({
-      pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
-      onTick: () =>
-        runDueSchedulesOp(scheduleExec, {
-          externalProbe: effectiveExternalProbe,
-          signal: shutdown.signal,
-        }),
-    });
-    const memoryCompactor = new MemoryCompactionRunner(
+    const scheduleRunner = createScheduleRunner(
+      {
+        store,
+        schedules,
+        memory,
+        emitUpdate,
+        isClosed,
+        externalProbe: effectiveExternalProbe,
+        dispatchWorkflow: workflowRunner.dispatch,
+        spawnScheduledWorkerTurn: (wid, prompt) =>
+          runGuarded("schedule_worker_dispatch", () => spawnDelegatedTurn(wid, prompt, "schedule")),
+      },
+      {
+        pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
+        signal: shutdown.signal,
+      },
+    );
+    const memoryCompactor = createMemoryCompactionRunner(
       {
         store,
         events,
@@ -236,9 +200,7 @@ export function createService(opts: CreateServiceOptions) {
         env: cleanEnv,
         globalMemoryDir,
         memory,
-        readProjectFile: workspaceHooks.readProjectFile.bind(workspaceHooks),
         isClosed,
-        emitUpdate,
         runGuarded,
         driver: turnDriver,
       },
@@ -259,13 +221,7 @@ export function createService(opts: CreateServiceOptions) {
       update_task_meta: ({ action: _, taskId, ...patch }) =>
         toReply(desk.updateTaskMeta({ taskId, patch })),
       rewind_checkpoint: ({ action: _, checkpointId, ...rewindOpts }) =>
-        toReply(
-          rewindCheckpointOp(
-            { ...lifecycleDeps, workflows, memory, globalMemoryDir, isClosed, drainMailbox },
-            checkpointId,
-            rewindOpts,
-          ),
-        ),
+        toReply(desk.rewindCheckpoint(checkpointId, rewindOpts)),
       open_workspace: (act) => openWorkspaceAction(store, env, act),
       browse_directories: ({ path: dirPath, showHidden }) => {
         const res = browseLocalDirectories(
@@ -278,28 +234,19 @@ export function createService(opts: CreateServiceOptions) {
           : { status: 404, body: errPayload(res.code) };
       },
       open_memory_mirror: ({ action: _, ...input }) => {
-        const res = openMemoryMirrorOp({ store, memory, globalMemoryDir }, input);
+        const res = memory.openMirror({ store, globalMemoryDir }, input);
         if (res.status === 404) return { status: 404, body: errPayload(res.code) };
         if (input.openExternal === true && env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
         return { status: 200, body: { opened: true, path: res.absPath, content: res.content } };
       },
-      dispatch_workflow: ({ action: _, ...input }) =>
-        toReply(dispatchWorkflowOp(workflowExec, input)),
+      dispatch_workflow: ({ action: _, ...input }) => toReply(workflowRunner.dispatch(input)),
       promote_workflow_branch: ({ action: _, ...input }) =>
-        toReply(promoteWorkflowBranchOp(workflowExec, input)),
-      cancel_workflow: ({ action: _, ...input }) =>
-        toReply(cancelWorkflowOp({ ...lifecycleDeps, workflows }, input)),
-      resume_workflow: ({ action: _, ...input }) => toReply(resumeWorkflowOp(workflowExec, input)),
-      fork_checkpoint: ({ action: _, ...input }) =>
-        toReply(
-          forkCheckpointOp(
-            { store, snapshots, env: cleanEnv, emitUpdate, runGuarded, spawnDelegatedTurn },
-            input,
-          ),
-        ),
-      promote_fork: ({ action: _, ...input }) =>
-        toReply(promoteForkOp({ store, memory, snapshots, isClosed, emitUpdate }, input)),
-      discard_fork: ({ action: _, ...input }) => toReply(discardForkOp(lifecycleDeps, input)),
+        toReply(workflowRunner.promoteBranch(input)),
+      cancel_workflow: ({ action: _, ...input }) => toReply(workflowRunner.cancel(input)),
+      resume_workflow: ({ action: _, ...input }) => toReply(workflowRunner.resume(input)),
+      fork_checkpoint: ({ action: _, ...input }) => toReply(desk.forkCheckpoint(input)),
+      promote_fork: ({ action: _, ...input }) => toReply(desk.promoteFork(input)),
+      discard_fork: ({ action: _, ...input }) => toReply(desk.discardFork(input)),
     };
 
     const app = new Hono();
@@ -347,8 +294,10 @@ export function createService(opts: CreateServiceOptions) {
     registerWorkspaceViewRoutes(app, {
       store,
       workflows,
-      snapshots,
       getStageLoopView: desk.getStageLoopView,
+      listCheckpoints: desk.listCheckpoints,
+      explainFile: desk.explainFile,
+      getSnapshotFileDiff: desk.getSnapshotFileDiff,
     });
     registerAttachmentRoutes(app, attachments, parseRoundTripJsonBody);
 
@@ -422,17 +371,14 @@ export function createService(opts: CreateServiceOptions) {
       const topicId = c.req.query("topicId")?.trim() || undefined;
       const q = c.req.query("q")?.trim() || undefined;
       const limit = parsePositiveIntEnv(c.req.query("limit"));
-      const data = listMemoryOp(
-        { store, memory },
-        {
-          ...(scope ? { scope } : {}),
-          ...(topicId ? { topicId } : {}),
-          ...(kind ? { kind } : {}),
-          ...(status ? { status } : {}),
-          ...(q ? { q } : {}),
-          ...(limit !== undefined ? { limit: Math.min(200, limit) } : {}),
-        },
-      );
+      const data = memory.queryDeskList({
+        ...(scope ? { scope } : {}),
+        ...(topicId ? { topicId } : {}),
+        ...(kind ? { kind } : {}),
+        ...(status ? { status } : {}),
+        ...(q ? { q } : {}),
+        ...(limit !== undefined ? { limit: Math.min(200, limit) } : {}),
+      });
       return c.json(ep.deskListMemory.json[200].parse(data), 200);
     });
 
@@ -443,18 +389,18 @@ export function createService(opts: CreateServiceOptions) {
       const act = body.data;
       if (act.action === "create") {
         const { action: _, ...rest } = act;
-        const res = createMemoryOp(memWriter, rest);
+        const res = memory.createFromDesk(memDeps, rest);
         return res.status === 201
           ? c.json(deskMemoryActions.create.responseSchema.parse(res.data), 201)
           : c.json(ep.deskMutateMemory.json[404].parse(errPayload(res.code)), 404);
       }
-      let res: ReturnType<typeof updateMemoryOp> | ReturnType<typeof deleteMemoryOp>;
-      if (act.action === "update") {
-        const { action: _, memoryId, ...patch } = act;
-        res = updateMemoryOp(memWriter, memoryId, patch);
-      } else {
-        res = deleteMemoryOp(memWriter, act.memoryId);
-      }
+      const res =
+        act.action === "update"
+          ? (() => {
+              const { action: _, memoryId, ...patch } = act;
+              return memory.updateFromDesk(memDeps, memoryId, patch);
+            })()
+          : memory.deleteFromDesk(memDeps, act.memoryId);
       return res.status === 200
         ? c.json(deskMemoryActions[act.action].responseSchema.parse(res.data), 200)
         : c.json(ep.deskMutateMemory.json[404].parse(errPayload(res.code)), 404);
@@ -483,10 +429,8 @@ export function createService(opts: CreateServiceOptions) {
               res.status,
             );
       }
-      const res = await runScheduleWithContextOp(scheduleExec, act.scheduleId, {
+      const res = await scheduleRunner.runSchedule(act.scheduleId, {
         ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
-        externalProbe: effectiveExternalProbe,
-        signal: shutdown.signal,
       });
       return res.status === 200
         ? c.json(ep.deskMutateSchedule.actions.run.responseSchema.parse(res.data), 200)

@@ -15,23 +15,26 @@ import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.
 import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
+import type { TypedToolHandlerMap } from "../tools/tool-core.js";
 import {
-  applyPreparedRewindFs,
-  commitPreparedCheckpoint,
   deleteRewindJournal,
+  insertCheckpoint,
   prepareCheckpointDiffAssets,
-  prepareCheckpointRewind,
+  readCheckpointTreeManifest,
   recordRewindJournal,
   rollForwardRewindJournals,
 } from "../workspace/checkpoints.js";
-import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
+import {
+  applyStagedTreeFs,
+  getSnapshotStore,
+  prepareManifestTreeStage,
+} from "../workspace/snapshots.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { dispatchWorker } from "./desk-operations.js";
 import { DispatchPolicy, sealRoleKind, unsealRoleKind } from "./session-policies.js";
 import { createSessionRoleFactory, TaskWatchdog } from "./session-runtime.js";
 import { TurnKernel } from "./session-settlement.js";
 import { createSessionStore, type SessionStore } from "./session-store.js";
-import type { TypedToolHandlerMap } from "./session-types.js";
 import {
   admitHumanMessage,
   enqueueParentNotice,
@@ -111,13 +114,13 @@ interface SimulatedFiber extends TurnAdmittedInfo {
 }
 
 function createDstContext(
+  db: SqliteDatabase,
   store: SessionStore,
   dir: string,
   liveHandles: LiveHandleRegistry,
   events: DeskEventBus,
 ) {
   let focusLeaseUntilMs = 0;
-  const wsEngine = getWorkspaceEngine(store);
   return {
     store,
     events,
@@ -125,8 +128,7 @@ function createDstContext(
     globalMemoryDir: null,
     defaultWorkspacesDir: dir,
     liveHandles,
-    workspace: wsEngine,
-    snapshots: wsEngine.snapshots,
+    snapshots: getSnapshotStore(db),
     isClosed: () => false,
     touchTopicFocusLease: (_tid: string, nowMs = Date.now()) => {
       focusLeaseUntilMs = Math.max(focusLeaseUntilMs, nowMs + 60_000);
@@ -317,7 +319,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
 
           const liveHandles = new LiveHandleRegistry();
           const events = new DeskEventBus();
-          const ctx = createDstContext(store, dir, liveHandles, events);
+          const ctx = createDstContext(db, store, dir, liveHandles, events);
           const watchdog = new TaskWatchdog(ctx, { stallThresholdMs: 30_000 });
 
           const topicAuto = store.createTopic({
@@ -337,7 +339,6 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             emitUpdate: events.emitUpdate,
             globalMemoryDir: null,
             defaultWorkspacesDir: dir,
-            workspace: ctx.workspace,
             snapshots: ctx.snapshots,
           })({
             isClosed: ctx.isClosed,
@@ -372,7 +373,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
 
           writeFileSync(join(wsDir, "seed.txt"), "baseline-v0", "utf8");
           expectedWorkspaceFiles.set("seed.txt", "baseline-v0");
-          const initCp = commitPreparedCheckpoint(
+          const initCp = insertCheckpoint(
             db,
             prepareCheckpointDiffAssets({
               topicId: topicAuto.id,
@@ -857,14 +858,21 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                   kind: "manual",
                   intentSummary: `cp-${step.nonce}`,
                 });
-                const cp = commitPreparedCheckpoint(db, preparedCp);
+                const cp = insertCheckpoint(db, preparedCp);
                 checkpoints.push({ cp, snapshot: new Map(expectedWorkspaceFiles) });
 
                 if (checkpoints.length >= 2 && step.alt) {
                   const targetEntry = checkpoints[checkpoints.length - 2];
                   if (!targetEntry) break;
                   const beforeRewindManifest = scanWorkspaceManifest(wsDir);
-                  const prep = prepareCheckpointRewind(targetEntry.cp, wsDir, beforeRewindManifest);
+                  const treeRes = readCheckpointTreeManifest(targetEntry.cp, wsDir);
+                  const prep = treeRes.ok
+                    ? prepareManifestTreeStage({
+                        workspacePath: wsDir,
+                        targetTree: treeRes.treeManifest,
+                        currentManifest: beforeRewindManifest,
+                      })
+                    : treeRes;
                   assert.equal(
                     prep.ok,
                     true,
@@ -894,7 +902,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                     pendingCrashRewind.active = true;
                     pendingCrashRewind.targetFiles = new Map(targetEntry.snapshot);
                   } else {
-                    applyPreparedRewindFs(prep.plan);
+                    applyStagedTreeFs(prep.plan);
                     deleteRewindJournal(db, journalId);
                     expectedWorkspaceFiles.clear();
                     for (const [k, v] of targetEntry.snapshot.entries()) {

@@ -23,27 +23,28 @@ import {
 import { createSessionStore } from "../session/session-store.js";
 import type { ToolExecutionCapture } from "../session/session-types.js";
 import {
-  commitPreparedCheckpoint,
+  insertCheckpoint as commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
   recordRewindJournal,
   rollForwardRewindJournals,
 } from "./checkpoints.js";
-import { getSnapshotStore, SnapshotStore } from "./snapshot-store.js";
-import type { SnapshotRecord } from "./snapshot-types.js";
-import {
-  computeManifestTreeSha256,
-  listWorkspaceTree,
-  scanWorkspaceManifest,
-} from "./workspace-fs.js";
-import { grepWorkspaceFiles } from "./workspace-query.js";
 import {
   applyStagedTreeFs,
-  materializeCowSandbox,
+  getSnapshotStore,
   prepareManifestTreeStage,
+  type SnapshotRecord,
+  SnapshotStore,
+} from "./snapshots.js";
+import {
+  computeManifestTreeSha256,
+  grepWorkspaceFiles,
+  listWorkspaceTree,
+  materializeCowSandbox,
   resolveSandboxRoot,
+  scanWorkspaceManifest,
   storeWorkspaceBlob,
   teardownSandboxDir,
-} from "./workspace-stage.js";
+} from "./workspace-fs.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||

@@ -21,29 +21,35 @@ import {
   toolCalls,
   type WireMessage,
 } from "../http/openai-stream-fixture.js";
-import { type AttachmentCasPort, createAttachmentCasStore } from "../infra/attachment-cas.js";
+import { type AttachmentCasStore, createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import { makeRealPng } from "../infra/png-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { dispatchWorkerTool } from "../tools/control-tools.js";
-import { runProjectScriptTool } from "../tools/project-exec.js";
-import { listProjectFilesTool, readProjectFileTool } from "../tools/project-file-tools.js";
+import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import {
   createTopicCapabilityRegistry,
   type DefinedTool,
   defineToolSet,
+  type TypedToolHandlerMap,
 } from "../tools/tool-core.js";
-import { memorySearchTool } from "../tools/worker-session-tools.js";
+import { readWorkspaceProjectFile } from "../workspace/workspace-fs.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import { createAgentTurnDriver } from "./session-driver.js";
 import { createSessionStore } from "./session-store.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import type {
-  AgentTurnExecutionRequest,
-  AgentTurnExecutionResult,
-  TypedToolHandlerMap,
-} from "./session-types.js";
+import type { AgentTurnExecutionRequest, AgentTurnExecutionResult } from "./session-types.js";
+
+function requireTool(id: string): DefinedTool {
+  const tool = ALL_DEFINED_TOOLS.find((t) => t.descriptor.id === id);
+  if (!tool) throw new Error(`Missing tool: ${id}`);
+  return tool;
+}
+const dispatchWorkerTool = requireTool("dispatch_worker");
+const runProjectScriptTool = requireTool("run_project_script");
+const listProjectFilesTool = requireTool("list_project_files");
+const readProjectFileTool = requireTool("read_project_file");
+const memorySearchTool = requireTool("memory_search");
 
 function createDriverTempDir() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "mgb-driver-"));
@@ -233,7 +239,6 @@ it("reassembles split UTF-8 tool calls and keeps both kinds of reasoning out of 
 
 function createRuntime(env: NodeJS.ProcessEnv) {
   const { tools, policyView } = defineToolSet([readProjectFileTool]);
-  const workspaceHooks = createWorkspaceHooks(env);
   const capabilityRegistry = createTopicCapabilityRegistry(
     (id) => fx.store.getTopicCapabilityPackIds(id),
     policyView,
@@ -242,12 +247,10 @@ function createRuntime(env: NodeJS.ProcessEnv) {
     env,
     tools,
     capabilityRegistry,
-    workspaceHooks,
   });
   const fx = createNarrowRuntimeContextFixture({
     driver,
     env,
-    workspaceHooks,
     traceDir: env.DESK_TRACE_DIR ?? null,
     onDrainMailbox: (id) => engine.drainMailbox(id),
     onSpawnDelegatedTurn: (...args) => engine.spawnDelegatedTurn(...args),
@@ -438,7 +441,7 @@ function imageUrls(messages: WireMessage[]) {
 
 const pngUrl = (png: Buffer) => `data:image/png;base64,${png.toString("base64")}`;
 
-function attachPng(cas: AttachmentCasPort, width: number, height: number) {
+function attachPng(cas: AttachmentCasStore, width: number, height: number) {
   const bytes = makeRealPng(width, height);
   const { sha256 } = cas.putVerifiedImage({
     bytes,
@@ -528,7 +531,6 @@ it("replays workspace and live steering images with byte-stable history and text
     createAgentTurnDriver({
       ...fx.binding,
       env: config,
-      workspaceHooks: createWorkspaceHooks(config, cas),
       attachmentCas: cas,
     });
   const driver = createDriver({
@@ -635,11 +637,14 @@ it("recovers transient 502 streams, throttles 5s stream_keepalive ticks, enriche
     const pngBytes = makeRealPng(28, 16);
     writeFileSync(path.join(dir, "diag.png"), pngBytes);
     const cas = createAttachmentCasStore({ dbPath: ":memory:", env: {} });
-    const hooks = createWorkspaceHooks(
-      { OPENAI_MODEL: "vision", OPENAI_SUPPORTS_VISION: "true" },
-      cas,
-    );
-    const imgRead = hooks.readProjectFile("t1", dir, "diag.png");
+    const imgRead = readWorkspaceProjectFile({
+      topicId: "t1",
+      workspacePath: dir,
+      relPath: "diag.png",
+      env: { OPENAI_MODEL: "vision", OPENAI_SUPPORTS_VISION: "true" },
+      attachmentCas: cas,
+      options: { supportsVision: true },
+    });
     expect(imgRead).toMatchObject({
       __deskToolImage: {
         mimeType: "image/png",
@@ -708,7 +713,6 @@ it("recovers transient 502 streams, throttles 5s stream_keepalive ticks, enriche
         DESK_LLM_STREAM_MAX_RETRIES: "2",
         DESK_LLM_RETRY_BASE_MS: "0",
       },
-      workspaceHooks: hooks,
       externalTape: {
         resolveProjectScript: async () => ({
           ok: true,

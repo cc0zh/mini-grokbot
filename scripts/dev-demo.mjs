@@ -43,8 +43,8 @@ if (resetDb) {
 }
 
 await import("../dist/server/memory/memory.js");
-await import("../dist/server/schedule/schedule-store.js");
-await import("../dist/server/workspace/snapshot-store.js");
+await import("../dist/server/schedule/schedule-runner.js");
+await import("../dist/server/workspace/snapshots.js");
 await import("../dist/server/workflow/workflow-store.js");
 const { openDatabase } = await import("../dist/server/infra/sqlite-executor.js");
 const { createSessionStore } = await import("../dist/server/session/session-store.js");

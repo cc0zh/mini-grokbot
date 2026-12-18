@@ -36,3 +36,9 @@ export const publicSkillMetaSchema = z.strictObject({
   manualOnly: z.boolean(),
 });
 export type PublicSkillMeta = z.infer<typeof publicSkillMetaSchema>;
+
+export const activateSkillInputSchema = z.strictObject({
+  name: skillNameSchema,
+  resourcePath: z.string().trim().min(1).max(512).optional(),
+});
+export type ActivateSkillInput = z.infer<typeof activateSkillInputSchema>;

@@ -36,6 +36,24 @@ export function estimateMessageListTokens(messages: readonly { readonly text: st
   return total;
 }
 
+export function extractBrief(prompt: string, maxChars = 30): string {
+  const firstMeaningful =
+    prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && !line.startsWith("【") && !line.startsWith("[")) ?? prompt;
+  const cleaned = firstMeaningful
+    .replace(/^(?:好的|行|嗯|ok|OK)\s*[，,：:、]?\s*/u, "")
+    .replace(/^(?:请帮我|请|帮我|麻烦|协助|执行[:：]?)\s*/u, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const clause = cleaned.split(/[。！？；;\n]/u)[0]?.trim() || cleaned || "执行主题任务";
+  const chars = [...clause];
+  return chars.length <= maxChars
+    ? clause
+    : `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
 export interface MemorySummaryItem {
   readonly id: string;
   readonly scope: MemoryScope;

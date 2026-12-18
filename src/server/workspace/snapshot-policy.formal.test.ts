@@ -15,8 +15,7 @@ import {
 } from "../infra/workspace-manifest.js";
 import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { createToolGate, RoleToolPolicy } from "../tools/tool-gate.js";
-import { SnapshotMergePolicy } from "./snapshot-policy.js";
-import type { SnapshotMergeBranchInput } from "./snapshot-types.js";
+import { type SnapshotMergeBranchInput, SnapshotMergePolicy } from "./snapshots.js";
 
 const SYNTHETIC_POLICY_VIEW = createToolPolicyRegistryView([
   {

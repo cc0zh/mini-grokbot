@@ -4,8 +4,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { SqliteExecutor } from "../infra/sqlite-executor.js";
 import { startUnrefTimer } from "../infra/timers.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { dispatchWorker } from "../session/desk-operations.js";
@@ -27,16 +29,20 @@ function isTopicFocusLeaseActive(
   return (store.getTopicFocusLease(topicId) ?? 0) > nowMs;
 }
 
-import { SchedulePolicy } from "./schedule-digest-policy.js";
-import type { ScheduleExternalProbePort } from "./schedule-external-probe.js";
-import { createHttpScheduleExternalProbe } from "./schedule-external-probe.js";
 import {
-  buildScheduleDigestInput,
-  runDueSchedulesOp,
-  runScheduleWithContextOp,
-  ScheduleRunner,
-} from "./schedule-runner.js";
-import { getScheduleStore } from "./schedule-store.js";
+  type HttpScheduleProbeOptions,
+  resolveConfiguredScheduleProbe,
+  SchedulePolicy,
+  type ScheduleProbeFn,
+} from "./schedule-probes.js";
+
+function createHttpScheduleProbe(options: HttpScheduleProbeOptions = {}): ScheduleProbeFn {
+  const probe = resolveConfiguredScheduleProbe({}, undefined, options);
+  if (!probe) throw new Error("Expected configured HTTP schedule probe");
+  return probe;
+}
+
+import { createScheduleRunner, getScheduleStore, ScheduleStore } from "./schedule-runner.js";
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();
@@ -126,7 +132,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     cleanups.push(() => fx2.close());
 
     expect(isTopicFocusLeaseActive(fx2.store, topicAId, now)).toBe(true);
-    const deferred = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+    const deferred = await fx2.scheduleRunner.runSchedule(scheduleId, {
       digestInput: "flight-price-v1",
       nowMs: now,
     });
@@ -142,7 +148,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     const clock = createDeterministicVirtualClock(10_000, now + 150);
     clock.install();
     try {
-      const resumed = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+      const resumed = await fx2.scheduleRunner.runSchedule(scheduleId, {
         digestInput: "flight-price-v1",
         nowMs: now + 150,
       });
@@ -157,7 +163,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       }).length;
 
       clock.advanceByMs(50);
-      const deduped = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+      const deduped = await fx2.scheduleRunner.runSchedule(scheduleId, {
         digestInput: "flight-price-v1",
         nowMs: now + 200,
       });
@@ -170,7 +176,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect(fx2.store.listAttentionItems({ topicId: topicAId })).toHaveLength(countAfterFirst);
 
       clock.advanceByMs(50);
-      const changed = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+      const changed = await fx2.scheduleRunner.runSchedule(scheduleId, {
         digestInput: "flight-price-v2",
         nowMs: now + 250,
       });
@@ -348,10 +354,14 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       if (onceCreated.status !== 201) return;
       const onceId = onceCreated.data.id;
 
-      const runner = new ScheduleRunner({
-        pollIntervalMs: 40,
-        onTick: () => runDueSchedulesOp(fx.ctx),
-      });
+      const runner = createScheduleRunner(
+        {
+          store: fx.store,
+          emitUpdate: fx.events.emitUpdate,
+          isClosed: fx.ctx.isClosed,
+        },
+        { pollIntervalMs: 40 },
+      );
       runner.start();
       try {
         clock.advanceByMs(50);
@@ -402,7 +412,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     if (recCreated.status !== 201) return;
     const recId = recCreated.data.id;
 
-    const r1 = await runScheduleWithContextOp(fx.ctx, recId);
+    const r1 = await fx.scheduleRunner.runSchedule(recId);
     expect(r1.status).toBe(200);
     if (r1.status === 200) {
       expect(r1.data).toMatchObject({
@@ -411,7 +421,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         attentionCreated: true,
       });
     }
-    const r2 = await runScheduleWithContextOp(fx.ctx, recId);
+    const r2 = await fx.scheduleRunner.runSchedule(recId);
     if (r2.status === 200) {
       expect(r2.data).toMatchObject({
         executed: true,
@@ -445,7 +455,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     });
     expect(digestWithOwner).not.toBe(digestBase);
 
-    const r3 = await runScheduleWithContextOp(fx.ctx, recId, {
+    const r3 = await fx.scheduleRunner.runSchedule(recId, {
       digestInput: digestWithOwner,
     });
     if (r3.status === 200) {
@@ -468,7 +478,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       userText: "人工正在排查",
       ownerKind: "human",
     });
-    const blockedByHuman = await runScheduleWithContextOp(fx.ctx, recId, {
+    const blockedByHuman = await fx.scheduleRunner.runSchedule(recId, {
       digestInput: "takeover-digest",
     });
     if (blockedByHuman.status === 200) {
@@ -531,7 +541,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     expect(patrolSched.data.workerSessionId).toBeNull();
 
     const firePatrol = async () => {
-      const res = await runScheduleWithContextOp(fx.ctx, patrolSched.data.id);
+      const res = await fx.scheduleRunner.runSchedule(patrolSched.data.id);
       await new Promise<void>((resolve) => setImmediate(resolve));
       await fx.flushBackground();
       return res;
@@ -571,8 +581,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       dismissCoworkerOp(fx.ctx, boundWorkerId);
       const latestSched = getScheduleStore(fx.store).getById(patrolSched.data.id);
       if (latestSched) {
-        const dNext = buildScheduleDigestInput(fx.store, latestSched);
-        const rebound = await runScheduleWithContextOp(fx.ctx, latestSched.id, {
+        const dNext = fx.scheduleRunner.buildDigestInput(latestSched);
+        const rebound = await fx.scheduleRunner.runSchedule(latestSched.id, {
           digestInput: `${dNext}-rebind`,
         });
         expect(rebound.status === 200 && rebound.data.executed && rebound.data.changed).toBe(true);
@@ -611,8 +621,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     cleanups.push(() => fx.close());
     fx.store.ensureSecretarySession();
 
-    const runWithProbe = async (scheduleId: string, probe: ScheduleExternalProbePort) => {
-      const res = await runScheduleWithContextOp(fx.ctx, scheduleId, {
+    const runWithProbe = async (scheduleId: string, probe: ScheduleProbeFn) => {
+      const res = await fx.scheduleRunner.runSchedule(scheduleId, {
         externalProbe: probe,
       });
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -631,14 +641,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       memoryDoc: "",
       workspacePath: wsDir,
     });
-    const customProbe: ScheduleExternalProbePort = {
-      async probe({ schedule, topic }) {
-        probeCalls += 1;
-        expect(topic?.title).toBe("外部探针预检主题");
-        expect(schedule.taskPrompt).toContain("外部源 ETag 变更巡检");
-        if (shouldThrow) throw new Error("simulated_upstream_head_timeout");
-        return { "https://feed.example.local/releases": currentExternalEtag };
-      },
+    const customProbe: ScheduleProbeFn = async ({ schedule, topic }) => {
+      probeCalls += 1;
+      expect(topic?.title).toBe("外部探针预检主题");
+      expect(schedule.taskPrompt).toContain("外部源 ETag 变更巡检");
+      if (shouldThrow) throw new Error("simulated_upstream_head_timeout");
+      return { "https://feed.example.local/releases": currentExternalEtag };
     };
     const customSched = getScheduleStore(fx.store).change(fx.ctx, {
       action: "create",
@@ -722,7 +730,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     const feedLmUrl = `http://127.0.0.1:${feedPort}/changelog`;
 
     try {
-      const httpProbe = createHttpScheduleExternalProbe({
+      const httpProbe = createHttpScheduleProbe({
         timeoutMs: 400,
         allowedLoopbackOriginsForTesting: new Set([`http://127.0.0.1:${feedPort}`]),
       });
@@ -824,7 +832,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     expect(schedCreated.status).toBe(201);
     if (schedCreated.status !== 201) return;
 
-    const schedRun = await runScheduleWithContextOp(fx.ctx, schedCreated.data.id, {
+    const schedRun = await fx.scheduleRunner.runSchedule(schedCreated.data.id, {
       digestInput: "empirical-schedule-tick-1",
     });
     expect(schedRun.status).toBe(200);
@@ -961,4 +969,91 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect(candidate).toBe(baseline);
     }
   });
+});
+
+describe("ScheduleStore standalone local DDL & SqliteExecutor savepoint/afterCommit semantics", () => {
+  it("bootstraps local schedules STRICT DDL on a bare SqliteExecutor without DeskStore/openDatabase, enforces CHECK constraints, and rolls back nested SAVEPOINTs & afterCommit effects", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE topics (id TEXT PRIMARY KEY NOT NULL) STRICT;
+        CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL) STRICT;
+        INSERT INTO topics (id) VALUES ('topic-1');
+      `);
+      const executor = new SqliteExecutor(db);
+      const schedules = new ScheduleStore(executor);
+
+      const committedEvents: string[] = [];
+      const created = executor.transaction(() => {
+        executor.afterCommit(() => committedEvents.push("outer-create"));
+        const s1 = schedules.create({
+          topicId: "topic-1",
+          kind: "recurring",
+          cronExpr: "every:15m",
+          taskPrompt: "定期检查构建状态",
+          nextRunAt: "2026-12-17T00:00:00.000Z",
+        });
+
+        expect(() =>
+          executor.transaction(() => {
+            executor.afterCommit(() => committedEvents.push("inner-rolled-back"));
+            schedules.create({
+              topicId: "topic-1",
+              kind: "once",
+              runAt: "2026-12-17T01:00:00.000Z",
+              taskPrompt: "将被回滚的子事务任务",
+            });
+            throw new Error("abort_inner_savepoint");
+          }),
+        ).toThrow("abort_inner_savepoint");
+
+        return s1;
+      });
+
+      expect(committedEvents).toEqual(["outer-create"]);
+      expect(schedules.list("topic-1").map((s) => s.id)).toEqual([created.id]);
+      expect(schedules.listDue("2026-12-17T00:05:00.000Z").map((s) => s.id)).toEqual([created.id]);
+
+      const paused = schedules.updateStatus(created.id, "paused");
+      expect(paused?.status).toBe("paused");
+      expect(schedules.listDue("2026-12-17T00:05:00.000Z")).toEqual([]);
+
+      // SQLite STRICT & CHECK constraint enforcement on local SCHEDULE_SCHEMA_DDL
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO schedules (
+               id, topic_id, kind, cron_expr, run_at, task_prompt, status, created_at, updated_at
+             ) VALUES ('bad-once', 'topic-1', 'once', 'every:1h', '2026-12-17T00:00:00.000Z', '"ok"', 'active', '2026-12-17T00:00:00.000Z', '2026-12-17T00:00:00.000Z')`,
+          )
+          .run(),
+      ).toThrow(/CHECK constraint failed/);
+
+      expect(schedules.delete(created.id)).toBe(true);
+      expect(schedules.getById(created.id)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+it("retries lazy schedule DDL after rollback of the outer transaction or a savepoint", () => {
+  const db = new DatabaseSync(":memory:");
+  const sql = new SqliteExecutor(db);
+  const rollback = () => {
+    expect(() =>
+      sql.transaction(() => {
+        expect(getScheduleStore(sql).list()).toEqual([]);
+        throw new Error("cancel setup");
+      }),
+    ).toThrow("cancel setup");
+  };
+  try {
+    rollback();
+    sql.transaction(rollback);
+    expect(getScheduleStore(sql).list()).toEqual([]);
+  } finally {
+    db.close();
+  }
 });

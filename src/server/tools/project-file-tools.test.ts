@@ -2,23 +2,23 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  editWorkspaceFile,
-  listWorkspaceTree,
-  readWorkspaceFileRange,
-  writeWorkspaceFile,
-} from "../workspace/workspace-fs.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import {
-  editProjectFileTool,
-  findProjectFilesTool,
-  grepProjectFilesTool,
-  listProjectFilesTool,
-  PROJECT_FILE_TOOLS,
-  readProjectFileTool,
-  writeProjectFileTool,
-} from "./project-file-tools.js";
-import { createToolPolicyRegistryView, type ProjectToolRuntimeContext } from "./tool-core.js";
+import { createAttachmentCasStore } from "../infra/attachment-cas.js";
+import { makeRealPng } from "../infra/png-fixture.js";
+import { PROJECT_FILE_TOOLS } from "./project-file-tools.js";
+import { createToolPolicyRegistryView, type ToolContext } from "./tool-core.js";
+
+function requireProjectFileTool(id: string) {
+  const tool = PROJECT_FILE_TOOLS.find((t) => t.descriptor.id === id);
+  if (!tool) throw new Error(`Missing project file tool: ${id}`);
+  return tool;
+}
+
+const listProjectFilesTool = requireProjectFileTool("list_project_files");
+const readProjectFileTool = requireProjectFileTool("read_project_file");
+const writeProjectFileTool = requireProjectFileTool("write_project_file");
+const editProjectFileTool = requireProjectFileTool("edit_project_file");
+const grepProjectFilesTool = requireProjectFileTool("grep_project_files");
+const findProjectFilesTool = requireProjectFileTool("find_project_files");
 
 const PROJECT_FS_POLICY_VIEW = createToolPolicyRegistryView(
   PROJECT_FILE_TOOLS.map((tool) => tool.descriptor),
@@ -39,15 +39,11 @@ describe("project-file-tools surgical workspace operations & CRLF preservation",
     }
   });
 
-  function makeBoundProjectContext(ws: string): ProjectToolRuntimeContext {
+  function makeBoundProjectContext(ws: string): ToolContext {
     return {
+      topicId: "t1",
+      workspacePath: ws,
       executionRootDir: ws,
-      listProjectFiles: () => ({ ok: true, entries: listWorkspaceTree(ws) }),
-      readProjectFile: (relPath, options) => readWorkspaceFileRange(ws, relPath, options),
-      writeProjectFile: (relPath, content) => writeWorkspaceFile(ws, relPath, content),
-      editProjectFile: (input) => editWorkspaceFile(ws, input.path, input),
-      grepProjectFiles: (input) => grepWorkspaceFiles(ws, input),
-      findProjectFiles: (input) => findWorkspaceFiles(ws, input),
     };
   }
 
@@ -180,18 +176,27 @@ describe("project-file-tools surgical workspace operations & CRLF preservation",
     expect(unboundWrite.isError).toBe(true);
     expect(unboundWrite.details).toEqual({ ok: false, code: "workspace_not_bound" });
 
-    const visionAndSnapCtx: ProjectToolRuntimeContext = {
+    const wsImg = makeTempDir("mgb-project-img-");
+    const pngBuf = makeRealPng(16, 12);
+    writeFileSync(path.join(wsImg, "ui.png"), pngBuf);
+    const casRoot = makeTempDir("mgb-project-cas-");
+    const attachmentCas = createAttachmentCasStore({
+      dbPath: path.join(casRoot, "desk.sqlite"),
+      env: {},
+    });
+
+    const visionAndSnapCtx: ToolContext = {
+      topicId: "t-img",
+      workspacePath: wsImg,
+      executionRootDir: wsImg,
       supportsVision: true,
+      attachmentCas,
       listSnapshotFiles: (snapId) => ({ ok: true, snapshotId: snapId, entries: ["snap.ts"] }),
       readSnapshotFile: (inp) => ({
         ok: true,
         snapshotId: inp.snapshotId,
         path: inp.path,
         offset: inp.offset ?? 1,
-      }),
-      readProjectFile: () => ({
-        __deskToolImage: { mimeType: "image/png", data: "YWJj" },
-        meta: { ok: true, kind: "image", path: "ui.png" },
       }),
     };
 
@@ -214,9 +219,20 @@ describe("project-file-tools surgical workspace operations & CRLF preservation",
 
     const imgRead = await readProjectFileTool.execute(visionAndSnapCtx, { path: "ui.png" });
     expect(imgRead.isError).toBe(false);
-    expect(imgRead.content).toEqual([
-      { type: "text", text: JSON.stringify({ ok: true, kind: "image", path: "ui.png" }) },
-      { type: "image", mimeType: "image/png", data: "YWJj" },
-    ]);
+    expect(imgRead.content).toHaveLength(2);
+    expect(imgRead.content[0]?.type).toBe("text");
+    expect(imgRead.details).toMatchObject({
+      ok: true,
+      kind: "image",
+      path: "ui.png",
+      mimeType: "image/png",
+      width: 16,
+      height: 12,
+    });
+    expect(imgRead.content[1]).toEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: pngBuf.toString("base64"),
+    });
   });
 });

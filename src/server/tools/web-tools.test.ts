@@ -3,13 +3,15 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { ZodError } from "zod";
-import {
-  createWebCapabilityProvider,
-  parseExaMcpSearchResults,
-  stripHtmlToText,
-  webFetchTool,
-  webSearchTool,
-} from "./web-tools.js";
+import { createWebCapabilityProvider, WEB_TOOLS } from "./web-tools.js";
+
+function requireWebTool(id: string) {
+  const tool = WEB_TOOLS.find((t) => t.descriptor.id === id);
+  if (!tool) throw new Error(`Missing web tool: ${id}`);
+  return tool;
+}
+const webSearchTool = requireWebTool("web_search");
+const webFetchTool = requireWebTool("web_fetch");
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();
@@ -383,39 +385,74 @@ describe("web-tools", () => {
       expect(ghSearchRes.results[0]?.url).toBe("https://github.com/owner/repo");
     }
 
-    const extracted = stripHtmlToText(`
-      <html>
-        <head><title>Doc</title><style>.x{color:red}</style><script>alert(1)</script></head>
-        <body>
-          <nav>Home | Nav</nav>
-          <article><h1>Core Architecture</h1><p>SQLite WAL mode guarantees atomic durability across turns and snapshots with strict invariants.</p></article>
-          <footer>Copyright</footer>
-        </body>
-      </html>
-    `);
-    expect(extracted).toContain("Core Architecture");
-    expect(extracted).toContain("SQLite WAL mode guarantees atomic durability");
-    expect(extracted).not.toContain("alert(1)");
-    expect(extracted).not.toContain("Home | Nav");
+    const semanticProvider = createWebCapabilityProvider(
+      {},
+      {
+        lookupImpl: publicLookup,
+        exaEndpoint: "http://127.0.0.1:18081/exa-parse",
+        allowLoopbackForTesting: true,
+        retryDelayMs: 0,
+        fetchImpl: async (input) => {
+          const urlStr =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (urlStr.includes("/exa-parse")) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  content: [
+                    {
+                      text: [
+                        "Title: First Hit",
+                        "URL: https://example.com/a",
+                        "Text: First snippet body.",
+                        "Title: Duplicate Hit",
+                        "URL: https://example.com/a",
+                        "Text: Should deduplicate.",
+                        "Title: Second Hit",
+                        "URL: https://example.com/b",
+                        "Highlights: Highlighted text.",
+                      ].join("\n"),
+                    },
+                  ],
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            `<html>
+              <head><title>Doc</title><style>.x{color:red}</style><script>alert(1)</script></head>
+              <body>
+                <nav>Home | Nav</nav>
+                <article><h1>Core Architecture</h1><p>SQLite WAL mode guarantees atomic durability across turns and snapshots with strict invariants.</p></article>
+                <footer>Copyright</footer>
+              </body>
+            </html>`,
+            { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },
+          );
+        },
+      },
+    );
 
-    expect(
-      parseExaMcpSearchResults(
-        [
-          "Title: First Hit",
-          "URL: https://example.com/a",
-          "Text: First snippet body.",
-          "Title: Duplicate Hit",
-          "URL: https://example.com/a",
-          "Text: Should deduplicate.",
-          "Title: Second Hit",
-          "URL: https://example.com/b",
-          "Highlights: Highlighted text.",
-        ].join("\n"),
-      ),
-    ).toEqual([
-      { title: "First Hit", url: "https://example.com/a", snippet: "First snippet body." },
-      { title: "Second Hit", url: "https://example.com/b", snippet: "Highlighted text." },
-    ]);
+    const extractedFetch = await semanticProvider.webFetch("https://example.com/doc");
+    expect(extractedFetch.ok).toBe(true);
+    if (extractedFetch.ok) {
+      expect(extractedFetch.rawBody).toContain("Core Architecture");
+      expect(extractedFetch.rawBody).toContain("SQLite WAL mode guarantees atomic durability");
+      expect(extractedFetch.rawBody).not.toContain("alert(1)");
+      expect(extractedFetch.rawBody).not.toContain("Home | Nav");
+    }
+
+    const parsedExa = await semanticProvider.webSearch("dedup exa");
+    expect(parsedExa.ok).toBe(true);
+    if (parsedExa.ok) {
+      expect(parsedExa.results).toEqual([
+        { title: "First Hit", url: "https://example.com/a", snippet: "First snippet body." },
+        { title: "Second Hit", url: "https://example.com/b", snippet: "Highlighted text." },
+      ]);
+    }
   });
 
   it("dispatches webSearchTool and webFetchTool to handlers ahead of providers and validates arguments", async () => {

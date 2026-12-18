@@ -16,21 +16,29 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { listProjectFilesTool, readProjectFileTool } from "../tools/project-file-tools.js";
-import { listPendingRewindStageDirs } from "../workspace/checkpoints.js";
-import {
-  explainFileOp,
-  getWorkspaceEngine,
-  listCheckpointsOp,
-  rewindCheckpointOp,
-} from "../workspace/workspace-engine.js";
+import { PROJECT_FILE_TOOLS } from "../tools/project-file-tools.js";
+import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
 import {
   editWorkspaceFile,
+  listWorkspaceTree,
   readWorkspaceFileRange,
   scanWorkspaceManifest,
   writeWorkspaceFile,
 } from "../workspace/workspace-fs.js";
-import { dispatchWorker } from "./desk-operations.js";
+import { dispatchWorker, settleForkedCoworkerTurnOp } from "./desk-operations.js";
+
+const listProjectFilesTool = (() => {
+  const t = PROJECT_FILE_TOOLS.find((x) => x.descriptor.id === "list_project_files");
+  if (!t) throw new Error("Missing list_project_files");
+  return t;
+})();
+const readProjectFileTool = (() => {
+  const t = PROJECT_FILE_TOOLS.find((x) => x.descriptor.id === "read_project_file");
+  if (!t) throw new Error("Missing read_project_file");
+  return t;
+})();
+
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
 import {
   createNarrowRuntimeContextFixture as createBaseFixture,
@@ -49,7 +57,7 @@ function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions 
     ...options,
     db,
     ownsDb,
-    workspace: options.workspace ?? getWorkspaceEngine(db),
+    snapshots: options.snapshots ?? getSnapshotStore(db),
   });
 }
 
@@ -103,8 +111,6 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       });
     });
 
-    const wsEngine = getWorkspaceEngine(fx.db);
-
     const completeWorkerEditTurn = (
       topicId: string,
       workerId: string,
@@ -142,7 +148,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
         ...(fileEdit ? { changedFiles: [fileEdit.relPath] } : {}),
       };
       const preparedCp = fileEdit
-        ? wsEngine.prepareCheckpointDiffAssets({
+        ? prepareCheckpointDiffAssets({
             topicId: topic.id,
             workspacePath: topic.workspacePath,
             baselineManifest,
@@ -162,7 +168,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
           })
         : null;
       return fx.store.transaction(() => {
-        const cp = preparedCp ? wsEngine.commitPreparedCheckpoint(preparedCp) : null;
+        const cp = preparedCp ? insertCheckpoint(fx.db, preparedCp) : null;
         fx.store.tasks.update([], workerId, {
           ...(cp ? { checkpointId: cp.id } : {}),
           markDone: true,
@@ -254,7 +260,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     const earlierCp = cps[0];
     if (!earlierCp) return;
 
-    const preview = rewindCheckpointOp(fx.ctx, earlierCp.id, { dryRun: true });
+    const preview = fx.ctx.rewindCheckpoint(earlierCp.id, { dryRun: true });
     expect(preview.status).toBe(200);
     if (preview.status === 200 && "dryRun" in preview.data) {
       expect(preview.data.dryRun).toBe(true);
@@ -263,7 +269,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       expect(preview.data.agentMemoriesToRevert).toEqual([]);
     }
 
-    const rw = rewindCheckpointOp(fx.ctx, earlierCp.id, {
+    const rw = fx.ctx.rewindCheckpoint(earlierCp.id, {
       mode: "files_and_context",
       note: "回退对照初版",
     });
@@ -279,7 +285,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       expect(loop4.data.items[0]?.bounceCount).toBe(2);
     }
 
-    const undoRw = rewindCheckpointOp(fx.ctx, rw.data.backupCheckpoint.id, {
+    const undoRw = fx.ctx.rewindCheckpoint(rw.data.backupCheckpoint.id, {
       mode: "files_and_context",
       note: "撤销误回退",
     });
@@ -366,8 +372,6 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     expect(workerRes.status).toBe(201);
     if (workerRes.status !== 201) return;
     const crashWorkerId = workerRes.data.id;
-    const wsEngine1 = getWorkspaceEngine(fx1.db);
-
     const runCrashTurn = (userText: string, writes: Array<[string, string]>) => {
       const topic = fx1.store.getTopic("proj-crash");
       if (!topic) throw new Error("Topic missing");
@@ -387,7 +391,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       });
       const worker = fx1.store.getWorkerSession(crashWorkerId);
       if (!worker) throw new Error("Worker missing");
-      const prepared = wsEngine1.prepareCheckpointDiffAssets({
+      const prepared = prepareCheckpointDiffAssets({
         topicId: topic.id,
         workspacePath: topic.workspacePath,
         baselineManifest: baseManifest,
@@ -406,7 +410,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
         },
       });
       return fx1.store.transaction(() => {
-        const cp = wsEngine1.commitPreparedCheckpoint(prepared);
+        const cp = insertCheckpoint(fx1.db, prepared);
         fx1.store.tasks.update([], crashWorkerId, {
           checkpointId: cp.id,
           markDone: true,
@@ -428,13 +432,13 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     mkdirSync(join(wsCrash, "doc.md"), { recursive: true });
 
     expect(() =>
-      rewindCheckpointOp(fx1.ctx, crashCp1.id, {
+      fx1.ctx.rewindCheckpoint(crashCp1.id, {
         mode: "files_and_context",
         note: "崩溃恢复等价测试",
       }),
     ).toThrow();
 
-    expect(listPendingRewindStageDirs(fx1.db).length).toBe(1);
+    expect(fx1.db.prepare("SELECT stage_dir FROM rewind_journal").all().length).toBe(1);
 
     fx1.close();
     closed1 = true;
@@ -447,7 +451,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     expect(readFileSync(join(wsCrash, "doc.md"), "utf8")).toBe("# Crash Test v1\n");
     expect(existsSync(join(wsCrash, "extra.txt"))).toBe(false);
 
-    const cpListRes = listCheckpointsOp(fx2.ctx, "proj-crash");
+    const cpListRes = fx2.ctx.listCheckpoints("proj-crash");
     expect(cpListRes.status).toBe(200);
     if (cpListRes.status === 200) {
       expect(cpListRes.data.checkpoints.some((c) => c.kind === "rewind_backup")).toBe(true);
@@ -458,7 +462,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
         true,
       );
 
-      const explainRes = explainFileOp(fx2.ctx, "proj-crash", "extra.txt");
+      const explainRes = fx2.ctx.explainFile("proj-crash", "extra.txt");
       expect(explainRes.status).toBe(200);
       if (explainRes.status === 200) {
         expect(
@@ -470,7 +474,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     }
 
     expect((fx2.store.tasks.get(crashWorkerId)?.rewoundMessageGroups.length ?? 0) >= 1).toBe(true);
-    expect(listPendingRewindStageDirs(fx2.db)).toEqual([]);
+    expect(fx2.db.prepare("SELECT stage_dir FROM rewind_journal").all()).toEqual([]);
     const orphanStageDirs = readdirSync(join(wsCrash, ".desk")).filter((n) =>
       n.startsWith(".rewind_stage_"),
     );
@@ -600,7 +604,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     ).toBe(200);
     await waitWorkerIdle(autoWorker.id);
 
-    const cpsAfter1 = listCheckpointsOp(fx.ctx, autoTopic.id);
+    const cpsAfter1 = fx.ctx.listCheckpoints(autoTopic.id);
     expect(cpsAfter1.status).toBe(200);
     if (cpsAfter1.status === 200) {
       expect(cpsAfter1.data.checkpoints).toHaveLength(1);
@@ -618,7 +622,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       ).status,
     ).toBe(200);
     await waitWorkerIdle(autoWorker.id);
-    const cpsAfterVerbal = listCheckpointsOp(fx.ctx, autoTopic.id);
+    const cpsAfterVerbal = fx.ctx.listCheckpoints(autoTopic.id);
     expect(cpsAfterVerbal.status).toBe(200);
     if (cpsAfterVerbal.status === 200) {
       expect(cpsAfterVerbal.data.checkpoints).toHaveLength(1);
@@ -697,7 +701,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       .filter((i) => i.topicId === brokenTopic.id);
     expect(openBrokenAttentions.some((i) => i.type === "READY_FOR_REVIEW")).toBe(false);
     expect(openBrokenAttentions.filter((i) => i.type === "NEED_DECISION")).toHaveLength(1);
-    expect(listCheckpointsOp(fx.ctx, brokenTopic.id)).toEqual({
+    expect(fx.ctx.listCheckpoints(brokenTopic.id)).toEqual({
       status: 200,
       data: { checkpoints: [] },
     });
@@ -745,8 +749,6 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     expect(dispInterview.accepted).toBe(true);
     if (!dispInterview.accepted) return;
     const interviewTaskId = dispInterview.workerSessionId;
-    const wsEngine = getWorkspaceEngine(fx.db);
-
     for (const [ver, content, userMsg] of [
       [
         "v1",
@@ -773,7 +775,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       const w = fx.store.getWorkerSession(interviewTaskId);
       const meta = fx.store.tasks.get(interviewTaskId);
       if (w) {
-        const prep = wsEngine.prepareCheckpointDiffAssets({
+        const prep = prepareCheckpointDiffAssets({
           topicId: interviewTopic.id,
           workspacePath: interviewTopic.workspacePath,
           baselineManifest: baseM,
@@ -792,7 +794,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
           },
         });
         fx.store.transaction(() => {
-          const cp = wsEngine.commitPreparedCheckpoint(prep);
+          const cp = insertCheckpoint(fx.db, prep);
           fx.store.tasks.update([], interviewTaskId, {
             checkpointId: cp.id,
             markDone: true,
@@ -802,7 +804,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
       }
     }
 
-    const explain = explainFileOp(fx.ctx, "proj-interview", "resume/main.md");
+    const explain = fx.ctx.explainFile("proj-interview", "resume/main.md");
     expect(explain.status).toBe(200);
     if (explain.status === 200) {
       expect(explain.data.history).toHaveLength(2);
@@ -989,7 +991,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     };
 
     await sendAndWait("ABA_STEP_1");
-    const cpsRes = listCheckpointsOp(fx.ctx, topic.id);
+    const cpsRes = fx.ctx.listCheckpoints(topic.id);
     expect(cpsRes.status).toBe(200);
     if (cpsRes.status !== 200) return;
     const cpV1 = cpsRes.data.checkpoints.find((c) => c.taskId === workerId);
@@ -1000,7 +1002,7 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     expect(readFileSync(join(wsDir, "aba.txt"), "utf8")).toBe("version=2\n");
     const msgLenBeforeRewind = fx.store.listMessages(workerId).length;
 
-    const rwFilesOnly = rewindCheckpointOp(fx.ctx, cpV1.id, { mode: "files_only" });
+    const rwFilesOnly = fx.ctx.rewindCheckpoint(cpV1.id, { mode: "files_only" });
     expect(rwFilesOnly.status).toBe(200);
     expect(readFileSync(join(wsDir, "aba.txt"), "utf8")).toBe("version=1\n");
     expect(fx.store.listMessages(workerId).length).toBe(msgLenBeforeRewind);
@@ -1010,9 +1012,257 @@ describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash 
     expect(abaStaleWriteBlocked).toBe(true);
     expect(readFileSync(join(wsDir, "aba.txt"), "utf8")).toBe("version=3\n");
 
-    const rwCtx = rewindCheckpointOp(fx.ctx, cpV1.id, { mode: "files_and_context" });
+    const rwCtx = fx.ctx.rewindCheckpoint(cpV1.id, { mode: "files_and_context" });
     expect(rwCtx.status).toBe(200);
     await sendAndWait("ABA_STEP_4_CTX");
     expect(abaCtxRewindClearedStale).toBe(true);
+  });
+
+  it("clones mid-timeline Turn-1 slice on forkCheckpoint, isolates v3 CoW edits, diffs against base & live, rejects strict_patch drift (409), promotes while preserving .env & dist/, and rewinds to backupCheckpoint", async () => {
+    const root = makeTempDir("mgb-fork-cp-");
+    const ws = join(root, "real-repo");
+    const sandboxRoot = join(root, "sandboxes");
+    mkdirSync(join(ws, "src"), { recursive: true });
+    mkdirSync(join(ws, "dist"), { recursive: true });
+    writeFileSync(
+      join(ws, ".gitignore"),
+      ["# repo ignore", ".env", "dist/", "*.log", "!important.log"].join("\n"),
+      "utf8",
+    );
+    writeFileSync(join(ws, ".env"), "OPENAI_API_KEY=local-secret-do-not-touch\n", "utf8");
+    writeFileSync(join(ws, "dist", "bundle.js"), "console.log('compiled-v0');\n", "utf8");
+    writeFileSync(join(ws, "noise.log"), "ephemeral debug noise\n", "utf8");
+    writeFileSync(join(ws, "important.log"), "tracked audit log\n", "utf8");
+    writeFileSync(join(ws, "src", "calc.js"), "export const calc = (n) => n;\n", "utf8");
+
+    const db = openDatabase(":memory:");
+    const snapshots = getSnapshotStore(db);
+    const fx = createNarrowRuntimeContextFixture({
+      db,
+      ownsDb: true,
+      snapshots,
+      env: { DESK_SANDBOX_ROOT: sandboxRoot },
+      onSpawnDelegatedTurn: async (workerSessionId, task) => {
+        const worker = fx.store.getWorkerSession(workerSessionId);
+        const snap = worker?.activeSnapshotId ? snapshots.getById(worker.activeSnapshotId) : null;
+        if (!worker || !snap?.sandboxRelDir) return;
+        writeWorkspaceFile(
+          snap.sandboxRelDir,
+          "src/calc.js",
+          "export const calc = (n) => (n * (n + 1)) / 2; // v3 gauss formula\n",
+        );
+        fx.store.transaction(() => {
+          const started = fx.store.startRun({
+            threadId: workerSessionId,
+            submissionId: `sub_${randomUUID()}`,
+            userText: task,
+            ownerKind: "human",
+          });
+          fx.store.completeRun({
+            runId: started.runId,
+            threadId: workerSessionId,
+            replyText: "已完成本轮代码与经验更新。",
+          });
+          fx.store.saveWorkerReceipt(
+            workerSessionId,
+            { status: "done", summary: "v3 gauss formula", changedFiles: ["src/calc.js"] },
+            "done",
+          );
+        });
+        settleForkedCoworkerTurnOp(fx.ctx, workerSessionId);
+      },
+    });
+    cleanups.push(() => fx.close());
+
+    const topic = fx.ctx.createTopic({
+      title: "算法方案对比仓库",
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+      autoDispatch: true,
+      workspacePath: ws,
+    });
+    const treePaths = listWorkspaceTree(ws).map((e) => e.path);
+    expect(treePaths).toContain("src/calc.js");
+    expect(treePaths).toContain("important.log");
+    expect(treePaths).not.toContain(".env");
+    expect(treePaths).not.toContain("noise.log");
+    expect(treePaths.some((p) => p.startsWith("dist"))).toBe(false);
+
+    const workerRes = fx.ctx.createCoworkerSession({
+      topicId: topic.id,
+      name: "主线工程师",
+    });
+    expect(workerRes.status).toBe(201);
+    if (workerRes.status !== 201) return;
+    const mainWorkerId = workerRes.data.id;
+
+    const runMainlineEditTurn = (userText: string, nextCalcJs: string) => {
+      const topicRow = fx.store.getTopic(topic.id);
+      if (!topicRow) throw new Error("Topic missing");
+      const baselineManifest = scanWorkspaceManifest(ws);
+      writeWorkspaceFile(ws, "src/calc.js", nextCalcJs);
+      const replyText = "已完成本轮代码与经验更新。";
+      fx.store.transaction(() => {
+        const started = fx.store.startRun({
+          threadId: mainWorkerId,
+          submissionId: `sub_${randomUUID()}`,
+          userText,
+          ownerKind: "human",
+        });
+        fx.store.completeRun({
+          runId: started.runId,
+          threadId: mainWorkerId,
+          replyText,
+        });
+        fx.store.saveWorkerReceipt(
+          mainWorkerId,
+          { status: "done", summary: userText, changedFiles: ["src/calc.js"] },
+          "done",
+        );
+      });
+      const worker = fx.store.getWorkerSession(mainWorkerId);
+      if (!worker) throw new Error("Worker missing");
+      const prepared = prepareCheckpointDiffAssets({
+        topicId: topicRow.id,
+        workspacePath: topicRow.workspacePath,
+        baselineManifest,
+        currentManifest: scanWorkspaceManifest(ws),
+        taskId: mainWorkerId,
+        parentSessionId: worker.parentThreadId,
+        originMessageId: null,
+        stage: null,
+        kind: "task_complete",
+        intentSummary: userText,
+        decisionNotes: replyText,
+        transcript: {
+          task: userText,
+          replyText,
+          messages: fx.store.listMessages(mainWorkerId),
+        },
+      });
+      return fx.store.transaction(() => {
+        const cp = insertCheckpoint(db, prepared);
+        fx.store.tasks.update([], mainWorkerId, {
+          checkpointId: cp.id,
+          markDone: true,
+          note: userText,
+        });
+        return cp;
+      });
+    };
+
+    const cp1 = runMainlineEditTurn(
+      "第一轮：写基础累加 v1",
+      "export const calc = (n) => n + 1; // v1 baseline\n",
+    );
+    expect(cp1.files.map((f) => f.path)).toEqual(["src/calc.js"]);
+
+    runMainlineEditTurn(
+      "第二轮：主线改成 for 循环 v2",
+      "export function calc(n) {\n  let s = 0;\n  for (let i = 0; i <= n; i++) s += i;\n  return s; // v2 loop\n}\n",
+    );
+    writeFileSync(join(ws, "dist", "bundle.js"), "console.log('compiled-after-v2');\n", "utf8");
+    expect(fx.ctx.listCheckpoints(topic.id)).toMatchObject({ status: 200 });
+
+    const forked = fx.ctx.forkCheckpoint({
+      checkpointId: cp1.id,
+      name: "高斯公式分叉",
+      prompt: "分叉实验：改用高斯公式 O(1) 方案 v3",
+    });
+    expect(forked.status).toBe(200);
+    if (forked.status !== 200) return;
+    expect(forked.data.forkedFromCheckpointId).toBe(cp1.id);
+    expect(forked.data.clonedMessageCount).toBe(2);
+    expect(forked.data.promptDispatched).toBe(true);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await fx.flushBackground();
+
+    const forkWorkerId = forked.data.workerSession.id;
+    const forkSnapshotId = forked.data.snapshotId;
+    const forkMsgs = fx.store.listMessages(forkWorkerId);
+    expect(forkMsgs).toHaveLength(4);
+    const forkTranscript = forkMsgs.map((m) => m.text).join("\n");
+    expect(forkTranscript).toContain("第一轮：写基础累加 v1");
+    expect(forkTranscript).not.toContain("第二轮：主线改成 for 循环 v2");
+
+    expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v2 loop");
+    expect(fx.store.listMessages(mainWorkerId)).toHaveLength(4);
+
+    const diffVsBase = snapshots.readFileDiff({
+      topicId: topic.id,
+      workspacePath: ws,
+      snapshotId: forkSnapshotId,
+      relPath: "src/calc.js",
+      against: "base",
+    });
+    expect(diffVsBase.ok).toBe(true);
+    if (diffVsBase.ok) {
+      expect(diffVsBase.diff.change).toBe("modified");
+      expect(diffVsBase.diff.baseText).toContain("v1 baseline");
+      expect(diffVsBase.diff.branchText).toContain("v3 gauss formula");
+    }
+
+    const diffVsLive = snapshots.readFileDiff({
+      topicId: topic.id,
+      workspacePath: ws,
+      snapshotId: forkSnapshotId,
+      relPath: "src/calc.js",
+      against: "live",
+    });
+    expect(diffVsLive.ok).toBe(true);
+    if (diffVsLive.ok) {
+      expect(diffVsLive.diff.change).toBe("modified");
+      expect(diffVsLive.diff.baseText).toContain("v2 loop");
+      expect(diffVsLive.diff.branchText).toContain("v3 gauss formula");
+    }
+
+    const disposableFork = fx.ctx.forkCheckpoint({
+      checkpointId: cp1.id,
+      name: "待丢弃分叉",
+    });
+    expect(disposableFork.status).toBe(200);
+    if (disposableFork.status !== 200) return;
+    const disposableSnap = snapshots.getById(disposableFork.data.snapshotId);
+    const discarded = fx.ctx.discardFork({ workerId: disposableFork.data.workerSession.id });
+    expect(discarded.status).toBe(200);
+    if (discarded.status === 200) {
+      expect(discarded.data.discarded).toBe(true);
+      expect(discarded.data.workerSession.dismissedAt).not.toBeNull();
+    }
+    if (disposableSnap?.sandboxRelDir) {
+      expect(existsSync(disposableSnap.sandboxRelDir)).toBe(false);
+    }
+
+    expect(
+      fx.ctx.promoteFork({
+        workerId: forkWorkerId,
+        strategy: "strict_patch",
+      }),
+    ).toEqual({ status: 409, code: "live_workspace_drift" });
+
+    const promoted = fx.ctx.promoteFork({
+      workerId: forkWorkerId,
+      note: "采纳 O(1) 高斯公式实现",
+    });
+    expect(promoted.status).toBe(200);
+    if (promoted.status !== 200) return;
+    expect(promoted.data.workerSession.activeSnapshotId).toBeNull();
+    expect(promoted.data.backupCheckpoint).not.toBeNull();
+    expect(promoted.data.promotedMemoryIds).toEqual([]);
+
+    expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v3 gauss formula");
+    expect(readFileSync(join(ws, ".env"), "utf8")).toBe(
+      "OPENAI_API_KEY=local-secret-do-not-touch\n",
+    );
+    expect(readFileSync(join(ws, "dist", "bundle.js"), "utf8")).toBe(
+      "console.log('compiled-after-v2');\n",
+    );
+
+    const backupId = promoted.data.backupCheckpoint?.id ?? "";
+    const rewoundBack = fx.ctx.rewindCheckpoint(backupId, { mode: "files_only" });
+    expect(rewoundBack.status).toBe(200);
+    expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v2 loop");
+    expect(existsSync(join(ws, ".env"))).toBe(true);
+    expect(existsSync(join(ws, "dist", "bundle.js"))).toBe(true);
   });
 });

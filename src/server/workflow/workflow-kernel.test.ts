@@ -1,27 +1,46 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../infra/exec-argv.js";
-import { WorkflowKernel } from "./workflow-kernel.js";
-import { parseCriticVerdict, WORKFLOW_PRESETS } from "./workflow-presets.js";
+import { WORKFLOW_PRESETS, WorkflowKernel } from "./workflow-kernel.js";
 
-describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", () => {
+const buildScoutYaml = (title: string) =>
+  [
+    `title: "${title}"`,
+    "entryNodeId: step1",
+    "autoPromoteOnVerify: false",
+    "nodes:",
+    "  - kind: task",
+    "    nodeId: step1",
+    "    title: 第一步",
+    "    agentType: scout",
+    "    sandboxMode: readonly_shared",
+    '    promptTemplate: "只读调研 {{goal}}"',
+    "edges: []",
+  ].join("\n");
+
+describe("workflow-kernel presets, YAML/disk precedence, exec-argv & DAG invariants", () => {
   it("parses critic verdicts fail-closed and rejects shell metacharacters, interpreters, traversal, and .desk in exec-argv", () => {
-    expect(parseCriticVerdict("ok\n<verdict>PASS</verdict>")).toEqual({
+    expect(WORKFLOW_PRESETS.parseCriticVerdict("ok\n<verdict>PASS</verdict>")).toEqual({
       verdict: "PASS",
       reason: "explicit_pass",
     });
-    expect(parseCriticVerdict("bug\n<verdict>REJECT</verdict>")).toEqual({
+    expect(WORKFLOW_PRESETS.parseCriticVerdict("bug\n<verdict>REJECT</verdict>")).toEqual({
       verdict: "REJECT",
       reason: "explicit_reject",
     });
-    expect(parseCriticVerdict("no verdict tag here")).toEqual({
+    expect(WORKFLOW_PRESETS.parseCriticVerdict("no verdict tag here")).toEqual({
       verdict: "REJECT",
       reason: "missing_tag",
     });
-    expect(parseCriticVerdict("<verdict>MAYBE</verdict>")).toEqual({
+    expect(WORKFLOW_PRESETS.parseCriticVerdict("<verdict>MAYBE</verdict>")).toEqual({
       verdict: "REJECT",
       reason: "invalid_value",
     });
-    expect(parseCriticVerdict("<verdict>PASS</verdict><verdict>REJECT</verdict>")).toEqual({
+    expect(
+      WORKFLOW_PRESETS.parseCriticVerdict("<verdict>PASS</verdict><verdict>REJECT</verdict>"),
+    ).toEqual({
       verdict: "REJECT",
       reason: "conflicting_tags",
     });
@@ -69,26 +88,11 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
     }
     expect(WorkflowKernel.validateBlueprint(arena).ok).toBe(true);
 
-    const validYaml = (title: string) =>
-      [
-        `title: "${title}"`,
-        "entryNodeId: step1",
-        "autoPromoteOnVerify: false",
-        "nodes:",
-        "  - kind: task",
-        "    nodeId: step1",
-        "    title: 第一步",
-        "    agentType: scout",
-        "    sandboxMode: readonly_shared",
-        '    promptTemplate: "只读调研 {{goal}}"',
-        "edges: []",
-      ].join("\n");
-
     const globalResolved = WORKFLOW_PRESETS.resolve({
       presetId: "custom-flow",
       externalPreset: {
         presetSource: "global",
-        rawText: validYaml("Global Flow"),
+        rawText: buildScoutYaml("Global Flow"),
       },
       args: { goal: "缓存架构" },
     });
@@ -104,7 +108,7 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
       presetId: "custom-flow",
       externalPreset: {
         presetSource: "project",
-        rawText: validYaml("Project Override"),
+        rawText: buildScoutYaml("Project Override"),
       },
       args: { goal: "缓存架构" },
     });
@@ -114,7 +118,6 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
       expect(projectResolved.blueprint.title).toBe("Project Override");
     }
 
-    // Builtin fallback when no externalPreset is provided
     const builtinFallback = WORKFLOW_PRESETS.resolve({
       presetId: "shadow-self-heal",
       externalPreset: null,
@@ -125,7 +128,6 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
       expect(builtinFallback.presetSource).toBe("builtin");
     }
 
-    // Readonly agentType (scout/reviewer) paired with cow_isolated must be rejected statically
     const badResolved = WORKFLOW_PRESETS.resolve({
       presetId: "bad-sandbox",
       externalPreset: {
@@ -148,6 +150,92 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
     expect(badResolved.ok).toBe(false);
     if (!badResolved.ok) {
       expect(badResolved.errors.some((e) => e.code === "incompatible_agent_sandbox")).toBe(true);
+    }
+  });
+
+  it("resolves disk project > global > builtin precedence and honors injected env.DESK_GLOBAL_WORKFLOWS_DIR", () => {
+    const root = mkdtempSync(join(tmpdir(), "mgb-wf-preset-fs-"));
+    try {
+      const wsDir = join(root, "ws");
+      const envGlobalDir = join(root, "env-global");
+      const projectWfDir = join(wsDir, ".grokbot", "workflows");
+      mkdirSync(projectWfDir, { recursive: true });
+      mkdirSync(envGlobalDir, { recursive: true });
+
+      const env: NodeJS.ProcessEnv = {
+        DESK_GLOBAL_WORKFLOWS_DIR: envGlobalDir,
+      };
+      expect(WORKFLOW_PRESETS.resolveGlobalDir(undefined, env)).toBe(envGlobalDir);
+
+      expect(
+        WORKFLOW_PRESETS.readExternalFile({
+          presetId: "arena-compare",
+          workspacePath: wsDir,
+          env,
+        }),
+      ).toBeNull();
+
+      writeFileSync(
+        join(envGlobalDir, "custom-flow.yaml"),
+        buildScoutYaml("Global Env Flow"),
+        "utf8",
+      );
+      const globalResolved = WORKFLOW_PRESETS.resolve({
+        presetId: "custom-flow",
+        workspacePath: wsDir,
+        env,
+        args: { goal: "SQLite WAL" },
+      });
+      expect(globalResolved.ok).toBe(true);
+      if (globalResolved.ok) {
+        expect(globalResolved.presetSource).toBe("global");
+        expect(globalResolved.blueprint.title).toBe("Global Env Flow");
+      }
+
+      writeFileSync(
+        join(projectWfDir, "custom-flow.yaml"),
+        buildScoutYaml("Project Override"),
+        "utf8",
+      );
+      const projectResolved = WORKFLOW_PRESETS.resolve({
+        presetId: "custom-flow",
+        workspacePath: wsDir,
+        env,
+        args: { goal: "SQLite WAL" },
+      });
+      expect(projectResolved.ok).toBe(true);
+      if (projectResolved.ok) {
+        expect(projectResolved.presetSource).toBe("project");
+        expect(projectResolved.blueprint.title).toBe("Project Override");
+      }
+
+      expect(
+        WORKFLOW_PRESETS.readExternalFile({
+          presetId: "../outside",
+          workspacePath: wsDir,
+          env,
+        }),
+      ).toBeNull();
+
+      writeFileSync(join(envGlobalDir, "global-only.yml"), buildScoutYaml("Global Only"), "utf8");
+      const listed = WORKFLOW_PRESETS.listAvailableIds({
+        workspacePath: wsDir,
+        env,
+      });
+      expect(listed.find((x) => x.presetId === "custom-flow")).toEqual({
+        presetId: "custom-flow",
+        presetSource: "project",
+      });
+      expect(listed.find((x) => x.presetId === "global-only")).toEqual({
+        presetId: "global-only",
+        presetSource: "global",
+      });
+      expect(listed.find((x) => x.presetId === "arena-compare")).toEqual({
+        presetId: "arena-compare",
+        presetSource: "builtin",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

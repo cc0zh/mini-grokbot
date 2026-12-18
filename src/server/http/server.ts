@@ -18,12 +18,12 @@ export function validateServerStartupEnv(env: NodeJS.ProcessEnv = process.env): 
   return port;
 }
 
-export interface StartTransportServerOptions {
+type StartTransportServerOptions = {
   readonly env?: NodeJS.ProcessEnv;
   readonly staticRoot?: string;
   readonly registerSignals?: boolean;
   readonly onReadyLog?: (line: string) => void;
-}
+};
 
 export interface RunningTransportServer {
   readonly port: number;

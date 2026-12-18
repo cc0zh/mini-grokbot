@@ -8,12 +8,10 @@ import { MAX_IMAGE_RAW_BYTES } from "../../shared/attachment-schemas.js";
 import { httpEndpoints } from "../../shared/http.js";
 import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { makeRealPng } from "../infra/png-fixture.js";
-import { createWorkspaceHooks } from "../session/session-driver.js";
-import {
-  MAX_IMAGE_BASE64_CHARS,
-  parseRoundTripJsonBody,
-  registerAttachmentRoutes,
-} from "./attachment-routes.js";
+import { readWorkspaceProjectFile } from "../workspace/workspace-fs.js";
+import { parseRoundTripJsonBody, registerAttachmentRoutes } from "./attachment-routes.js";
+
+const MAX_IMAGE_BASE64_CHARS = Math.ceil((MAX_IMAGE_RAW_BYTES * 4) / 3);
 
 function createNarrowAttachmentApp(token: string) {
   const digest = (t: string) => createHash("sha256").update(t).digest();
@@ -154,10 +152,24 @@ describe("attachment-routes HTTP binary/base64 guards & workspace vision file re
       writeFileSync(path.join(wsDir, "forged.png"), "not-an-image", "utf8");
       writeFileSync(path.join(wsDir, "icon.svg"), svgText, "utf8");
 
-      const visionHooks = createWorkspaceHooks({ OPENAI_SUPPORTS_VISION: "true" }, cas);
-      const textOnlyHooks = createWorkspaceHooks({}, cas);
+      const readWithVision = (relPath: string) =>
+        readWorkspaceProjectFile({
+          topicId: "t1",
+          workspacePath: wsDir,
+          relPath,
+          env: { OPENAI_SUPPORTS_VISION: "true" },
+          attachmentCas: cas,
+        });
+      const readTextOnly = (relPath: string) =>
+        readWorkspaceProjectFile({
+          topicId: "t1",
+          workspacePath: wsDir,
+          relPath,
+          env: {},
+          attachmentCas: cas,
+        });
 
-      const okRaster = visionHooks.readProjectFile("t1", wsDir, "ui-valid.png") as {
+      const okRaster = readWithVision("ui-valid.png") as {
         __deskToolImage?: { mimeType: string; data: string };
         meta?: { casSha256: string; visionInjected: boolean };
       };
@@ -166,7 +178,7 @@ describe("attachment-routes HTTP binary/base64 guards & workspace vision file re
       expect(okRaster.meta?.visionInjected).toBe(true);
       expect(cas.has(okRaster.meta?.casSha256 ?? "")).toBe(true);
 
-      const overRes = visionHooks.readProjectFile("t1", wsDir, "ui-oversized.png") as {
+      const overRes = readWithVision("ui-oversized.png") as {
         visionInjected?: boolean;
         limitExceeded?: string;
         width?: number;
@@ -175,21 +187,21 @@ describe("attachment-routes HTTP binary/base64 guards & workspace vision file re
       expect(overRes.limitExceeded).toBe("image_dimensions_exceeded");
       expect(overRes.width).toBe(2048);
 
-      const textOnlyRes = textOnlyHooks.readProjectFile("t1", wsDir, "ui-valid.png") as {
+      const textOnlyRes = readTextOnly("ui-valid.png") as {
         visionInjected?: boolean;
         note?: string;
       };
       expect(textOnlyRes.visionInjected).toBe(false);
       expect(textOnlyRes.note).toBe("Current model has vision disabled");
 
-      const svgRes = visionHooks.readProjectFile("t1", wsDir, "icon.svg") as {
+      const svgRes = readWithVision("icon.svg") as {
         ok?: boolean;
         preview?: { content?: string };
       };
       expect(svgRes.ok).toBe(true);
       expect(svgRes.preview?.content).toContain('<svg viewBox="0 0 24 24">');
 
-      const forgedRes = visionHooks.readProjectFile("t1", wsDir, "forged.png") as {
+      const forgedRes = readWithVision("forged.png") as {
         ok?: boolean;
         code?: string;
       };
