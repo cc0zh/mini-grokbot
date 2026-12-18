@@ -19,7 +19,7 @@ import {
 } from "../infra/exec-argv.js";
 import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import { isPathInsideActivatedSkillScripts } from "../session/skill-tools.js";
+import { isPathInsideActivatedSkillScripts } from "../session/session-skills.js";
 import {
   defineTool,
   formatJsonToolResult,

@@ -8,12 +8,11 @@ import type {
 import { escapeXmlAttr } from "../infra/prompt-xml.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
-import type { SessionStore } from "../session/session-store.js";
+import { isMessageExcludedByRewind, type SessionStore } from "../session/session-store.js";
 import {
   formatInheritedFileReadsBlock,
   INHERITED_READS_MAX_CHARS,
 } from "../session/subagent-operations.js";
-import { isMessageExcludedByRewind } from "../session/task-meta.js";
 import {
   forkSnapshotOp,
   refreshSnapshotStateOp,

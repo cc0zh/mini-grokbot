@@ -19,7 +19,7 @@ export default defineConfig({
           include: ["src/**/*.{test,spec}.{ts,tsx}", "scripts/**/*.{test,spec}.{ts,mjs}"],
           exclude: [
             "**/*.isolated.{test,spec}.{ts,tsx,mjs}",
-            "src/server/session/receipt-read-seeding.formal.test.ts",
+            "src/server/session/session-receipts.formal.test.ts",
             "src/server/session/session-turn-engine.formal.test.ts",
             "src/server/session/stateful-dst.formal.test.ts",
             "src/server/workspace/workspace-stage.formal.test.ts",
@@ -40,7 +40,7 @@ export default defineConfig({
           include: [
             "src/**/*.isolated.{test,spec}.{ts,tsx}",
             "scripts/**/*.isolated.{test,spec}.{ts,mjs}",
-            "src/server/session/receipt-read-seeding.formal.test.ts",
+            "src/server/session/session-receipts.formal.test.ts",
             "src/server/session/session-turn-engine.formal.test.ts",
             "src/server/session/stateful-dst.formal.test.ts",
             "src/server/workspace/workspace-stage.formal.test.ts",

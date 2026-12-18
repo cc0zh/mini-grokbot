@@ -9,8 +9,7 @@ import type {
   RawWorkerContextData,
 } from "./driver-port.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
-import type { SessionStore } from "./session-store.js";
-import { isMessageExcludedByRewind } from "./task-meta.js";
+import { isMessageExcludedByRewind, type SessionStore } from "./session-store.js";
 
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
   running: 0,

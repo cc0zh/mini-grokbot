@@ -49,8 +49,7 @@ import {
   updateTaskMetaOp,
   updateTopicOp,
 } from "../session/project-operations.js";
-import { createSkillRuntime } from "../session/skill-loader.js";
-import { SkillSessionManager } from "../session/skill-sessions.js";
+import { SkillSessionManager } from "../session/session-skills.js";
 import { dismissCoworkerOp, stopWorkerOp } from "../session/worker-lifecycle.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import { createTopicCapabilityRegistry, type TopicCapabilityRegistry } from "../tools/tool-core.js";
@@ -188,11 +187,6 @@ export function createService({
     const attachmentCas = createAttachmentCasStore({ dbPath, env });
     attachments = attachmentCas;
     const workspaceHooks = createWorkspaceHooks(env, attachmentCas);
-    const skillRuntime = createSkillRuntime({
-      env,
-      ...(globalSkillsDir !== undefined ? { globalSkillsDir } : {}),
-      ...(builtinSkillsDir !== undefined ? { builtinSkillsDir } : {}),
-    });
     const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
@@ -227,7 +221,11 @@ export function createService({
       schedules,
       ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
       workspaceHooks: { runProjectScript: workspaceHooks.runProjectScript.bind(workspaceHooks) },
-      skillSessions: new SkillSessionManager(skillRuntime),
+      skillSessions: new SkillSessionManager({
+        env,
+        ...(globalSkillsDir !== undefined ? { globalSkillsDir } : {}),
+        ...(builtinSkillsDir !== undefined ? { builtinSkillsDir } : {}),
+      }),
       hasAttachment: attachmentCas.has.bind(attachmentCas),
     });
     scheduleRunner = new ScheduleRunner({

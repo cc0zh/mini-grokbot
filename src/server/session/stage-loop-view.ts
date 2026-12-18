@@ -1,5 +1,4 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { type AgentType, agentTypeSchema } from "../../shared/agent-primitives.js";
 import type {
   StageLoopCounts,
   StageLoopItem,
@@ -9,12 +8,11 @@ import type {
   StageSubagentMode,
   StageSubagentSummary,
 } from "../../shared/http.js";
-import { type TaskMeta, type Topic, workerReceiptSchema } from "../../shared/session-protocol.js";
+import type { TaskMeta, Topic, WorkerSession } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { type Checkpoint, checkpointSchema } from "../../shared/workspace-protocol.js";
 import { decodeText, stmt } from "../infra/sql-primitives.js";
-import { createReceiptStore } from "./receipt-store.js";
-import { parseRawThreadMeta, parseTaskMetaFromThreadRow, topicFromRow } from "./row-mappers.js";
+import type { SessionStore } from "./session-store.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -236,83 +234,76 @@ function registerObservedStages(
 }
 
 function resolveSubagentMode(
+  store: SessionStore,
   db: DatabaseSync,
-  row: Row,
-  snapshotId: string | null,
+  child: WorkerSession,
 ): StageSubagentMode {
-  const rawMeta = parseRawThreadMeta(row);
-  if (rawMeta.subagentMode === "scout" || rawMeta.subagentMode === "subworker") {
-    return rawMeta.subagentMode;
+  const configuredMode = store.sessions.getExecutionConfig(child.id).subagentMode;
+  if (configuredMode === "scout" || configuredMode === "subworker") {
+    return configuredMode;
   }
-  const agentType = String(row.agent_type ?? "");
-  if (agentType === "scout" || agentType === "reviewer") return "scout";
+  if (child.agentType === "scout" || child.agentType === "reviewer") return "scout";
   if (!hasSqliteTable(db, "snapshots")) return "scout";
-  if (snapshotId) {
-    const snap = stmt(db, "SELECT sandbox_mode FROM snapshots WHERE id = ?").get(snapshotId);
+  if (child.activeSnapshotId) {
+    const snap = stmt(db, "SELECT sandbox_mode FROM snapshots WHERE id = ?").get(
+      child.activeSnapshotId,
+    );
     if (snap?.sandbox_mode === "cow_isolated") return "subworker";
     if (snap?.sandbox_mode === "readonly_shared") return "scout";
   }
   const latestSnap = stmt(
     db,
     "SELECT sandbox_mode FROM snapshots WHERE owner_thread_id = ? ORDER BY created_at DESC LIMIT 1",
-  ).get(String(row.id));
+  ).get(child.id);
   return latestSnap?.sandbox_mode === "cow_isolated" ? "subworker" : "scout";
 }
 
 function buildSubagentsByParent(
+  store: SessionStore,
   db: DatabaseSync,
-  childRows: readonly Row[],
-  workspacePath: string | null = null,
-  fallbackBlobDir: string | null = null,
+  children: readonly WorkerSession[],
+  workspacePath: string | null,
 ): Map<string, StageSubagentSummary[]> {
   const byParent = new Map<string, StageSubagentSummary[]>();
-  for (const row of childRows) {
-    const parentId = row.parent_thread_id ? String(row.parent_thread_id) : "";
-    if (!parentId) continue;
-    const threadId = String(row.id);
-    const snapshotId = row.active_snapshot_id ? String(row.active_snapshot_id) : null;
-    const receipt = row.last_receipt_json
-      ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
-      : null;
-    const parsedAgentType = agentTypeSchema.safeParse(row.agent_type);
-    const agentType: AgentType = parsedAgentType.success ? parsedAgentType.data : "worker";
-    const toolReceipts = createReceiptStore(db, fallbackBlobDir).listTurnReceipts({
-      threadId,
+  for (const child of children) {
+    if (!child.parentThreadId) continue;
+    const toolReceipts = store.receipts.listTurnReceipts({
+      threadId: child.id,
       workspacePath,
       limit: 24,
     });
     const lastAssistant = stmt(
       db,
       "SELECT thinking_text FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY position DESC LIMIT 1",
-    ).get(threadId);
+    ).get(child.id);
     const rawThinking =
       lastAssistant?.thinking_text !== null && lastAssistant?.thinking_text !== undefined
         ? decodeText(lastAssistant.thinking_text)
         : "";
     const entry: StageSubagentSummary = {
-      threadId,
-      name: String(row.name),
-      agentType,
-      mode: resolveSubagentMode(db, row, snapshotId),
-      status: String(row.worker_state ?? "idle"),
-      snapshotId,
-      summary: receipt?.summary ?? "",
-      blocker: receipt?.blocker ?? null,
+      threadId: child.id,
+      name: child.name,
+      agentType: child.agentType,
+      mode: resolveSubagentMode(store, db, child),
+      status: child.workerState,
+      snapshotId: child.activeSnapshotId,
+      summary: child.lastReceipt?.summary ?? "",
+      blocker: child.lastReceipt?.blocker ?? null,
       thinkingText: rawThinking.length > 0 ? rawThinking : null,
       receiptIds: toolReceipts.slice(0, 12).map((r) => r.receiptId),
       toolReceipts,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
+      createdAt: child.createdAt,
+      updatedAt: child.updatedAt,
     };
-    const bucket = byParent.get(parentId);
+    const bucket = byParent.get(child.parentThreadId);
     if (bucket) bucket.push(entry);
-    else byParent.set(parentId, [entry]);
+    else byParent.set(child.parentThreadId, [entry]);
   }
   return byParent;
 }
 
 function buildStageLoopItem(input: {
-  w: Row;
+  w: WorkerSession;
   wTopic: Topic;
   lookups: ReturnType<typeof indexStageLoopLookups>;
   counts: StageLoopCounts;
@@ -322,12 +313,10 @@ function buildStageLoopItem(input: {
   subagents: StageSubagentSummary[];
 }): StageLoopItem {
   const { w, wTopic, lookups, counts, stageCounts, combinedStages, nowMs } = input;
-  const taskId = String(w.id);
-  const workerState = String(w.worker_state);
-  const meta = parseTaskMetaFromThreadRow(w);
-  const receipt = w.last_receipt_json
-    ? workerReceiptSchema.parse(JSON.parse(String(w.last_receipt_json)))
-    : null;
+  const taskId = w.id;
+  const workerState = w.workerState;
+  const meta = w.taskMeta ?? null;
+  const receipt = w.lastReceipt;
   const taskCheckpoints = lookups.checkpointsByTaskId.get(taskId) ?? [];
   const currentStage = meta?.stage ?? null;
   const bounceCount = meta?.bounceCount ?? 0;
@@ -344,9 +333,8 @@ function buildStageLoopItem(input: {
   counts.total += 1;
   if (currentStage) stageCounts[currentStage] = (stageCounts[currentStage] ?? 0) + 1;
 
-  const updatedAtStr = String(w.updated_at);
   const isTrulyClosed = workerState === "done" && !pendingReviewAttentionId;
-  const staleHours = computeStaleHours(updatedAtStr, isTrulyClosed, nowMs);
+  const staleHours = computeStaleHours(w.updatedAt, isTrulyClosed, nowMs);
   const nodeByStage = buildWorkerStageNodes({
     meta,
     taskCheckpoints,
@@ -359,7 +347,7 @@ function buildStageLoopItem(input: {
     taskId,
     topicId: wTopic.id,
     topicTitle: wTopic.title,
-    title: String(w.name),
+    title: w.name,
     lifecycleMode: meta?.lifecycleMode ?? "ephemeral",
     workerState,
     bucket,
@@ -368,13 +356,12 @@ function buildStageLoopItem(input: {
     staleHours,
     currentStage,
     bounceCount,
-    summary: receipt?.summary ?? (meta?.originText || String(w.name)),
-    originSessionId:
-      meta?.originSessionId ?? (w.parent_thread_id ? String(w.parent_thread_id) : null),
+    summary: receipt?.summary ?? (meta?.originText || w.name),
+    originSessionId: meta?.originSessionId ?? w.parentThreadId,
     originMessageId: meta?.originMessageId ?? null,
     originText: meta?.originText ?? "",
-    createdAt: String(w.created_at),
-    updatedAt: updatedAtStr,
+    createdAt: w.createdAt,
+    updatedAt: w.updatedAt,
     nodes: [...nodeByStage.values()],
     linkedFiles: [...new Set(taskCheckpoints.flatMap((cp) => cp.files.map((f) => f.path)))],
     checkpoints: taskCheckpoints,
@@ -383,31 +370,40 @@ function buildStageLoopItem(input: {
 }
 
 export function buildStageLoopView(
-  db: DatabaseSync,
+  store: SessionStore,
   topicId: string,
   workflowRuns: readonly WorkflowRunSummary[] = [],
 ): StageLoopView | null {
+  const db = store.executor.db;
   const isGlobal = topicId === "__all__";
-  const topicRows = isGlobal
-    ? stmt(db, "SELECT * FROM topics WHERE archived_at IS NULL ORDER BY updated_at DESC").all()
-    : stmt(db, "SELECT * FROM topics WHERE id = ?").all(topicId);
-  if (!isGlobal && topicRows.length === 0) return null;
+  const singleTopic = isGlobal ? null : store.getTopic(topicId);
+  if (!isGlobal && !singleTopic) return null;
 
-  const topics = topicRows.map(topicFromRow);
+  const topics = isGlobal
+    ? store
+        .listTopics()
+        .filter((t) => t.archivedAt === null)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    : [singleTopic as Topic];
   const topicById = new Map(topics.map((t) => [t.id, t]));
   const combinedStages: string[] = [];
   const queryRows = (allSql: string, scopedSql: string) =>
     isGlobal ? stmt(db, allSql).all() : stmt(db, scopedSql).all(topicId);
 
-  const coworkerRows = queryRows(
-    "SELECT t.*, COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count FROM threads t WHERE t.session_kind = 'coworker' AND t.dismissed_at IS NULL ORDER BY t.created_at DESC, t.rowid DESC",
-    "SELECT t.*, COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count FROM threads t WHERE t.session_kind = 'coworker' AND t.dismissed_at IS NULL AND t.topic_id = ? ORDER BY t.created_at DESC, t.rowid DESC",
-  ).filter((r) => topicById.has(String(r.topic_id)));
+  const allWorkers = store
+    .listWorkerSessions(isGlobal ? undefined : topicId, { includeSubagents: true })
+    .filter((w) => topicById.has(w.topicId));
 
-  const childRows = queryRows(
-    "SELECT t.* FROM threads t WHERE t.session_kind = 'subagent' AND t.workflow_run_id IS NULL ORDER BY t.created_at ASC, t.rowid ASC",
-    "SELECT t.* FROM threads t WHERE t.session_kind = 'subagent' AND t.workflow_run_id IS NULL AND t.topic_id = ? ORDER BY t.created_at ASC, t.rowid ASC",
-  ).filter((r) => topicById.has(String(r.topic_id)));
+  const coworkerEntries = allWorkers
+    .map((w, idx) => ({ w, idx }))
+    .filter(({ w }) => w.sessionKind === "coworker" && w.dismissedAt === null)
+    .sort((a, b) => b.w.createdAt.localeCompare(a.w.createdAt) || b.idx - a.idx);
+
+  const childEntries = allWorkers
+    .map((w, idx) => ({ w, idx }))
+    .filter(({ w }) => w.sessionKind === "subagent" && w.workflowRunId === null)
+    .sort((a, b) => a.w.createdAt.localeCompare(b.w.createdAt) || a.idx - b.idx)
+    .map(({ w }) => w);
 
   const lookups = indexStageLoopLookups(db, queryRows, topicById);
   const stageCounts: Record<string, number> = {};
@@ -422,14 +418,14 @@ export function buildStageLoopView(
   const items: StageLoopItem[] = [];
   const nowMs = Date.now();
   const subagentsByParent = buildSubagentsByParent(
+    store,
     db,
-    childRows,
+    childEntries,
     isGlobal ? null : (topics[0]?.workspacePath ?? null),
-    null,
   );
 
-  for (const w of coworkerRows) {
-    const wTopic = topicById.get(String(w.topic_id));
+  for (const { w } of coworkerEntries) {
+    const wTopic = topicById.get(w.topicId);
     if (!wTopic) continue;
     items.push(
       buildStageLoopItem({
@@ -440,7 +436,7 @@ export function buildStageLoopView(
         stageCounts,
         combinedStages,
         nowMs,
-        subagents: subagentsByParent.get(String(w.id)) ?? [],
+        subagents: subagentsByParent.get(w.id) ?? [],
       }),
     );
   }

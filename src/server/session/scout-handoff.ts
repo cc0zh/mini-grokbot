@@ -3,10 +3,12 @@ import type { Topic, WorkerSession } from "../../shared/session-protocol.js";
 import { escapeXmlAttr } from "../infra/prompt-xml.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import type { StoredParentNoticeItem } from "./mailbox-store.js";
-import type { InheritedReadSlice } from "./receipt-read-seeding.js";
-import type { SessionStore } from "./session-store.js";
-import { isMessageExcludedByRewind } from "./task-meta.js";
+import {
+  isMessageExcludedByRewind,
+  type SessionStore,
+  type StoredParentNoticeItem,
+} from "./session-store.js";
+import type { InheritedReadSlice } from "./session-types.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
 
 export const INHERITED_READS_MAX_CHARS = 20_000;

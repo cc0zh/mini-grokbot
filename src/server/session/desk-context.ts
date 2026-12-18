@@ -33,7 +33,6 @@ import {
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
 import type { DeskSituationSnapshot } from "./driver-port.js";
-import type { StaleReadNotice, ToolReceiptReplayRow } from "./receipt-schemas.js";
 import type { PromptVisionLookup as VisionHydrationOptions } from "./replay-messages.js";
 import {
   appendOrphanReplayForUserMessage,
@@ -43,8 +42,12 @@ import {
   indexReplayReceipts,
   makeAssistantMsg,
 } from "./replay-messages.js";
-import { type DiscoveredSkillMeta, SkillPolicy } from "./skill-policy.js";
-import { expandLeadingSkillsForPrompt } from "./skill-prompt-expander.js";
+import {
+  type DiscoveredSkillMeta,
+  expandLeadingSkillsForPrompt,
+  SkillPolicy,
+} from "./session-skills.js";
+import type { StaleReadNotice, ToolReceiptReplayRow } from "./session-types.js";
 
 export type { HistoryModelMeta };
 export { WORKER_SYSTEM_PROMPT };

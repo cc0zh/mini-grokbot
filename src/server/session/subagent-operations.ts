@@ -12,7 +12,6 @@ import type {
 } from "../workspace/snapshot-types.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import type { SpawnSubagentInput, SpawnSubagentResult } from "./receipt-schemas.js";
 import {
   clampResearchReport,
   formatInheritedFileReadsBlock,
@@ -20,8 +19,9 @@ import {
   SCOUT_REPORT_MAX_CHARS,
 } from "./scout-handoff.js";
 import { enqueueParentNotice } from "./session-mailbox.js";
-import type { SessionStore } from "./session-store.js";
-import { SkillPolicy } from "./skill-policy.js";
+import { SkillPolicy } from "./session-skills.js";
+import { isMessageExcludedByRewind, type SessionStore } from "./session-store.js";
+import type { SpawnSubagentInput, SpawnSubagentResult } from "./session-types.js";
 import {
   awaitSpawnedSubagentCompletion,
   collectCascadingRewindSubtreeInTx,
@@ -29,7 +29,6 @@ import {
   resolveScoutOrFailedSubagentDelivery,
   settleAwaitedSubagentWaiter,
 } from "./subagent-settlement.js";
-import { isMessageExcludedByRewind } from "./task-meta.js";
 import {
   flushWorkerLifecyclePostCommit,
   resolveActiveParentForSubagentSettle,

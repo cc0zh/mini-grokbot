@@ -11,7 +11,7 @@ import type {
   AgentTurnExecutionResult,
 } from "./driver-port.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
-import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
+import type { EmpiricalTurnEvidence } from "./session-types.js";
 import {
   applyWorkerLifecycleInTx,
   reconcileStartupControlPlaneInTx,

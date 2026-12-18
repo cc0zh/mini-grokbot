@@ -7,11 +7,11 @@ import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { DeskSituationSnapshot } from "./driver-port.js";
 import { AttentionPolicy, DispatchPolicy } from "./execution-policies.js";
-import type { DispatchedWorkerRecord } from "./receipt-schemas.js";
 import type { EngineTurnDescriptor, RoleSpecCore } from "./role-specs.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
 import { resolveCallbackDispatchAllowancesInTx } from "./scout-handoff.js";
 import type { SessionStore } from "./session-store.js";
+import type { DispatchedWorkerRecord } from "./session-types.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
 
 function collectActiveControlWorkspaceRoots(

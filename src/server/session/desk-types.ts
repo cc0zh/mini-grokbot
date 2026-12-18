@@ -19,13 +19,13 @@ import type { VerifyGateWorkspaceHooks } from "../workspace/verify-gate-runner.j
 import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
 import type { AgentTurnDriver } from "./driver-port.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
-import type { SessionStore } from "./session-store.js";
 import {
   type ActivateSkillResult,
   type DiscoveredSkillMeta,
   type FrozenSkillCatalog,
   SkillPolicy,
-} from "./skill-policy.js";
+} from "./session-skills.js";
+import type { SessionStore } from "./session-store.js";
 export interface TurnToolBindingTurnMeta {
   readonly threadId: string;
   readonly runId: string;

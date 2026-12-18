@@ -24,13 +24,13 @@ import type {
   TurnPromptContextSpec,
   TurnToolBindingSpec,
 } from "../session/driver-port.js";
+import type { PromptVisionLookup as VisionHydrationOptions } from "../session/replay-messages.js";
 import type {
   EmpiricalTurnEvidence,
   ObservedFileMutation,
   ObservedScriptRun,
   ToolExecutionCapture,
-} from "../session/receipt-schemas.js";
-import type { PromptVisionLookup as VisionHydrationOptions } from "../session/replay-messages.js";
+} from "../session/session-types.js";
 import type { TopicCapabilityRegistry, WorkerToolResolutionOptions } from "../tools/tool-core.js";
 import {
   bindSecretaryTools,

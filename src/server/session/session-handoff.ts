@@ -9,9 +9,8 @@ import { CompactionPolicy } from "./content-policies.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { AttentionPolicy, DispatchPolicy } from "./execution-policies.js";
 import { buildCompactHandoffSummary } from "./handoff-summary.js";
-import type { ToolReceiptReplayRow } from "./receipt-schemas.js";
-import type { SessionStore } from "./session-store.js";
-import { isMessageExcludedByRewind } from "./task-meta.js";
+import { isMessageExcludedByRewind, type SessionStore } from "./session-store.js";
+import type { ToolReceiptReplayRow } from "./session-types.js";
 
 export { buildCompactHandoffSummary, estimateMessageListTokens };
 

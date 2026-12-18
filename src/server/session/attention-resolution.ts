@@ -6,8 +6,8 @@ import type { DeskResolveAttentionResponse } from "../../shared/http.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { DispatchWorkerResult } from "./driver-port.js";
-import { canResumeHumanDecisionInTx } from "./receipt-and-ask-ops.js";
 import { enqueueParentNotice } from "./session-mailbox.js";
+import { canResumeHumanDecisionInTx } from "./session-settlement.js";
 import type { ApprovalDispatchPayload } from "./session-types.js";
 import { settleHumanAttentionAskRelayInTx } from "./worker-lifecycle.js";
 
@@ -70,7 +70,7 @@ function resolveResumePlan(
   | { kind: "error"; result: ResolveAttentionResult }
   | { kind: "close" } {
   if (item.type === "NEED_DECISION" && decision === "resolve" && item.workerSessionId) {
-    if (!canResumeHumanDecisionInTx(ctx, item.workerSessionId, item.id)) {
+    if (!canResumeHumanDecisionInTx(ctx.store, item.workerSessionId, item.id)) {
       return { kind: "error", result: { status: 409, code: "attention_not_open" } };
     }
     const fallback =

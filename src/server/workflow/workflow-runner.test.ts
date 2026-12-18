@@ -10,9 +10,8 @@ import { runScheduleWithContextOp } from "../schedule/schedule-runner.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
+import { SkillSessionManager } from "../session/session-skills.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
-import { createSkillRuntime } from "../session/skill-loader.js";
-import { SkillSessionManager } from "../session/skill-sessions.js";
 import { settleSubagentTurnOp } from "../session/subagent-operations.js";
 import { dispatchWorkflowTool, listTopicsTool } from "../tools/control-tools.js";
 import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
@@ -1575,9 +1574,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       DESK_SANDBOX_ROOT: path.join(root, "sandboxes"),
       DESK_GLOBAL_WORKFLOWS_DIR: globalWfDir,
     };
-    const skillSessions = new SkillSessionManager(
-      createSkillRuntime({ env, globalSkillsDir, builtinSkillsDir: null }),
-    );
+    const skillSessions = new SkillSessionManager({ env, globalSkillsDir, builtinSkillsDir: null });
     let dagNodeAXml = "";
     let dagNodeBXml = "";
 

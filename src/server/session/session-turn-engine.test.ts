@@ -23,9 +23,9 @@ import {
   getStageLoopViewOp,
   updateTopicOp,
 } from "./project-operations.js";
-import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
 import { createSessionStore } from "./session-store.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
+import type { EmpiricalTurnEvidence } from "./session-types.js";
 import {
   applyWorkerLifecycleInTx,
   flushWorkerLifecyclePostCommit,

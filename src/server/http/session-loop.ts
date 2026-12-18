@@ -22,13 +22,13 @@ import {
 import type { TurnTraceCollector } from "../infra/trace-store.js";
 import { hydrateUserMessageContent } from "../session/desk-context.js";
 import { formatToolDetail } from "../session/desk-formatters.js";
-import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
 import type { PromptVisionLookup } from "../session/replay-messages.js";
 import type {
   DeskToolActivityEvent,
   SessionActivityEvent,
   SessionActivityType,
   SessionProgressCause,
+  ToolExecutionCapture,
 } from "../session/session-types.js";
 import type { ToolPolicyRegistryView } from "../tools/tool-core.js";
 import { extractToolGateDenialCode, type ToolGate } from "../tools/tool-gate.js";

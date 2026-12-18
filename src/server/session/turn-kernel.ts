@@ -19,8 +19,8 @@ import {
   type ReceiptAttentionPayload,
   type RoleCapabilities,
 } from "./execution-policies.js";
-import type { ObservedFileMutation, ObservedScriptRun } from "./receipt-schemas.js";
-import { SettlementPolicy } from "./settlement-policy.js";
+import { SettlementPolicy } from "./session-settlement.js";
+import type { ObservedFileMutation, ObservedScriptRun } from "./session-types.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. Algebraic Effects as Data (Interpreted strictly post-transaction)       */

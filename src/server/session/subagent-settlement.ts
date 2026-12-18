@@ -3,7 +3,6 @@ import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { SnapshotRecord } from "../workspace/snapshot-types.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import type { AwaitedSubagentStatus, SpawnSubagentResult } from "./receipt-schemas.js";
 import {
   clampResearchReport,
   DESK_UPDATE_REPORT_MAX_CHARS,
@@ -11,6 +10,7 @@ import {
   SCOUT_REPORT_MAX_CHARS,
 } from "./scout-handoff.js";
 import type { SessionStore } from "./session-store.js";
+import type { AwaitedSubagentStatus, SpawnSubagentResult } from "./session-types.js";
 import { applyWorkerLifecycleInTx, flushWorkerLifecyclePostCommit } from "./worker-lifecycle.js";
 
 interface AwaitedSubagentOutcome {

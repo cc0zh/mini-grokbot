@@ -21,21 +21,21 @@ import type {
 } from "./driver-port.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import {
+  consumeCallbackHandoffInTx,
+  evaluateControlCallbackDispatchInTx,
+  type ScoutHandoffTopicAllowance,
+} from "./scout-handoff.js";
+import { steerWorkerOp } from "./session-mailbox.js";
+import {
   handleReplyWorkerAskOp,
   handleWorkerAskOp,
   inspectReceiptForActor,
   sessionActivityOp,
   sessionReadOp,
   sessionStatsOp,
-} from "./receipt-and-ask-ops.js";
-import type { DispatchedWorkerRecord, EmpiricalTurnEvidence } from "./receipt-schemas.js";
-import {
-  consumeCallbackHandoffInTx,
-  evaluateControlCallbackDispatchInTx,
-  type ScoutHandoffTopicAllowance,
-} from "./scout-handoff.js";
-import { steerWorkerOp } from "./session-mailbox.js";
-import { type FrozenSkillCatalog, SkillPolicy } from "./skill-policy.js";
+} from "./session-settlement.js";
+import { type FrozenSkillCatalog, SkillPolicy } from "./session-skills.js";
+import type { DispatchedWorkerRecord, EmpiricalTurnEvidence } from "./session-types.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
 import { TodoPolicy } from "./todo-policy.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
@@ -261,13 +261,14 @@ export function buildControlPlaneToolBindings(
       pollingNotice(args.threadId) ?? sessionActivityOp(ctx.store, args.threadId, args.limit),
     session_read: (args) => pollingNotice(args.threadId) ?? sessionReadOp(ctx.store, args),
     inspect_receipt: (args) =>
-      inspectReceiptForActor(ctx, {
+      inspectReceiptForActor(ctx.store, (q) => ctx.workflows?.isUpstreamThread(q) ?? false, {
         actorRole: sessionKind,
         actorThreadId: turn.threadId,
         actorTopicId,
         input: args,
       }),
-    reply_worker_ask: (args) => handleReplyWorkerAskOp(ctx, { fence: turnFence, input: args }),
+    reply_worker_ask: (args) =>
+      handleReplyWorkerAskOp(ctx.store, ctx, { fence: turnFence, input: args }),
     list_topics: () => listTopicsSummary(ctx.store, ctx.workflows),
     dispatch_workflow: (args) => {
       if (!allowDispatch) {
@@ -502,7 +503,7 @@ export function buildDataPlaneToolBindings(
           })
         : { ok: false, code: "unavailable" },
     inspect_receipt: (args) =>
-      inspectReceiptForActor(ctx, {
+      inspectReceiptForActor(ctx.store, (q) => ctx.workflows?.isUpstreamThread(q) ?? false, {
         actorRole: worker.sessionKind,
         actorThreadId: worker.id,
         actorTopicId: topic.id,
@@ -524,7 +525,7 @@ export function buildDataPlaneToolBindings(
       });
     },
     ask: (args) => {
-      const res = handleWorkerAskOp(ctx, {
+      const res = handleWorkerAskOp(ctx.store, {
         worker,
         topic,
         parentThreadId,

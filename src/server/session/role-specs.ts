@@ -34,27 +34,8 @@ import type {
   TurnPromptContextSpec,
   TurnToolBindingSpec,
 } from "./driver-port.js";
-import {
-  clearUntouchedStaleTodosOnSettleInTx,
-  prepareFailureEmpiricalEvidence,
-  prepareTurnEmpiricalEvidence,
-  resolveEmpiricalSettlementOutcome,
-  resolveInitialUnfinishedTodosSig,
-} from "./empirical-settlement-ops.js";
 import { DispatchPolicy, FailurePolicy, type RoleCapabilities } from "./execution-policies.js";
 import { LivenessPolicy } from "./liveness-policy.js";
-import type { StoredParentNoticeItem } from "./mailbox-store.js";
-import {
-  extractAskRelayFromEvidence,
-  extractHumanAskEscalationFromEvidence,
-  resolveTurnParentNotice,
-} from "./receipt-and-ask-ops.js";
-import type {
-  DispatchedWorkerRecord,
-  EmpiricalTurnEvidence,
-  ToolExecutionCapture,
-  ToolReceiptReplayRow,
-} from "./receipt-schemas.js";
 import { buildDataPlaneToolBindings } from "./role-tool-bindings.js";
 import {
   clampResearchReport,
@@ -67,10 +48,29 @@ import {
   type PreparedTaskCompletion,
   prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
-import type { SessionStore } from "./session-store.js";
-import type { DeskToolActivityEvent } from "./session-types.js";
-import { SkillPolicy } from "./skill-policy.js";
-import { isMessageExcludedByRewind } from "./task-meta.js";
+import {
+  clearUntouchedStaleTodosOnSettleInTx,
+  extractAskRelayFromEvidence,
+  extractHumanAskEscalationFromEvidence,
+  prepareFailureEmpiricalEvidence,
+  prepareTurnEmpiricalEvidence,
+  resolveEmpiricalSettlementOutcome,
+  resolveInitialUnfinishedTodosSig,
+  resolveTurnParentNotice,
+} from "./session-settlement.js";
+import { SkillPolicy } from "./session-skills.js";
+import {
+  isMessageExcludedByRewind,
+  type SessionStore,
+  type StoredParentNoticeItem,
+} from "./session-store.js";
+import type {
+  DeskToolActivityEvent,
+  DispatchedWorkerRecord,
+  EmpiricalTurnEvidence,
+  ToolExecutionCapture,
+  ToolReceiptReplayRow,
+} from "./session-types.js";
 import { TodoPolicy } from "./todo-policy.js";
 import { TurnKernel } from "./turn-kernel.js";
 import { cancelFailedTurnAsksInTx } from "./worker-lifecycle.js";
@@ -499,7 +499,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         ),
         prepareFailureEvidence: ({ toolExecutions, evidence }) =>
           prepareFailureEmpiricalEvidence({
-            ctx,
+            store: ctx.store,
             turn,
             topic: loaded.topic,
             worker: loaded.worker,
@@ -544,7 +544,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             return null;
           }
           const resolved = resolveTurnParentNotice({
-            ctx,
+            store: ctx.store,
             threadId: loaded.worker.id,
             settledEpoch,
             attentionItemId,
@@ -553,7 +553,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
               topicTitle: loaded.topic.title,
               workerName: loaded.worker.name,
               parentThreadId: loaded.parentThreadId,
-            } as PreparedRoleTurn,
+            },
             translated,
             fallback: defaultNotice,
             nowIso,
@@ -597,7 +597,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             }
           }
           clearUntouchedStaleTodosOnSettleInTx({
-            ctx,
+            store: ctx.store,
             workerId: loaded.worker.id,
             sessionKind,
             initialUnfinishedSignature: loaded.initialUnfinishedTodosSig,
@@ -706,7 +706,8 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
       }
 
       const settled = resolveEmpiricalSettlementOutcome({
-        ctx,
+        store: ctx.store,
+        env: ctx.env,
         turn,
         prepared,
         capabilities,

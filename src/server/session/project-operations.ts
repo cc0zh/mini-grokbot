@@ -23,10 +23,9 @@ import type { WorkflowStore } from "../workflow/workflow-store.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
-import type { SessionStore } from "./session-store.js";
+import { type SessionStore, validateTaskStage } from "./session-store.js";
 import type { DeskUpdateTaskMetaBody } from "./session-types.js";
 import { buildStageLoopView } from "./stage-loop-view.js";
-import { validateTaskStage } from "./task-meta.js";
 
 export function buildTopicView(
   store: SessionStore,
@@ -164,11 +163,7 @@ export function getStageLoopViewOp(
 ): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" } {
   const view = ctx.store.transaction(
     () =>
-      buildStageLoopView(
-        ctx.store.executor.db,
-        topicId,
-        ctx.workflows?.listSummariesByTopic(topicId) ?? [],
-      ),
+      buildStageLoopView(ctx.store, topicId, ctx.workflows?.listSummariesByTopic(topicId) ?? []),
     "BEGIN",
   );
   if (!view) return { status: 404, code: "topic_not_found" };

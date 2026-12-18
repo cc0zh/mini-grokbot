@@ -5,8 +5,8 @@ import {
   type ExecArgvErrorCode,
   parseShellFreeArgv,
 } from "../infra/exec-argv.js";
-import type { SpawnSubagentInput, SpawnSubagentResult } from "../session/receipt-schemas.js";
-import { activateSkillInputSchema } from "../session/skill-policy.js";
+import { activateSkillInputSchema } from "../session/session-skills.js";
+import type { SpawnSubagentInput, SpawnSubagentResult } from "../session/session-types.js";
 import {
   TodoPolicy,
   type TodoWriteInput,

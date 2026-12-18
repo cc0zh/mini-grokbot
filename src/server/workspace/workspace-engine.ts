@@ -15,8 +15,8 @@ import {
 import { RewindPolicy } from "../session/content-policies.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import { enqueueParentNotice } from "../session/session-mailbox.js";
+import { isMessageExcludedByRewind } from "../session/session-store.js";
 import { collectCascadingRewindSubtreeInTx } from "../session/subagent-settlement.js";
-import { isMessageExcludedByRewind } from "../session/task-meta.js";
 import {
   applyWorkerLifecycleInTx,
   flushWorkerLifecyclePostCommit,

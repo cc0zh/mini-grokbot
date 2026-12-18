@@ -13,7 +13,6 @@ import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-t
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import type { AttentionMutationPlan } from "./execution-policies.js";
 import { type LivenessEvent, LivenessPolicy } from "./liveness-policy.js";
-import type { EmpiricalTurnEvidence, ToolExecutionCapture } from "./receipt-schemas.js";
 import {
   type EngineTurnDescriptor,
   isNoticeTargetClaimable,
@@ -28,7 +27,12 @@ import {
 import { RunWatchdog } from "./run-watchdog.js";
 import { formatLivenessAbortSummary } from "./session-checkpoint.js";
 import { admitHumanMessage, persistParentNoticeInTx } from "./session-mailbox.js";
-import type { DeskToolActivityEvent, SessionActivityEvent } from "./session-types.js";
+import type {
+  DeskToolActivityEvent,
+  EmpiricalTurnEvidence,
+  SessionActivityEvent,
+  ToolExecutionCapture,
+} from "./session-types.js";
 import type { KernelEffect } from "./turn-kernel.js";
 import { createTurnTraceSession, type TurnTraceSession } from "./turn-trace-recorder.js";
 

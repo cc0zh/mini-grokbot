@@ -5,9 +5,8 @@ import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { readWorkspaceFileRange } from "../workspace/workspace-fs.js";
-import { extractInspectableText } from "./receipt-analysis.js";
-import type { ToolExecutionCapture } from "./receipt-schemas.js";
 import { createSessionStore, type SessionStore } from "./session-store.js";
+import type { ToolExecutionCapture } from "./session-types.js";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 8, retryDelay: 50 };
 
@@ -120,8 +119,8 @@ function makeRealReadCapture(
   };
 }
 
-describe("receipt-read-seeding", () => {
-  it("Bug 1a: default 200-line truncated read (no offset/limit on >200-line file) does NOT discard deeper paginated slices (L401-600)", () => {
+describe("session-receipts CAS read-set seeding, pagination & freshness invariants", () => {
+  it("default 200-line or byte-truncated reads do NOT discard deeper paginated slices", () => {
     withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
       const lines = Array.from(
         { length: 600 },
@@ -129,8 +128,9 @@ describe("receipt-read-seeding", () => {
       );
       writeFileSync(path.join(wsDir, "src", "paged600.ts"), lines.join("\n"), "utf8");
 
-      // Agent first calls read_project_file({ path: "src/paged600.ts" }) -> truncated at L1-200
-      // Then calls read_project_file({ path: "src/paged600.ts", offset: 401, limit: 200 }) -> L401-600
+      const giantDisk = `export const HUGE = "${"X".repeat(60_000)}";\nexport const LINE2 = "tail_2";\n`;
+      writeFileSync(path.join(wsDir, "src", "giant.ts"), giantDisk, "utf8");
+
       store.receipts.recordTurnExecutions({
         threadId,
         runId,
@@ -138,6 +138,20 @@ describe("receipt-read-seeding", () => {
         executions: [
           makeRealReadCapture(wsDir, 1, "src/paged600.ts"),
           makeRealReadCapture(wsDir, 2, "src/paged600.ts", { offset: 401, limit: 200 }),
+          {
+            seq: 3,
+            toolCallId: "call_giant_1",
+            toolName: "read_project_file",
+            args: { path: "src/giant.ts" },
+            ok: true,
+            durationMs: 2,
+            rawOutput: JSON.stringify({
+              ok: true,
+              path: "src/giant.ts",
+              content: giantDisk.slice(0, 48 * 1024),
+            }),
+          },
+          makeRealReadCapture(wsDir, 4, "src/giant.ts", { offset: 2, limit: 1 }),
         ],
       });
 
@@ -146,7 +160,7 @@ describe("receipt-read-seeding", () => {
         validRunIds: new Set([runId]),
         workspacePath: wsDir,
         childExecutionRootDir: wsDir,
-        maxTotalChars: 40_000,
+        maxTotalChars: 120_000,
       });
 
       const coveredLines = new Set<number>();
@@ -158,17 +172,18 @@ describe("receipt-read-seeding", () => {
           expect(split[ln - sl.startLine]).toBe(lines[ln - 1]);
         }
       }
-
-      // Must retain BOTH L1-200 AND L401-600!
       expect(coveredLines.has(1)).toBe(true);
       expect(coveredLines.has(200)).toBe(true);
       expect(coveredLines.has(401)).toBe(true);
       expect(coveredLines.has(600)).toBe(true);
       expect(coveredLines.has(250)).toBe(false);
+
+      const giantSlices = slices.filter((s) => s.path === "src/giant.ts");
+      expect(giantSlices.some((s) => s.startLine === 2 && s.content.includes("tail_2"))).toBe(true);
     });
   });
 
-  it("Bug 1b: adjacent pages with minor line overlap retain the shorter page's non-overlapping lines (both directions)", () => {
+  it("adjacent pages with minor line overlap retain the shorter page's non-overlapping lines in both directions", () => {
     withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
       const linesA = Array.from(
         { length: 240 },
@@ -186,10 +201,8 @@ describe("receipt-read-seeding", () => {
         runId,
         workspacePath: wsDir,
         executions: [
-          // Direction 1: Longer page first (L1-140), then shorter overlapping page (L131-200, 10 lines overlap, 70 unique lines L141-200)
           makeRealReadCapture(wsDir, 1, "src/overlap-forward.ts", { offset: 1, limit: 140 }),
           makeRealReadCapture(wsDir, 2, "src/overlap-forward.ts", { offset: 131, limit: 70 }),
-          // Direction 2: Shorter page first (L40-109, 70 lines), then longer overlapping page (L100-239, 140 lines, 10 lines overlap, 60 unique lines L40-99)
           makeRealReadCapture(wsDir, 3, "src/overlap-reverse.ts", { offset: 40, limit: 70 }),
           makeRealReadCapture(wsDir, 4, "src/overlap-reverse.ts", { offset: 100, limit: 140 }),
         ],
@@ -215,7 +228,7 @@ describe("receipt-read-seeding", () => {
           const split = sl.content.split("\n");
           expect(split.length).toBe(sl.endLine - sl.startLine + 1);
           for (let ln = sl.startLine; ln <= sl.endLine; ln += 1) {
-            expect(seen.has(ln)).toBe(false); // zero duplicate lines across slices
+            expect(seen.has(ln)).toBe(false);
             seen.add(ln);
             expect(split[ln - sl.startLine]).toBe(sourceLines[ln - 1]);
           }
@@ -230,8 +243,7 @@ describe("receipt-read-seeding", () => {
     });
   });
 
-  it("Bug 1c: trailing short read neither hoists an older file's large read ahead of a newer primary file nor evicts substantive reads under tight budget", () => {
-    // Subcase 1c-i: Trailing short read on older secondary file must NOT hoist secondary file's old 14KB read ahead of newer primary file
+  it("trailing short read neither hoists an older file's large read ahead of a newer primary file nor evicts substantive reads under tight budget", () => {
     withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
       const secondaryLines = Array.from(
         { length: 200 },
@@ -249,11 +261,8 @@ describe("receipt-read-seeding", () => {
         runId,
         workspacePath: wsDir,
         executions: [
-          // seq=1: early large read of secondary.ts (~15KB)
           makeRealReadCapture(wsDir, 1, "src/secondary.ts", { offset: 1, limit: 200 }),
-          // seq=2: newer full read of primary.ts (~13KB)
           makeRealReadCapture(wsDir, 2, "src/primary.ts"),
-          // seq=3: trailing 6-line short peek at header of secondary.ts!
           makeRealReadCapture(wsDir, 3, "src/secondary.ts", { offset: 1, limit: 6 }),
         ],
       });
@@ -270,7 +279,6 @@ describe("receipt-read-seeding", () => {
       expect(slices[0]?.content).toBe(primaryLines.join("\n"));
     });
 
-    // Subcase 1c-ii: Trailing short partial peek on another file must NOT preempt cross-file budget and evict/truncate substantive read
     withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
       const coreLines = Array.from(
         { length: 40 },
@@ -284,8 +292,6 @@ describe("receipt-read-seeding", () => {
       writeFileSync(path.join(wsDir, "src", "core.ts"), coreFull, "utf8");
       writeFileSync(path.join(wsDir, "src", "peek.ts"), peekLines.join("\n"), "utf8");
 
-      // Budget fits core.ts completely (140 + coreFull.length + 11 + 96),
-      // but if trailing 8-line short peek on peek.ts (~500 chars) runs first, remaining budget drops < 2,000 and completely evicts core.ts!
       const tightBudget = 140 + coreFull.length + "src/core.ts".length + 96 + 40;
 
       store.receipts.recordTurnExecutions({
@@ -390,7 +396,7 @@ describe("receipt-read-seeding", () => {
           const split = sl.content.split("\n");
           if (split.length !== sl.endLine - sl.startLine + 1) return false;
           for (let ln = sl.startLine; ln <= sl.endLine; ln += 1) {
-            if (actualUnion.has(ln)) return false; // overlap duplicate!
+            if (actualUnion.has(ln)) return false;
             if (split[ln - sl.startLine] !== sourceLines[ln - 1]) return false;
             actualUnion.add(ln);
           }
@@ -409,15 +415,12 @@ describe("receipt-read-seeding", () => {
         for (let k = 0; k < opCount; k += 1) {
           const mode = rng();
           if (mode < 0.22) {
-            // Default implicit read (no offset/limit -> L1..200 truncated!)
             ops.push({});
           } else if (mode < 0.65) {
-            // Paginated / overlapping window
             const offset = 1 + Math.floor(rng() * (totalFileLines - 10));
             const limit = 8 + Math.floor(rng() * 195);
             ops.push({ offset, limit });
           } else {
-            // Adjacent overlap with previous read if present
             const prev = ops.at(-1);
             const baseStart = prev?.offset ?? 1;
             const baseLen = prev?.limit ?? 200;
@@ -438,8 +441,9 @@ describe("receipt-read-seeding", () => {
     });
   });
 
-  it("preserves SHA-256 verification, timeline isolation, preview unwrap, grep fallback, written-file seeding, and budget head-trimming", () => {
+  it("preserves SHA-256 verification, timeline isolation, preview unwrap, sensitive/traversal filtering, grep fallback, written-file seeding, and budget head-trimming", () => {
     withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
+      mkdirSync(path.join(wsDir, "certs"), { recursive: true });
       writeFileSync(path.join(wsDir, ".gitignore"), "ignored.log\n", "utf8");
       const freshText = 'export const FRESH = "ok_v1";\n';
       const staleText = 'export const STALE = "before_edit";\n';
@@ -460,15 +464,15 @@ describe("receipt-read-seeding", () => {
       writeFileSync(path.join(wsDir, "src", "written.ts"), writtenText, "utf8");
       writeFileSync(path.join(wsDir, "src", "cap.ts"), largeCapText, "utf8");
       writeFileSync(path.join(wsDir, ".env.local"), "SECRET=1\n", "utf8");
+      writeFileSync(path.join(wsDir, "certs", "server.pem"), "PRIVATE_KEY_PEM\n", "utf8");
       writeFileSync(path.join(wsDir, "ignored.log"), "noise\n", "utf8");
 
       const previewWrapped = JSON.stringify({
         workspacePath: wsDir,
         preview: { path: "src/fresh.ts", kind: "text", truncated: false, content: freshText },
       });
-      expect(extractInspectableText(previewWrapped)).toBe(freshText);
 
-      store.receipts.recordTurnExecutions({
+      const recorded = store.receipts.recordTurnExecutions({
         threadId,
         runId,
         workspacePath: wsDir,
@@ -484,10 +488,11 @@ describe("receipt-read-seeding", () => {
             rawOutput: JSON.stringify({ ok: true, path: "src/written.ts" }),
           },
           makeRealReadCapture(wsDir, 3, ".env.local"),
-          makeRealReadCapture(wsDir, 4, "ignored.log"),
-          makeRealReadCapture(wsDir, 5, "src/stale.ts"),
+          makeRealReadCapture(wsDir, 4, "certs/server.pem"),
+          makeRealReadCapture(wsDir, 5, "ignored.log"),
+          makeRealReadCapture(wsDir, 6, "src/stale.ts"),
           {
-            seq: 6,
+            seq: 7,
             toolCallId: "c_preview",
             toolName: "read_project_file",
             args: { path: "src/fresh.ts" },
@@ -496,7 +501,7 @@ describe("receipt-read-seeding", () => {
             rawOutput: previewWrapped,
           },
           {
-            seq: 7,
+            seq: 8,
             toolCallId: "c_grep",
             toolName: "grep_project_files",
             args: { pattern: "GREP_LN_10" },
@@ -506,21 +511,30 @@ describe("receipt-read-seeding", () => {
               ok: true,
               matches: [
                 { path: "src/fresh.ts", line: 1, text: freshText.trim() },
-                { path: "src/grep-only.ts", line: 10, text: "export const GREP_LN_10 = 10;" },
+                { path: "./src/grep-only.ts", line: 10, text: "export const GREP_LN_10 = 10;" },
+                { path: "../escape.ts", line: 1, text: "escaped" },
               ],
             }),
           },
         ],
       });
 
-      // Mutate stale.ts on disk after read -> must be skipped
+      const previewReceipt = recorded.find((r) => r.seq === 7);
+      const inspectedPreview = store.receipts.inspect(
+        { receiptId: previewReceipt?.receiptId ?? "" },
+        wsDir,
+      );
+      expect(inspectedPreview.ok).toBe(true);
+      if (inspectedPreview.ok) {
+        expect(inspectedPreview.content).toContain('export const FRESH = "ok_v1";');
+      }
+
       writeFileSync(
         path.join(wsDir, "src", "stale.ts"),
         "export const STALE = 'mutated';\n",
         "utf8",
       );
 
-      // Tight budget so fresh.ts + written.ts fit in full and cap.ts gets head-trimmed
       const budget = 6_500;
       const slices = store.receipts.collectInheritedReadSlices({
         threadId,
@@ -537,13 +551,14 @@ describe("receipt-read-seeding", () => {
       expect(paths).toContain("src/cap.ts");
       expect(paths).not.toContain("src/stale.ts");
       expect(paths).not.toContain(".env.local");
+      expect(paths).not.toContain("certs/server.pem");
       expect(paths).not.toContain("ignored.log");
+      expect(paths).not.toContain("../escape.ts");
       expect(slices.filter((s) => s.path === "src/fresh.ts")).toHaveLength(1);
 
       const capSlice = slices.find((s) => s.path === "src/cap.ts");
       expect(capSlice?.content.endsWith("\n... [truncated for handoff budget]")).toBe(true);
 
-      // Deleted file must also be skipped
       unlinkSync(path.join(wsDir, "src", "written.ts"));
       const generousSlices = store.receipts.collectInheritedReadSlices({
         threadId,

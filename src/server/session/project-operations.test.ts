@@ -49,12 +49,12 @@ import {
   getStageLoopViewOp,
   updateTaskMetaOp,
 } from "./project-operations.js";
-import { handleWorkerAskOp } from "./receipt-and-ask-ops.js";
 import {
   commitPreparedTaskCompletionInTx,
   prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
 import { applySessionCompactionRoll } from "./session-handoff.js";
+import { handleWorkerAskOp } from "./session-settlement.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 
 describe("project-operations stage review closure, rewind dryRun/undo/A06-03 crash recovery, workspace provisioning, escalation, .desk script guard & explainFile", () => {
@@ -595,7 +595,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     const brokenEpoch = fx.store.transaction(() =>
       fx.store.mailbox.getThreadEpoch(brokenWorker.id),
     );
-    const askOut = handleWorkerAskOp(fx.ctx, {
+    const askOut = handleWorkerAskOp(fx.store, {
       worker: brokenWorker,
       topic: brokenTopicRow,
       parentThreadId: "secretary",

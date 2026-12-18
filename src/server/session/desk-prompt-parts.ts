@@ -11,7 +11,7 @@ import {
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
 import type { DeskSituationSnapshot } from "./driver-port.js";
-import type { StaleReadNotice } from "./receipt-schemas.js";
+import type { StaleReadNotice } from "./session-types.js";
 
 export { escapeXmlAttr, wrapUntrustedContent };
 

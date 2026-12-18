@@ -21,26 +21,24 @@ import type { DeskQueuedUpdate, MemorySummaryItem } from "../infra/prompt-xml.js
 import type { TurnTraceCollector } from "../infra/trace-store.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import type { MemoryCompactionCandidateInput } from "../memory/memory-types.js";
+import type { ActivateSkillInput, DiscoveredSkillMeta } from "./session-skills.js";
 import type {
+  ApprovalDispatchPayload,
+  DeskToolActivityEvent,
   EmpiricalTurnEvidence,
   FileWriteFreshnessCheckResult,
   InspectReceiptInput,
+  RawCheckpointRelay,
   ReplyWorkerAskInput,
+  SessionActivityEvent,
+  SessionLoopTerminalStatus,
   SpawnSubagentInput,
   StaleReadNotice,
   ToolExecutionCapture,
   ToolReceiptReplayRow,
-  WorkerAskInput,
-} from "./receipt-schemas.js";
-import type {
-  ApprovalDispatchPayload,
-  DeskToolActivityEvent,
-  RawCheckpointRelay,
-  SessionActivityEvent,
-  SessionLoopTerminalStatus,
   TopicWorkflowSummaryItem,
+  WorkerAskInput,
 } from "./session-types.js";
-import type { ActivateSkillInput, DiscoveredSkillMeta } from "./skill-policy.js";
 import type { TodoWriteInput } from "./todo-policy.js";
 
 export type DispatchWorkerFailureCode =

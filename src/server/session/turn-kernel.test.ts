@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { WORKER_RECEIPT_STATUSES } from "../../shared/session-protocol.js";
+import { DispatchPolicy } from "./execution-policies.js";
 import {
   createInitialAskRelayState,
   projectLiveAskRelayState,
   transitionAskRelay,
-} from "./ask-relay-kernel.js";
-import { DispatchPolicy } from "./execution-policies.js";
+} from "./session-settlement.js";
 import { RECEIPT_OUTCOME_TABLE, TurnKernel } from "./turn-kernel.js";
 
 describe("governance/turn-kernel & ask-relay-kernel invariants", () => {

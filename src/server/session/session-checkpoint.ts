@@ -13,7 +13,7 @@ import {
   type WorkspaceManifestEntry,
 } from "../workspace/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { isMessageExcludedByRewind } from "./task-meta.js";
+import { isMessageExcludedByRewind } from "./session-store.js";
 
 function inferReceiptVerificationStatus(receipt: WorkerReceipt): VerificationStatus {
   if (receipt.verificationStatus) return receipt.verificationStatus;

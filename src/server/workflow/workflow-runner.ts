@@ -12,8 +12,8 @@ import type {
 import type { ForkPromoteStrategy } from "../../shared/workspace-protocol.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { SkillPolicy } from "../session/session-skills.js";
 import type { SessionStore } from "../session/session-store.js";
-import { SkillPolicy } from "../session/skill-policy.js";
 import {
   applyWorkerLifecycleInTx,
   dismissWorkerAttentionTypesInTx,

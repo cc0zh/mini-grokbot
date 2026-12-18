@@ -6,8 +6,11 @@ import {
 } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
-import type { DispatchedWorkerRecord, EmpiricalTurnEvidence } from "./receipt-schemas.js";
-import type { SessionLoopTerminalStatus } from "./session-types.js";
+import type {
+  DispatchedWorkerRecord,
+  EmpiricalTurnEvidence,
+  SessionLoopTerminalStatus,
+} from "./session-types.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. RewindPolicy                                                            */
@@ -344,7 +347,7 @@ export const TextSanitizationPolicy = Object.freeze({
 /* 4. ReceiptSynthesisPolicy (Pure Empirical Data->Control Evidence Reducer)  */
 /* -------------------------------------------------------------------------- */
 
-import { SettlementPolicy } from "./settlement-policy.js";
+import { SettlementPolicy } from "./session-settlement.js";
 
 export interface SynthesizedWorkerTurnOutcome {
   readonly replyText: string;
