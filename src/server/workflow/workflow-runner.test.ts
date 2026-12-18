@@ -6,21 +6,19 @@ import { setImmediate as nextImmediate } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
-import { getScheduleStore } from "../schedule/schedule-runner.js";
 import {
-  createInertTurnDriver,
   extractLastUserDecoded,
   extractLastUserRaw,
   getCurrentTurnToolMessages,
-  makeCompletedTurnResult,
   readWireMsgText as readMsgText,
   sseText,
   sseTools,
   type WireReq,
-} from "../session/driver-test-fixture.js";
+} from "../http/openai-stream-fixture.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import { getScheduleStore } from "../schedule/schedule-runner.js";
+import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { settleForkedCoworkerTurnOp } from "../session/session-checkpoints.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { PromptSegments } from "../session/session-prompts.js";
 import { SkillSessionManager } from "../session/session-skills.js";
@@ -29,7 +27,6 @@ import {
   refreshSnapshotStateOp,
   resolveSnapshotExecutionDir,
 } from "../session/session-snapshots.js";
-import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
@@ -93,7 +90,13 @@ describe("workflow-runner admission queue & rollback fencing", () => {
         workflows,
         snapshots: getSnapshotStore(db),
         env: { DESK_MAX_CONCURRENT_WORKFLOW_TURNS: "1" },
-        onSpawnDelegatedTurn: async () => blocked,
+        driver: {
+          ...createInertTurnDriver(),
+          executeTurn: async () => {
+            await blocked;
+            return makeCompletedTurnResult();
+          },
+        },
       });
       try {
         const topic = fx.ctx.createTopic({
@@ -722,7 +725,6 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
     });
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
@@ -741,18 +743,8 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       workflows,
       driver,
       env,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
-      onTurnSettled: async (threadId, status) => {
-        const handled = await fx.ctx.settleSubagentTurn(threadId, status);
-        if (!handled) {
-          settleForkedCoworkerTurnOp(fx.ctx, threadId);
-          await fx.workflowRunner.handleWorkerTurnSettled(threadId, status);
-        }
-      },
     });
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const waitForPredicate = async (predicate: () => boolean): Promise<void> => {
       if (predicate()) return;
@@ -1318,7 +1310,6 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     try {
-      let engine!: ReturnType<typeof createSessionTurnEngine>;
       const driver = createAgentTurnDriver({
         env,
         capabilityRegistry: createTopicCapabilityRegistry(
@@ -1337,18 +1328,8 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
         workflows,
         driver,
         env,
-        onDrainMailbox: (target) => engine.drainMailbox(target),
-        onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-          engine.spawnDelegatedTurn(wid, task, owner, opts),
-        onTurnSettled: async (threadId, status) => {
-          const handled = await fx.ctx.settleSubagentTurn(threadId, status);
-          if (!handled) {
-            settleForkedCoworkerTurnOp(fx.ctx, threadId);
-            await fx.workflowRunner.handleWorkerTurnSettled(threadId, status);
-          }
-        },
       });
-      engine = createSessionTurnEngine(fx.ctx);
+      const engine = fx.ctx;
 
       const waitForPredicate = async (predicate: () => boolean): Promise<void> => {
         if (predicate()) return;
@@ -1671,9 +1652,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
     let dagNodeAXml = "";
     let dagNodeBXml = "";
 
-    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
-    fx = createNarrowRuntimeContextFixture({
+    const fx = createNarrowRuntimeContextFixture({
       db,
       ownsDb: true,
       snapshots,
@@ -1714,18 +1693,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
           return makeCompletedTurnResult("ok");
         },
       },
-      onDrainMailbox: (t) => engine.drainMailbox(t),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
-      onTurnSettled: async (threadId, status) => {
-        const handled = await fx.ctx.settleSubagentTurn(threadId, status);
-        if (!handled) {
-          settleForkedCoworkerTurnOp(fx.ctx, threadId);
-          await fx.workflowRunner.handleWorkerTurnSettled(threadId, status);
-        }
-      },
     });
-    engine = createSessionTurnEngine(fx.ctx);
 
     const waitWorkflowStatus = async (topicId: string, runId: string, target: string) => {
       const match = () => {
@@ -2773,7 +2741,6 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
         (async () => {
           // 4. Startup Crash Recovery over SQLite with an in-progress workflow_runs row
           let crashFx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-          let crashEngine!: ReturnType<typeof createSessionTurnEngine>;
           const crashDriver = createAgentTurnDriver({
             env,
             capabilityRegistry: createTopicCapabilityRegistry(
@@ -2792,18 +2759,8 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
             workflows: crashWorkflows,
             driver: crashDriver,
             env,
-            onDrainMailbox: (target) => crashEngine.drainMailbox(target),
-            onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-              crashEngine.spawnDelegatedTurn(wid, task, owner, opts),
-            onTurnSettled: async (threadId, status) => {
-              const handled = await crashFx.ctx.settleSubagentTurn(threadId, status);
-              if (!handled) {
-                settleForkedCoworkerTurnOp(crashFx.ctx, threadId);
-                await crashFx.workflowRunner.handleWorkerTurnSettled(threadId, status);
-              }
-            },
           });
-          crashEngine = createSessionTurnEngine(crashFx.ctx);
+
           const topicCrash = crashFx.ctx.createTopic({
             title: "Crash Recovery Topic",
             workspacePath: wsCrash,
@@ -2924,27 +2881,15 @@ function createBranchLifecycleHarness(
 ) {
   const snapshots = getSnapshotStore(db);
   const workflows = getWorkflowStore(db);
-  let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-  let engine!: ReturnType<typeof createSessionTurnEngine>;
-  fx = createNarrowRuntimeContextFixture({
+  const fx = createNarrowRuntimeContextFixture({
     db,
     ownsDb: false,
     snapshots,
     workflows,
     driver,
     env,
-    onDrainMailbox: (target) => engine.drainMailbox(target),
-    onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-      engine.spawnDelegatedTurn(wid, task, owner, opts),
-    onTurnSettled: async (threadId, status) => {
-      const handled = await fx.ctx.settleSubagentTurn(threadId, status);
-      if (!handled) {
-        settleForkedCoworkerTurnOp(fx.ctx, threadId);
-        await fx.workflowRunner.handleWorkerTurnSettled(threadId, status);
-      }
-    },
   });
-  engine = createSessionTurnEngine(fx.ctx);
+  const engine = fx.ctx;
   return {
     snapshots,
     workflows,

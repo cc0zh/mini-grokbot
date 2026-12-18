@@ -23,26 +23,10 @@ import {
   writeWorkspaceFile,
 } from "../workspace/workspace-fs.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
-import {
-  createNarrowRuntimeContextFixture as createBaseFixture,
-  type NarrowRuntimeFixtureOptions,
-} from "./narrow-runtime-fixture.js";
-import { settleForkedCoworkerTurnOp } from "./session-checkpoints.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { buildWorkerUserPrompt } from "./session-prompts.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type { AgentTurnDriver } from "./session-types.js";
 import { reconcileOrphansOnStartupOp } from "./worker-lifecycle.js";
-
-function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
-  const ownsDb = options.ownsDb ?? !options.db;
-  const db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
-  return createBaseFixture({
-    ...options,
-    db,
-    ownsDb,
-    snapshots: options.snapshots ?? getSnapshotStore(db),
-  });
-}
 
 describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard & coworker checkpoint fork/promote/discard", () => {
   const tempDirs: string[] = [];
@@ -87,7 +71,7 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
       });
     });
 
-    const workerRes = fx1.deskOps.createCoworkerSession({
+    const workerRes = fx1.ctx.createCoworkerSession({
       topicId: "proj-crash",
       name: "CrashWorker",
     });
@@ -311,20 +295,18 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
       },
     };
 
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const fx = createNarrowRuntimeContextFixture({
       driver,
-      onDrainMailbox: (t) => engine.drainMailbox(t),
     });
     cleanups.push(() => fx.close());
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const topic = fx.ctx.createTopic({
       title: "ABA Stale Guard Topic",
       workspacePath: wsDir,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const wRes = fx.deskOps.createCoworkerSession({ topicId: topic.id, name: "aba-worker" });
+    const wRes = fx.ctx.createCoworkerSession({ topicId: topic.id, name: "aba-worker" });
     expect(wRes.status).toBe(201);
     if (wRes.status !== 201) return;
     const workerId = wRes.data.id;
@@ -405,34 +387,20 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
       ownsDb: true,
       snapshots,
       env: { DESK_SANDBOX_ROOT: sandboxRoot },
-      onSpawnDelegatedTurn: async (workerSessionId, task) => {
-        const worker = fx.store.getWorkerSession(workerSessionId);
-        const snap = worker?.activeSnapshotId ? snapshots.getById(worker.activeSnapshotId) : null;
-        if (!worker || !snap?.sandboxRelDir) return;
-        writeWorkspaceFile(
-          snap.sandboxRelDir,
-          "src/calc.js",
-          "export const calc = (n) => (n * (n + 1)) / 2; // v3 gauss formula\n",
-        );
-        fx.store.transaction(() => {
-          const started = fx.store.startRun({
-            threadId: workerSessionId,
-            submissionId: `sub_${randomUUID()}`,
-            userText: task,
-            ownerKind: "human",
-          });
-          fx.store.completeRun({
-            runId: started.runId,
-            threadId: workerSessionId,
-            replyText: "已完成本轮代码与经验更新。",
-          });
-          fx.store.saveWorkerReceipt(
-            workerSessionId,
-            { status: "done", summary: "v3 gauss formula", changedFiles: ["src/calc.js"] },
-            "done",
+      driver: {
+        getPaidLlmCallCount: () => 0,
+        executeTurn: async ({ toolSpec }) => {
+          if (toolSpec.plane !== "data" || !toolSpec.executionRootDir)
+            throw new Error("missing fork sandbox");
+          writeWorkspaceFile(
+            toolSpec.executionRootDir,
+            "src/calc.js",
+            "export const calc = (n) => (n * (n + 1)) / 2; // v3 gauss formula\n",
           );
-        });
-        settleForkedCoworkerTurnOp(fx.ctx, workerSessionId);
+          return makeCompletedTurnResult("已完成本轮代码与经验更新。", {
+            changedFiles: ["src/calc.js"],
+          });
+        },
       },
     });
     cleanups.push(() => fx.close());

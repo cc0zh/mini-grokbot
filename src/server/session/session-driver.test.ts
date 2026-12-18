@@ -14,11 +14,13 @@ import path from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import {
+  createCompletionEncoder,
   messageText,
   serveCompletions,
+  sseText,
+  sseToolCall,
+  sseTools,
   streamDeltas,
-  textReply,
-  toolCalls,
   type WireMessage,
 } from "../http/openai-stream-fixture.js";
 import { type AttachmentCasStore, createAttachmentCasStore } from "../infra/attachment-cas.js";
@@ -37,7 +39,6 @@ import { readWorkspaceProjectFile } from "../workspace/workspace-fs.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createAgentTurnDriver } from "./session-driver.js";
 import { createSessionStore } from "./session-store.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type { AgentTurnExecutionRequest, AgentTurnExecutionResult } from "./session-types.js";
 
 function requireTool(id: string): DefinedTool {
@@ -252,11 +253,9 @@ function createRuntime(env: NodeJS.ProcessEnv) {
     driver,
     env,
     traceDir: env.DESK_TRACE_DIR ?? null,
-    onDrainMailbox: (id) => engine.drainMailbox(id),
-    onSpawnDelegatedTurn: (...args) => engine.spawnDelegatedTurn(...args),
   });
   onTestFinished(fx.close);
-  const engine = createSessionTurnEngine(fx.ctx);
+  const engine = fx.ctx;
   fx.store.ensureSecretarySession();
 
   async function send(threadId: string, text: string) {
@@ -286,8 +285,8 @@ it("persists secretary usage in runs and traces, reloads the model by mtime and 
   };
   const { env, requests } = serveCompletions(
     streamDeltas([{ content: "PONG_HOT_1" }], { usage }),
-    textReply("PONG_HOT_2"),
-    textReply("EXPLICIT_OVERRIDE"),
+    (model) => sseText("PONG_HOT_2", model),
+    (model) => sseText("EXPLICIT_OVERRIDE", model),
   );
   const dir = createDriverTempDir();
   const file = path.join(dir, ".env.hot");
@@ -332,11 +331,18 @@ it("persists secretary usage in runs and traces, reloads the model by mtime and 
 
 it("counts parallel read errors once per turn, warns before turn four and separates subagent headers", async () => {
   const { env, requests } = serveCompletions(
-    toolCalls("read_project_file", { path: "missing-a.txt" }, { path: "missing-b.txt" }),
-    toolCalls("read_project_file", { path: "missing-c.txt" }),
-    toolCalls("read_project_file", { path: "missing-d.txt" }),
-    toolCalls("read_project_file", { path: "missing-e.txt" }),
-    textReply("SUBAGENT_OK"),
+    (model) =>
+      sseTools(
+        [
+          { name: "read_project_file", args: { path: "missing-a.txt" } },
+          { name: "read_project_file", args: { path: "missing-b.txt" } },
+        ],
+        model,
+      ),
+    (model) => sseToolCall("read_project_file", { path: "missing-c.txt" }, model),
+    (model) => sseToolCall("read_project_file", { path: "missing-d.txt" }, model),
+    (model) => sseToolCall("read_project_file", { path: "missing-e.txt" }, model),
+    (model) => sseText("SUBAGENT_OK", model),
   );
   const { ctx, store, send } = createRuntime({
     ...env,
@@ -386,10 +392,8 @@ it("uses background compaction headers on each attempt and classifies exhausted 
         headers: { "Retry-After": "0" },
       },
     );
-  const { env, requests } = serveCompletions(
-    rateLimit,
-    rateLimit,
-    textReply('{"noop":true,"candidates":[]}'),
+  const { env, requests } = serveCompletions(rateLimit, rateLimit, (model) =>
+    sseText('{"noop":true,"candidates":[]}', model),
   );
   const file = path.join(createDriverTempDir(), ".env.hot");
   writeFileSync(file, "OPENAI_MODEL=magpie-v2\nOPENAI_BACKGROUND_MODEL=magpie-bg-v1");
@@ -453,7 +457,7 @@ function attachPng(cas: AttachmentCasStore, width: number, height: number) {
 }
 
 it("hydrates a secretary attachment on the control plane", async () => {
-  const wire = serveCompletions(textReply("收到截图。"));
+  const wire = serveCompletions((model) => sseText("收到截图。", model));
   const env = {
     ...wire.env,
     OPENAI_MODEL: "vision",
@@ -518,13 +522,21 @@ it("replays workspace and live steering images with byte-stable history and text
   expect(steerShas).toEqual([steer.sha256]);
 
   const { env, requests } = serveCompletions(
-    toolCalls("read_project_file", { path: "ui.png" }, { path: "wide.png" }, { path: "icon.svg" }),
-    textReply("已核查截图。"),
-    toolCalls("list_project_files", {}),
-    textReply("已检查深色模式。"),
-    textReply("已回放。"),
-    toolCalls("read_project_file", { path: "ui.png" }),
-    textReply("仅返回文本。"),
+    (model) =>
+      sseTools(
+        [
+          { name: "read_project_file", args: { path: "ui.png" } },
+          { name: "read_project_file", args: { path: "wide.png" } },
+          { name: "read_project_file", args: { path: "icon.svg" } },
+        ],
+        model,
+      ),
+    (model) => sseText("已核查截图。", model),
+    (model) => sseToolCall("list_project_files", {}, model),
+    (model) => sseText("已检查深色模式。", model),
+    (model) => sseText("已回放。", model),
+    (model) => sseToolCall("read_project_file", { path: "ui.png" }, model),
+    (model) => sseText("仅返回文本。", model),
   );
   const messages = (i: number) => requests[i]?.messages ?? [];
   const createDriver = (config: NodeJS.ProcessEnv) =>
@@ -654,47 +666,30 @@ it("recovers transient 502 streams, throttles 5s stream_keepalive ticks, enriche
     });
 
     const advances = [0, 2_000, 3_600];
+    const frame = createCompletionEncoder();
     const chunks = [
-      `data: ${JSON.stringify({
-        id: "cmpl-k",
-        object: "chat.completion.chunk",
-        choices: [
-          {
-            index: 0,
-            delta: { role: "assistant", content: "OK_" },
-            finish_reason: null,
-          },
-        ],
-      })}\n\n`,
-      `data: ${JSON.stringify({
-        id: "cmpl-k",
-        object: "chat.completion.chunk",
-        choices: [{ index: 0, delta: { content: "SCRIPT_" }, finish_reason: null }],
-      })}\n\n`,
-      `data: ${JSON.stringify({
-        id: "cmpl-k",
-        object: "chat.completion.chunk",
-        choices: [{ index: 0, delta: { content: "DONE" }, finish_reason: "stop" }],
-      })}\n\ndata: [DONE]\n\n`,
+      frame({ role: "assistant", content: "OK_" }),
+      frame({ content: "SCRIPT_" }),
+      frame({ content: "DONE" }, "stop"),
     ];
 
     const { env, requests } = serveCompletions(
       () =>
         Response.json({ error: { message: "502 Bad Gateway upstream reset" } }, { status: 502 }),
-      toolCalls("run_project_script", { command: "node build.mjs" }),
+      (model) => sseToolCall("run_project_script", { command: "node build.mjs" }, model),
       () => {
         let i = 0;
         return new Response(
           new ReadableStream<Uint8Array>({
             pull(ctrl) {
-              if (i >= chunks.length) {
+              const piece = chunks[i];
+              if (!piece) {
                 ctrl.close();
                 return;
               }
               clock.advanceByMs(advances[i] ?? 0);
-              const piece = chunks[i] ?? "";
               i += 1;
-              ctrl.enqueue(new TextEncoder().encode(piece));
+              ctrl.enqueue(piece);
             },
           }),
           { status: 200, headers: { "Content-Type": "text/event-stream" } },

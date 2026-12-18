@@ -31,12 +31,8 @@ jobs:
       - run: pnpm lint
       - run: node scripts/audit-agents.mjs
       - run: pnpm run typecheck
-      - name: Run unit and full formal state-space verification
-        env:
-          FORMAL_FULL: "1"
-        run: pnpm run test:unit
-      - run: pnpm build
-      - run: node scripts/verify-desk.mjs
+      - name: Build and run Vitest with full formal state-space verification
+        run: node scripts/run-vitest.mjs --build --full
 
   ci-windows:
     name: ci-windows
@@ -61,7 +57,7 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: git fetch --no-tags origin "+refs/heads/${env:BASE_REF}:refs/remotes/origin/${env:BASE_REF}"
-      - name: Run affected Windows verification suite and wire smoke (PR)
+      - name: Run affected Windows tests and compiled contracts (PR)
         if: github.event_name == 'pull_request'
         env:
           TEMP: ${{ runner.temp }}
@@ -69,18 +65,13 @@ jobs:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
           node scripts/test-changed.mjs --base "origin/${env:BASE_REF}"
-          pnpm build
-          node scripts/verify-desk.mjs
+          pnpm test
       - name: Build and run full Windows verification suite (main push)
         if: github.event_name != 'pull_request'
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-          FORMAL_FULL: "1"
-        run: |
-          pnpm run test:unit
-          pnpm build
-          node scripts/verify-desk.mjs
+        run: node scripts/run-vitest.mjs --build --full
 
   desk-e2e:
     name: desk-e2e

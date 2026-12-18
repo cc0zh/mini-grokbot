@@ -26,7 +26,6 @@ import {
   SkillPolicy,
   SkillSessionManager,
 } from "./session-skills.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 
 const SKILL_TEST_TOOL_IDS = new Set([
   "dispatch_worker",
@@ -46,7 +45,7 @@ import {
   sseText,
   sseTools,
   type WireReq,
-} from "./driver-test-fixture.js";
+} from "../http/openai-stream-fixture.js";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -594,7 +593,6 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     };
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
 
     globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
       const rawUrl =
@@ -808,15 +806,9 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       driver,
       env,
       skillSessions,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
-      onTurnSettled: async (threadId, status) => {
-        await fx.ctx.settleSubagentTurn(threadId, status);
-      },
     });
     fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const waitForPredicate = async (predicate: () => boolean): Promise<void> => {
       if (predicate()) return;

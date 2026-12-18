@@ -195,11 +195,11 @@ const UNIFIED_STATIC_SCRIPTS = new Set(["check", "check:all", "static-check"]);
 const TYPECHECK_TOKEN_RE = /^(?:tsc|typecheck(?::.+)?)$/i;
 const LINT_ARCH_TOKEN_RE = /^(?:biome|eslint|oxlint|lint(?::.+)?|arch:check)$/i;
 const TEST_TOKEN_RE =
-  /^(?:test|t|test:.+|verify:desk|verify:formal|verify:pbt|verify:e2e(?::.+)?|vitest|jest|mocha|ava|pytest)$/i;
+  /^(?:test|t|test:.+|verify:formal|verify:pbt|verify:e2e(?::.+)?|vitest|jest|mocha|ava|pytest)$/i;
 const NODE_LINT_ARCH_SCRIPT_RE = /(?:arch-check\.mjs$|@biomejs\/biome)/i;
 const NODE_TYPECHECK_SCRIPT_RE = /typescript\/bin\/tsc/i;
 const NODE_TEST_FILE_RE =
-  /(?:test-changed|verify-desk|verify-formal|verify-pbt)\.mjs$|\.(?:test|spec|formal)\.[cm]?[jt]sx?$/i;
+  /(?:test-changed|run-vitest|verify-e2e|verify-formal|verify-pbt)\.mjs$|\.(?:test|spec|formal)\.[cm]?[jt]sx?$/i;
 const NODE_ASSERTIVE_RE = /\b(?:assert|test|expect|require|import|throw|exitCode|exit)\b/i;
 const NATIVE_LANG_TOOLS = new Set(["cargo", "go"]);
 const NATIVE_STATIC_SUBS = new Set(["check", "clippy", "vet"]);

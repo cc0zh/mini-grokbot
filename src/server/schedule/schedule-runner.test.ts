@@ -14,7 +14,6 @@ import { dispatchWorker } from "../session/desk-operations.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import type { SessionStore } from "../session/session-store.js";
-import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import {
   dismissCoworkerOp,
   recordWorkerReceipt,
@@ -293,26 +292,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     let patrolWorkerLaunches = 0;
     const fx = createNarrowRuntimeContextFixture({
       env: { DESK_FOCUS_LEASE_MS: "220" },
-      onSpawnDelegatedTurn: async (workerSessionId, task) => {
-        if (task.includes("巡检 status.log 是否有异常")) {
-          patrolWorkerLaunches += 1;
-        }
-        const run = fx.store.startRun({
-          threadId: workerSessionId,
-          submissionId: `sched-run-${Date.now()}-${Math.random()}`,
-          userText: task,
-          ownerKind: "schedule",
-        });
-        fx.store.completeRun({
-          threadId: workerSessionId,
-          runId: run.runId,
-          replyText: "定时只读巡检完毕，模块状态正常。",
-        });
-        fx.store.saveWorkerReceipt(
-          workerSessionId,
-          { status: "done", summary: "定时只读巡检完毕，模块状态正常。" },
-          "done",
-        );
+      driver: {
+        ...createInertTurnDriver(),
+        executeTurn: async ({ promptSpec }) => {
+          if (promptSpec.inputText.includes("巡检 status.log 是否有异常")) patrolWorkerLaunches++;
+          return makeCompletedTurnResult("定时只读巡检完毕，模块状态正常。");
+        },
       },
     });
     cleanups.push(() => fx.close());
@@ -602,20 +587,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
 
     let workerWakeups = 0;
     const fx = createNarrowRuntimeContextFixture({
-      onSpawnDelegatedTurn: async (wId, prompt) => {
-        workerWakeups += 1;
-        const run = fx.store.startRun({
-          threadId: wId,
-          submissionId: `probe-run-${workerWakeups}`,
-          userText: prompt,
-          ownerKind: "schedule",
-        });
-        fx.store.completeRun({
-          threadId: wId,
-          runId: run.runId,
-          replyText: "probe handled",
-        });
-        fx.store.saveWorkerReceipt(wId, { status: "done", summary: "probe handled" }, "done");
+      driver: {
+        ...createInertTurnDriver(),
+        executeTurn: async ({ promptSpec }) => {
+          if (promptSpec.plane === "data") workerWakeups++;
+          return makeCompletedTurnResult("probe handled");
+        },
       },
     });
     cleanups.push(() => fx.close());
@@ -801,20 +778,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
 
   it("covers runScheduleWithContextOp auto-dispatch leaving exactly 1 open READY_FOR_REVIEW card", async () => {
     const ws = makeTempDir("mgb-sched-c2-");
-    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = {
       ...createInertTurnDriver(),
       executeTurn: async () => makeCompletedTurnResult("定时巡检完成，一切正常。"),
     };
-    fx = createNarrowRuntimeContextFixture({
-      driver,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (wId, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wId, task, owner, opts),
-    });
+    const fx = createNarrowRuntimeContextFixture({ driver });
     cleanups.push(() => fx.close());
-    engine = createSessionTurnEngine(fx.ctx);
 
     const schedTopic = fx.ctx.createTopic({
       title: "定时巡检主题",

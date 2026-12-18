@@ -12,11 +12,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
-import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
-import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { getSnapshotStore } from "../workspace/snapshots.js";
-import { teardownSandboxDirsSafe } from "../workspace/workspace-fs.js";
 import {
   extractLastUserDecoded as extractLastUserText,
   getCurrentTurnToolMessages,
@@ -24,13 +19,16 @@ import {
   sseText,
   sseTools,
   type WireReq,
-} from "./driver-test-fixture.js";
+} from "../http/openai-stream-fixture.js";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
+import { teardownSandboxDirsSafe } from "../workspace/workspace-fs.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { settleForkedCoworkerTurnOp } from "./session-checkpoints.js";
 import { createAgentTurnDriver } from "./session-driver.js";
 import { forkSnapshotOp, promoteSnapshotOp } from "./session-snapshots.js";
 import { createSessionStore } from "./session-store.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { formatInheritedFileReadsBlock, ScoutHandoff } from "./subagent-operations.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
 
@@ -750,7 +748,6 @@ describe("subagent-operations, ScoutHandoff, awaited scout & verifyCommand isola
     };
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
@@ -762,15 +759,9 @@ describe("subagent-operations, ScoutHandoff, awaited scout & verifyCommand isola
     fx = createNarrowRuntimeContextFixture({
       driver,
       env,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
-      onTurnSettled: async (threadId, status) => {
-        await fx.ctx.settleSubagentTurn(threadId, status);
-      },
     });
     fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const waitForPredicate = async (predicate: () => boolean): Promise<void> => {
       if (predicate()) return;
@@ -796,7 +787,7 @@ describe("subagent-operations, ScoutHandoff, awaited scout & verifyCommand isola
     });
     captured.topicId = topic.id;
 
-    const parentRes = fx.deskOps.createCoworkerSession({
+    const parentRes = fx.ctx.createCoworkerSession({
       topicId: topic.id,
       name: "主编码同事",
     });
@@ -1243,7 +1234,6 @@ describe("subagent-operations, ScoutHandoff, awaited scout & verifyCommand isola
     };
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
@@ -1261,18 +1251,9 @@ describe("subagent-operations, ScoutHandoff, awaited scout & verifyCommand isola
       driver,
       env,
       globalMemoryDir,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
-      onTurnSettled: async (threadId, status) => {
-        const handled = await fx.ctx.settleSubagentTurn(threadId, status);
-        if (!handled) {
-          settleForkedCoworkerTurnOp(fx.ctx, threadId);
-        }
-      },
     });
     fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const waitForPredicate = async (predicate: () => boolean): Promise<void> => {
       if (predicate()) return;
@@ -1483,7 +1464,7 @@ describe("subagent-operations, ScoutHandoff, awaited scout & verifyCommand isola
     }
     const subagentIdSet = new Set(subagentWorkers.map((w) => w.id));
 
-    const stageLoopRes = fx.deskOps.getStageLoopView(topic.id);
+    const stageLoopRes = fx.ctx.getStageLoopView(topic.id);
     expect(stageLoopRes.status).toBe(200);
     if (stageLoopRes.status === 200) {
       for (const item of stageLoopRes.data.items) {

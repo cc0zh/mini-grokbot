@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { TodoPolicy } from "../../shared/session-protocol.js";
+import { createCompletionEncoder } from "../http/openai-stream-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
@@ -17,7 +18,6 @@ import {
   TextSanitizationPolicy,
 } from "./session-policies.js";
 import { ReceiptSynthesisPolicy } from "./session-settlement.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type { AgentTurnDriver } from "./session-types.js";
 
 function makeRng(seed: number): () => number {
@@ -660,16 +660,12 @@ describe("session-policies content, execution, liveness, todo & RunWatchdog inva
         DESK_WORKER_IDLE_MS: "10000",
         DESK_WORKER_HARD_TIMEOUT_MS: "120000",
       };
-      let engine!: ReturnType<typeof createSessionTurnEngine>;
       const fx = createNarrowRuntimeContextFixture({
         driver,
         env,
-        onDrainMailbox: (t) => engine.drainMailbox(t),
-        onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-          engine.spawnDelegatedTurn(wid, task, owner, opts),
       });
       fixtures.push(fx);
-      engine = createSessionTurnEngine(fx.ctx);
+      const engine = fx.ctx;
 
       const topic = fx.ctx.createTopic({
         title: "Watchdog Deferral Topic",
@@ -701,10 +697,9 @@ describe("session-policies content, execution, liveness, todo & RunWatchdog inva
       await flushMicrotasks();
 
       clock.advanceByMs(7_000);
+      const frame = createCompletionEncoder("wd-model");
       keepaliveStreamCtrl.enqueue(
-        encoder.encode(
-          'data: {"id":"chatcmpl-wd","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"KEEPALIVE_STREAM_SURVIVED_OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-        ),
+        frame({ role: "assistant", content: "KEEPALIVE_STREAM_SURVIVED_OK" }, "stop"),
       );
       keepaliveStreamCtrl.close();
       await flushMicrotasks(12);

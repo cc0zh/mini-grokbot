@@ -10,7 +10,6 @@ import {
 } from "../../shared/http.js";
 import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { DeskEventBus } from "../infra/desk-events.js";
-import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import { type ExternalTapeResolver, resolveTraceDir, TraceStore } from "../infra/trace-store.js";
@@ -21,16 +20,15 @@ import {
   resolveConfiguredScheduleProbe,
   type ScheduleProbeFn,
 } from "../schedule/schedule-probes.js";
-import { createScheduleRunner, getScheduleStore } from "../schedule/schedule-runner.js";
+import { getScheduleStore } from "../schedule/schedule-runner.js";
+import { createDeskRuntime } from "../session/desk-runtime.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { sessionEnvironment } from "../session/session-policies.js";
-import { createSessionRuntime } from "../session/session-runtime.js";
 import { SkillSessionManager } from "../session/session-skills.js";
 import { createSessionStore } from "../session/session-store.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import type { WebCapabilityProviderOptions } from "../tools/web-tools.js";
-import { createWorkflowRunner } from "../workflow/workflow-runner.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-fs.js";
@@ -102,7 +100,6 @@ export function createService(opts: CreateServiceOptions) {
     const cleanEnv = sessionEnvironment(env);
     const events = new DeskEventBus();
     const { emitUpdate } = events;
-    const liveHandles = new LiveHandleRegistry();
     const baseDir = dbPath === ":memory:" ? null : path.dirname(dbPath);
     const globalMemoryDir =
       env.DESK_GLOBAL_MEMORY_DIR?.trim() || (baseDir ? path.join(baseDir, "memory") : null);
@@ -140,11 +137,9 @@ export function createService(opts: CreateServiceOptions) {
       ...(opts.webCapabilityOptions ? { webCapabilityOptions: opts.webCapabilityOptions } : {}),
     });
 
-    let workflowRunner!: ReturnType<typeof createWorkflowRunner>;
-    const desk = createSessionRuntime({
+    const { desk, workflowRunner, scheduleRunner } = createDeskRuntime({
       store,
       events,
-      liveHandles,
       driver: turnDriver,
       env,
       globalMemoryDir,
@@ -152,19 +147,8 @@ export function createService(opts: CreateServiceOptions) {
       ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
       snapshots,
       workflows,
-      createWorkflowController: (hooks) => {
-        workflowRunner = createWorkflowRunner({
-          store,
-          workflows,
-          snapshots,
-          liveHandles,
-          emitUpdate,
-          env: cleanEnv,
-          skillSessions,
-          ...hooks,
-        });
-        return workflowRunner;
-      },
+      externalProbe: effectiveExternalProbe,
+      signal: shutdown.signal,
       memory,
       schedules,
       skillSessions,
@@ -172,26 +156,9 @@ export function createService(opts: CreateServiceOptions) {
       isClosed: () => shutdown.signal.aborted,
     });
 
-    const { runGuarded, spawnDelegatedTurn, isClosed } = desk;
+    const { runGuarded, isClosed } = desk;
     const memDeps = { store, globalMemoryDir, emitUpdate };
 
-    const scheduleRunner = createScheduleRunner(
-      {
-        store,
-        schedules,
-        memory,
-        emitUpdate,
-        isClosed,
-        externalProbe: effectiveExternalProbe,
-        dispatchWorkflow: workflowRunner.dispatch,
-        spawnScheduledWorkerTurn: (wid, prompt) =>
-          runGuarded("schedule_worker_dispatch", () => spawnDelegatedTurn(wid, prompt, "schedule")),
-      },
-      {
-        pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
-        signal: shutdown.signal,
-      },
-    );
     const memoryCompactor = createMemoryCompactionRunner(
       {
         store,

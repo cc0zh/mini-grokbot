@@ -49,9 +49,9 @@ describe("source-test-coverage-guard AST/Diff runtime coverage check", () => {
         base: 'import { expect, it } from "vitest";\nit("works", () => { expect(1).toBe(1); });\n',
         head: 'import { expect, it } from "vitest";\n// fake comment touch without changing assertions\nit("works", () => { expect(1).toBe(1); });\n',
       },
-      "scripts/verify/fifo-test-lock.d.mts": {
+      "scripts/verify/test-lock.d.mts": {
         base: null,
-        head: "export declare function withFullTestLock<T>(label: string, fn: () => T): Promise<T>;\n",
+        head: "export declare function withFullTestLock<T>(fn: () => T): Promise<T>;\n",
       },
     });
     expect(commentOnlyTestTouch.ok).toBe(false);

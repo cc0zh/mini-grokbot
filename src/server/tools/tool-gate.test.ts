@@ -240,7 +240,7 @@ describe("tool-gate & capabilities role/plane invariants", () => {
       "src/state/receipt-read-seeding.test.ts",
       "src/runtime/web-capabilities.isolated.test.ts",
       "src/governance/ask-relay-kernel.formal.test.ts",
-      "scripts/verify/cases/live-config.mjs",
+      "scripts/verify/ensure-build.mjs",
       "tests/smoke.spec.ts",
     ]) {
       expect(

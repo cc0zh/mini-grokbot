@@ -9,7 +9,6 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
 import { ensureDistBuilt } from "./verify/ensure-build.mjs";
-import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 import {
   extractLastUserText,
   isSecretaryRequest,
@@ -18,6 +17,7 @@ import {
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
 import { startChild, stopChild } from "./verify/server-process.mjs";
+import { withFullTestLock } from "./verify/test-lock.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const TOPIC_TITLE = "主链路连通性项目";
@@ -244,8 +244,10 @@ try {
   });
   const screenshotDir = values.screenshots ? path.resolve(rootDir, values.screenshots) : null;
 
-  ensureDistBuilt({ rootDir, force: Boolean(values.build) });
-  await withFullTestLock("verify-e2e:full", () => runBrowserSmoke({ screenshotDir }));
+  await withFullTestLock(() => {
+    ensureDistBuilt({ rootDir, force: Boolean(values.build) });
+    return runBrowserSmoke({ screenshotDir });
+  });
 
   const durationMs = Math.round(performance.now() - startedAt);
   console.log(`PASS verify-e2e headless Chromium main-chain smoke (${durationMs}ms)`);

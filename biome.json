@@ -152,7 +152,7 @@
       }
     },
     {
-      "includes": ["scripts/verify/cases/**", "scripts/verify-e2e*"],
+      "includes": ["scripts/verify/dist.isolated.test.mjs", "scripts/verify-e2e*"],
       "linter": {
         "rules": {
           "style": {

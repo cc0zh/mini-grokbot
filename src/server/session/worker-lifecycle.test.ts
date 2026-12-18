@@ -20,7 +20,6 @@ import {
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { RunWatchdog } from "./session-policies.js";
 import { createSessionRuntime, type SessionRuntime } from "./session-runtime.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
@@ -90,7 +89,7 @@ describe("worker-lifecycle, mailbox steering/fencing, startup recovery & cascadi
     const fx = createNarrowRuntimeContextFixture();
     try {
       const topic = fx.ctx.createTopic({ title: "Todo Lifecycle Policy" });
-      const created = fx.deskOps.createCoworkerSession({ topicId: topic.id, name: "TodoWorker" });
+      const created = fx.ctx.createCoworkerSession({ topicId: topic.id, name: "TodoWorker" });
       expect(created.status).toBe(201);
       if (created.status !== 201) return;
       const wid = created.data.id;
@@ -383,7 +382,7 @@ describe("worker-lifecycle, mailbox steering/fencing, startup recovery & cascadi
   it("fences a deferred foreground launch when superseded before the first driver call", async () => {
     const { driver, ordered } = createControlledTurnDriver();
     const fx = createNarrowRuntimeContextFixture({ driver });
-    const engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
     try {
       for (const text of ["first", "second"]) {
         const result = await engine.sendMessage("secretary", { submissionId: text, text });

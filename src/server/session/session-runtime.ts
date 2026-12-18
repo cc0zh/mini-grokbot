@@ -117,6 +117,7 @@ import type {
   AgentTurnDriver,
   CollectedSessionContextData,
   DataTurnRuntimeHooks,
+  DeskSituationSnapshot,
   DeskUpdateTaskMetaBody,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
@@ -2121,6 +2122,7 @@ export interface SessionRuntime {
   readonly executeTurn: SessionTurnEngine["executeTurn"];
   readonly sendMessage: SessionTurnEngine["sendMessage"];
   getDeskSnapshot(): DeskSnapshot;
+  buildSituationSnapshot(): DeskSituationSnapshot;
   getSessionSnapshot(threadId: string): DeskSessionSnapshot | null;
   getStageLoopView(
     topicId: string,
@@ -2407,6 +2409,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     executeTurn: engine.executeTurn,
     sendMessage: engine.sendMessage,
     getDeskSnapshot: deskOps.getDeskSnapshot,
+    buildSituationSnapshot: deskOps.buildSituationSnapshot,
     getSessionSnapshot: deskOps.getSessionSnapshot,
     getStageLoopView: deskOps.getStageLoopView,
     listCheckpoints: checkpointOps.listCheckpoints,

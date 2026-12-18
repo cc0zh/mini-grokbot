@@ -4,10 +4,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const VITEST_CLI = path.join(ROOT, "node_modules", "vitest", "vitest.mjs");
 const VITEST_PROJECT_ARGS = ["--project", "unit", "--project", "web", "--project", "isolated"];
 const WIN_MAX_RELATED_ARG_CHARS = 20_000;
 
@@ -268,35 +266,22 @@ function runNodeScript(relScript, args = []) {
   return res.status ?? 1;
 }
 
-async function runVitestRelated(relatedFiles) {
+function runVitestRelated(relatedFiles) {
   if (relatedFiles.join(" ").length > WIN_MAX_RELATED_ARG_CHARS) {
     return runNodeScript("scripts/run-vitest.mjs");
   }
-  return withFullTestLock("vitest:full", () => {
-    const res = spawnSync(
-      process.execPath,
-      [
-        VITEST_CLI,
-        "related",
-        "--run",
-        "--passWithNoTests",
-        "--root",
-        ROOT,
-        ...VITEST_PROJECT_ARGS,
-        ...relatedFiles,
-      ],
-      {
-        cwd: ROOT,
-        stdio: "inherit",
-        env: process.env,
-      },
-    );
-    if (res.error) throw res.error;
-    return res.status ?? 1;
-  });
+  return runNodeScript("node_modules/vitest/vitest.mjs", [
+    "related",
+    "--run",
+    "--passWithNoTests",
+    "--root",
+    ROOT,
+    ...VITEST_PROJECT_ARGS,
+    ...relatedFiles,
+  ]);
 }
 
-async function runCli() {
+function runCli() {
   const parsed = parseCliArgs(process.argv.slice(2));
   if (!parsed.ok) {
     console.error(parsed.error);
@@ -353,7 +338,7 @@ async function runCli() {
     const status = runNodeScript("scripts/run-vitest.mjs");
     if (status !== 0) process.exit(status);
   } else if (plan.vitestMode === "related") {
-    const status = await runVitestRelated(plan.relatedFiles);
+    const status = runVitestRelated(plan.relatedFiles);
     if (status !== 0) process.exit(status);
   }
   process.exit(0);
@@ -364,5 +349,5 @@ const isDirectCli =
   path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
 
 if (isDirectCli) {
-  await runCli();
+  runCli();
 }

@@ -1108,20 +1108,18 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     }
   }, 60_000);
 
-  it("preflights upstream /models availability with zero inference calls, short-circuits host gates on precheck failure, and bounds win32 verify-desk concurrency", async () => {
-    // 1. Platform-aware full verify command resolution
-    const winCmds = resolveHostVerifyCommands("full", "win32");
-    expect(winCmds.at(-1)).toEqual({
-      command: "node",
-      args: ["scripts/verify-desk.mjs", "--concurrency", "2"],
-    });
-    const linuxCmds = resolveHostVerifyCommands("full", "linux");
-    expect(linuxCmds.at(-1)).toEqual({
-      command: "node",
-      args: ["scripts/verify-desk.mjs"],
-    });
+  it("preflights upstream /models availability with zero inference calls, short-circuits host gates on precheck failure, and builds before full Vitest verification", async () => {
+    const fast = resolveHostVerifyCommands("fast");
+    expect(fast).toEqual([
+      { command: "pnpm", args: ["run", "check"] },
+      { command: "pnpm", args: ["run", "test:changed"] },
+    ]);
+    expect(resolveHostVerifyCommands("full")).toEqual([
+      ...fast,
+      { command: "node", args: ["scripts/run-vitest.mjs", "--build", "--full"] },
+    ]);
 
-    // 2. Upstream /models preflight rejects inactive model before spawning worktree or sending chat completion
+    // Upstream /models preflight rejects inactive model before spawning worktree or sending chat completion
     let chatCompletionsCount = 0;
     const upstream = await startLoopbackFakeUpstream(({ req, res }) => {
       if (req.method === "GET" && req.url?.endsWith("/models")) {

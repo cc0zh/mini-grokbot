@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
 import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import {
   bindSecretaryTools,
@@ -14,12 +13,8 @@ import {
   createTopicCapabilityRegistry,
   defineToolSet,
 } from "../tools/tool-core.js";
-import { getSnapshotStore } from "../workspace/snapshots.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
-import {
-  createNarrowRuntimeContextFixture as createBaseFixture,
-  type NarrowRuntimeFixtureOptions,
-} from "./narrow-runtime-fixture.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createAgentTurnDriver } from "./session-driver.js";
 import {
   buildSecretaryUserPrompt,
@@ -30,7 +25,6 @@ import {
   SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./session-prompts.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type { AgentTurnDriver, DeskSituationSnapshot } from "./session-types.js";
 
 function pickPromptTools(ids: readonly string[]) {
@@ -66,24 +60,13 @@ const { tools: replayTools, policyView: replayPolicyView } = defineToolSet(
   ]),
 );
 
-function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
-  const ownsDb = options.ownsDb ?? !options.db;
-  const db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
-  return createBaseFixture({
-    ...options,
-    db,
-    ownsDb,
-    snapshots: options.snapshots ?? getSnapshotStore(db),
-  });
-}
-
 import {
   readWireMsgText as readMsgText,
   sseText as sseTextResponse,
   sseTools as sseToolCallsResponse,
   type WireReq as WireBody,
-  type WireMsg as WireMessage,
-} from "./driver-test-fixture.js";
+  type WireMessage,
+} from "../http/openai-stream-fixture.js";
 
 function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string): void {
   let prev: string | null = null;
@@ -464,7 +447,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     };
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const capabilityRegistry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopicCapabilityPackIds(tid),
       replayPolicyView,
@@ -477,12 +459,9 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     fx = createNarrowRuntimeContextFixture({
       driver,
       env,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (workerSessionId, task, ownerKind, options) =>
-        engine.spawnDelegatedTurn(workerSessionId, task, ownerKind, options),
     });
     fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const waitForSettled = async (predicate: () => boolean): Promise<void> => {
       if (predicate()) return;
@@ -761,7 +740,10 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       expect(afterRewindStr).toContain("partial-429.txt");
       expect(afterRewindStr).not.toContain("rewound-dirty.txt");
 
-      const handoffRes = fx.ctx.handoffSession(worker4Id, "验证失败回执锚点归档与边界剔除");
+      const handoffRes = fx.ctx.handoffSession({
+        threadId: worker4Id,
+        reason: "验证失败回执锚点归档与边界剔除",
+      });
       expect(handoffRes.status).toBe(200);
       if (handoffRes.status !== 200) return;
       expect(handoffRes.data.rolled).toBe(true);
@@ -800,17 +782,14 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       },
     };
 
-    let drainFn: ((targetThreadId?: string) => void) | undefined;
     const fx = createNarrowRuntimeContextFixture({
       driver: echoDriver,
       env: {
         SESSION_ROLL_TOKENS: "120",
       },
-      onDrainMailbox: (targetThreadId) => drainFn?.(targetThreadId),
     });
     fixtures.push(fx);
-    const engine = createSessionTurnEngine(fx.ctx);
-    drainFn = (targetThreadId) => engine.drainMailbox(targetThreadId);
+    const engine = fx.ctx;
 
     const topic = fx.ctx.createTopic({
       title: "Rolling Handoff Topic",
@@ -832,7 +811,10 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     expect(seedSend.status).toBe(200);
     await waitForThreadIdle(fx, workerAId);
 
-    const handoffRes = fx.ctx.handoffSession(workerAId, "kernel continue-as-new verification");
+    const handoffRes = fx.ctx.handoffSession({
+      threadId: workerAId,
+      reason: "kernel continue-as-new verification",
+    });
     expect(handoffRes.status).toBe(200);
     if (handoffRes.status !== 200) return;
     expect(handoffRes.data.rolled).toBe(true);

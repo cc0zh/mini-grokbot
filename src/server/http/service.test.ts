@@ -4,9 +4,11 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { EventSourceParserStream } from "eventsource-parser/stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { sessionEnvironment } from "../session/session-policies.js";
 import type { SessionRuntime } from "../session/session-runtime.js";
+import { createCompletionEncoder } from "./openai-stream-fixture.js";
 import {
   type RunningTransportServer,
   startTransportServer,
@@ -42,50 +44,35 @@ function writeOpenAiToolCallSse(
   argsObj: Record<string, unknown>,
 ): void {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
-  res.write(
-    `data: ${JSON.stringify({
-      id: `chatcmpl-${callId}`,
-      object: "chat.completion.chunk",
-      choices: [
-        {
-          index: 0,
-          delta: {
-            role: "assistant",
-            tool_calls: [
-              {
-                index: 0,
-                id: callId,
-                type: "function",
-                function: { name, arguments: JSON.stringify(argsObj) },
-              },
-            ],
+  const frame = createCompletionEncoder();
+  res.end(
+    frame(
+      {
+        role: "assistant",
+        tool_calls: [
+          {
+            index: 0,
+            id: callId,
+            type: "function",
+            function: { name, arguments: JSON.stringify(argsObj) },
           },
-          finish_reason: "tool_calls",
-        },
-      ],
-      usage: { prompt_tokens: 30, completion_tokens: 15 },
-    })}\n\ndata: [DONE]\n\n`,
+        ],
+      },
+      "tool_calls",
+      { prompt_tokens: 30, completion_tokens: 15 },
+    ),
   );
-  res.end();
 }
 
 function writeOpenAiTextSse(res: import("node:http").ServerResponse, text: string): void {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
-  res.write(
-    `data: ${JSON.stringify({
-      id: "chatcmpl-text",
-      object: "chat.completion.chunk",
-      choices: [
-        {
-          index: 0,
-          delta: { role: "assistant", content: text },
-          finish_reason: "stop",
-        },
-      ],
-      usage: { prompt_tokens: 30, completion_tokens: 12 },
-    })}\n\ndata: [DONE]\n\n`,
+  const frame = createCompletionEncoder();
+  res.end(
+    frame({ role: "assistant", content: text }, "stop", {
+      prompt_tokens: 30,
+      completion_tokens: 12,
+    }),
   );
-  res.end();
 }
 
 describe("transport createService end-to-end orchestration invariants", () => {
@@ -795,6 +782,55 @@ describe("transport server entrypoint validation & HTTP lifecycle", () => {
     expect(() => validateServerStartupEnv({ PORT: "3000.5" })).toThrow(/PORT must be an integer/);
     expect(validateServerStartupEnv({})).toBe(3000);
     expect(validateServerStartupEnv({ PORT: "0" })).toBe(0);
+  });
+
+  it("streams an authenticated Desk event over HTTP and returns 409 when its cursor is evicted", async () => {
+    const token = "desk-events-http";
+    const srv = await startTransportServer({
+      registerSignals: false,
+      onReadyLog: () => {},
+      env: {
+        PORT: "0",
+        DB_PATH: ":memory:",
+        ACCESS_TOKEN: token,
+        AI_MODE: "live",
+        OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
+        OPENAI_API_KEY: "offline",
+        OPENAI_MODEL: "offline",
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
+      },
+    });
+    runningServers.push(srv);
+    const bus = srv.service.desk.events;
+    const url = `${srv.baseUrl}/api/v1/desk/events`;
+    const headers = { Authorization: `Bearer ${token}` };
+    const stream = await fetch(url, { headers, signal: AbortSignal.timeout(5000) });
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get("content-type")).toMatch(/^text\/event-stream\b/);
+    if (!stream.body) throw new Error("Missing SSE body");
+    const delta = { threadId: "worker", role: "coworker", runId: "r", delta: "推送成功" } as const;
+    const reader = stream.body
+      .pipeThrough(new TextDecoderStream())
+      .pipeThrough(
+        new EventSourceParserStream({
+          onComment(comment) {
+            if (comment === "connected") bus.publish("desk.text_delta", delta);
+          },
+        }),
+      )
+      .getReader();
+    const { value } = await reader.read().finally(() => reader.cancel());
+    expect(value).toMatchObject({ event: "desk.text_delta", id: `${bus.eventEpoch}:1` });
+    expect(JSON.parse(value?.data ?? "")).toEqual(delta);
+    for (let i = 0; i < 4100; i++) bus.publish("desk.text_delta", delta);
+    const evicted = await fetch(url, {
+      headers: { ...headers, "Last-Event-ID": value?.id ?? "" },
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(evicted.status).toBe(409);
+    expect(await evicted.json()).toEqual({ error: { code: "event_cursor_reset" } });
   });
 
   it("binds 127.0.0.1 ephemeral port, mounts static assets + authenticated Desk API without secret leakage, and closes cleanly", async () => {

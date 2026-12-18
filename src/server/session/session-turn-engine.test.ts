@@ -23,8 +23,12 @@ import {
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createAgentTurnDriver } from "./session-driver.js";
 import { sealRoleKind } from "./session-policies.js";
-import { createSessionRuntime, type SessionRuntime, TaskWatchdog } from "./session-runtime.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
+import {
+  createSessionRoleFactory,
+  createSessionRuntime,
+  type SessionRuntime,
+  TaskWatchdog,
+} from "./session-runtime.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionResult,
@@ -483,7 +487,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     dbs.push({ close: () => fx.close() });
     const { store, liveHandles } = fx;
 
-    const engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
     store.ensureSecretarySession();
 
     // Admit a human turn on secretary (epoch = 1, active run in 'running' state)
@@ -630,15 +634,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { workerReceiptSchema } from "../../shared/session-protocol.js";
-import { isBoundWorkspaceDir, writeWorkspaceFile } from "../workspace/workspace-fs.js";
-
 import {
   sseText as buildSseText,
   sseTools as buildSseTools,
-  type WireMsg,
+  type WireMessage as WireMsg,
   type WireReq,
   readWireMsgText as wireText,
-} from "./driver-test-fixture.js";
+} from "../http/openai-stream-fixture.js";
+import { isBoundWorkspaceDir, writeWorkspaceFile } from "../workspace/workspace-fs.js";
 
 async function waitForDeskPredicate(desk: SessionRuntime, predicate: () => boolean): Promise<void> {
   if (predicate()) return;
@@ -1973,14 +1976,16 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
     store.ensureSecretarySession();
     const { id: topicId } = ctx.createTopic({ title: "schedule" });
     const turnFence = store.mailbox.bumpAndMintFence("secretary");
-    const roles = ctx.createRoles({
+    const roles = createSessionRoleFactory({ store, events, schedules })({
       isClosed: ctx.isClosed,
       isTurnLive: (f, sig) => !sig?.aborted && store.mailbox.isFenceCurrent(f),
       drainMailbox: ctx.drainMailbox,
       spawnDelegatedTurn: ctx.spawnDelegatedTurn,
       runGuarded: ctx.runGuarded,
       emitUpdate: ctx.emitUpdate,
-      emitStreamEvent: ctx.emitStreamEvent,
+      emitStreamEvent: (event, data) => {
+        events.publish(event, data);
+      },
     });
     const prepared = roles.secretary.prepareTurnInput({
       threadId: "secretary",
@@ -2280,7 +2285,6 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
 
     const db = openDatabase(":memory:");
     cleanups.push(() => db.close());
-    let engineRef: ReturnType<typeof createSessionTurnEngine> | null = null;
     const fx = createNarrowRuntimeContextFixture({
       db,
       ownsDb: false,
@@ -2288,12 +2292,11 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
       traceDir,
       env,
       driver: recordDriver,
-      onDrainMailbox: (tid) => engineRef?.drainMailbox(tid),
     });
     cleanups.push(() => fx.close());
     expect(fx.ctx.env).not.toHaveProperty("OPENAI_API_KEY");
     expect(fx.ctx.traces).not.toHaveProperty("env");
-    engineRef = createSessionTurnEngine(fx.ctx);
+    const engineRef = fx.ctx;
 
     fx.store.ensureSecretarySession();
     const topic = fx.ctx.createTopic({
@@ -2378,7 +2381,6 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
 
     const replayDb = openDatabase(":memory:");
     cleanups.push(() => replayDb.close());
-    let replayEngine: ReturnType<typeof createSessionTurnEngine> | null = null;
     const replayFx = createNarrowRuntimeContextFixture({
       db: replayDb,
       ownsDb: false,
@@ -2386,10 +2388,9 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
       traceDir: replayTraceDir,
       env: { DESK_TRACE_DIR: replayTraceDir },
       driver: replayDriver,
-      onDrainMailbox: (tid) => replayEngine?.drainMailbox(tid),
     });
     cleanups.push(() => replayFx.close());
-    replayEngine = createSessionTurnEngine(replayFx.ctx);
+    const replayEngine = replayFx.ctx;
 
     replayFx.store.ensureSecretarySession();
     const replayTopic = replayFx.ctx.createTopic({

@@ -11,7 +11,7 @@
 ## 机器红绿灯门禁
 
 - [ ] `pnpm run check`（`lint` + `audit:agents` + `typecheck`）
-- [ ] `FORMAL_FULL=1 pnpm run test:unit`、`pnpm run build` & `pnpm test`（或一键 `pnpm run verify:ci`）
+- [ ] `pnpm run verify:ci`（含生产构建、编译产物契约及全状态空间验证）
 - [ ] `pnpm run audit:diff`（`node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main`）
 - [ ] `pnpm run verify:e2e`（Playwright E2E：无 UI/交互改动填 N/A，有改动勾选并附截图）
 

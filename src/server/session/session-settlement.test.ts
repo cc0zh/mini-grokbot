@@ -19,7 +19,6 @@ import {
   transitionAskRelay,
 } from "./session-settlement.js";
 import type { SessionStore } from "./session-store.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
 
 function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean {
@@ -58,13 +57,14 @@ const { tools: unifiedTools, policyView: unifiedPolicyView } = defineToolSet(
 );
 
 import {
-  makeSseChunksResponse,
+  createCompletionEncoder,
   readWireMsgText as readMsgText,
   sseText,
   sseToolCall,
   sseTools,
+  streamDeltas,
   type WireReq,
-} from "./driver-test-fixture.js";
+} from "../http/openai-stream-fixture.js";
 
 async function waitForEventPredicate(
   fx: ReturnType<typeof createNarrowRuntimeContextFixture>,
@@ -123,6 +123,8 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       classify("pnpm", ["--filter", "app one", "run", "verify:ci"]),
     );
     expect(classify('node "tests/two words.test.mjs"').satisfiesTests).toBe(true);
+    expect(classify("node scripts/run-vitest.mjs --build --full").satisfiesTests).toBe(true);
+    expect(classify("node scripts/verify-e2e.mjs").satisfiesTests).toBe(true);
     expect(classify('node -e "console.log(1 + 2)"').isSubstantive).toBe(false);
     for (const command of [
       'pnpm "test',
@@ -1123,7 +1125,6 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
 
     const spawnHarness = () => {
       let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-      let engine!: ReturnType<typeof createSessionTurnEngine>;
       const driver = createAgentTurnDriver({
         env,
         capabilityRegistry: createTopicCapabilityRegistry(
@@ -1135,15 +1136,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       fx = createNarrowRuntimeContextFixture({
         driver,
         env,
-        onDrainMailbox: (target) => engine.drainMailbox(target),
-        onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-          engine.spawnDelegatedTurn(wid, task, owner, opts),
-        onTurnSettled: async (threadId, status) => {
-          await fx.ctx.settleSubagentTurn(threadId, status);
-        },
       });
       fixtures.push(fx);
-      engine = createSessionTurnEngine(fx.ctx);
+      const engine = fx.ctx;
       return {
         fx,
         engine,
@@ -1746,10 +1741,7 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
 
       if (lastUserText.includes("提问后模型中断")) {
         if (lastMsg?.role === "tool") {
-          return makeSseChunksResponse([
-            { delta: { role: "assistant" } },
-            { delta: {}, finishReason: "content_filter" },
-          ]);
+          return streamDeltas([], { finishReason: "content_filter" })("fixture-sse-model");
         }
         return sseToolCall("ask", { question: "未结算的问题" });
       }
@@ -1823,44 +1815,14 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       }
       if (lastUserText.includes("A4 需要人工拍板")) {
         if (lastMsg?.role === "tool") {
-          const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-          const enc = new TextEncoder();
+          const frame = createCompletionEncoder("fixture-receipt-relay-model");
           const stream = new ReadableStream<Uint8Array>({
             async start(controller) {
-              controller.enqueue(
-                enc.encode(
-                  `data: ${JSON.stringify({
-                    id,
-                    object: "chat.completion.chunk",
-                    created: 1,
-                    model: "fixture-receipt-relay-model",
-                    choices: [
-                      {
-                        index: 0,
-                        delta: {
-                          role: "assistant",
-                          content: "正在汇总请示问题...",
-                        },
-                        finish_reason: null,
-                      },
-                    ],
-                  })}\n\n`,
-                ),
-              );
+              controller.enqueue(frame({ role: "assistant", content: "正在汇总请示问题..." }));
               a4AskStreamingResolve();
               await a4FinishStreamGate;
               state.a4StopSent = true;
-              controller.enqueue(
-                enc.encode(
-                  `data: ${JSON.stringify({
-                    id,
-                    object: "chat.completion.chunk",
-                    created: 1,
-                    model: "fixture-receipt-relay-model",
-                    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-                  })}\n\ndata: [DONE]\n\n`,
-                ),
-              );
+              controller.enqueue(frame({}, "stop"));
               controller.close();
             },
           });
@@ -1939,7 +1901,6 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     };
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
@@ -1951,12 +1912,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     fx = createNarrowRuntimeContextFixture({
       driver,
       env,
-      onDrainMailbox: (t) => engine.drainMailbox(t),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
     });
     fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
     const waitForPredicate = (pred: () => boolean) => waitForEventPredicate(fx, pred);
 
     const topic = fx.ctx.createTopic({
@@ -2153,7 +2111,7 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       event: string;
       data: Record<string, unknown>;
     }> = [];
-    let instantResolution: ReturnType<typeof fx.deskOps.resolveAttentionItem> | null = null;
+    let instantResolution: ReturnType<typeof fx.ctx.resolveAttentionItem> | null = null;
     let instantResolvedAfterStop = false;
     const eventAbort = new AbortController();
     const eventCursor = fx.events.cursor();
@@ -2171,7 +2129,7 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           instantResolution === null
         ) {
           instantResolvedAfterStop = state.a4StopSent;
-          instantResolution = fx.deskOps.resolveAttentionItem({
+          instantResolution = fx.ctx.resolveAttentionItem({
             attentionId: payload.attentionItemId,
             decision: "resolve",
             note: "采纳方案 A",
@@ -2212,7 +2170,7 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       await waitForPredicate(() => instantResolution !== null);
       expect(instantResolvedAfterStop).toBe(true);
       const settledResolution = instantResolution as ReturnType<
-        typeof fx.deskOps.resolveAttentionItem
+        typeof fx.ctx.resolveAttentionItem
       > | null;
       expect(settledResolution?.status).toBe(200);
       if (settledResolution?.status === 200) {

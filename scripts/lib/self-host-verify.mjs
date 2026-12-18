@@ -665,7 +665,7 @@ export function auditTargetWorktreeChanges({
   };
 }
 
-export function resolveHostVerifyCommands(tier = "full", platform = process.platform) {
+export function resolveHostVerifyCommands(tier = "full") {
   if (tier === "fast") {
     return [
       { command: "pnpm", args: ["run", "check"] },
@@ -673,16 +673,10 @@ export function resolveHostVerifyCommands(tier = "full", platform = process.plat
     ];
   }
   if (tier === "full") {
-    const verifyDeskArgs =
-      platform === "win32"
-        ? ["scripts/verify-desk.mjs", "--concurrency", "2"]
-        : ["scripts/verify-desk.mjs"];
     return [
       { command: "pnpm", args: ["run", "check"] },
       { command: "pnpm", args: ["run", "test:changed"] },
-      { command: "node", args: ["scripts/run-vitest.mjs", "--full"] },
-      { command: "pnpm", args: ["run", "build"] },
-      { command: "node", args: verifyDeskArgs },
+      { command: "node", args: ["scripts/run-vitest.mjs", "--build", "--full"] },
     ];
   }
   throw new Error(`Invalid --host-verify-tier "${tier}" (expected "fast" or "full")`);

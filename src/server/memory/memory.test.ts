@@ -816,7 +816,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       });
     });
 
-    const handoffRes = fx.ctx.handoffSession("secretary", "阈值触发交接");
+    const handoffRes = fx.ctx.handoffSession({ threadId: "secretary", reason: "阈值触发交接" });
     expect(handoffRes.status).toBe(200);
     if (handoffRes.status === 200) {
       expect(handoffRes.data.rolled).toBe(true);

@@ -58,7 +58,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 - **Incremental Related Check (`pnpm test:changed`)**: Delegates to `vitest related` across `unit`, `web` (`happy-dom`), and `isolated` projects.
 - **Static & Architecture Gate (`pnpm run check`)**: `pnpm run lint && pnpm run audit:agents && pnpm run typecheck`.
 - **Zero-Mock Unit, Formal & `happy-dom` UI Suite (`pnpm run test:unit`)**: Runs co-located server unit/formal/DST tests and React 19 `happy-dom` UI interaction tests (set `FORMAL_FULL=1` or run `node scripts/run-vitest.mjs --full` for full state-space formal verification; `pnpm run test:self-host` and `pnpm trace` verify self-host sandbox and deterministic trace replay).
-- **Full Local CI Gate (`pnpm run verify:ci`)**: `pnpm run check && node scripts/run-vitest.mjs --full && pnpm run build && node scripts/verify-desk.mjs && pnpm run audit:diff` (including 6 black-box process/wire contract checks in `scripts/verify/cases/*.mjs`).
+- **Compiled contracts (`pnpm test`)** build the server and web bundle before running cold-start, static asset, and trace CLI tests in the Vitest `isolated` project.
+- **Full Local CI Gate (`pnpm run verify:ci`)** runs `check`, builds production artifacts, runs all unit, web, isolated and full formal tests, then audits the diff. Full suites and browser E2E share a file lock. Related tests run independently.
 - **Headless Chromium Main-Chain Smoke (`pnpm run verify:e2e`)**: Single-file `scripts/verify-e2e.mjs` smoke test driving the compiled server, `dist/web-ui/` bundle, and local loopback OpenAI SSE fixture in headless Chromium with zero paid API calls (reuses `dist/` by default; pass `-- --build` to rebuild).
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

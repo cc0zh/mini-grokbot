@@ -122,10 +122,7 @@ export function auditTargetWorktreeChanges(options: {
   readonly minCorePlanes?: number;
   readonly corePlanes?: readonly string[];
 }): WorktreeDiffAuditResult;
-export function resolveHostVerifyCommands(
-  tier?: "fast" | "full",
-  platform?: NodeJS.Platform,
-): Array<{
+export function resolveHostVerifyCommands(tier?: "fast" | "full"): Array<{
   readonly command: string;
   readonly args: string[];
   readonly timeoutMs?: number;

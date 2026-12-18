@@ -11,7 +11,7 @@ import {
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { PROJECT_EXEC_TOOLS } from "../tools/project-exec.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { textReply } from "./openai-stream-fixture.js";
+import { createCompletionEncoder } from "./openai-stream-fixture.js";
 
 const { tools, policyView } = defineToolSet(PROJECT_EXEC_TOOLS);
 
@@ -120,19 +120,8 @@ describe("llm-stream-retry & agent turn driver stream recovery", () => {
           Connection: "keep-alive",
           "x-should-retry": "false",
         });
-        res.write(
-          `data: ${JSON.stringify({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            choices: [
-              {
-                index: 0,
-                delta: { role: "assistant", content: "<think>half</think>stale-partial" },
-                finish_reason: null,
-              },
-            ],
-          })}\n\n`,
-        );
+        const frame = createCompletionEncoder();
+        res.write(frame({ role: "assistant", content: "<think>half</think>stale-partial" }));
         setImmediate(() => {
           res.destroy();
         });
@@ -144,24 +133,14 @@ describe("llm-stream-retry & agent turn driver stream recovery", () => {
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.write(
-        `data: ${JSON.stringify({
-          id: "chatcmpl-3",
-          object: "chat.completion.chunk",
-          choices: [
-            {
-              index: 0,
-              delta: {
-                role: "assistant",
-                content: "<think>verified reasoning</think>Recovered clean reply.",
-              },
-              finish_reason: "stop",
-            },
-          ],
-          usage: { prompt_tokens: 40, completion_tokens: 12 },
-        })}\n\ndata: [DONE]\n\n`,
+      const frame = createCompletionEncoder();
+      res.end(
+        frame(
+          { role: "assistant", content: "<think>verified reasoning</think>Recovered clean reply." },
+          "stop",
+          { prompt_tokens: 40, completion_tokens: 12 },
+        ),
       );
-      res.end();
     });
 
     await once(sseServer.listen(0, "127.0.0.1"), "listening");
@@ -274,7 +253,7 @@ describe("llm-stream-retry & agent turn driver stream recovery", () => {
       });
       expect(attempt).toBe(1);
       expect(permResult.status).toBe("error");
-      expect(textReply).toBeDefined();
+      expect(permResult.errorMessage).toContain("403");
     } finally {
       await closeServer(sseServer);
     }

@@ -13,21 +13,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { PROJECT_FILE_TOOLS } from "../tools/project-file-tools.js";
 import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
-import { getSnapshotStore } from "../workspace/snapshots.js";
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { dispatchWorker } from "./desk-operations.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
-import {
-  createNarrowRuntimeContextFixture as createBaseFixture,
-  type NarrowRuntimeFixtureOptions,
-} from "./narrow-runtime-fixture.js";
+import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { applySessionCompactionRoll } from "./session-prompts.js";
 import { handleWorkerAskOp, ReceiptSynthesisPolicy } from "./session-settlement.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type { AgentTurnDriver } from "./session-types.js";
 import { recordWorkerReceipt } from "./worker-lifecycle.js";
 
@@ -41,17 +35,6 @@ const readProjectFileTool = (() => {
   if (!t) throw new Error("Missing read_project_file");
   return t;
 })();
-
-function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
-  const ownsDb = options.ownsDb ?? !options.db;
-  const db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
-  return createBaseFixture({
-    ...options,
-    db,
-    ownsDb,
-    snapshots: options.snapshots ?? getSnapshotStore(db),
-  });
-}
 
 describe("desk-operations stage review closure, workspace provisioning, escalation, .desk script guard & rolling handoff", () => {
   const tempDirs: string[] = [];
@@ -80,7 +63,18 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     writeFileSync(join(ws1, "doc.md"), "# Draft v0\n", "utf8");
     writeFileSync(join(ws2, "notes.md"), "# Notes\n", "utf8");
 
-    const fx = createNarrowRuntimeContextFixture();
+    const fx = createNarrowRuntimeContextFixture({
+      driver: {
+        getPaidLlmCallCount: () => 0,
+        executeTurn: async ({ promptSpec }) => {
+          expect(promptSpec.inputText).toContain("【用户打回重做】缺少压测指标");
+          writeWorkspaceFile(ws1, "doc.md", "# Draft v2\n已补齐压测指标 P99 < 15ms\n");
+          return makeCompletedTurnResult("已按打回意见补齐压测指标并产出 v2。", {
+            changedFiles: ["doc.md"],
+          });
+        },
+      },
+    });
     cleanups.push(() => fx.close());
 
     fx.store.transaction(() => {
@@ -194,7 +188,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
       { relPath: "doc.md", content: "# Draft v1\n初版方案\n" },
     );
 
-    const loop1 = fx.deskOps.getStageLoopView("proj-a");
+    const loop1 = fx.ctx.getStageLoopView("proj-a");
     expect(loop1.status).toBe(200);
     if (loop1.status !== 200) return;
     expect(loop1.data.counts.pendingReview).toBe(1);
@@ -203,7 +197,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     const reviewId1 = loop1.data.items[0]?.pendingReviewAttentionId ?? "";
     expect(reviewId1).toBeTruthy();
 
-    const rej = fx.deskOps.resolveAttentionItem({
+    const rej = fx.ctx.resolveAttentionItem({
       attentionId: reviewId1,
       decision: "reject",
       note: "缺少压测指标",
@@ -215,15 +209,9 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     expect(fx.delegatedSpawns[0]?.workerSessionId).toBe(workerAId);
     expect(fx.delegatedSpawns[0]?.task).toContain("【用户打回重做】缺少压测指标");
 
-    completeWorkerEditTurn(
-      "proj-a",
-      workerAId,
-      "【用户打回重做】缺少压测指标",
-      "已按打回意见补齐压测指标并产出 v2。",
-      { relPath: "doc.md", content: "# Draft v2\n已补齐压测指标 P99 < 15ms\n" },
-    );
+    expect(readFileSync(join(ws1, "doc.md"), "utf8")).toContain("P99 < 15ms");
 
-    const loop2 = fx.deskOps.getStageLoopView("proj-a");
+    const loop2 = fx.ctx.getStageLoopView("proj-a");
     expect(loop2.status).toBe(200);
     if (loop2.status !== 200) return;
     expect(loop2.data.items[0]?.bounceCount).toBe(1);
@@ -233,12 +221,12 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     const stageNotes = loop2.data.items[0]?.nodes.flatMap((n) => n.notes.map((x) => x.note)) ?? [];
     expect(stageNotes.some((n) => n.includes("缺少压测指标"))).toBe(true);
 
-    const appr = fx.deskOps.resolveAttentionItem({
+    const appr = fx.ctx.resolveAttentionItem({
       attentionId: reviewId2,
       decision: "resolve",
     });
     expect(appr.status).toBe(200);
-    const loop3 = fx.deskOps.getStageLoopView("proj-a");
+    const loop3 = fx.ctx.getStageLoopView("proj-a");
     expect(loop3.status).toBe(200);
     if (loop3.status !== 200) return;
     expect(loop3.data.counts.pendingReview).toBe(0);
@@ -273,7 +261,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     expect(rw.data.excludedMessageCount).toBeGreaterThan(0);
     expect(rw.data.revertedMemoryIds).toEqual([]);
 
-    const loop4 = fx.deskOps.getStageLoopView("proj-a");
+    const loop4 = fx.ctx.getStageLoopView("proj-a");
     expect(loop4.status).toBe(200);
     if (loop4.status === 200) {
       expect(loop4.data.items[0]?.bounceCount).toBe(2);
@@ -299,7 +287,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     const workerBId = d2.workerSessionId;
     completeWorkerEditTurn("proj-b", workerBId, "整理项目B要点", "已完成项目B口头调研结论。");
 
-    const globalView = fx.deskOps.getStageLoopView("__all__");
+    const globalView = fx.ctx.getStageLoopView("__all__");
     expect(globalView.status).toBe(200);
     if (globalView.status === 200) {
       expect(globalView.data.projectId).toBe("__all__");
@@ -319,19 +307,19 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     }
 
     expect(
-      fx.deskOps.updateTaskMeta({
+      fx.ctx.updateTaskMeta({
         taskId: workerBId,
         patch: { stage: "不存在的超长句子阶段名称：超出十六字限制" },
       }),
     ).toEqual({ status: 400, code: "invalid_request" });
 
     expect(
-      fx.deskOps.updateTaskMeta({
+      fx.ctx.updateTaskMeta({
         taskId: workerBId,
         patch: { stage: "动态阶段" },
       }).status,
     ).toBe(200);
-    const dynamicLoop = fx.deskOps.getStageLoopView("proj-b");
+    const dynamicLoop = fx.ctx.getStageLoopView("proj-b");
     expect(dynamicLoop.status).toBe(200);
     if (dynamicLoop.status === 200) {
       expect(dynamicLoop.data.stages).toContain("动态阶段");
@@ -399,15 +387,13 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
       },
     };
 
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const fx = createNarrowRuntimeContextFixture({
       driver: turnDriver,
       defaultWorkspacesDir: managedDir,
       env: { SESSION_ROLL_TOKENS: "260" },
-      onDrainMailbox: (t) => engine.drainMailbox(t),
     });
     cleanups.push(() => fx.close());
-    engine = createSessionTurnEngine(fx.ctx);
+    const engine = fx.ctx;
 
     const waitWorkerIdle = async (wid: string) => {
       const done = () =>
@@ -444,7 +430,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     ).toBe(true);
 
     // 2. Real worker turn through SessionTurnEngine strips |---| from synthesized receipt & checkpoint intentSummary
-    const autoWorkerRes = fx.deskOps.createCoworkerSession({
+    const autoWorkerRes = fx.ctx.createCoworkerSession({
       topicId: autoTopic.id,
       name: "小红书同事",
     });
@@ -504,7 +490,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     });
     expect("stages" in brokenTopic).toBe(false);
     const brokenTopicRow = fx.store.getTopic(brokenTopic.id);
-    const brokenWorkerRes = fx.deskOps.createCoworkerSession({
+    const brokenWorkerRes = fx.ctx.createCoworkerSession({
       topicId: brokenTopic.id,
       name: "BrokenDirWorker",
     });
@@ -669,7 +655,7 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
       expect(explain.data.history.some((h) => h.originText.includes("精修简历"))).toBe(true);
     }
 
-    const rollWorkerRes = fx.deskOps.createCoworkerSession({
+    const rollWorkerRes = fx.ctx.createCoworkerSession({
       topicId: "proj-interview",
       name: "面试主线同事",
     });

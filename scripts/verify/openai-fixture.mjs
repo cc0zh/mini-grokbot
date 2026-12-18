@@ -4,8 +4,8 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-export const FIXTURE_MODEL = "local-test-model";
-export const FIXTURE_API_KEY = "local-loopback-key";
+const FIXTURE_MODEL = "local-test-model";
+const FIXTURE_API_KEY = "local-loopback-key";
 
 function sha256Hex(text) {
   return createHash("sha256").update(text).digest("hex");
@@ -49,21 +49,6 @@ export function extractLastUserText(body) {
   const historyIdx = raw.lastIndexOf("</history>");
   const tail = historyIdx >= 0 ? raw.slice(historyIdx + "</history>".length) : raw;
   return decodePromptEntities(tail.trim());
-}
-
-export function extractTopicWorkerId(body, topicId) {
-  const messages = Array.isArray(body?.messages) ? body.messages : [];
-  const lastUser = [...messages]
-    .reverse()
-    .find((m) => m.role === "user" && !isSyntheticToolResultImageUserMessage(m));
-  if (!lastUser) return undefined;
-  const raw = rawMessageText(lastUser);
-  const topicStart = raw.indexOf(`<topic id="${topicId}"`);
-  if (topicStart < 0) return undefined;
-  const topicEnd = raw.indexOf("</topic>", topicStart);
-  const block = topicEnd >= 0 ? raw.slice(topicStart, topicEnd) : raw.slice(topicStart);
-  const match = block.match(/<worker id="([^"]+)"/);
-  return match?.[1] || undefined;
 }
 
 export function isSecretaryRequest(body) {
@@ -275,18 +260,9 @@ export async function sseToolCalls(
   res.end();
 }
 
-export function sseError(res, status = 500, message = "upstream failure") {
+function sseError(res, status = 500, message = "upstream failure") {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: { message } }));
-}
-
-export function sseHang(req, res, ms = 60_000) {
-  res.writeHead(200, { "Content-Type": "text/event-stream" });
-  res.write(makeChunk(FIXTURE_MODEL, { role: "assistant" }));
-  const timer = setTimeout(() => {
-    if (!res.writableEnded && !res.destroyed) res.end();
-  }, ms).unref();
-  req.on("close", () => clearTimeout(timer));
 }
 
 export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE_MODEL }) {
