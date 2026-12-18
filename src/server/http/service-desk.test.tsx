@@ -2,8 +2,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { CommandDeskApp } from "../../web/desk-app.js";
-import { createDeskStores } from "../../web/stores/desk-stores.js";
-import { setDeskRenderProbe } from "../../web/stores/store-cell.js";
+import { createDeskStores, setDeskRenderProbe } from "../../web/stores/desk-stores.js";
 import { createService } from "./service.js";
 
 function installDomEnvironment(initialNav?: Record<string, unknown>): () => void {

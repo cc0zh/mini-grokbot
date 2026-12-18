@@ -8,7 +8,6 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
-import { settleForkedCoworkerTurnOp } from "../session/desk-operations.js";
 import {
   createInertTurnDriver,
   extractLastUserDecoded,
@@ -21,20 +20,21 @@ import {
   type WireReq,
 } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
+import { settleForkedCoworkerTurnOp } from "../session/session-checkpoints.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { PromptSegments } from "../session/session-prompts.js";
 import { SkillSessionManager } from "../session/session-skills.js";
+import {
+  promoteSnapshotOp,
+  refreshSnapshotStateOp,
+  resolveSnapshotExecutionDir,
+} from "../session/session-snapshots.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
 } from "../session/session-types.js";
-import {
-  promoteSnapshotOp,
-  refreshSnapshotStateOp,
-  resolveSnapshotExecutionDir,
-} from "../session/subagent-operations.js";
 import { reconcileOrphansOnStartupOp } from "../session/worker-lifecycle.js";
 import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import {

@@ -89,10 +89,10 @@ const safeText = z.string().refine((text) => !text.includes("\0"));
 const threadParams = z.strictObject({ threadId: id });
 const topicParams = z.strictObject({ topicId: id });
 
-export const stageSubagentModeSchema = z.enum(["scout", "subworker"]);
+const stageSubagentModeSchema = z.enum(["scout", "subworker"]);
 export type StageSubagentMode = z.infer<typeof stageSubagentModeSchema>;
 
-export const deskTurnToolReceiptSchema = z.strictObject({
+const deskTurnToolReceiptSchema = z.strictObject({
   receiptId: id,
   runId: id,
   seq: z.int().positive(),
@@ -110,7 +110,7 @@ export const deskTurnToolReceiptSchema = z.strictObject({
 });
 export type DeskTurnToolReceipt = z.infer<typeof deskTurnToolReceiptSchema>;
 
-export const stageSubagentSummarySchema = z.strictObject({
+const stageSubagentSummarySchema = z.strictObject({
   threadId: id,
   name: nonblankText,
   agentType: agentTypeSchema.default("worker"),
@@ -127,7 +127,7 @@ export const stageSubagentSummarySchema = z.strictObject({
 });
 export type StageSubagentSummary = z.infer<typeof stageSubagentSummarySchema>;
 
-export const sessionHandoffResultSchema = z.strictObject({
+const sessionHandoffResultSchema = z.strictObject({
   rolled: z.boolean(),
   previousSessionId: id,
   activeSessionId: id,
@@ -136,7 +136,7 @@ export const sessionHandoffResultSchema = z.strictObject({
 });
 export type SessionHandoffResult = z.infer<typeof sessionHandoffResultSchema>;
 
-export const contextSegmentIdSchema = z.enum([
+const contextSegmentIdSchema = z.enum([
   "messages",
   "system_prompt",
   "system_tools",
@@ -147,7 +147,7 @@ export const contextSegmentIdSchema = z.enum([
 ]);
 export type ContextSegmentId = z.infer<typeof contextSegmentIdSchema>;
 
-export const contextSegmentDetailSchema = z.strictObject({
+const contextSegmentDetailSchema = z.strictObject({
   id,
   label: nonblankText,
   meta: safeText.optional(),
@@ -155,7 +155,7 @@ export const contextSegmentDetailSchema = z.strictObject({
 });
 export type ContextSegmentDetail = z.infer<typeof contextSegmentDetailSchema>;
 
-export const contextSegmentSchema = z.strictObject({
+const contextSegmentSchema = z.strictObject({
   id: contextSegmentIdSchema,
   label: nonblankText,
   tokens: z.int().nonnegative(),
@@ -163,7 +163,7 @@ export const contextSegmentSchema = z.strictObject({
 });
 export type ContextSegment = z.infer<typeof contextSegmentSchema>;
 
-export const contextPeerSessionSchema = z.strictObject({
+const contextPeerSessionSchema = z.strictObject({
   threadId: id,
   name: nonblankText,
   sessionKind: z.enum(["secretary", "coworker", "subagent"]),
@@ -194,12 +194,12 @@ export const deskContextTelemetrySchema = z.strictObject({
 });
 export type DeskContextTelemetry = z.infer<typeof deskContextTelemetrySchema>;
 
-export const deskTopicViewSchema = topicSchema.extend({
+const deskTopicViewSchema = topicSchema.extend({
   workers: z.array(deskWorkerSummarySchema),
   workflowRuns: z.array(workflowRunSummarySchema).default([]),
 });
 
-export const deskSnapshotSchema = z.strictObject({
+const deskSnapshotSchema = z.strictObject({
   secretary: secretarySessionSchema,
   topics: z.array(deskTopicViewSchema),
   attentionItems: z.array(attentionItemSchema),
@@ -210,7 +210,7 @@ export const deskSnapshotSchema = z.strictObject({
   eventEpoch: id,
 });
 
-export const deskSessionSnapshotSchema = z.strictObject({
+const deskSessionSnapshotSchema = z.strictObject({
   session: z.union([secretarySessionSchema, workerSessionSchema]),
   topic: topicSchema.nullable(),
   messages: z.array(z.union([userMessageSchema, assistantMessageSchema])),
@@ -225,27 +225,17 @@ export const deskSessionSnapshotSchema = z.strictObject({
   eventEpoch: id,
 });
 
-export const stageLoopStatusBucketSchema = z.enum([
-  "waiting_user",
-  "in_progress",
-  "bounced",
-  "done",
-]);
+const stageLoopStatusBucketSchema = z.enum(["waiting_user", "in_progress", "bounced", "done"]);
 
-export const stageLoopNodeNoteSchema = z.strictObject({
+const stageLoopNodeNoteSchema = z.strictObject({
   at: timestamp,
   status: taskStageVisitStatusSchema,
   note: z.string(),
 });
 
-export const stageLoopReviewStateSchema = z.enum([
-  "none",
-  "pending_review",
-  "approved",
-  "rejected",
-]);
+const stageLoopReviewStateSchema = z.enum(["none", "pending_review", "approved", "rejected"]);
 
-export const stageLoopNodeSchema = z.strictObject({
+const stageLoopNodeSchema = z.strictObject({
   stage: nonblankText,
   status: z.enum(["passed", "active", "bounced", "done"]),
   visitedCount: z.int().positive(),
@@ -258,7 +248,7 @@ export const stageLoopNodeSchema = z.strictObject({
   notes: z.array(stageLoopNodeNoteSchema).default([]),
 });
 
-export const stageLoopItemSchema = z.strictObject({
+const stageLoopItemSchema = z.strictObject({
   taskId: id,
   topicId: id.optional(),
   topicTitle: z.string().optional(),
@@ -283,7 +273,7 @@ export const stageLoopItemSchema = z.strictObject({
   subagents: z.array(stageSubagentSummarySchema).default([]),
 });
 
-export const stageLoopCountsSchema = z.strictObject({
+const stageLoopCountsSchema = z.strictObject({
   waitingUser: z.int().nonnegative(),
   pendingReview: z.int().nonnegative().default(0),
   inProgress: z.int().nonnegative(),
@@ -292,7 +282,7 @@ export const stageLoopCountsSchema = z.strictObject({
   total: z.int().nonnegative(),
 });
 
-export const stageLoopViewSchema = z.strictObject({
+const stageLoopViewSchema = z.strictObject({
   projectId: id,
   projectTitle: nonblankText,
   workspacePath: z.string().nullable(),
@@ -321,7 +311,7 @@ export const createTopicBodySchema = z.strictObject({
     .optional(),
 });
 
-export const updateTopicBodySchema = z
+const updateTopicBodySchema = z
   .strictObject({
     title: nonblankText.optional(),
     autoDispatch: z.boolean().optional(),
@@ -351,13 +341,13 @@ export const updateTopicBodySchema = z
     { message: "at least one field is required" },
   );
 
-export const deskCreateSessionBodySchema = z.strictObject({
+const deskCreateSessionBodySchema = z.strictObject({
   topicId: id,
   name: nonblankText.max(80).optional(),
   agentType: agentTypeSchema.optional(),
 });
 
-export const deskSendMessageBodySchema = z
+const deskSendMessageBodySchema = z
   .strictObject({
     submissionId: id,
     text: z.string().refine((text) => !text.includes("\0")),
@@ -372,7 +362,7 @@ export const deskSendMessageBodySchema = z
     { message: "Either non-blank text or at least one attachment is required" },
   );
 
-export const deskSendMessageResponseSchema = z.strictObject({
+const deskSendMessageResponseSchema = z.strictObject({
   userMessage: userMessageSchema,
   assistantMessage: assistantMessageSchema.nullable(),
   workerSession: workerSessionSchema.nullable(),
@@ -380,16 +370,16 @@ export const deskSendMessageResponseSchema = z.strictObject({
   blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
 });
 
-export const deskResolveAttentionResponseSchema = z.strictObject({
+const deskResolveAttentionResponseSchema = z.strictObject({
   attentionItem: attentionItemSchema,
   workerSession: workerSessionSchema.nullable(),
 });
 
-export const deskWorkerActionResponseSchema = z.strictObject({
+const deskWorkerActionResponseSchema = z.strictObject({
   workerSession: workerSessionSchema,
 });
 
-export const deskForkCheckpointResponseSchema = z.strictObject({
+const deskForkCheckpointResponseSchema = z.strictObject({
   forkedFromCheckpointId: id,
   snapshotId: id,
   workerSession: workerSessionSchema,
@@ -397,7 +387,7 @@ export const deskForkCheckpointResponseSchema = z.strictObject({
   promptDispatched: z.boolean(),
 });
 
-export const deskPromoteForkResponseSchema = z.strictObject({
+const deskPromoteForkResponseSchema = z.strictObject({
   workerSession: workerSessionSchema,
   checkpoint: checkpointSchema,
   backupCheckpoint: checkpointSchema.nullable(),
@@ -406,14 +396,14 @@ export const deskPromoteForkResponseSchema = z.strictObject({
   writeSet: z.array(checkpointFileChangeSchema),
 });
 
-export const deskDiscardForkResponseSchema = z.strictObject({
+const deskDiscardForkResponseSchema = z.strictObject({
   discarded: z.literal(true),
   workerSession: workerSessionSchema,
   droppedSnapshotIds: z.array(id),
   droppedMemories: z.int().nonnegative(),
 });
 
-export const deskDispatchWorkflowActionSchema = z.strictObject({
+const deskDispatchWorkflowActionSchema = z.strictObject({
   action: z.literal("dispatch_workflow"),
   topicId: id,
   baseSnapshotId: id.optional(),
@@ -427,29 +417,29 @@ export const deskDispatchWorkflowActionSchema = z.strictObject({
   args: z.record(z.string(), z.unknown()).optional(),
 });
 
-export const deskPromoteWorkflowBranchActionSchema = z.strictObject({
+const deskPromoteWorkflowBranchActionSchema = z.strictObject({
   action: z.literal("promote_workflow_branch"),
   workflowRunId: id,
   branchKey: workflowBranchKeySchema,
   strategy: forkPromoteStrategySchema.optional(),
 });
 
-export const deskCancelWorkflowActionSchema = z.strictObject({
+const deskCancelWorkflowActionSchema = z.strictObject({
   action: z.literal("cancel_workflow"),
   workflowRunId: id,
 });
 
-export const deskResumeWorkflowActionSchema = z.strictObject({
+const deskResumeWorkflowActionSchema = z.strictObject({
   action: z.literal("resume_workflow"),
   workflowRunId: id,
 });
 
-export const deskDismissCoworkerActionSchema = z.strictObject({
+const deskDismissCoworkerActionSchema = z.strictObject({
   action: z.literal("dismiss_coworker"),
   workerId: id,
 });
 
-export const deskForkCheckpointActionSchema = z.strictObject({
+const deskForkCheckpointActionSchema = z.strictObject({
   action: z.literal("fork_checkpoint"),
   checkpointId: id,
   name: nonblankText.max(80).optional(),
@@ -457,14 +447,14 @@ export const deskForkCheckpointActionSchema = z.strictObject({
   agentType: agentTypeSchema.optional(),
 });
 
-export const deskPromoteForkActionSchema = z.strictObject({
+const deskPromoteForkActionSchema = z.strictObject({
   action: z.literal("promote_fork"),
   workerId: id,
   note: cleanTrimmed(300).optional(),
   strategy: forkPromoteStrategySchema.optional(),
 });
 
-export const deskDiscardForkActionSchema = z.strictObject({
+const deskDiscardForkActionSchema = z.strictObject({
   action: z.literal("discard_fork"),
   workerId: id,
 });
@@ -587,7 +577,7 @@ export type DeskActionResult<A extends DeskActionName> = z.output<
   (typeof deskActions)[A]["responseSchema"]
 >;
 
-export const deskActionBodySchema = z.union([
+const deskActionBodySchema = z.union([
   deskActions.resolve_attention.requestSchema,
   deskActions.stop_worker.requestSchema,
   deskActions.dismiss_coworker.requestSchema,
@@ -632,7 +622,7 @@ export const deskMemoryActions = {
   },
 } as const;
 
-export const deskMutateMemoryBodySchema = z.union([
+const deskMutateMemoryBodySchema = z.union([
   deskMemoryActions.create.requestSchema,
   deskMemoryActions.update.requestSchema,
   deskMemoryActions.delete.requestSchema,
@@ -835,7 +825,6 @@ export type DeskCreateSessionBody = z.infer<typeof deskCreateSessionBodySchema>;
 export type DeskSendMessageBody = z.infer<typeof deskSendMessageBodySchema>;
 export type DeskSendMessageResponse = z.infer<typeof deskSendMessageResponseSchema>;
 export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
-export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
 export type DeskForkCheckpointResponse = z.infer<typeof deskForkCheckpointResponseSchema>;
 export type DeskPromoteForkResponse = z.infer<typeof deskPromoteForkResponseSchema>;
 export type DeskDiscardForkResponse = z.infer<typeof deskDiscardForkResponseSchema>;

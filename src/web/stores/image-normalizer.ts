@@ -6,13 +6,21 @@ import {
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
-export interface NormalizedBrowserImage {
+
+type NormalizedBrowserImage = {
   readonly bytes: Uint8Array;
   readonly mimeType: RasterImageMimeType;
   readonly width: number;
   readonly height: number;
   readonly previewUrl: string;
-}
+};
+
+type AttachmentSlotBase = {
+  readonly localId: string;
+  readonly previewUrl: string;
+  readonly status: "uploading" | "ready";
+  readonly sha256: string | null;
+};
 
 const ALLOWED_RASTER_MIMES = new Set<string>([
   "image/png",
@@ -84,7 +92,7 @@ function exportCanvasBlob(
   quality?: number,
 ): Promise<Blob | null> {
   return new Promise((resolve) => {
-    canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+    canvas.toBlob(resolve, mimeType, quality);
   });
 }
 
@@ -198,13 +206,6 @@ export async function normalizeBrowserImageFile(file: File): Promise<NormalizedB
   }
 }
 
-export interface AttachmentSlotBase {
-  readonly localId: string;
-  readonly previewUrl: string;
-  readonly status: "uploading" | "ready";
-  readonly sha256: string | null;
-}
-
 export function dedupeAttachmentShas(
   shas: readonly string[],
   maxCount = MAX_MESSAGE_ATTACHMENTS,
@@ -245,7 +246,6 @@ export function reconcileAttachmentSlotUpdate<T extends AttachmentSlotBase>(
     };
   }
 
-  // Keep the earliest slot index in user input order; drop & revoke the later duplicate.
   const keepSelf = selfIdx < dupIdx;
   const dupSlot = slots[dupIdx];
   const removedPreviewUrls: string[] = [];

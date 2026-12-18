@@ -14,6 +14,7 @@ import type { WorkflowStore } from "../workflow/workflow-store.js";
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { createDeskOperations } from "./desk-operations.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
+import { createSessionCheckpointOperations } from "./session-checkpoints.js";
 import { sessionEnvironment } from "./session-policies.js";
 import { applySessionCompactionRoll } from "./session-prompts.js";
 import { createSessionRoleFactory } from "./session-runtime.js";
@@ -21,6 +22,7 @@ import {
   createInMemorySkillAssignmentTracker,
   type SkillAssignmentTracker,
 } from "./session-skills.js";
+import { getSnapshotFileDiffOp } from "./session-snapshots.js";
 import { createSessionStore } from "./session-store.js";
 import type { SessionTurnEngineHooks } from "./session-turn-engine.js";
 import type { AgentTurnDriver } from "./session-types.js";
@@ -138,12 +140,25 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     emitUpdate: events.emitUpdate,
     env: cleanEnv,
     defaultWorkspacesDir,
+    memory: options.memory,
+    workflows: options.workflows,
+    schedules: options.schedules,
+    snapshots,
+    skillSessions,
+    isClosed,
+    drainMailbox,
+    runGuarded,
+    spawnDelegatedTurn,
+  });
+
+  const checkpointOps = createSessionCheckpointOperations({
+    store,
+    emitUpdate: events.emitUpdate,
+    env: cleanEnv,
     globalMemoryDir,
     liveHandles,
     memory: options.memory,
-    workflows: options.workflows,
     getWorkflowController: () => workflowRunner,
-    schedules: options.schedules,
     snapshots,
     skillSessions,
     isClosed,
@@ -245,13 +260,14 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     getDeskSnapshot: deskOps.getDeskSnapshot,
     getSessionSnapshot: deskOps.getSessionSnapshot,
     getStageLoopView: deskOps.getStageLoopView,
-    listCheckpoints: deskOps.listCheckpoints,
-    explainFile: deskOps.explainFile,
-    getSnapshotFileDiff: deskOps.getSnapshotFileDiff,
-    rewindCheckpoint: deskOps.rewindCheckpoint,
-    forkCheckpoint: deskOps.forkCheckpoint,
-    promoteFork: deskOps.promoteFork,
-    discardFork: deskOps.discardFork,
+    listCheckpoints: checkpointOps.listCheckpoints,
+    explainFile: checkpointOps.explainFile,
+    getSnapshotFileDiff: (input: Parameters<typeof getSnapshotFileDiffOp>[1]) =>
+      getSnapshotFileDiffOp({ store, snapshots }, input),
+    rewindCheckpoint: checkpointOps.rewindCheckpoint,
+    forkCheckpoint: checkpointOps.forkCheckpoint,
+    promoteFork: checkpointOps.promoteFork,
+    discardFork: checkpointOps.discardFork,
     collectSessionContext: deskOps.collectSessionContext,
     listTopicsSummary: deskOps.listTopicsSummary,
     buildSituationSnapshot: deskOps.buildSituationSnapshot,

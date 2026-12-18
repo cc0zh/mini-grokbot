@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useSyncExternalStore } from "react";
 import type {
   AttentionItem,
   DeskResolveAttentionDecision,
@@ -9,49 +9,363 @@ import type {
   DeskSnapshot,
   DeskTopicView,
 } from "../../shared/http.js";
+import type {
+  DeskCreateMemoryBody,
+  DeskOpenMemoryMirrorBody,
+  DeskOpenMemoryMirrorResponse,
+  DeskUpdateMemoryBody,
+  MemoryItem,
+} from "../../shared/memory-protocol.js";
 import type { DeskWorkerSummary } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
-import type { SelectionQuoteDraft } from "../ui/selection-quote-popover.js";
-import { createDeskApi, DeskHttpError } from "./desk-api.js";
+import type {
+  DeskSnapshotFileDiffResponse,
+  RewindCheckpointMode,
+} from "../../shared/workspace-protocol.js";
+import { createDeskApi, type DeskApi, DeskHttpError } from "./desk-api.js";
 import {
+  type AttentionClassification,
   buildSettledChoiceRecord,
   type ComposerQuoteItem,
+  classifyAttentionItems,
   collectSessionFileTouches,
   collectSyncAuxTopicIds,
   collectVisibleCheckpoints,
   collectVisibleWorkflows,
-  type FileTouchEntry,
-  findWorkerById,
-  planDeskUpdatedRefresh,
-} from "./desk-update-router.js";
-import {
-  type AttentionClassification,
-  classifyAttentionItems,
-  projectSidebarTopics,
-  projectStreamBlocks,
-  type SettledChoiceRecord,
-  type SidebarTopicEntry,
-  type StreamBlock,
-} from "./desk-view-model.js";
-import { type DockedTodoProjection, projectDockedTodoTracker } from "./docked-todo-projection.js";
-import { createFeedbackStore, type FeedbackState, type FeedbackStore } from "./feedback-store.js";
-import {
-  createInspectorStore,
-  type InspectorState,
-  type InspectorStore,
-} from "./inspector-store.js";
-import { createMemoryStore, type MemorySliceState, type MemoryStore } from "./memory-store.js";
-import { deskStorage, type ThemeMode } from "./parsers.js";
-import { createStoreCell, useStoreSlice } from "./store-cell.js";
-import {
   createInitialDeskProjectionState,
   type DeskProjectionAction,
   type DeskProjectionState,
+  type DockedTodoProjection,
+  type FileTouchEntry,
+  findWorkerById,
   type LiveThreadStream,
+  planDeskUpdatedRefresh,
+  projectDockedTodoTracker,
+  projectSidebarTopics,
+  projectStreamBlocks,
   reduceDeskProjection,
   type SessionSyncRequestMeta,
-} from "./web-projection-kernel.js";
+  type SettledChoiceRecord,
+  type SidebarTopicEntry,
+  type StreamBlock,
+} from "./desk-projection.js";
+import { formatBlockedToolAttempts } from "./message-formatters.js";
+import { deskStorage, type InspectorTab, type ThemeMode } from "./parsers.js";
+
+type StoreCell<T> = {
+  get(): T;
+  subscribe(listener: () => void): () => void;
+};
+
+function createStoreCell<T>(initial: T) {
+  let state = initial;
+  const listeners = new Set<() => void>();
+  const cell: StoreCell<T> = {
+    get: () => state,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+  };
+
+  function set(next: T | ((prev: T) => T)): T {
+    const resolved = typeof next === "function" ? (next as (prev: T) => T)(state) : next;
+    if (Object.is(resolved, state)) return state;
+    state = resolved;
+    for (const fn of listeners) fn();
+    return state;
+  }
+
+  return { cell, set };
+}
+
+export function useStoreSlice<T, S>(cell: StoreCell<T>, selector: (state: T) => S): S {
+  return useSyncExternalStore(cell.subscribe, () => selector(cell.get()));
+}
+
+let renderProbe: ((component: string) => void) | null = null;
+
+export function setDeskRenderProbe(probe: ((component: string) => void) | null): void {
+  renderProbe = probe;
+}
+
+export function markDeskRender(component: string): void {
+  if (renderProbe) renderProbe(component);
+}
+
+export interface SelectionQuoteDraft {
+  readonly source: "stream" | "file" | "diff";
+  readonly label: string;
+  readonly excerpt: string;
+  readonly filePath?: string | undefined;
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+}
+
+type FeedbackState = {
+  readonly busyActionId: string | null;
+  readonly sending: boolean;
+  readonly bannerError: string;
+  readonly blockedHint: string;
+  readonly blockedCodes: readonly string[];
+};
+
+const INITIAL_FEEDBACK: FeedbackState = {
+  busyActionId: null,
+  sending: false,
+  bannerError: "",
+  blockedHint: "",
+  blockedCodes: [],
+};
+
+function createFeedbackStore() {
+  const { cell, set } = createStoreCell<FeedbackState>(INITIAL_FEEDBACK);
+  return {
+    cell,
+    setBusyAction: (busyActionId: string | null) =>
+      set((s) => (s.busyActionId === busyActionId ? s : { ...s, busyActionId })),
+    setSending: (sending: boolean) => set((s) => (s.sending === sending ? s : { ...s, sending })),
+    setBannerError: (bannerError: string) =>
+      set((s) => (s.bannerError === bannerError ? s : { ...s, bannerError })),
+    setBlockedAttempts(attempts: Parameters<typeof formatBlockedToolAttempts>[0]) {
+      const formatted = formatBlockedToolAttempts(attempts);
+      set((s) => ({ ...s, blockedHint: formatted.text, blockedCodes: formatted.codes }));
+    },
+    clearFeedback: () =>
+      set((s) =>
+        !s.bannerError && !s.blockedHint && s.blockedCodes.length === 0
+          ? s
+          : { ...s, bannerError: "", blockedHint: "", blockedCodes: [] },
+      ),
+  };
+}
+
+type MemorySliceState = {
+  readonly items: readonly MemoryItem[];
+  readonly searchQuery: string;
+};
+
+function createMemoryStore(
+  api: Pick<
+    DeskApi,
+    "listMemory" | "createMemory" | "updateMemory" | "deleteMemory" | "openMemoryMirror"
+  >,
+) {
+  const { cell, set } = createStoreCell<MemorySliceState>({ items: [], searchQuery: "" });
+  let generation = 0;
+
+  async function refreshMemory(): Promise<void> {
+    const gen = ++generation;
+    const q = cell.get().searchQuery.trim();
+    try {
+      const res = await api.listMemory({
+        status: "all",
+        ...(q ? { q } : {}),
+      });
+      if (gen === generation) set((s) => ({ ...s, items: res.items }));
+    } catch {
+      // Ignore transient memory fetch errors.
+    }
+  }
+
+  return {
+    cell,
+    setSearchQuery(query: string) {
+      set((s) => (s.searchQuery === query ? s : { ...s, searchQuery: query }));
+      void refreshMemory();
+    },
+    refreshMemory,
+    dispose() {
+      generation++;
+    },
+    async createMemory(body: DeskCreateMemoryBody) {
+      const item = await api.createMemory(body);
+      await refreshMemory();
+      return item;
+    },
+    async updateMemory(id: string, body: DeskUpdateMemoryBody) {
+      const item = await api.updateMemory(id, body);
+      await refreshMemory();
+      return item;
+    },
+    async pinMemoryAsRule(id: string) {
+      await api.updateMemory(id, { pinAsRule: true });
+      await refreshMemory();
+    },
+    async deleteMemory(id: string) {
+      await api.deleteMemory(id);
+      await refreshMemory();
+    },
+    openMemoryMirror: api.openMemoryMirror as (
+      body: DeskOpenMemoryMirrorBody,
+    ) => Promise<DeskOpenMemoryMirrorResponse>,
+  };
+}
+
+export interface BranchDiffPreview {
+  readonly branchLabel: string;
+  readonly snapshotId: string;
+  readonly path: string;
+  readonly against: "base" | "live";
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly data: DeskSnapshotFileDiffResponse | null;
+}
+
+type RequestedFileTarget = {
+  readonly path: string;
+  readonly line?: number | undefined;
+  readonly endLine?: number | undefined;
+  readonly nonce: number;
+};
+
+export interface LocatedTurnFlash {
+  readonly blockKey: string;
+  readonly messageId: string | null;
+  readonly checkpointId: string | null;
+  readonly nonce: number;
+}
+
+type InspectorState = {
+  readonly open: boolean;
+  readonly tab: InspectorTab;
+  readonly requestedFileTarget: RequestedFileTarget | null;
+  readonly branchDiff: BranchDiffPreview | null;
+  readonly workspaceRefreshTick: number;
+  readonly locatedTurn: LocatedTurnFlash | null;
+};
+
+function createInspectorStore(
+  api: Pick<DeskApi, "getSnapshotFileDiff">,
+  initial: { readonly open: boolean; readonly tab: InspectorTab },
+  onSelectTopic: (topicId: string) => void,
+) {
+  const { cell, set } = createStoreCell<InspectorState>({
+    open: initial.open,
+    tab: initial.tab,
+    requestedFileTarget: null,
+    branchDiff: null,
+    workspaceRefreshTick: 0,
+    locatedTurn: null,
+  });
+  let diffRequest = 0;
+  let locateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearLocateTimer(): void {
+    if (locateTimer !== null) {
+      clearTimeout(locateTimer);
+      locateTimer = null;
+    }
+  }
+
+  function openFile(relPath?: string, topicId?: string, line?: number, endLine?: number): void {
+    if (topicId) onSelectTopic(topicId);
+    set((s) => ({
+      ...s,
+      open: true,
+      tab: "files",
+      branchDiff: null,
+      ...(relPath
+        ? { requestedFileTarget: { path: relPath, line, endLine, nonce: Date.now() } }
+        : {}),
+    }));
+  }
+
+  function openMemory(topicId?: string): void {
+    if (topicId) onSelectTopic(topicId);
+    set((s) => (s.open && s.tab === "memory" ? s : { ...s, open: true, tab: "memory" }));
+  }
+
+  return {
+    cell,
+    setOpen: (open: boolean) => set((s) => (s.open === open ? s : { ...s, open })),
+    setTab: (tab: InspectorTab) => set((s) => (s.tab === tab ? s : { ...s, tab })),
+    toggleFiles() {
+      const s = cell.get();
+      if (s.open && s.tab === "files") set({ ...s, open: false });
+      else openFile();
+    },
+    toggleMemory() {
+      const s = cell.get();
+      if (s.open && s.tab === "memory") set({ ...s, open: false });
+      else openMemory();
+    },
+    clearBranchDiff: () => set((s) => (s.branchDiff === null ? s : { ...s, branchDiff: null })),
+    bumpWorkspaceRefresh: () =>
+      set((s) => ({ ...s, workspaceRefreshTick: s.workspaceRefreshTick + 1 })),
+    openFile,
+    openMemory,
+    async inspectSnapshotDiff(params: {
+      topicId: string;
+      snapshotId: string;
+      path: string;
+      branchLabel: string;
+      against?: "base" | "live";
+    }) {
+      const request = ++diffRequest;
+      const against = params.against ?? "base";
+      onSelectTopic(params.topicId);
+      set((s) => ({
+        ...s,
+        open: true,
+        tab: "files",
+        branchDiff: {
+          branchLabel: params.branchLabel,
+          snapshotId: params.snapshotId,
+          path: params.path,
+          against,
+          loading: true,
+          error: null,
+          data: null,
+        },
+      }));
+      try {
+        const data = await api.getSnapshotFileDiff(
+          params.topicId,
+          params.snapshotId,
+          params.path,
+          against,
+        );
+        set((s) =>
+          request === diffRequest && s.branchDiff
+            ? { ...s, branchDiff: { ...s.branchDiff, loading: false, data } }
+            : s,
+        );
+      } catch (err) {
+        const code = err instanceof DeskHttpError ? err.code : "";
+        const error =
+          code === "snapshot_not_found"
+            ? "该候选分支快照不存在或已被清理。"
+            : code === "workspace_not_bound"
+              ? "当前项目未绑定本地工作区目录。"
+              : "读取分支文件差异失败。";
+        set((s) =>
+          request === diffRequest && s.branchDiff
+            ? { ...s, branchDiff: { ...s.branchDiff, loading: false, error } }
+            : s,
+        );
+      }
+    },
+    flashLocatedTurn(target: Omit<LocatedTurnFlash, "nonce">) {
+      clearLocateTimer();
+      set((s) => ({ ...s, locatedTurn: { ...target, nonce: Date.now() } }));
+      locateTimer = setTimeout(() => {
+        locateTimer = null;
+        set((s) => (s.locatedTurn === null ? s : { ...s, locatedTurn: null }));
+      }, 3000);
+    },
+    clearLocatedTurn() {
+      clearLocateTimer();
+      set((s) => (s.locatedTurn === null ? s : { ...s, locatedTurn: null }));
+    },
+    dispose() {
+      diffRequest++;
+      clearLocateTimer();
+    },
+  };
+}
 
 const NEXT_THEME: Readonly<Record<ThemeMode, ThemeMode>> = {
   light: "dark",
@@ -66,7 +380,7 @@ function makeSubmissionId(): string {
   return `sub-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-export interface DeskUiState {
+type DeskUiState = {
   readonly themeMode: ThemeMode;
   readonly sidebarOpen: boolean;
   readonly createTopicOpen: boolean;
@@ -74,9 +388,9 @@ export interface DeskUiState {
   readonly schedulesOpen: boolean;
   readonly quotes: readonly ComposerQuoteItem[];
   readonly hasDraftText: boolean;
-}
+};
 
-export interface DeskSessionView {
+type DeskSessionView = {
   readonly desk: DeskSnapshot | null;
   readonly session: DeskSessionSnapshot | null;
   readonly activeThreadId: string;
@@ -95,7 +409,7 @@ export interface DeskSessionView {
   readonly streamBlocks: readonly StreamBlock[];
   readonly sessionFileTouches: ReadonlyMap<string, FileTouchEntry>;
   readonly todoProjection: DockedTodoProjection;
-}
+};
 
 function resolveEffectiveTopic(
   desk: DeskSnapshot | null,
@@ -217,12 +531,12 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   const autoResolvedSet = new Set<string>();
 
   const { cell: liveStreams, set: setLiveStreams } = createStoreCell(proj.liveStreams);
-  const feedback: FeedbackStore = createFeedbackStore();
-  const memory: MemoryStore = createMemoryStore(api);
-  const inspector: InspectorStore = createInspectorStore(
+  const feedback = createFeedbackStore();
+  const memory = createMemoryStore(api);
+  const inspector = createInspectorStore(
     api,
     { open: initialNav.inspectorOpen, tab: initialNav.inspectorTab },
-    (topicId) => selectTopic(topicId),
+    selectTopic,
   );
   const { cell: ui, set: setUi } = createStoreCell<DeskUiState>({
     themeMode: deskStorage.readThemeMode(),
@@ -257,7 +571,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       autoResolvedSet.add(attId);
       void api
         .resolveAttention(attId, "resolve")
-        .then(() => refreshDeskAndSession())
+        .then(refreshDeskAndSession)
         .catch(() => {
           autoResolvedSet.delete(attId);
         });
@@ -647,6 +961,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       }));
     }
     setTimeout(() => {
+      if (lifetime.signal.aborted || typeof document === "undefined") return;
       document
         .querySelector<HTMLTextAreaElement>(
           '[data-testid="chat-composer-input"], [data-testid="desk-composer-input"]',
@@ -757,14 +1072,13 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     refreshSessionOnly,
     loadTopicAuxData,
     stopWorker: (workerId: string) => {
-      void api.stopWorker(workerId).then(() => refreshDeskAndSession());
+      void api.stopWorker(workerId).then(refreshDeskAndSession);
     },
     dismissCoworker: (workerId: string) => {
-      void api.dismissCoworker(workerId).then(() => refreshDeskAndSession());
+      void api.dismissCoworker(workerId).then(refreshDeskAndSession);
     },
     handoffSession: () => {
-      const t = proj.activeThreadId;
-      void api.handoffSession(t).then(() => refreshDeskAndSession());
+      void api.handoffSession(proj.activeThreadId).then(refreshDeskAndSession);
     },
     cancelWorkflow: (wfId: string) => {
       void api.cancelWorkflow(wfId).then(async () => {

@@ -1,13 +1,45 @@
 "use client";
 
 import { memo, useCallback, useState } from "react";
-import type { DeskWorkerSummary } from "../../shared/session-protocol.js";
-import { useDeskStores, useSessionSlice, useUiSlice } from "../stores/desk-stores.js";
-import type { SidebarTopicEntry } from "../stores/desk-view-model.js";
+import type { AgentType } from "../../shared/agent-primitives.js";
+import type { DeskWorkerSummary, WorkerState } from "../../shared/session-protocol.js";
+import type { SidebarTopicEntry } from "../stores/desk-projection.js";
+import {
+  markDeskRender,
+  useDeskStores,
+  useFeedbackSlice,
+  useInspectorSlice,
+  useSessionSlice,
+  useUiSlice,
+} from "../stores/desk-stores.js";
 import type { ThemeMode } from "../stores/parsers.js";
-import { markDeskRender } from "../stores/store-cell.js";
-import { IconButton } from "../ui/icon-button.js";
+import { Badge, type BadgeTone, Button, IconButton } from "../ui/controls.js";
 import { Icon } from "../ui/icons.js";
+
+const AGENT_TYPE_LABEL: Readonly<Record<AgentType, string>> = {
+  general: "通用代理",
+  worker: "研发代理",
+  scout: "只读调研",
+  reviewer: "代码审阅",
+  tester: "测试验证",
+};
+
+const WORKER_STATE_META: Readonly<
+  Record<WorkerState, { readonly label: string; readonly tone: BadgeTone }>
+> = {
+  idle: { label: "待命", tone: "neutral" },
+  running: { label: "执行中", tone: "blue" },
+  waiting_user: { label: "待确认", tone: "amber" },
+  paused: { label: "已暂停", tone: "outline" },
+  done: { label: "已完成", tone: "green" },
+  stalled: { label: "异常停滞", tone: "red" },
+};
+
+const THEME_LABELS: Readonly<Record<ThemeMode, string>> = {
+  light: "亮色",
+  dark: "暗色",
+  system: "跟随系统",
+};
 
 function CoworkerRow({
   worker,
@@ -21,7 +53,7 @@ function CoworkerRow({
   readonly topicId: string;
   readonly active: boolean;
   readonly unread: boolean;
-  readonly onSelect: (workerId: string, topicId: string) => void;
+  readonly onSelect: (workerId: string, topicId?: string) => void;
   readonly onDismiss: (workerId: string) => void;
 }) {
   const isRunning = worker.workerState === "running";
@@ -74,9 +106,9 @@ function ProjectSection({
   readonly selectedTopicId: string;
   readonly unreadByWorkerId: ReadonlyMap<string, unknown>;
   readonly onSelectTopic: (topicId: string) => void;
-  readonly onSelectCoworker: (workerId: string, topicId: string) => void;
+  readonly onSelectCoworker: (workerId: string, topicId?: string) => void;
   readonly onDismissCoworker: (workerId: string) => void;
-  readonly onOpenTopicSettings: (topicId: string) => void;
+  readonly onOpenTopicSettings: (topicId: string | null) => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const isSelected = selectedTopicId === entry.topic.id && activeThreadId === "secretary";
@@ -143,12 +175,6 @@ function ProjectSection({
   );
 }
 
-const THEME_LABELS: Readonly<Record<ThemeMode, string>> = {
-  light: "亮色",
-  dark: "暗色",
-  system: "跟随系统",
-};
-
 export const SidebarNav = memo(function SidebarNav() {
   markDeskRender("SidebarNav");
   const stores = useDeskStores();
@@ -173,15 +199,11 @@ export const SidebarNav = memo(function SidebarNav() {
     (topicId: string) => stores.selectThread("secretary", topicId),
     [stores],
   );
-  const handleSelectCoworker = useCallback(
-    (workerId: string, topicId: string) => stores.selectThread(workerId, topicId),
-    [stores],
-  );
 
   return (
     <nav aria-label="长期主体导航" data-testid="desk-left-sidebar" className="desk-sb">
       <style href="ui-desk-sidebar" precedence="default">
-        {css}
+        {sidebarCss}
       </style>
       <div className="desk-sb__top">
         <div className="desk-sb__brand">
@@ -253,7 +275,7 @@ export const SidebarNav = memo(function SidebarNav() {
               selectedTopicId={selectedTopicId}
               unreadByWorkerId={unreadByWorkerId}
               onSelectTopic={handleSelectTopic}
-              onSelectCoworker={handleSelectCoworker}
+              onSelectCoworker={stores.selectThread}
               onDismissCoworker={stores.dismissCoworker}
               onOpenTopicSettings={stores.setEditingTopicId}
             />
@@ -280,7 +302,7 @@ export const SidebarNav = memo(function SidebarNav() {
                     selectedTopicId={selectedTopicId}
                     unreadByWorkerId={unreadByWorkerId}
                     onSelectTopic={handleSelectTopic}
-                    onSelectCoworker={handleSelectCoworker}
+                    onSelectCoworker={stores.selectThread}
                     onDismissCoworker={stores.dismissCoworker}
                     onOpenTopicSettings={stores.setEditingTopicId}
                   />
@@ -313,7 +335,150 @@ export const SidebarNav = memo(function SidebarNav() {
   );
 });
 
-const css = /* css */ `
+export function DeskTopbar() {
+  const stores = useDeskStores();
+  const activeThreadId = useSessionSlice((s) => s.activeThreadId);
+  const effectiveTopic = useSessionSlice((s) => s.effectiveTopic);
+  const activeWorker = useSessionSlice((s) => s.activeWorkerSummary);
+  const showReturnToSecretary = useSessionSlice((s) => s.returnToSecretary);
+  const sidebarOpen = useUiSlice((s) => s.sidebarOpen);
+  const inspectorOpen = useInspectorSlice((s) => s.open);
+  const inspectorTab = useInspectorSlice((s) => s.tab);
+  const busyActionId = useFeedbackSlice((s) => s.busyActionId);
+  const isSecretary = activeThreadId === "secretary";
+  const workerMeta = activeWorker ? WORKER_STATE_META[activeWorker.workerState] : null;
+  const filesActive = inspectorOpen && inspectorTab === "files";
+  const memoryActive = inspectorOpen && inspectorTab === "memory";
+
+  return (
+    <header
+      data-testid="desk-topbar"
+      data-active-thread={activeThreadId}
+      data-worker-state={activeWorker?.workerState}
+      className="desk-tb"
+    >
+      <style href="ui-desk-topbar" precedence="default">
+        {topbarCss}
+      </style>
+      <div className="desk-tb__left">
+        {!sidebarOpen ? (
+          <IconButton
+            icon={<Icon name="panel-left" size={14} />}
+            label="展开左侧导航栏 (⌘\)"
+            size="sm"
+            data-testid="expand-sidebar-btn"
+            onClick={stores.toggleSidebar}
+          />
+        ) : null}
+        {!isSecretary && showReturnToSecretary ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="return-to-secretary-btn"
+            icon={<Icon name="arrow-left" size={13} />}
+            onClick={() => stores.selectThread("secretary")}
+            className="desk-tb__back"
+          >
+            返回秘书
+          </Button>
+        ) : null}
+        {isSecretary ? (
+          <>
+            <h1 className="desk-tb__title">常驻秘书</h1>
+            {effectiveTopic ? (
+              <div className="desk-tb__crumb-group">
+                <button
+                  type="button"
+                  title={`当前项目：${effectiveTopic.title}（点击设置）`}
+                  onClick={() => stores.setEditingTopicId(effectiveTopic.id)}
+                  className="desk-tb__crumb"
+                >
+                  <span className="desk-tb__crumb-text">当前项目：{effectiveTopic.title}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="切回全局秘书"
+                  title="切回全局秘书"
+                  data-testid="topbar-clear-topic-btn"
+                  onClick={() => stores.selectTopic("")}
+                  className="desk-tb__crumb-clear"
+                >
+                  ×
+                </button>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {effectiveTopic ? (
+              <span className="desk-tb__project" title={effectiveTopic.title}>
+                {effectiveTopic.title} /
+              </span>
+            ) : null}
+            <h1 className="desk-tb__title" title={activeWorker?.name ?? "执行代理"}>
+              {activeWorker?.name ?? "执行代理"}
+            </h1>
+            {activeWorker ? (
+              <Badge tone="outline" className="desk-tb__agent-badge">
+                {AGENT_TYPE_LABEL[activeWorker.agentType]}
+              </Badge>
+            ) : null}
+            {workerMeta ? (
+              <Badge tone={workerMeta.tone} dot={activeWorker?.workerState === "running"}>
+                {workerMeta.label}
+              </Badge>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      <div className="desk-tb__right">
+        {activeWorker && activeWorker.workerState === "running" ? (
+          <Button
+            variant="danger"
+            size="sm"
+            data-testid="topbar-stop-worker-btn"
+            loading={busyActionId === activeWorker.id}
+            icon={<Icon name="stop" size={11} />}
+            onClick={() => stores.stopWorker(activeWorker.id)}
+          >
+            停止运行
+          </Button>
+        ) : null}
+
+        <Button
+          variant={filesActive ? "secondary" : "ghost"}
+          size="sm"
+          data-testid="toggle-workspace-btn"
+          aria-label="文件与变更"
+          title="文件与变更"
+          aria-pressed={filesActive}
+          icon={<Icon name="folder-open" size={13.5} />}
+          onClick={stores.inspector.toggleFiles}
+          className="desk-tb__inspector-btn"
+        >
+          文件与变更
+        </Button>
+
+        <Button
+          variant={memoryActive ? "secondary" : "ghost"}
+          size="sm"
+          data-testid="open-memory-drawer-btn"
+          aria-label="记忆与规则"
+          title="记忆与规则"
+          aria-pressed={memoryActive}
+          icon={<Icon name="book" size={13.5} />}
+          onClick={stores.inspector.toggleMemory}
+          className="desk-tb__inspector-btn"
+        >
+          记忆与规则
+        </Button>
+      </div>
+    </header>
+  );
+}
+
+const sidebarCss = /* css */ `
 .desk-sb { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 10px 8px 8px; color: var(--aui-ink); user-select: none; }
 .desk-sb__top { display: flex; flex-direction: column; gap: 2px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .desk-sb__brand { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 6px 4px; }
@@ -358,4 +523,30 @@ const css = /* css */ `
 .desk-sb__model { flex: 1 1 0%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--aui-font-mono); font-size: 10.5px; }
 .desk-sb__theme-btn { flex: 0 0 auto; flex-shrink: 0; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 7px; border: 0; border-radius: 5px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .desk-sb__theme-btn:hover { background: var(--aui-subtle); color: var(--aui-ink); }
+`;
+
+const topbarCss = /* css */ `
+.desk-tb { container-type: inline-size; container-name: topbar; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 44px; padding: 0 18px; border-bottom: 1px solid var(--border); background: var(--aui-canvas); overflow: hidden; flex: none; }
+.desk-tb__left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; flex: 1 1 0%; }
+.desk-tb__project { flex: 0 1 auto; min-width: 0; max-width: 168px; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; color: var(--aui-muted); white-space: nowrap; }
+.desk-tb__title { margin: 0; flex: 0 1 auto; min-width: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 600; color: var(--aui-ink-strong); }
+.desk-tb__crumb-group { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 240px; height: 22px; border-radius: 5px; background: var(--aui-subtle); overflow: hidden; }
+.desk-tb__crumb { flex: 1 1 auto; min-width: 0; height: 22px; padding: 0 7px; border: 0; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11.5px; cursor: pointer; overflow: hidden; }
+.desk-tb__crumb:hover { background: var(--aui-subtle-strong); color: var(--aui-ink); }
+.desk-tb__crumb-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desk-tb__crumb-clear { flex: 0 0 auto; width: 20px; height: 22px; padding: 0; border: 0; background: transparent; color: var(--aui-muted); font-size: 12.5px; line-height: 1; cursor: pointer; }
+.desk-tb__crumb-clear:hover { background: var(--aui-subtle-strong); color: var(--aui-ink-strong); }
+.desk-tb__back { flex: 0 0 auto; color: var(--aui-muted); }
+.desk-tb__right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; flex-shrink: 0; }
+@container topbar (max-width: 560px) {
+  .desk-tb { padding: 0 10px; gap: 8px; }
+  .desk-tb__left { gap: 6px; }
+  .desk-tb__inspector-btn { padding: 0 7px; }
+  .desk-tb__inspector-btn .ui-btnc__label { display: none; }
+  .desk-tb__agent-badge { display: none; }
+}
+@container topbar (max-width: 460px) {
+  .desk-tb__project { display: none; }
+  .desk-tb__crumb-group { max-width: 152px; }
+}
 `;

@@ -14,10 +14,10 @@ export type RewindCheckpointMode = z.infer<typeof rewindCheckpointModeSchema>;
 export const forkPromoteStrategySchema = z.enum(["adopt_branch_tree", "strict_patch"]);
 export type ForkPromoteStrategy = z.infer<typeof forkPromoteStrategySchema>;
 
-export const checkpointKindSchema = z.enum(["task_complete", "manual", "rewind_backup", "rewind"]);
+const checkpointKindSchema = z.enum(["task_complete", "manual", "rewind_backup", "rewind"]);
 export type CheckpointKind = z.infer<typeof checkpointKindSchema>;
 
-export const checkpointFileChangeKindSchema = z.enum(["added", "modified", "deleted"]);
+const checkpointFileChangeKindSchema = z.enum(["added", "modified", "deleted"]);
 
 export const checkpointFileChangeSchema = z.strictObject({
   path: safeNonblankText,
@@ -61,7 +61,7 @@ export const fileExplainEntrySchema = z.strictObject({
 });
 export type FileExplainEntry = z.infer<typeof fileExplainEntrySchema>;
 
-export const workspaceEntrySchema = z.strictObject({
+const workspaceEntrySchema = z.strictObject({
   path: safeNonblankText,
   name: safeNonblankText,
   kind: z.enum(["file", "dir"]),
@@ -71,7 +71,7 @@ export const workspaceEntrySchema = z.strictObject({
 });
 export type WorkspaceEntry = z.infer<typeof workspaceEntrySchema>;
 
-export const workspacePreviewSchema = z.discriminatedUnion("previewKind", [
+const workspacePreviewSchema = z.discriminatedUnion("previewKind", [
   z.strictObject({
     previewKind: z.literal("markdown"),
     path: safeNonblankText,
@@ -137,10 +137,10 @@ export const snapshotStatusSchema = z.enum([
 ]);
 export type SnapshotStatus = z.infer<typeof snapshotStatusSchema>;
 
-export const snapshotDiffChangeKindSchema = z.enum(["added", "modified", "deleted", "unchanged"]);
+const snapshotDiffChangeKindSchema = z.enum(["added", "modified", "deleted", "unchanged"]);
 export type SnapshotDiffChangeKind = z.infer<typeof snapshotDiffChangeKindSchema>;
 
-export const snapshotVerifyReceiptExcerptSchema = z.strictObject({
+const snapshotVerifyReceiptExcerptSchema = z.strictObject({
   receiptId: id,
   toolName: safeNonblankText,
   ok: z.boolean(),
@@ -163,7 +163,7 @@ export const deskSnapshotFileDiffResponseSchema = z.strictObject({
 });
 export type DeskSnapshotFileDiffResponse = z.infer<typeof deskSnapshotFileDiffResponseSchema>;
 
-export const rewindThreadCutSchema = z.strictObject({
+const rewindThreadCutSchema = z.strictObject({
   threadId: id,
   anchorMessageId: id.nullable(),
   keptMessageIds: z.array(id),
@@ -219,7 +219,7 @@ export const deskWorkspaceOpenResponseSchema = z.strictObject({
   path: nonblankText,
 });
 
-export const deskDirectoryEntrySchema = z.strictObject({
+const deskDirectoryEntrySchema = z.strictObject({
   name: nonblankText,
   path: nonblankText,
 });

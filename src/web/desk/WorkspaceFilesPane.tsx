@@ -1,17 +1,204 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
 import type { WorkspaceEntry, WorkspacePreview } from "../../shared/workspace-protocol.js";
-import { useDeskStores, useInspectorSlice, useSessionSlice } from "../stores/desk-stores.js";
-import type { FileTouchEntry } from "../stores/desk-update-router.js";
-import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../stores/parsers.js";
-import { Button } from "../ui/button.js";
+import type { FileTouchEntry } from "../stores/desk-projection.js";
+import {
+  type BranchDiffPreview,
+  useDeskStores,
+  useInspectorSlice,
+  useSessionSlice,
+} from "../stores/desk-stores.js";
+import {
+  buildWorkspaceHierarchy,
+  parseUnifiedDiffLines,
+  type WorkspaceHierarchyNode,
+} from "../stores/parsers.js";
+import { CodeBlock } from "../ui/code-block.js";
+import { Badge, Button, SegmentedControl } from "../ui/controls.js";
 import { Icon } from "../ui/icons.js";
-import { SegmentedControl } from "../ui/segmented-control.js";
 import { type TreeNode, TreeView } from "../ui/tree-view.js";
-import { DiffPreviewBody, SourcePreviewBody } from "./WorkspacePreviewViews.js";
 
+const DIFF_TRUNCATE_LIMIT = 400;
 type FileSubTab = "source" | "diff";
+
+function DiffPreviewBody({ diff }: { readonly diff: BranchDiffPreview }) {
+  const [expandedDiffKey, setExpandedDiffKey] = useState<string | null>(null);
+  const diffKey = `${diff.snapshotId}:${diff.path}:${diff.against}`;
+  const lines = useMemo(
+    () => (diff.data && !diff.data.isBinary ? parseUnifiedDiffLines(diff.data.unifiedDiff) : []),
+    [diff.data],
+  );
+  if (diff.loading) return <p className="desk-wfp__muted">正在读取分支文件差异…</p>;
+  if (diff.error) return <p className="desk-wfp__err">{diff.error}</p>;
+  if (!diff.data) return <p className="desk-wfp__muted">点击流内候选分支文件即可查看行级 Diff。</p>;
+
+  const truncated = expandedDiffKey !== diffKey && lines.length > DIFF_TRUNCATE_LIMIT;
+  const visibleLines = truncated ? lines.slice(0, DIFF_TRUNCATE_LIMIT) : lines;
+  const verify = diff.data.verifyReceiptExcerpt;
+  return (
+    <div
+      data-testid="branch-diff-view"
+      data-branch-key={diff.data.branchKey}
+      data-diff-change={diff.data.change}
+      data-diff-path={diff.data.path}
+      className="desk-wfp__diff"
+    >
+      <div className="desk-wfp__diff-head">
+        <Badge tone="blue">{diff.branchLabel}</Badge>
+        <code className="desk-wfp__path">{diff.data.path}</code>
+        <span data-testid="branch-diff-stats" className="desk-wfp__stats tabular-nums">
+          <span className="desk-wfp__add">+{diff.data.linesAdded}</span>
+          <span className="desk-wfp__del">-{diff.data.linesDeleted}</span>
+        </span>
+      </div>
+      {diff.data.isBinary ? (
+        <p data-testid="branch-diff-binary-notice" className="desk-wfp__muted">
+          二进制文件不支持文本行级 Diff，请参考门禁存根。
+        </p>
+      ) : (
+        <div
+          data-testid="branch-diff-lines"
+          data-quote-zone="diff"
+          data-quote-path={diff.data.path}
+          className="desk-wfp__diff-frame desk-scroll"
+        >
+          {visibleLines.map((line) => {
+            const quoteNum =
+              line.kind === "add" || line.kind === "del" || line.kind === "ctx"
+                ? line.newNum || line.oldNum
+                : "";
+            return (
+              <div
+                key={line.key}
+                data-diff-line={line.kind}
+                data-line-number={quoteNum || undefined}
+                className="desk-wfp__diff-line"
+              >
+                <span className="desk-wfp__ln tabular-nums">{line.oldNum}</span>
+                <span className="desk-wfp__ln tabular-nums">{line.newNum}</span>
+                <span className="desk-wfp__sig">{line.sigil}</span>
+                <span className="desk-wfp__tx">{line.text}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {truncated ? (
+        <button
+          type="button"
+          data-testid="diff-expand-remaining-btn"
+          onClick={() => setExpandedDiffKey(diffKey)}
+          className="desk-wfp__diff-more tabular-nums"
+        >
+          展开剩余 {lines.length - DIFF_TRUNCATE_LIMIT} 行
+        </button>
+      ) : null}
+      {verify ? (
+        <div
+          data-testid="branch-diff-verify-receipt"
+          data-verify-ok={verify.ok ? "true" : "false"}
+          className="desk-wfp__verify"
+        >
+          <div className="desk-wfp__verify-head">
+            <span>验证输出 · {verify.toolName}</span>
+            <Badge tone={verify.ok ? "green" : "red"}>{verify.ok ? "通过" : "未通过"}</Badge>
+          </div>
+          <pre className="desk-wfp__verify-pre desk-scroll">{verify.content || "(无输出)"}</pre>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function CsvTablePreview({ rows }: { readonly rows: readonly (readonly string[])[] }) {
+  const [head, ...body] = rows;
+  return (
+    <div className="desk-wfp__csv-wrap desk-scroll">
+      <table className="desk-wfp__csv">
+        {head ? (
+          <thead>
+            <tr>
+              {head.map((cell, idx) => (
+                <th key={`h-${String(idx)}-${cell}`}>{cell}</th>
+              ))}
+            </tr>
+          </thead>
+        ) : null}
+        <tbody>
+          {body.map((r, rIdx) => (
+            <tr key={`r-${String(rIdx)}-${r[0] ?? ""}`}>
+              {r.map((cell, cIdx) => (
+                <td key={`c-${String(rIdx)}-${String(cIdx)}`}>{cell}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function SourcePreviewBody({
+  preview,
+  objectUrl,
+  htmlText,
+  rawLoading,
+  highlightLine,
+  highlightEndLine,
+  highlightNonce,
+}: {
+  readonly preview: WorkspacePreview;
+  readonly objectUrl: string | null;
+  readonly htmlText: string;
+  readonly rawLoading: boolean;
+  readonly highlightLine?: number | undefined;
+  readonly highlightEndLine?: number | undefined;
+  readonly highlightNonce?: number | undefined;
+}) {
+  if (preview.previewKind === "markdown") {
+    return (
+      <div data-quote-zone="file" data-quote-path={preview.path} className="desk-prose">
+        <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>{preview.content}</Markdown>
+      </div>
+    );
+  }
+  if (preview.previewKind === "csv") return <CsvTablePreview rows={preview.rows} />;
+  if (preview.previewKind === "image") {
+    return rawLoading || !objectUrl ? (
+      <p className="desk-wfp__muted">加载图片中…</p>
+    ) : (
+      <img src={objectUrl} alt={preview.path} className="desk-wfp__img" />
+    );
+  }
+  if (preview.previewKind === "html") {
+    return rawLoading ? (
+      <p className="desk-wfp__muted">加载 HTML 预览中…</p>
+    ) : (
+      <iframe
+        sandbox="allow-scripts"
+        srcDoc={htmlText}
+        title={preview.path}
+        className="desk-wfp__iframe"
+      />
+    );
+  }
+  if (preview.previewKind === "json" || preview.previewKind === "text") {
+    return (
+      <CodeBlock
+        code={preview.content}
+        filename={preview.path}
+        highlightLine={highlightLine}
+        highlightEndLine={highlightEndLine}
+        highlightNonce={highlightNonce}
+      />
+    );
+  }
+  return <p className="desk-wfp__muted">二进制文件 ({preview.size} B)，请使用上方「原生打开」。</p>;
+}
 
 function mapHierarchyToTreeNodes(
   nodes: readonly WorkspaceHierarchyNode[],
@@ -195,7 +382,7 @@ export function WorkspaceFilesPane() {
   return (
     <div data-testid="workspace-sidebar" className="desk-wfp">
       <style href="ui-desk-workspace-files" precedence="default">
-        {css}
+        {workspaceFilesCss}
       </style>
       <div className="desk-wfp__pathbar">
         <code className="desk-wfp__rootpath" title={workspacePath}>
@@ -276,7 +463,7 @@ export function WorkspaceFilesPane() {
   );
 }
 
-const css = /* css */ `
+const workspaceFilesCss = /* css */ `
 .desk-wfp { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .desk-wfp__pad { padding: 16px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
 .desk-wfp__pathbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px; border-bottom: 0.5px solid var(--aui-border); background: var(--aui-subtle); }

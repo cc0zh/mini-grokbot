@@ -2,7 +2,7 @@
 
 import type { CSSProperties } from "react";
 
-export type IconName =
+type IconName =
   | "inbox"
   | "clock"
   | "plus"
@@ -47,14 +47,6 @@ export type IconName =
   | "archive"
   | "copy"
   | "image";
-
-export interface IconProps {
-  readonly name: IconName;
-  readonly size?: number | undefined;
-  readonly strokeWidth?: number | undefined;
-  readonly className?: string | undefined;
-  readonly style?: CSSProperties | undefined;
-}
 
 const ICON_PATHS: Readonly<Record<IconName, readonly string[]>> = {
   inbox: [
@@ -176,7 +168,19 @@ const ICON_PATHS: Readonly<Record<IconName, readonly string[]>> = {
   ],
 };
 
-export function Icon({ name, size = 15, strokeWidth = 1.65, className, style }: IconProps) {
+export function Icon({
+  name,
+  size = 15,
+  strokeWidth = 1.65,
+  className,
+  style,
+}: {
+  readonly name: IconName;
+  readonly size?: number | undefined;
+  readonly strokeWidth?: number | undefined;
+  readonly className?: string | undefined;
+  readonly style?: CSSProperties | undefined;
+}) {
   const paths = ICON_PATHS[name];
   const resolvedSize = size > 0 ? size : 15;
   const resolvedStroke = strokeWidth > 0 ? strokeWidth : 1.65;

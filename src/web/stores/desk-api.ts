@@ -34,7 +34,7 @@ import {
   deskRewindCheckpointResponseSchema,
   type RewindCheckpointMode,
 } from "../../shared/workspace-protocol.js";
-import { type DeskSseCursor, evaluateSseCursorFrame } from "./web-projection-kernel.js";
+import { type DeskSseCursor, evaluateSseCursorFrame } from "./desk-projection.js";
 
 export type DeskRewindPreview = z.infer<typeof deskRewindCheckpointPreviewSchema>;
 export type BrowseDirectoriesResult = DeskActionResult<"browse_directories">;
@@ -47,12 +47,12 @@ export type DeskUpdateTopicPatch = {
   archived?: boolean;
 };
 
-export interface DeskEventStreamHandlers {
+type DeskEventStreamHandlers = {
   getCursor: () => DeskSseCursor | null;
   setCursor: (cursor: DeskSseCursor | null) => void;
   onEvent: (frame: DeskSsePayload) => void;
   onResyncRequired: () => Promise<void> | void;
-}
+};
 
 export class DeskHttpError extends Error {
   constructor(
@@ -111,7 +111,6 @@ async function consumeSseResponse(
     if (!dataLines.length) return true;
     const check = evaluateSseCursorFrame(handlers.getCursor(), frameId);
     if (!check.accept) return true;
-    // Unknown events are forward compatible. Invalid known events require a new snapshot.
     if (Object.hasOwn(deskSseEvents, eventName)) {
       let frame: DeskSsePayload;
       try {

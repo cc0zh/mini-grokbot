@@ -68,11 +68,11 @@ import {
 } from "../workspace/checkpoints.js";
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { isBoundWorkspaceDir, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
+import { createDeskOperations, dispatchWorker } from "./desk-operations.js";
 import {
-  createDeskOperations,
-  dispatchWorker,
+  createSessionCheckpointOperations,
   settleForkedCoworkerTurnOp,
-} from "./desk-operations.js";
+} from "./session-checkpoints.js";
 import { DispatchPolicy, FailurePolicy, sessionEnvironment } from "./session-policies.js";
 import { applySessionCompactionRoll, formatDeskDispatchEnvelope } from "./session-prompts.js";
 import {
@@ -96,6 +96,7 @@ import {
   type SkillAssignmentTracker,
   SkillPolicy,
 } from "./session-skills.js";
+import { getSnapshotFileDiffOp } from "./session-snapshots.js";
 import {
   createSessionStore,
   isMessageExcludedByRewind,
@@ -886,6 +887,7 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
   const defaultWorkspacesDir = options.defaultWorkspacesDir ?? null;
 
   let boundDeskOps: ReturnType<typeof createDeskOperations> | null = null;
+  let boundCheckpointOps: ReturnType<typeof createSessionCheckpointOperations> | null = null;
   let boundWorkflowRunner: SessionWorkflowController | null = null;
   let boundSettleTurn: ((threadId: string, status: string) => Promise<boolean>) | null = null;
 
@@ -923,11 +925,8 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
       emitUpdate,
       env: cleanEnv,
       defaultWorkspacesDir,
-      globalMemoryDir,
-      liveHandles,
       memory,
       workflows,
-      getWorkflowController: () => boundWorkflowRunner,
       schedules,
       snapshots,
       skillSessions,
@@ -936,7 +935,23 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
       runGuarded: hooks.runGuarded,
       spawnDelegatedTurn: hooks.spawnDelegatedTurn,
     });
+    const checkpointOps = createSessionCheckpointOperations({
+      store,
+      emitUpdate,
+      env: cleanEnv,
+      globalMemoryDir,
+      liveHandles,
+      memory,
+      getWorkflowController: () => boundWorkflowRunner,
+      snapshots,
+      skillSessions,
+      isClosed: hooks.isClosed,
+      drainMailbox: hooks.drainMailbox,
+      runGuarded: hooks.runGuarded,
+      spawnDelegatedTurn: hooks.spawnDelegatedTurn,
+    });
     boundDeskOps = deskOps;
+    boundCheckpointOps = checkpointOps;
     boundWorkflowRunner = workflowRunner;
     boundSettleTurn = async (threadId, status) => {
       const handledBySubagent = await subagents.settleSubagentTurn(threadId, status);
@@ -2067,6 +2082,10 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
       if (!boundDeskOps) throw new Error("Session roles have not been bound to engine");
       return boundDeskOps;
     },
+    getCheckpointOps: () => {
+      if (!boundCheckpointOps) throw new Error("Session roles have not been bound to engine");
+      return boundCheckpointOps;
+    },
     getWorkflowRunner: () => {
       if (!boundWorkflowRunner) throw new Error("Session roles have not been bound to engine");
       return boundWorkflowRunner;
@@ -2353,6 +2372,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
   });
 
   const deskOps = boundRoles.getDeskOps();
+  const checkpointOps = boundRoles.getCheckpointOps();
   const workflowRunner = boundRoles.getWorkflowRunner();
   const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
   const reconcileOrphansOnStartup = () =>
@@ -2389,13 +2409,13 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     getDeskSnapshot: deskOps.getDeskSnapshot,
     getSessionSnapshot: deskOps.getSessionSnapshot,
     getStageLoopView: deskOps.getStageLoopView,
-    listCheckpoints: deskOps.listCheckpoints,
-    explainFile: deskOps.explainFile,
-    getSnapshotFileDiff: deskOps.getSnapshotFileDiff,
-    rewindCheckpoint: deskOps.rewindCheckpoint,
-    forkCheckpoint: deskOps.forkCheckpoint,
-    promoteFork: deskOps.promoteFork,
-    discardFork: deskOps.discardFork,
+    listCheckpoints: checkpointOps.listCheckpoints,
+    explainFile: checkpointOps.explainFile,
+    getSnapshotFileDiff: (input) => getSnapshotFileDiffOp({ store, snapshots }, input),
+    rewindCheckpoint: checkpointOps.rewindCheckpoint,
+    forkCheckpoint: checkpointOps.forkCheckpoint,
+    promoteFork: checkpointOps.promoteFork,
+    discardFork: checkpointOps.discardFork,
     collectSessionContext: deskOps.collectSessionContext,
     createTopic: deskOps.createTopic,
     updateTopic: deskOps.updateTopic,
