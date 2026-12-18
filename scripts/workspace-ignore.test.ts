@@ -58,6 +58,7 @@ it("keeps nested Git exclusions, mandatory guards and tree hashes identical acro
       "only-dir",
       "aX.txt",
       "case.ts",
+      "pkg/foo.sqlite.test.ts",
     ];
     for (const file of visible.slice(3)) put(file);
     const hidden = [
@@ -76,6 +77,7 @@ it("keeps nested Git exclusions, mandatory guards and tree hashes identical acro
       "pkg/state.sqlite-wal",
       "pkg/state.sqlite-shm",
       "pkg/state.sqlite-journal",
+      "pkg/other.SQLITE-WAL",
       ...[".desk", ".git", ".venv", "node_modules", ".mgb-tmp", "a.traces"].map(
         (d) => `pkg/${d}/keep.log`,
       ),
@@ -108,7 +110,7 @@ it("keeps nested Git exclusions, mandatory guards and tree hashes identical acro
     expect(computeHostWorkspaceTreeSha256(root)).toBe(computeManifestTreeSha256(manifest));
     expect(findWorkspaceFiles(root, { pattern: "*.TS" })).toMatchObject({
       ok: true,
-      files: [{ path: "case.ts" }],
+      files: [{ path: "case.ts" }, { path: "pkg/foo.sqlite.test.ts" }],
     });
     expect(SnapshotMergePolicy.matchesWriteScope("case.ts", ["*.TS"])).toBe(false);
   } finally {

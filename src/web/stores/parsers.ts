@@ -1,3 +1,4 @@
+import { formatPatch, OMIT_HEADERS, parsePatch, type StructuredPatch } from "diff";
 import {
   ATTACHMENT_TAG_SOURCE,
   MAX_MESSAGE_ATTACHMENTS,
@@ -65,7 +66,6 @@ const DISPATCH_ENVELOPE_RE = /^<desk-dispatch\s+([^>]*)>([\s\S]*?)<\/desk-dispat
 const UPDATES_ENVELOPE_RE = /^<desk-updates(\b[^>]*)>([\s\S]*?)<\/desk-updates>$/;
 const UPDATE_ITEM_RE = /<update\s+([^>]*)>([\s\S]*?)<\/update>/g;
 const XML_ATTR_RE = /([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"/g;
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
 function unescapeXml(value: string): string {
   return value
@@ -252,97 +252,58 @@ function expandLeadingTabs(text: string): string {
   return text.replace(/^[ \t]+/, (lead) => lead.replace(/\t/g, "  "));
 }
 
-function flushDiffHunk(chunk: ParsedDiffLine[], out: ParsedDiffLine[]): void {
-  const indents = chunk
-    .filter((l) => l.text.trim().length > 0)
-    .map((l) => {
-      const expanded = expandLeadingTabs(l.text);
-      return expanded.length - expanded.trimStart().length;
-    });
-  const strip = indents.length > 0 ? Math.min(...indents) : 0;
-  if (strip === 0) {
-    out.push(...chunk);
-  } else {
-    for (const line of chunk) {
-      out.push(
-        line.text.trim() ? { ...line, text: expandLeadingTabs(line.text).slice(strip) } : line,
-      );
-    }
-  }
-  chunk.length = 0;
-}
-
 export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
   if (!unifiedDiff.trim()) return [];
-  const parsed: ParsedDiffLine[] = [];
-  const hunkBuf: ParsedDiffLine[] = [];
-  let oldCursor = 0;
-  let newCursor = 0;
-  let seq = 0;
+  let files: StructuredPatch[];
+  try {
+    files = parsePatch(unifiedDiff.replaceAll("\r\n", "\n"));
+  } catch {
+    // Never attach source line numbers to a malformed or incomplete patch.
+    return [];
+  }
+  const rows: ParsedDiffLine[] = [];
+  function append(
+    kind: ParsedDiffLine["kind"],
+    text: string,
+    oldNum = "",
+    newNum = "",
+    sigil = "",
+  ) {
+    rows.push({ key: `${kind}:${rows.length + 1}`, kind, text, oldNum, newNum, sigil });
+  }
+  for (const file of files) {
+    if (file.oldFileName !== undefined) append("meta", `--- ${file.oldFileName}`);
+    if (file.newFileName !== undefined) append("meta", `+++ ${file.newFileName}`);
+    for (const hunk of file.hunks) {
+      let oldLine = hunk.oldStart;
+      let newLine = hunk.newStart;
+      const heading = formatPatch({ ...file, hunks: [{ ...hunk, lines: [] }] }, OMIT_HEADERS);
+      append("hunk", heading.trimEnd(), "…", "…");
 
-  for (const raw of unifiedDiff.split("\n")) {
-    seq += 1;
-    if (/^(?:---|\+\+\+) /.test(raw)) {
-      flushDiffHunk(hunkBuf, parsed);
-      parsed.push({
-        key: `meta:${seq}`,
-        kind: "meta",
-        oldNum: "",
-        newNum: "",
-        sigil: "",
-        text: raw,
-      });
-    } else if (raw.startsWith("@@ ")) {
-      flushDiffHunk(hunkBuf, parsed);
-      const match = HUNK_HEADER_RE.exec(raw);
-      if (match) {
-        oldCursor = Number(match[1]);
-        newCursor = Number(match[2]);
+      const indent = hunk.lines.reduce((min, line) => {
+        if (!min || line.startsWith("\\")) return min;
+        const text = expandLeadingTabs(line.slice(1));
+        return text.trim() ? Math.min(min, text.length - text.trimStart().length) : min;
+      }, Infinity);
+      for (const line of hunk.lines) {
+        if (line.startsWith("\\")) {
+          append("meta", line);
+          continue;
+        }
+        const sigil = line[0] ?? " ";
+        const kind = sigil === "+" ? "add" : sigil === "-" ? "del" : "ctx";
+        const text = line.slice(1);
+        append(
+          kind,
+          indent && text.trim() ? expandLeadingTabs(text).slice(indent) : text,
+          kind === "add" ? "" : String(oldLine++),
+          kind === "del" ? "" : String(newLine++),
+          sigil,
+        );
       }
-      parsed.push({
-        key: `hunk:${seq}`,
-        kind: "hunk",
-        oldNum: "…",
-        newNum: "…",
-        sigil: "",
-        text: raw,
-      });
-    } else if (raw.startsWith("+")) {
-      const n = newCursor > 0 ? String(newCursor++) : "";
-      hunkBuf.push({
-        key: `add:${seq}`,
-        kind: "add",
-        oldNum: "",
-        newNum: n,
-        sigil: "+",
-        text: raw.slice(1),
-      });
-    } else if (raw.startsWith("-")) {
-      const o = oldCursor > 0 ? String(oldCursor++) : "";
-      hunkBuf.push({
-        key: `del:${seq}`,
-        kind: "del",
-        oldNum: o,
-        newNum: "",
-        sigil: "-",
-        text: raw.slice(1),
-      });
-    } else {
-      const o = oldCursor > 0 ? String(oldCursor++) : "";
-      const n = newCursor > 0 ? String(newCursor++) : "";
-      const text = raw.startsWith(" ") ? raw.slice(1) : raw;
-      hunkBuf.push({
-        key: `ctx:${seq}`,
-        kind: "ctx",
-        oldNum: o,
-        newNum: n,
-        sigil: " ",
-        text,
-      });
     }
   }
-  flushDiffHunk(hunkBuf, parsed);
-  return parsed;
+  return rows;
 }
 
 export function buildWorkspaceHierarchy(entries: readonly WorkspaceEntry[]): {

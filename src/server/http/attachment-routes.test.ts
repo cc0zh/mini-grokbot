@@ -30,6 +30,45 @@ function createNarrowAttachmentApp(token: string) {
 }
 
 describe("attachment-routes HTTP binary/base64 guards & workspace vision file reading", () => {
+  it("checks binary, JSON and data URI MIME claims before writing to the CAS", async () => {
+    const token = "mime-check";
+    const { app, cas } = createNarrowAttachmentApp(token);
+    const png = makeRealPng(4, 6);
+    const sha = createHash("sha256").update(png).digest("hex");
+    const dataBase64 = png.toString("base64");
+    const upload = (type: string, body: BodyInit) =>
+      app.request("/api/v1/desk/attachments", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": type },
+        body,
+      });
+    for (const res of [
+      await upload("image/gif", new Uint8Array(png)),
+      await upload("image/svg+xml", new Uint8Array(png)),
+      await upload("application/json", JSON.stringify({ mimeType: "image/jpeg", dataBase64 })),
+      await upload(
+        "application/json",
+        JSON.stringify({
+          mimeType: "image/png",
+          dataBase64: `data:image/webp;base64,${dataBase64}`,
+        }),
+      ),
+    ]) {
+      expect(res.status).toBe(400);
+      expect((await res.json()).error.code).toBe("unsupported_image_format");
+    }
+    const badBase64 = await upload(
+      "application/json",
+      JSON.stringify({ dataBase64: `${dataBase64}!!!!` }),
+    );
+    expect(badBase64.status).toBe(400);
+    expect((await badBase64.json()).error.code).toBe("invalid_request");
+    expect(cas.has(sha)).toBe(false);
+    const ok = await upload("IMAGE/PNG; charset=binary", new Uint8Array(png));
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).sha256).toBe(sha);
+  });
+
   it("handles binary & JSON Base64 uploads/downloads and rejects 401, SVG/forged magic 400, >2000px 400, >MAX_IMAGE_RAW_BYTES 413, and unknown/malformed SHA", async () => {
     const token = "att-routes-token-1";
     const { app } = createNarrowAttachmentApp(token);

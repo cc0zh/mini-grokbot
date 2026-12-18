@@ -705,6 +705,18 @@ export function readWorkspaceFileRange(
   };
 }
 
+export function readFilePrefix(absPath: string, limit: number): Buffer {
+  if (limit <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(limit);
+  const fd = openSync(absPath, "r");
+  try {
+    const read = readSync(fd, buf, 0, limit, 0);
+    return buf.subarray(0, read);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function readWorkspaceRawFile(
   rootDir: string,
   rawRelPath: string,
@@ -725,23 +737,10 @@ export function readWorkspaceRawFile(
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
   if (!st?.isFile()) return { ok: false, code: "file_not_found" };
   const ext = path.extname(resolved.relPath).toLowerCase();
-  let bytes: Buffer;
-  if (options?.maxBytes !== undefined) {
-    const cap = Math.min(st.size, Math.max(0, options.maxBytes));
-    const buf = Buffer.allocUnsafe(cap);
-    let readLen = 0;
-    if (cap > 0) {
-      const fd = openSync(resolved.absPath, "r");
-      try {
-        readLen = readSync(fd, buf, 0, cap, 0);
-      } finally {
-        closeSync(fd);
-      }
-    }
-    bytes = readLen === cap ? buf : buf.subarray(0, readLen);
-  } else {
-    bytes = readFileSync(resolved.absPath);
-  }
+  const bytes =
+    options?.maxBytes === undefined
+      ? readFileSync(resolved.absPath)
+      : readFilePrefix(resolved.absPath, Math.min(st.size, options.maxBytes));
   return {
     ok: true,
     path: resolved.relPath,

@@ -117,9 +117,10 @@ export function registerAttachmentRoutes(
         413,
       );
     }
-    const isJson = (c.req.header("content-type") || "").toLowerCase().includes("application/json");
+    const contentType = c.req.header("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    let declared: { mimeType?: string | undefined; dataBase64?: string };
     let rawBytes: Uint8Array | null = null;
-    if (isJson) {
+    if (contentType === "application/json") {
       const body = await parseJsonBody(c.req, ep.deskUploadAttachment.request.body, {
         rejectRaw: isOversizedBase64Object,
       });
@@ -140,8 +141,10 @@ export function registerAttachmentRoutes(
           400,
         );
       }
+      declared = body.data;
       rawBytes = ImagePolicy.decodeBase64Payload(body.data.dataBase64);
     } else {
+      declared = { mimeType: contentType === "application/octet-stream" ? undefined : contentType };
       const ab = await c.req.arrayBuffer().catch(() => null);
       rawBytes = ab ? new Uint8Array(ab) : null;
     }
@@ -151,7 +154,7 @@ export function registerAttachmentRoutes(
         400,
       );
     }
-    const inspected = ImagePolicy.inspectRasterImage(rawBytes);
+    const inspected = ImagePolicy.inspectRasterImage(rawBytes, rawBytes.byteLength, declared);
     if (!inspected.ok) {
       return inspected.code === "image_too_large"
         ? c.json(

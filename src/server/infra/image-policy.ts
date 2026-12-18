@@ -1,3 +1,4 @@
+import { imageSize } from "image-size";
 import {
   ATTACHMENT_TAG_SOURCE,
   MAX_IMAGE_DIMENSION,
@@ -37,193 +38,89 @@ type RasterImageInspection =
       readonly reason: string;
     };
 
-const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const JPEG_SIGNATURE = "\xff\xd8\xff";
+const BASE64_DATA_URI = /^data:([^,;]*)(?:;[^,;]+)*;base64,/i;
 
-function byteAt(bytes: Uint8Array, idx: number): number {
-  return Number(bytes[idx]);
-}
-
-function readAscii(bytes: Uint8Array, start: number, end: number): string {
-  const limit = Math.min(end, bytes.byteLength);
-  let out = "";
-  for (let i = start; i < limit; i += 1) {
-    out += String.fromCharCode(byteAt(bytes, i));
+// The dimension probe is intentionally permissive. These extra signature
+// checks only reject malformed inputs that would otherwise pass the probe.
+const RASTER_FORMATS = new Map<
+  string,
+  {
+    mimeType: RasterImageMimeType;
+    valid?: (input: Buffer) => boolean;
   }
-  return out;
-}
-
-function readU16BE(bytes: Uint8Array, offset: number): number {
-  return (byteAt(bytes, offset) << 8) | byteAt(bytes, offset + 1);
-}
-
-function readU16LE(bytes: Uint8Array, offset: number): number {
-  return byteAt(bytes, offset) | (byteAt(bytes, offset + 1) << 8);
-}
-
-function readU24LE(bytes: Uint8Array, offset: number): number {
-  return (
-    byteAt(bytes, offset) | (byteAt(bytes, offset + 1) << 8) | (byteAt(bytes, offset + 2) << 16)
-  );
-}
-
-function readU32BE(bytes: Uint8Array, offset: number): number {
-  return (
-    byteAt(bytes, offset) * 0x1000000 +
-    ((byteAt(bytes, offset + 1) << 16) |
-      (byteAt(bytes, offset + 2) << 8) |
-      byteAt(bytes, offset + 3))
-  );
-}
-
-function hasPrefix(bytes: Uint8Array, sig: readonly number[]): boolean {
-  if (bytes.byteLength < sig.length) return false;
-  for (let i = 0; i < sig.length; i += 1) {
-    if (bytes[i] !== sig[i]) return false;
-  }
-  return true;
-}
-
-function parsePngHeader(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 24 || !hasPrefix(bytes, PNG_SIG)) return null;
-  if (readU32BE(bytes, 8) !== 13 || readAscii(bytes, 12, 16) !== "IHDR") return null;
-  return {
-    mimeType: "image/png",
-    width: readU32BE(bytes, 16),
-    height: readU32BE(bytes, 20),
-  };
-}
-
-function parseGifHeader(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 10) return null;
-  const sig = readAscii(bytes, 0, 6);
-  if (sig !== "GIF87a" && sig !== "GIF89a") return null;
-  return {
-    mimeType: "image/gif",
-    width: readU16LE(bytes, 6),
-    height: readU16LE(bytes, 8),
-  };
-}
-
-function parseWebpVp8(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 30 || ((bytes[20] ?? 1) & 1) !== 0) return null;
-  if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null;
-  return {
-    mimeType: "image/webp",
-    width: readU16LE(bytes, 26) & 0x3fff,
-    height: readU16LE(bytes, 28) & 0x3fff,
-  };
-}
-
-function parseWebpVp8L(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 25 || bytes[20] !== 0x2f) return null;
-  const b0 = byteAt(bytes, 21);
-  const b1 = byteAt(bytes, 22);
-  const b2 = byteAt(bytes, 23);
-  const b3 = byteAt(bytes, 24);
-  return {
-    mimeType: "image/webp",
-    width: (b0 | ((b1 & 0x3f) << 8)) + 1,
-    height: ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10)) + 1,
-  };
-}
-
-function parseWebpVp8X(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 30) return null;
-  return {
-    mimeType: "image/webp",
-    width: readU24LE(bytes, 24) + 1,
-    height: readU24LE(bytes, 27) + 1,
-  };
-}
-
-function parseWebpHeader(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 25) return null;
-  if (readAscii(bytes, 0, 4) !== "RIFF" || readAscii(bytes, 8, 12) !== "WEBP") return null;
-  const chunk = readAscii(bytes, 12, 16);
-  if (chunk === "VP8 ") return parseWebpVp8(bytes);
-  if (chunk === "VP8L") return parseWebpVp8L(bytes);
-  if (chunk === "VP8X") return parseWebpVp8X(bytes);
-  return null;
-}
-
-function isJpegSofMarker(marker: number): boolean {
-  return marker === 0xc0 || marker === 0xc1 || marker === 0xc2;
-}
-
-function isJpegStandaloneMarker(marker: number): boolean {
-  return marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8);
-}
-
-function stepJpegSegment(
-  bytes: Uint8Array,
-  startOffset: number,
-):
-  | { readonly done: true; readonly header: ParsedRasterHeader | null }
-  | { readonly done: false; readonly nextOffset: number } {
-  let offset = startOffset;
-  if (bytes[offset] !== 0xff) return { done: true, header: null };
-  while (offset < bytes.byteLength && bytes[offset] === 0xff) offset += 1;
-  if (offset >= bytes.byteLength) return { done: true, header: null };
-  const marker = bytes[offset] ?? 0;
-  offset += 1;
-  if (marker === 0xd9 || marker === 0xda) return { done: true, header: null };
-  if (isJpegStandaloneMarker(marker)) return { done: false, nextOffset: offset };
-  if (offset + 2 > bytes.byteLength) return { done: true, header: null };
-  const segLen = readU16BE(bytes, offset);
-  if (segLen < 2) return { done: true, header: null };
-  if (isJpegSofMarker(marker)) {
-    if (segLen < 7 || offset + 7 > bytes.byteLength) return { done: true, header: null };
-    return {
-      done: true,
-      header: {
-        mimeType: "image/jpeg",
-        height: readU16BE(bytes, offset + 3),
-        width: readU16BE(bytes, offset + 5),
+>([
+  [
+    "png",
+    {
+      mimeType: "image/png",
+      valid: (input) => input.toString("hex", 0, 16) === "89504e470d0a1a0a0000000d49484452",
+    },
+  ],
+  [
+    "jpg",
+    {
+      mimeType: "image/jpeg",
+      valid: (input) => {
+        const jpeg = input.toString("latin1");
+        // A frame must precede the scan/end markers. Its size must cover
+        // the length, precision and both dimensions (at least seven bytes).
+        const frame = /\xff(?:[\xc0-\xc2](..)|[\xda\xd9])/s.exec(jpeg)?.[1];
+        return jpeg.startsWith(JPEG_SIGNATURE) && !!frame && frame >= "\0\x07";
       },
-    };
-  }
-  if (offset + segLen > bytes.byteLength) return { done: true, header: null };
-  return { done: false, nextOffset: offset + segLen };
-}
-
-function parseJpegHeader(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
-    return null;
-  }
-  let offset = 2;
-  while (offset < bytes.byteLength) {
-    const step = stepJpegSegment(bytes, offset);
-    if (step.done) return step.header;
-    offset = step.nextOffset;
-  }
-  return null;
-}
+    },
+  ],
+  ["gif", { mimeType: "image/gif" }],
+  [
+    "webp",
+    {
+      mimeType: "image/webp",
+      valid: (input) => {
+        const chunk = input.toString("latin1", 12, 16);
+        return (
+          (chunk !== "VP8L" || input[20] === 0x2f) &&
+          (chunk !== "VP8 " ||
+            ((input[20] ?? 1) % 2 === 0 && input.toString("hex", 23, 26) === "9d012a"))
+        );
+      },
+    },
+  ],
+]);
 
 function looksLikeSvgText(bytes: Uint8Array): boolean {
-  const probeLen = Math.min(bytes.byteLength, 1024);
-  if (probeLen === 0) return false;
-  for (let i = 0; i < probeLen; i += 1) {
-    if (bytes[i] === 0) return false;
-  }
-  const start =
-    probeLen >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-  const head = readAscii(bytes, start, probeLen).trimStart().toLowerCase();
+  const probe = bytes.subarray(0, 1024);
+  if (probe.includes(0)) return false;
+  const head = new TextDecoder().decode(probe).trimStart().toLowerCase();
   return head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"));
 }
 
 function parseRasterHeader(bytes: Uint8Array): ParsedRasterHeader | null {
-  if (looksLikeSvgText(bytes)) return null;
-  return (
-    parsePngHeader(bytes) ??
-    parseJpegHeader(bytes) ??
-    parseWebpHeader(bytes) ??
-    parseGifHeader(bytes)
-  );
+  const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let size: ReturnType<typeof imageSize>;
+  try {
+    size = imageSize(bytes);
+  } catch {
+    if (input.toString("latin1", 0, 3) !== JPEG_SIGNATURE) return null;
+    // JPEG permits FF fill before the frame marker. Retry only the metadata
+    // probe on a normalized copy so hashing and storage see the original bytes.
+    const raw = input.toString("latin1");
+    const normalized = raw.replace(/(?<!\xff)\xff{2,}(?=[\xc0-\xc2])/g, "\xff");
+    if (normalized === raw) return null;
+    try {
+      size = imageSize(Buffer.from(normalized, "latin1"));
+    } catch {
+      return null;
+    }
+  }
+  const format = RASTER_FORMATS.get(size.type ?? "");
+  if (!format || (format.valid && !format.valid(input))) return null;
+  return { mimeType: format.mimeType, width: size.width, height: size.height };
 }
 
 function inspectRasterImage(
   bytes: Uint8Array,
   totalByteLength = bytes.byteLength,
+  declared?: { mimeType?: string | undefined; dataBase64?: string | undefined },
 ): RasterImageInspection {
   if (totalByteLength <= 0 || bytes.byteLength <= 0) {
     return {
@@ -270,6 +167,20 @@ function inspectRasterImage(
       reason: `Invalid raster dimensions ${width}x${height}`,
     };
   }
+  const embedded =
+    declared?.dataBase64 && BASE64_DATA_URI.exec(declared.dataBase64.trimStart())?.[1];
+  if (
+    [declared?.mimeType, embedded].some((type) => type && type.trim().toLowerCase() !== mimeType)
+  ) {
+    return {
+      ok: false,
+      code: "unsupported_image_format",
+      matchedRasterHeader: false,
+      isSvgText: false,
+      bytes: totalByteLength,
+      reason: "Declared image MIME type does not match the raster header",
+    };
+  }
   const pixels = width * height;
   if (pixels > MAX_IMAGE_PIXELS || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
     return {
@@ -310,36 +221,11 @@ function inspectRasterImage(
   };
 }
 
-const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_LOOKUP = (() => {
-  const table = new Int16Array(128).fill(-1);
-  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
-    table[BASE64_ALPHABET.charCodeAt(i)] = i;
-  }
-  return table;
-})();
-
 function decodeBase64Payload(raw: string): Uint8Array | null {
-  const trimmed = raw.trim();
-  const commaIdx = trimmed.startsWith("data:") ? trimmed.indexOf(",") : -1;
-  const body = (commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : trimmed).replace(/\s+/g, "");
-  if (body.length === 0 || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) {
-    return null;
-  }
-  const pad = body.endsWith("==") ? 2 : body.endsWith("=") ? 1 : 0;
-  const out = new Uint8Array((body.length / 4) * 3 - pad);
-  let outIdx = 0;
-  for (let i = 0; i < body.length; i += 4) {
-    const a = BASE64_LOOKUP[body.charCodeAt(i)] ?? 0;
-    const b = BASE64_LOOKUP[body.charCodeAt(i + 1)] ?? 0;
-    const c = body.charCodeAt(i + 2) === 61 ? 0 : (BASE64_LOOKUP[body.charCodeAt(i + 2)] ?? 0);
-    const d = body.charCodeAt(i + 3) === 61 ? 0 : (BASE64_LOOKUP[body.charCodeAt(i + 3)] ?? 0);
-    const triple = (a << 18) | (b << 12) | (c << 6) | d;
-    out[outIdx++] = (triple >> 16) & 0xff;
-    if (outIdx < out.length) out[outIdx++] = (triple >> 8) & 0xff;
-    if (outIdx < out.length) out[outIdx++] = triple & 0xff;
-  }
-  return out;
+  const body = raw.trim().replace(BASE64_DATA_URI, "").replace(/\s+/g, "");
+  if (!body || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) return null;
+  const bytes = Buffer.from(body, "base64");
+  return bytes.toString("base64") === body ? bytes : null;
 }
 
 function resolveVisionSupport(env: {

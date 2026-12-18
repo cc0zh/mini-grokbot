@@ -189,9 +189,56 @@ describe("src/web/stores projection, parsers, message-formatters, and image-norm
     }
   });
 
+  it("projects patch lines per hunk without counting headers or missing-newline markers", () => {
+    const lines = parseUnifiedDiffLines(
+      [
+        "--- a/demo.ts",
+        "+++ b/demo.ts",
+        "@@ -1 +1 @@",
+        "--- old",
+        "\\ No newline at end of file",
+        "+++ new",
+        "\\ No newline at end of file",
+        "@@ -11,2 +11,3 @@",
+        " \ta",
+        "-\tb",
+        "+\t\tc",
+        "+\td",
+        "",
+      ].join("\r\n"),
+    );
+    expect(lines.map(({ kind, oldNum, newNum, text }) => [kind, oldNum, newNum, text])).toEqual([
+      ["meta", "", "", "--- a/demo.ts"],
+      ["meta", "", "", "+++ b/demo.ts"],
+      ["hunk", "…", "…", "@@ -1,1 +1,1 @@"],
+      ["del", "1", "", "-- old"],
+      ["meta", "", "", "\\ No newline at end of file"],
+      ["add", "", "1", "++ new"],
+      ["meta", "", "", "\\ No newline at end of file"],
+      ["hunk", "…", "…", "@@ -11,2 +11,3 @@"],
+      ["ctx", "11", "11", "a"],
+      ["del", "12", "", "b"],
+      ["add", "", "12", "  c"],
+      ["add", "", "13", "d"],
+    ]);
+    expect(parseUnifiedDiffLines("@@ -0,0 +1 @@\n+new\n").at(-1)).toMatchObject({
+      kind: "add",
+      sigil: "+",
+      oldNum: "",
+      newNum: "1",
+    });
+    expect(parseUnifiedDiffLines("@@ -1 +0,0 @@\n-old\n").at(-1)).toMatchObject({
+      kind: "del",
+      sigil: "-",
+      oldNum: "1",
+      newNum: "",
+    });
+    expect(parseUnifiedDiffLines("@@ -10,3 +10,4 @@\n-old\n+new")).toEqual([]);
+  });
+
   it("parses unified diffs, workspace trees, timestamps, attachments, safe file refs, and idempotent GFM tables", async () => {
     const diffLines = parseUnifiedDiffLines(
-      "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -10,3 +10,4 @@\n         const a = 1;\n-        const b = 2;\n+            const b = 3;\n+        const c = 4;",
+      "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -10,3 +10,4 @@\n         const a = 1;\n-        const b = 2;\n+            const b = 3;\n+        const c = 4;\n         return b;",
     );
     expect(diffLines.filter((l) => l.kind === "add")).toHaveLength(2);
     expect(diffLines.filter((l) => l.kind === "del")).toHaveLength(1);

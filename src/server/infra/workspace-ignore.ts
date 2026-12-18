@@ -6,7 +6,11 @@ const RESERVED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp"])
 
 export function isMandatoryWorkspaceIgnored(name: string): boolean {
   const lower = name.toLowerCase();
-  return RESERVED.has(lower) || lower.endsWith(".traces") || lower.includes(".sqlite");
+  return (
+    RESERVED.has(lower) ||
+    lower.endsWith(".traces") ||
+    /\.sqlite(?:-wal|-shm|-journal)?$/.test(lower)
+  );
 }
 
 /** A visible alias must never expose a reserved tree or recurse back into an ancestor. */

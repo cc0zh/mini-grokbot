@@ -1052,6 +1052,10 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
 
       expect(passRun.ok).toBe(true);
       expect(passRun.exitCode).toBe(0);
+      const summary = JSON.parse(
+        readFileSync(path.join(artifactsPassDir, "run-summary.json"), "utf8"),
+      );
+      expect(summary.sseEventCount).toBeGreaterThan(0);
       expect(passRun.settlement?.treeVerified).toBe(true);
       expect(passRun.settlement?.verifiedTreeSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(passRun.hostVerification?.treeShaMatched).toBe(true);
