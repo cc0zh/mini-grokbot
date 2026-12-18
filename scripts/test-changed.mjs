@@ -234,20 +234,26 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
 }
 
 export function parseCliArgs(rawArgv) {
-  const { values } = parseArgs({
-    args: rawArgv[0] === "--" ? rawArgv.slice(1) : rawArgv,
-    options: { dry: { type: "boolean" }, base: { type: "string", multiple: true } },
-    strict: false,
-  });
-  const dry = values.dry === true;
-  const baseRef = values.base?.[0];
-  if (
-    baseRef !== undefined &&
-    (typeof baseRef !== "string" || !baseRef || baseRef.startsWith("-"))
-  ) {
-    return { ok: false, error: "[test:changed] Missing git ref after --base" };
+  const missingBase = "[test:changed] Missing git ref after --base";
+  try {
+    const { values } = parseArgs({
+      args: rawArgv[0] === "--" ? rawArgv.slice(1) : rawArgv,
+      options: { dry: { type: "boolean" }, base: { type: "string", multiple: true } },
+      strict: true,
+    });
+    if (values.base?.length > 1)
+      return { ok: false, error: "[test:changed] --base can only be specified once" };
+    const baseRef = values.base?.[0];
+    if (baseRef !== undefined && (!baseRef.trim() || baseRef.startsWith("-"))) {
+      return { ok: false, error: missingBase };
+    }
+    return { ok: true, dry: values.dry === true, baseRef };
+  } catch (error) {
+    if (error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" && error.message.includes("--base")) {
+      return { ok: false, error: missingBase };
+    }
+    return { ok: false, error: `[test:changed] ${error.message}` };
   }
-  return { ok: true, dry, baseRef };
 }
 
 const hasAnyPlannedWork = (plan) => plan.vitestMode !== "none" || plan.gateChecks.length > 0;

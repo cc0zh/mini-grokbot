@@ -128,17 +128,44 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       "---\nname: deploy-check\ndescription: >-\n  Folded line 1\n  folded line 2\n---\nBody",
       "---\ndescription:\n  Multi-line plain\n  continuation text\n---\nBody",
     ];
+    const descriptions = [
+      "Step 1: check: ok",
+      "Double quoted: ok",
+      "Single 'quoted' description",
+      "Literal line 1\nLiteral line 2",
+      "Folded line 1 folded line 2",
+      "Multi-line plain continuation text",
+    ];
     for (let i = 0; i < styles.length; i += 1) {
       const parsed = SkillPolicy.parseSkillFrontmatter(styles[i] ?? "", "deploy-check");
       expect(parsed.ok).toBe(true);
       if (parsed.ok) {
         expect(parsed.name).toBe("deploy-check");
-        expect(parsed.description.length).toBeGreaterThan(0);
+        expect(parsed.description).toBe(descriptions[i]);
+        expect(parsed.body).toBe(i === 0 ? "# Steps" : "Body");
         expect(parsed.manualOnly).toBe(i === 1);
       }
     }
 
+    expect(
+      SkillPolicy.parseSkillFrontmatter(
+        '---\n"description": Step 1: ref: page#anchor # comment\n...\nBody',
+        "007",
+      ),
+    ).toMatchObject({
+      ok: true,
+      name: "007",
+      description: "Step 1: ref: page#anchor",
+      body: "Body",
+    });
+
     for (const bad of [
+      { raw: "---\nname: a\nname: b\ndescription: ok\n---", code: "malformed_frontmatter" },
+      { raw: "---\ndescription: [unterminated\n---", code: "malformed_frontmatter" },
+      { raw: "---\ndescription: *missing\n---", code: "malformed_frontmatter" },
+      { raw: "---\ndescription: ok\nmetadata: bad: syntax\n---", code: "malformed_frontmatter" },
+      { raw: "---\ndescription: ok\nmetadata: &loop [*loop]\n---", code: "malformed_frontmatter" },
+      { raw: "---\nname:\ndescription: ok\n---", code: "invalid_name" },
       { raw: "# Missing delimiter", code: "missing_frontmatter" },
       {
         raw: "---\nname: unclosed\ndescription: oops",

@@ -288,22 +288,30 @@ function runSelfTest() {
 }
 
 function runCli() {
-  const { values, positionals } = parseArgs({
-    options: {
-      "self-test": { type: "boolean" },
-      "pr-body-file": { type: "string" },
-    },
-    strict: false,
-    allowPositionals: true,
-  });
-  if (values["self-test"]) {
-    runSelfTest();
-    return;
-  }
-  const base = positionals.at(-1) ?? "origin/main";
-  const prBodyFile = typeof values["pr-body-file"] === "string" ? values["pr-body-file"] : "";
-  const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
   try {
+    const rawArgs = process.argv.slice(2);
+    const { values, positionals } = parseArgs({
+      args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
+      options: {
+        "self-test": { type: "boolean" },
+        "pr-body-file": { type: "string" },
+      },
+      strict: true,
+      allowPositionals: true,
+    });
+    const prBodyFile = values["pr-body-file"];
+    if (prBodyFile !== undefined && !prBodyFile.trim())
+      throw new Error("Missing path after --pr-body-file");
+    if (values["self-test"]) {
+      if (positionals.length || prBodyFile)
+        throw new Error("--self-test cannot be combined with a base or --pr-body-file");
+      runSelfTest();
+      return;
+    }
+    const base = positionals[0] ?? "origin/main";
+    if (!base.trim() || base.startsWith("-") || positionals.length > 1)
+      throw new Error("Expected one git base ref");
+    const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
     const currentRepo = detectCurrentRepo();
     const baseSha = resolveMergeBase(base);
     const violations = [

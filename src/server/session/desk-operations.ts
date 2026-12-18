@@ -42,7 +42,7 @@ import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { ImagePolicy } from "../infra/image-policy.js";
-import { decodeText, hasSqliteTable, stmt } from "../infra/sql-primitives.js";
+import { decodeText, stmt } from "../infra/sql-primitives.js";
 import type { MemoryStore } from "../memory/memory.js";
 import {
   listRecentCheckpointSummariesForRelay,
@@ -732,7 +732,8 @@ function resolveSubagentMode(
     return configuredMode;
   }
   if (child.agentType === "scout" || child.agentType === "reviewer") return "scout";
-  if (!hasSqliteTable(db, "snapshots")) return "scout";
+  if (!stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'snapshots'").get())
+    return "scout";
   if (child.activeSnapshotId) {
     const snap = stmt(db, "SELECT sandbox_mode FROM snapshots WHERE id = ?").get(
       child.activeSnapshotId,

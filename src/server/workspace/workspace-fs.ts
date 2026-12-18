@@ -32,6 +32,11 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
 } from "../infra/exec-argv.js";
 import { ImagePolicy } from "../infra/image-policy.js";
+import {
+  createWorkspaceEntryFilter,
+  isMandatoryWorkspaceIgnored,
+  isSafeWorkspaceLink,
+} from "../infra/workspace-ignore.js";
 import type {
   CowReadonlyMount,
   MemoryFileState,
@@ -76,14 +81,6 @@ type WorkspaceIgnoreMatcher = {
   isIgnored(relPath: string, isDir: boolean): boolean;
 };
 
-type CompiledIgnoreRule = {
-  readonly basePrefix: string;
-  readonly negated: boolean;
-  readonly dirOnly: boolean;
-  readonly anchored: boolean;
-  readonly matcher: RegExp;
-};
-
 type CowSandboxInfo = {
   readonly sandboxDir: string;
   readonly linkedDeps: string[];
@@ -95,162 +92,31 @@ type CowSandboxInfo = {
 /* 1. Workspace Ignore Rules (.gitignore + Mandatory Guards)                  */
 /* -------------------------------------------------------------------------- */
 
-const MANDATORY_IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp"]);
-const SQLITE_DB_FILE_RE = /\.sqlite(?:-wal|-shm|-journal)?$/i;
-
-function isMandatoryWorkspaceIgnored(name: string, isDir: boolean): boolean {
-  if (MANDATORY_IGNORED_DIRS.has(name)) return true;
-  if (name.toLowerCase().endsWith(".traces")) return true;
-  if (!isDir && SQLITE_DB_FILE_RE.test(name)) return true;
-  return false;
-}
-
-function escapeRegexChar(ch: string): string {
-  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
-function globSegmentToRegex(pattern: string): string {
-  let out = "";
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i] ?? "";
-    if (ch === "\\" && i + 1 < pattern.length) {
-      out += escapeRegexChar(pattern[i + 1] ?? "");
-      i += 1;
-    } else if (ch === "*" && pattern[i + 1] === "*") {
-      if (pattern[i + 2] === "/") {
-        out += "(?:.+/)?";
-        i += 2;
-      } else {
-        out += ".*";
-        i += 1;
-      }
-    } else if (ch === "*") {
-      out += "[^/]*";
-    } else if (ch === "?") {
-      out += "[^/]";
-    } else {
-      out += escapeRegexChar(ch);
-    }
-  }
-  return out;
-}
-
-function trimTrailingUnescapedSpaces(line: string): string {
-  let end = line.length;
-  while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t")) {
-    if (end >= 2 && line[end - 2] === "\\") break;
-    end -= 1;
-  }
-  return line.slice(0, end);
-}
-
-function parseGitignoreRule(rawLine: string, basePrefix: string): CompiledIgnoreRule | null {
-  const trimmed = trimTrailingUnescapedSpaces(rawLine.replace(/\r$/, ""));
-  if (!trimmed || trimmed.startsWith("#")) return null;
-
-  let expr = trimmed;
-  let negated = false;
-  if (expr.startsWith("!")) {
-    negated = true;
-    expr = expr.slice(1);
-  } else if (expr.startsWith("\\#") || expr.startsWith("\\!")) {
-    expr = expr.slice(1);
-  }
-
-  const dirOnly = expr.endsWith("/") && !expr.endsWith("\\/");
-  if (dirOnly) expr = expr.slice(0, -1);
-  if (!expr) return null;
-
-  const hasLeadingSlash = expr.startsWith("/");
-  if (hasLeadingSlash) expr = expr.slice(1);
-  if (!expr) return null;
-
-  const anchored = hasLeadingSlash || expr.includes("/");
-  const regexBody = globSegmentToRegex(expr);
-  const matcher = new RegExp(`^${regexBody}$`);
-  return { basePrefix, negated, dirOnly, anchored, matcher };
-}
-
-function compileGitignoreText(content: string, basePrefix = ""): CompiledIgnoreRule[] {
-  const rules: CompiledIgnoreRule[] = [];
-  for (const line of content.split("\n")) {
-    const rule = parseGitignoreRule(line, basePrefix);
-    if (rule) rules.push(rule);
-  }
-  return rules;
-}
-
-function matchesSingleRule(rule: CompiledIgnoreRule, relPath: string, isDir: boolean): boolean {
-  if (rule.dirOnly && !isDir) return false;
-  let localRel = relPath;
-  if (rule.basePrefix) {
-    const prefixWithSlash = `${rule.basePrefix}/`;
-    if (!relPath.startsWith(prefixWithSlash)) return false;
-    localRel = relPath.slice(prefixWithSlash.length);
-  }
-  if (!localRel) return false;
-  if (rule.anchored) return rule.matcher.test(localRel);
-  const baseName = path.posix.basename(localRel);
-  return rule.matcher.test(baseName) || rule.matcher.test(localRel);
-}
-
 export function createWorkspaceIgnoreMatcher(rootDir: string): WorkspaceIgnoreMatcher {
-  const rootReal = existsSync(rootDir) ? realpathSync(rootDir) : path.resolve(rootDir);
-  const dirRuleCache = new Map<string, readonly CompiledIgnoreRule[]>();
-
-  const getRulesForDir = (dirRel: string): readonly CompiledIgnoreRule[] => {
-    const cached = dirRuleCache.get(dirRel);
-    if (cached) return cached;
-    const absDir = dirRel ? path.join(rootReal, ...dirRel.split("/")) : rootReal;
-    const ignoreFile = path.join(absDir, ".gitignore");
-    let parsed: CompiledIgnoreRule[] = [];
-    if (existsSync(ignoreFile)) {
-      try {
-        parsed = compileGitignoreText(readFileSync(ignoreFile, "utf8"), dirRel);
-      } catch {
-        parsed = [];
-      }
-    }
-    dirRuleCache.set(dirRel, parsed);
-    return parsed;
+  const rootReal = existsSync(rootDir) ? realpathSync.native(rootDir) : path.resolve(rootDir);
+  const ignoredEntry = createWorkspaceEntryFilter(rootReal);
+  const ignored = (rel: string, isDir: boolean) => {
+    if (ignoredEntry(rel, isDir)) return true;
+    const abs = path.join(rootReal, rel);
+    return (
+      lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink() === true &&
+      !isSafeWorkspaceLink(rootReal, abs)
+    );
   };
-
-  const evaluateSegment = (targetRel: string, isDir: boolean): boolean => {
-    const baseName = path.posix.basename(targetRel);
-    if (isMandatoryWorkspaceIgnored(baseName, isDir)) return true;
-
-    const parts = targetRel.split("/");
-    const chainDirs = [""];
-    let acc = "";
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      const seg = parts[i] ?? "";
-      acc = acc ? `${acc}/${seg}` : seg;
-      chainDirs.push(acc);
-    }
-
-    let ignored = false;
-    for (const dirRel of chainDirs) {
-      for (const rule of getRulesForDir(dirRel)) {
-        if (matchesSingleRule(rule, targetRel, isDir)) {
-          ignored = !rule.negated;
-        }
-      }
-    }
-    return ignored;
-  };
-
+  // Manifest and inherited receipt lookups can name a leaf without walking its parents.
+  const pruned = new Map<string, boolean>();
   return {
-    isIgnored(rawRelPath: string, isDir: boolean): boolean {
-      const norm = rawRelPath.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-      if (!norm) return false;
-      const parts = norm.split("/");
-      let prefix = "";
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        const seg = parts[i] ?? "";
-        prefix = prefix ? `${prefix}/${seg}` : seg;
-        if (evaluateSegment(prefix, true)) return true;
+    isIgnored(rawRelPath, isDir) {
+      const rel = rawRelPath.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+      if (!rel) return false;
+      if (rel.includes("\0") || /^[a-z]:/i.test(rel) || /(?:^|\/)\.{0,2}(?:\/|$)/.test(rel))
+        return true;
+      for (let i = rel.indexOf("/"); i !== -1; i = rel.indexOf("/", i + 1)) {
+        const parent = rel.slice(0, i);
+        if (!pruned.has(parent)) pruned.set(parent, ignored(parent, true));
+        if (pruned.get(parent)) return true;
       }
-      return evaluateSegment(norm, isDir);
+      return ignored(rel, isDir);
     },
   };
 }
@@ -606,7 +472,7 @@ export function resolveSafeWorkspacePath(
 export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return [];
   const rootReal = realpathSync.native(rootDir);
-  const ignoreMatcher = createWorkspaceIgnoreMatcher(rootReal);
+  const isIgnored = createWorkspaceEntryFilter(rootReal);
   const entries: WorkspaceEntry[] = [];
 
   const walk = (dirAbs: string, relPrefix: string, depth: number) => {
@@ -622,13 +488,11 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
       if (entries.length >= MAX_TREE_ENTRIES) break;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (dirent.isSymbolicLink() && !isSafeWorkspaceLink(rootReal, fullAbs)) continue;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync.native(fullAbs))) {
-        continue;
-      }
       const isDir = st.isDirectory();
-      if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
+      if (isIgnored(relPath, isDir)) continue;
       const kind = isDir ? "dir" : "file";
       entries.push({
         path: relPath,
@@ -1139,19 +1003,17 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
   const manifest: Record<string, WorkspaceManifestEntry> = {};
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return manifest;
   const rootReal = realpathSync.native(rootDir);
-  const ignoreMatcher = createWorkspaceIgnoreMatcher(rootReal);
+  const isIgnored = createWorkspaceEntryFilter(rootReal);
 
   const walk = (dirAbs: string, relPrefix: string) => {
     for (const dirent of readdirSync(dirAbs, { withFileTypes: true })) {
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (dirent.isSymbolicLink() && !isSafeWorkspaceLink(rootReal, fullAbs)) continue;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync.native(fullAbs))) {
-        continue;
-      }
       const isDir = st.isDirectory();
-      if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
+      if (isIgnored(relPath, isDir)) continue;
       if (isDir) {
         walk(fullAbs, relPath);
       } else if (st.isFile() && st.size <= MAX_MANIFEST_FILE_BYTES) {
@@ -1277,7 +1139,14 @@ function walkWorkspaceFiles(
     return;
   }
   const allowSpillDir = isExplicitToolOutputSpillTarget(target.relPrefix);
-  const ignoreMatcher = allowSpillDir ? null : createWorkspaceIgnoreMatcher(target.rootReal);
+  if (
+    !allowSpillDir &&
+    target.relPrefix &&
+    createWorkspaceIgnoreMatcher(target.rootReal).isIgnored(target.relPrefix, true)
+  ) {
+    return;
+  }
+  const isIgnored = allowSpillDir ? null : createWorkspaceEntryFilter(target.rootReal);
   let stopped = false;
   const walk = (dirAbs: string, relPrefix: string, depth: number) => {
     if (stopped || depth > MAX_SEARCH_DEPTH) return;
@@ -1288,15 +1157,13 @@ function walkWorkspaceFiles(
       if (stopped) return;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (dirent.isSymbolicLink() && !isSafeWorkspaceLink(target.rootReal, fullAbs)) continue;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      if (dirent.isSymbolicLink() && !isInsideRoot(target.rootReal, realpathSync(fullAbs))) {
-        continue;
-      }
       const isDir = st.isDirectory();
-      const ignored = ignoreMatcher
-        ? ignoreMatcher.isIgnored(relPath, isDir)
-        : isMandatoryWorkspaceIgnored(dirent.name, isDir);
+      const ignored = isIgnored
+        ? isIgnored(relPath, isDir)
+        : isMandatoryWorkspaceIgnored(dirent.name);
       if (ignored) continue;
       if (isDir) walk(fullAbs, relPath, depth + 1);
       else if (st.isFile()) {
