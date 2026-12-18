@@ -1,14 +1,7 @@
 import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/http.js";
-import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { DeskSsePayload } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
-import type {
-  DeskSseRunFinishedData,
-  DeskSseRunStartedData,
-  DeskSseTextDeltaData,
-  DeskSseThinkingDeltaData,
-  DeskSseToolActivityData,
-} from "./desk-api.js";
 
 export interface KernelToolStep {
   readonly key: string;
@@ -19,7 +12,7 @@ export interface KernelToolStep {
   readonly isError?: boolean | undefined;
 }
 
-export interface KernelLiveStream {
+export interface LiveThreadStream {
   readonly threadId: string;
   readonly runId: string;
   readonly text: string;
@@ -38,19 +31,16 @@ export interface DeskProjectionState {
   readonly selectedTopicId: string;
   readonly deskReqGen: number;
   readonly sessionReqGen: number;
-  readonly memoryReqGen: number;
   readonly workflowReqGenByTopic: Readonly<Record<string, number>>;
   readonly checkpointReqGenByTopic: Readonly<Record<string, number>>;
   readonly desk: DeskSnapshot | null;
   readonly session: DeskSessionSnapshot | null;
-  readonly liveStreams: Readonly<Record<string, KernelLiveStream>>;
+  readonly liveStreams: Readonly<Record<string, LiveThreadStream>>;
   readonly settledRunIds: readonly string[];
   readonly nextStreamSeq: number;
   readonly appliedCursor: DeskSseCursor | null;
   readonly workflowsByTopic: Readonly<Record<string, readonly WorkflowRunSummary[]>>;
   readonly checkpointsByTopic: Readonly<Record<string, readonly Checkpoint[]>>;
-  readonly memoryItems: readonly MemoryItem[];
-  readonly memoryQuery: string;
 }
 
 export interface SessionSyncRequestMeta {
@@ -58,7 +48,6 @@ export interface SessionSyncRequestMeta {
   readonly threadId: string;
   readonly topicId: string;
   readonly atStreamSeq: number;
-  readonly isResync: boolean;
 }
 
 const MAX_SETTLED_RUN_IDS = 64;
@@ -128,14 +117,12 @@ export function mergeWorkflowRuns(
 export function createInitialDeskProjectionState(params: {
   readonly activeThreadId: string;
   readonly selectedTopicId: string;
-  readonly memoryQuery?: string | undefined;
 }): DeskProjectionState {
   return {
     activeThreadId: params.activeThreadId,
     selectedTopicId: params.selectedTopicId,
     deskReqGen: 0,
     sessionReqGen: 0,
-    memoryReqGen: 0,
     workflowReqGenByTopic: {},
     checkpointReqGenByTopic: {},
     desk: null,
@@ -146,8 +133,6 @@ export function createInitialDeskProjectionState(params: {
     appliedCursor: null,
     workflowsByTopic: {},
     checkpointsByTopic: {},
-    memoryItems: [],
-    memoryQuery: params.memoryQuery ?? "",
   };
 }
 
@@ -178,20 +163,6 @@ export function evaluateSseCursorFrame(
   return { accept: true, nextApplied: parsed };
 }
 
-export function advanceCursorFromDeskSnapshot(
-  applied: DeskSseCursor | null,
-  incoming: DeskSseCursor,
-  isResync = false,
-): DeskSseCursor {
-  if (isResync || !applied || applied.eventEpoch !== incoming.eventEpoch) {
-    return incoming;
-  }
-  return {
-    eventEpoch: incoming.eventEpoch,
-    eventCursor: Math.max(applied.eventCursor, incoming.eventCursor),
-  };
-}
-
 export type DeskProjectionAction =
   | {
       readonly type: "select_thread";
@@ -200,7 +171,6 @@ export type DeskProjectionAction =
     }
   | { readonly type: "select_topic"; readonly topicId: string }
   | { readonly type: "activate_created_topic"; readonly topic: DeskTopicView }
-  | { readonly type: "set_memory_query"; readonly query: string }
   | { readonly type: "set_applied_cursor"; readonly cursor: DeskSseCursor | null }
   | { readonly type: "begin_desk_sync"; readonly gen: number }
   | {
@@ -217,13 +187,6 @@ export type DeskProjectionAction =
       readonly type: "receive_session_response";
       readonly req: SessionSyncRequestMeta;
       readonly session: DeskSessionSnapshot;
-    }
-  | { readonly type: "begin_memory_sync"; readonly gen: number }
-  | {
-      readonly type: "receive_memory_response";
-      readonly gen: number;
-      readonly query: string;
-      readonly items: readonly MemoryItem[];
     }
   | {
       readonly type: "begin_aux_sync";
@@ -243,17 +206,7 @@ export type DeskProjectionAction =
       readonly gen: number;
       readonly checkpoints: readonly Checkpoint[];
     }
-  | { readonly type: "sse_run_started"; readonly evt: DeskSseRunStartedData }
-  | { readonly type: "sse_text_delta"; readonly evt: DeskSseTextDeltaData }
-  | {
-      readonly type: "sse_thinking_delta";
-      readonly evt: DeskSseThinkingDeltaData;
-    }
-  | {
-      readonly type: "sse_tool_activity";
-      readonly evt: DeskSseToolActivityData;
-    }
-  | { readonly type: "sse_run_finished"; readonly evt: DeskSseRunFinishedData };
+  | StreamFrame;
 
 function applyDeskResponse(
   state: DeskProjectionState,
@@ -268,11 +221,12 @@ function applyDeskResponse(
     if (!exists) nextActiveThread = "secretary";
   }
   const threadChanged = nextActiveThread !== state.activeThreadId;
-  const nextCursor = advanceCursorFromDeskSnapshot(
-    state.appliedCursor,
-    { eventCursor: desk.eventCursor, eventEpoch: desk.eventEpoch },
-    isResync,
-  );
+  // A desk snapshot has no live text. Only bootstrap or an explicit resync
+  // can set the replay position without first consuming the intervening frames.
+  const nextCursor =
+    isResync || !state.appliedCursor
+      ? { eventCursor: desk.eventCursor, eventEpoch: desk.eventEpoch }
+      : state.appliedCursor;
   const nextWorkflowsByTopic: Record<string, readonly WorkflowRunSummary[]> = {
     ...state.workflowsByTopic,
   };
@@ -332,97 +286,57 @@ function applySessionResponse(
   };
 }
 
-function applySseStreamUpdate(
-  state: DeskProjectionState,
-  action:
-    | { readonly type: "sse_run_started"; readonly evt: DeskSseRunStartedData }
-    | { readonly type: "sse_text_delta"; readonly evt: DeskSseTextDeltaData }
-    | {
-        readonly type: "sse_thinking_delta";
-        readonly evt: DeskSseThinkingDeltaData;
-      }
-    | {
-        readonly type: "sse_tool_activity";
-        readonly evt: DeskSseToolActivityData;
-      },
-): DeskProjectionState {
-  const { threadId, runId } = action.evt;
+type StreamFrame = Exclude<DeskSsePayload, { event: "desk.updated" }>;
+
+function applySseStreamUpdate(state: DeskProjectionState, frame: StreamFrame): DeskProjectionState {
+  const { threadId, runId } = frame.data;
+  const existing = state.liveStreams[threadId];
+  if (frame.event === "desk.run_finished") {
+    const settledRunIds = recordSettledRuns(state.settledRunIds, [runId]);
+    if (!existing || existing.runId !== runId) return { ...state, settledRunIds };
+    const liveStreams = { ...state.liveStreams };
+    delete liveStreams[threadId];
+    return { ...state, settledRunIds, liveStreams };
+  }
   if (state.settledRunIds.includes(runId)) return state;
-  const prev = state.liveStreams[threadId];
+  const sameRun = existing?.runId === runId;
+  if (frame.event === "desk.run_started" && sameRun) return state;
+  if (frame.event !== "desk.run_started" && existing && !sameRun) return state;
 
-  if (action.type === "sse_run_started") {
-    const settledRunIds =
-      prev && prev.runId !== runId
-        ? recordSettledRuns(state.settledRunIds, [prev.runId])
-        : state.settledRunIds;
-    const nextSeq = state.nextStreamSeq + 1;
-    return {
-      ...state,
-      settledRunIds,
-      nextStreamSeq: nextSeq,
-      liveStreams: {
-        ...state.liveStreams,
-        [threadId]: {
-          threadId,
-          runId,
-          text: "",
-          thinking: "",
-          activities: [],
-          streamSeq: nextSeq,
-        },
-      },
-    };
+  const nextStreamSeq = sameRun ? state.nextStreamSeq : state.nextStreamSeq + 1;
+  let stream: LiveThreadStream = sameRun
+    ? existing
+    : {
+        threadId,
+        runId,
+        text: "",
+        thinking: "",
+        activities: [],
+        streamSeq: nextStreamSeq,
+      };
+  if (frame.event === "desk.text_delta" || frame.event === "desk.thinking_delta") {
+    const key = frame.event === "desk.text_delta" ? "text" : "thinking";
+    const { reset, delta } = frame.data;
+    stream = { ...stream, [key]: reset ? delta : stream[key] + delta };
+  } else if (frame.event === "desk.tool_activity") {
+    const { toolName, phase, phrase, detail, isError } = frame.data;
+    const key = `${toolName}:${detail ?? ""}`;
+    const step: KernelToolStep = { key, toolName, phase, phrase, detail, isError };
+    const idx = stream.activities.findIndex((a) => a.key === key && a.phase === "started");
+    const activities =
+      idx < 0
+        ? [...stream.activities, step]
+        : stream.activities.map((a, i) => (i === idx ? step : a));
+    stream = { ...stream, activities };
   }
-
-  if (prev && prev.runId !== runId) return state;
-  const nextSeq = prev ? state.nextStreamSeq : state.nextStreamSeq + 1;
-  const base: KernelLiveStream = prev ?? {
-    threadId,
-    runId,
-    text: "",
-    thinking: "",
-    activities: [],
-    streamSeq: nextSeq,
-  };
-
-  if (action.type === "sse_text_delta") {
-    const nextText = action.evt.reset ? action.evt.delta : base.text + action.evt.delta;
-    return {
-      ...state,
-      nextStreamSeq: nextSeq,
-      liveStreams: {
-        ...state.liveStreams,
-        [threadId]: { ...base, text: nextText },
-      },
-    };
-  }
-  if (action.type === "sse_thinking_delta") {
-    return {
-      ...state,
-      nextStreamSeq: nextSeq,
-      liveStreams: {
-        ...state.liveStreams,
-        [threadId]: { ...base, thinking: base.thinking + action.evt.delta },
-      },
-    };
-  }
-  const evt = action.evt;
-  const key = `${evt.toolName}:${evt.detail ?? ""}`;
-  const step: KernelToolStep = {
-    key,
-    toolName: evt.toolName,
-    phase: evt.phase,
-    phrase: evt.phrase,
-    detail: evt.detail,
-    isError: evt.isError,
-  };
-  const idx = base.activities.findIndex((a) => a.key === key && a.phase === "started");
-  const activities =
-    idx >= 0 ? base.activities.map((a, i) => (i === idx ? step : a)) : [...base.activities, step];
   return {
     ...state,
-    nextStreamSeq: nextSeq,
-    liveStreams: { ...state.liveStreams, [threadId]: { ...base, activities } },
+    settledRunIds:
+      existing && !sameRun
+        ? recordSettledRuns(state.settledRunIds, [existing.runId])
+        : state.settledRunIds,
+    nextStreamSeq,
+    liveStreams: { ...state.liveStreams, [threadId]: stream },
   };
 }
 
@@ -431,7 +345,7 @@ function applyNavAction(
   action: Extract<
     DeskProjectionAction,
     {
-      type: "select_thread" | "select_topic" | "activate_created_topic" | "set_memory_query";
+      type: "select_thread" | "select_topic" | "activate_created_topic";
     }
   >,
 ): DeskProjectionState {
@@ -468,19 +382,12 @@ function applyNavAction(
       session: state.session?.session.id === action.threadId ? state.session : null,
     };
   }
-  if (action.type === "select_topic") {
-    if (action.topicId === state.selectedTopicId) return state;
-    return {
-      ...state,
-      selectedTopicId: action.topicId,
-      sessionReqGen:
-        state.activeThreadId === "secretary" ? state.sessionReqGen + 1 : state.sessionReqGen,
-    };
-  }
+  if (action.topicId === state.selectedTopicId) return state;
   return {
     ...state,
-    memoryQuery: action.query,
-    memoryReqGen: state.memoryReqGen + 1,
+    selectedTopicId: action.topicId,
+    sessionReqGen:
+      state.activeThreadId === "secretary" ? state.sessionReqGen + 1 : state.sessionReqGen,
   };
 }
 
@@ -489,22 +396,10 @@ function applyAuxSyncAction(
   action: Extract<
     DeskProjectionAction,
     {
-      type:
-        | "begin_memory_sync"
-        | "receive_memory_response"
-        | "begin_aux_sync"
-        | "receive_workflows_response"
-        | "receive_checkpoints_response";
+      type: "begin_aux_sync" | "receive_workflows_response" | "receive_checkpoints_response";
     }
   >,
 ): DeskProjectionState {
-  if (action.type === "begin_memory_sync") {
-    return { ...state, memoryReqGen: Math.max(state.memoryReqGen, action.gen) };
-  }
-  if (action.type === "receive_memory_response") {
-    if (action.gen !== state.memoryReqGen || action.query !== state.memoryQuery) return state;
-    return { ...state, memoryItems: action.items };
-  }
   if (action.type === "begin_aux_sync") {
     const map =
       action.kind === "workflows" ? state.workflowReqGenByTopic : state.checkpointReqGenByTopic;
@@ -541,11 +436,11 @@ export function reduceDeskProjection(
   state: DeskProjectionState,
   action: DeskProjectionAction,
 ): DeskProjectionState {
+  if ("event" in action) return applySseStreamUpdate(state, action);
   if (
     action.type === "select_thread" ||
     action.type === "select_topic" ||
-    action.type === "activate_created_topic" ||
-    action.type === "set_memory_query"
+    action.type === "activate_created_topic"
   ) {
     return applyNavAction(state, action);
   }
@@ -573,24 +468,5 @@ export function reduceDeskProjection(
   if (action.type === "receive_session_response") {
     return applySessionResponse(state, action.req, action.session);
   }
-  if (
-    action.type === "begin_memory_sync" ||
-    action.type === "receive_memory_response" ||
-    action.type === "begin_aux_sync" ||
-    action.type === "receive_workflows_response" ||
-    action.type === "receive_checkpoints_response"
-  ) {
-    return applyAuxSyncAction(state, action);
-  }
-  if (action.type === "sse_run_finished") {
-    const settledRunIds = recordSettledRuns(state.settledRunIds, [action.evt.runId]);
-    const existing = state.liveStreams[action.evt.threadId];
-    if (!existing || existing.runId !== action.evt.runId) {
-      return { ...state, settledRunIds };
-    }
-    const nextStreams = { ...state.liveStreams };
-    delete nextStreams[action.evt.threadId];
-    return { ...state, settledRunIds, liveStreams: nextStreams };
-  }
-  return applySseStreamUpdate(state, action);
+  return applyAuxSyncAction(state, action);
 }

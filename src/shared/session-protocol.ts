@@ -368,10 +368,16 @@ export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
 export type DeskRuntimeInfo = z.infer<typeof deskRuntimeInfoSchema>;
 export type DeskBlockedToolAttempt = z.infer<typeof deskBlockedToolAttemptSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
-export type DeskSseEvent = {
-  [Name in DeskSseEventName]: {
-    id: number;
-    event: Name;
-    data: z.infer<(typeof deskSseEvents)[Name]>;
-  };
+export type DeskSseDataMap = {
+  [Name in DeskSseEventName]: z.infer<(typeof deskSseEvents)[Name]>;
+};
+
+export type DeskSsePayload = {
+  [Name in DeskSseEventName]: { event: Name; data: DeskSseDataMap[Name] };
 }[DeskSseEventName];
+export type DeskSseEvent = DeskSsePayload & { id: number };
+
+// Keep the discriminant paired with the schema that parsed its payload.
+export function parseDeskSsePayload(event: DeskSseEventName, data: unknown): DeskSsePayload {
+  return { event, data: deskSseEvents[event].parse(data) } as DeskSsePayload;
+}

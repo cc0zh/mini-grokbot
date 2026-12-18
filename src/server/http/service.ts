@@ -9,7 +9,6 @@ import {
   deskActions,
   deskMemoryActions,
   deskProjectViews,
-  deskScheduleActions,
   httpEndpoints,
 } from "../../shared/http.js";
 import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-protocol.js";
@@ -17,7 +16,7 @@ import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { EventCursorResetError } from "../infra/desk-events.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
-import { type ExternalTapeResolver, resolveTraceDir } from "../infra/trace-store.js";
+import { type ExternalTapeResolver, resolveTraceDir, TraceStore } from "../infra/trace-store.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { MemoryCompactionRunner } from "../memory/memory-compaction-runner.js";
 import {
@@ -33,17 +32,13 @@ import {
   type ScheduleExternalProbePort,
 } from "../schedule/schedule-external-probe.js";
 import {
-  createScheduleOp,
-  deleteScheduleOp,
   runDueSchedulesOp,
   runScheduleWithContextOp,
   ScheduleRunner,
-  updateScheduleOp,
 } from "../schedule/schedule-runner.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
 import { resolveAttentionItemOp } from "../session/attention-resolution.js";
 import { collectSessionContextData } from "../session/context-snapshot.js";
-import { dismissCoworkerOp, stopWorkerOp } from "../session/desk-actions.js";
 import { DeskCoordinator } from "../session/desk-coordinator.js";
 import {
   createCoworkerSessionOp,
@@ -56,6 +51,7 @@ import {
 } from "../session/project-operations.js";
 import { createSkillRuntime } from "../session/skill-loader.js";
 import { SkillSessionManager } from "../session/skill-sessions.js";
+import { dismissCoworkerOp, stopWorkerOp } from "../session/worker-lifecycle.js";
 import {
   createTopicCapabilityRegistry,
   type TopicCapabilityRegistry,
@@ -70,13 +66,18 @@ import {
   resumeWorkflowOp,
 } from "../workflow/workflow-runner.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
+import {
+  discardForkOp,
+  forkCheckpointOp,
+  promoteForkOp,
+} from "../workspace/checkpoint-fork-operations.js";
+import { getSnapshotFileDiffOp } from "../workspace/snapshot-operations.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-browse.js";
 import {
   explainFileOp,
   getWorkspaceEngine,
   listCheckpointsOp,
   rewindCheckpointOp,
-  type WorkspaceEngine,
 } from "../workspace/workspace-engine.js";
 import {
   listWorkspaceTree,
@@ -175,7 +176,8 @@ export function createService({
     }
   }
   let desk: DeskCoordinator;
-  let workspace: WorkspaceEngine;
+  const shutdown = new AbortController();
+  let schedules: ReturnType<typeof getScheduleStore>;
   let scheduleRunner: ScheduleRunner;
   let memoryCompactor: MemoryCompactionRunner;
   let effectiveExternalProbe: ScheduleExternalProbePort | undefined;
@@ -215,29 +217,50 @@ export function createService({
       externalProbe,
       externalProbeOptions,
     );
-    workspace = getWorkspaceEngine(db, effectiveTraceDir ?? defaultWorkspacesDir);
-    const snapshots = workspace.snapshots;
+    const workspace = getWorkspaceEngine(db, effectiveTraceDir ?? defaultWorkspacesDir);
     const workflows = getWorkflowStore(db);
     const memory = getMemoryStore(db);
-    const schedules = getScheduleStore(db);
-    desk = new DeskCoordinator(
-      db,
-      turnDriver,
-      env,
+    schedules = getScheduleStore(db);
+    desk = new DeskCoordinator(db, turnDriver, env, {
       globalMemoryDir,
       defaultWorkspacesDir,
-      effectiveTraceDir,
-      workspaceHooks,
-      new SkillSessionManager(skillRuntime),
-      attachmentCas,
-      { workspace, snapshots, workflows, memory, schedules },
-    );
+      workspace,
+      workflows,
+      memory,
+      schedules,
+      ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
+      workspaceHooks: { runProjectScript: workspaceHooks.runProjectScript.bind(workspaceHooks) },
+      skillSessions: new SkillSessionManager(skillRuntime),
+      hasAttachment: attachmentCas.has.bind(attachmentCas),
+    });
     scheduleRunner = new ScheduleRunner({
       pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
-      onTick: () => runDueSchedulesOp(desk.ctx, { externalProbe: effectiveExternalProbe }),
+      onTick: () =>
+        runDueSchedulesOp(desk.ctx, {
+          externalProbe: effectiveExternalProbe,
+          signal: shutdown.signal,
+        }),
     });
     memoryCompactor = new MemoryCompactionRunner(
-      { ...desk.ctx, workspaceHooks },
+      {
+        store: desk.store,
+        events: desk.events,
+        workflows: { listSummariesByTopic: workflows.listSummariesByTopic.bind(workflows) },
+        env: {
+          DESK_MEMORY_COMPACTION_TURNS: env.DESK_MEMORY_COMPACTION_TURNS,
+          DESK_DISABLE_MEMORY_COMPACTION: env.DESK_DISABLE_MEMORY_COMPACTION,
+          DESK_COMPACTION_TRANSIENT_BACKOFF_MS: env.DESK_COMPACTION_TRANSIENT_BACKOFF_MS,
+        },
+        globalMemoryDir,
+        memory,
+        readProjectFile: workspaceHooks.readProjectFile.bind(workspaceHooks),
+        isClosed: desk.ctx.isClosed,
+        emitUpdate: desk.ctx.emitUpdate,
+        runGuarded: desk.ctx.runGuarded,
+        driver: turnDriver.distillTopicMemory
+          ? { distillTopicMemory: turnDriver.distillTopicMemory.bind(turnDriver) }
+          : {},
+      },
       {
         idleDebounceMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
         pollIntervalMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_POLL_MS) ?? 30_000,
@@ -316,13 +339,11 @@ export function createService({
       toReply(cancelWorkflowOp(desk.ctx, { workflowRunId: act.workflowRunId })),
     resume_workflow: (act) =>
       toReply(resumeWorkflowOp(desk.ctx, { workflowRunId: act.workflowRunId })),
-    fork_checkpoint: ({ action: _, ...input }) =>
-      toReply(workspace.forkCheckpoint(desk.ctx, input)),
-    promote_fork: ({ action: _, ...input }) => toReply(workspace.promoteFork(desk.ctx, input)),
-    discard_fork: (act) => toReply(workspace.discardFork(desk.ctx, { workerId: act.workerId })),
+    fork_checkpoint: ({ action: _, ...input }) => toReply(forkCheckpointOp(desk.ctx, input)),
+    promote_fork: ({ action: _, ...input }) => toReply(promoteForkOp(desk.ctx, input)),
+    discard_fork: (act) => toReply(discardForkOp(desk.ctx, { workerId: act.workerId })),
   };
 
-  const shutdown = new AbortController();
   const app = new Hono();
   app.onError((_error, c) =>
     c.json(ep.deskSnapshot.json[500].parse({ error: { code: "internal_error" } }), 500),
@@ -338,15 +359,7 @@ export function createService({
   });
 
   app.get(ep.deskSnapshot.path, (c) =>
-    c.json(
-      ep.deskSnapshot.json[200].parse(
-        getDeskSnapshotOp(
-          desk.ctx,
-          desk.store.transaction(() => getScheduleStore(desk.store).list(), "BEGIN"),
-        ),
-      ),
-      200,
-    ),
+    c.json(ep.deskSnapshot.json[200].parse(getDeskSnapshotOp(desk.ctx)), 200),
   );
 
   app.get(ep.deskEvents.path, (c) => {
@@ -492,7 +505,7 @@ export function createService({
           400,
         );
       }
-      const res = workspace.getSnapshotFileDiff(desk.ctx, {
+      const res = getSnapshotFileDiffOp(desk.ctx, {
         topicId,
         snapshotId,
         path: c.req.query("path") ?? "",
@@ -688,11 +701,10 @@ export function createService({
 
   app.get(ep.deskListSchedules.path, (c) => {
     const topicId = c.req.query("topicId") || undefined;
-    const schedules = desk.store.transaction(
-      () => getScheduleStore(desk.store).list(topicId),
-      "BEGIN",
+    return c.json(
+      ep.deskListSchedules.json[200].parse({ schedules: schedules.list(topicId) }),
+      200,
     );
-    return c.json(ep.deskListSchedules.json[200].parse({ schedules }), 200);
   });
 
   app.post(ep.deskMutateSchedule.path, async (c) => {
@@ -704,41 +716,25 @@ export function createService({
       );
     }
     const act = body.data;
-    const emit = (
-      reason: Parameters<typeof desk.ctx.emitUpdate>[0],
-      refs: Parameters<typeof desk.ctx.emitUpdate>[1],
-    ) => desk.ctx.emitUpdate(reason, refs);
-    if (act.action === "create") {
-      const { action: _, ...rest } = act;
-      const res = createScheduleOp(desk.store, emit, rest);
-      return res.status === 201
-        ? c.json(deskScheduleActions.create.responseSchema.parse(res.data), 201)
-        : c.json(
+    if (act.action !== "run") {
+      const res = schedules.change(desk.ctx, act);
+      return "code" in res
+        ? c.json(
             ep.deskMutateSchedule.json[res.status].parse({ error: { code: res.code } }),
             res.status,
-          );
-    }
-    if (act.action === "pause" || act.action === "resume") {
-      const res = updateScheduleOp(desk.store, emit, act.scheduleId, act.action);
-      return res.status === 200
-        ? c.json(deskScheduleActions[act.action].responseSchema.parse(res.data), 200)
+          )
         : c.json(
-            ep.deskMutateSchedule.json[res.status].parse({ error: { code: res.code } }),
+            ep.deskMutateSchedule.actions[act.action].responseSchema.parse(res.data),
             res.status,
           );
-    }
-    if (act.action === "delete") {
-      const res = deleteScheduleOp(desk.store, emit, act.scheduleId);
-      return res.status === 200
-        ? c.json(deskScheduleActions.delete.responseSchema.parse(res.data), 200)
-        : c.json(ep.deskMutateSchedule.json[404].parse({ error: { code: res.code } }), 404);
     }
     const res = await runScheduleWithContextOp(desk.ctx, act.scheduleId, {
       ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
       externalProbe: effectiveExternalProbe,
+      signal: shutdown.signal,
     });
     return res.status === 200
-      ? c.json(deskScheduleActions.run.responseSchema.parse(res.data), 200)
+      ? c.json(ep.deskMutateSchedule.actions.run.responseSchema.parse(res.data), 200)
       : c.json(ep.deskMutateSchedule.json[404].parse({ error: { code: res.code } }), 404);
   });
 

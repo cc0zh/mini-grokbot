@@ -1,17 +1,9 @@
 import { createHash } from "node:crypto";
-import type { AttentionItemType } from "../../shared/attention-protocol.js";
-import type {
-  DeskCreateScheduleBody,
-  DeskRunScheduleResponse,
-  Schedule,
-} from "../../shared/schedule-protocol.js";
-import type { DeskUpdateReason, Topic } from "../../shared/session-protocol.js";
-import type { WorkflowPresetId } from "../../shared/workflow-protocol.js";
+import type { DeskRunScheduleResponse, Schedule } from "../../shared/schedule-protocol.js";
 import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryStore } from "../memory/memory.js";
-import { dispatchWorker, isTopicFocusLeaseActive } from "../session/desk-actions.js";
+import { dispatchWorker } from "../session/desk-actions.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { AttentionPolicy, type ScheduleAttentionPayload } from "../session/execution-policies.js";
 import type { SessionStore } from "../session/session-store.js";
 import { dispatchWorkflowOp } from "../workflow/workflow-runner.js";
 import {
@@ -21,69 +13,13 @@ import {
   type WorkspaceManifestEntry,
 } from "../workspace/workspace-fs.js";
 import { SchedulePolicy } from "./schedule-digest-policy.js";
-import { getScheduleStore, type ManageScheduleCommand } from "./schedule-store.js";
-
-export type ScheduleDigestMap = Readonly<Record<string, string | null | undefined>>;
-
-export interface ScheduleProbeLike {
-  probe(input: {
-    readonly schedule: Schedule;
-    readonly topic: Topic | null;
-    readonly signal?: AbortSignal;
-  }): Promise<ScheduleDigestMap | null | undefined> | ScheduleDigestMap | null | undefined;
-}
-
-export type ScheduleEvaluationResult =
-  | {
-      executed: false;
-      reason:
-        | "schedule_not_found"
-        | "schedule_not_active"
-        | "worker_human_busy"
-        | "focus_lease_active";
-      attentionCreated: false;
-    }
-  | {
-      executed: true;
-      changed: false;
-      digestHash: string;
-      attentionCreated: false;
-    }
-  | {
-      executed: true;
-      changed: true;
-      digestHash: string;
-      attentionCreated: false;
-      workerSessionId?: string;
-      workflowLaunch?: {
-        topicId: string;
-        presetId: WorkflowPresetId;
-        prompt: string;
-        args?: Record<string, unknown>;
-        scheduleId: string;
-      };
-    }
-  | {
-      executed: true;
-      changed: true;
-      digestHash: string;
-      attentionCreated: true;
-      attentionItemId: string;
-      workerSessionId?: string;
-    };
-
-export interface EvaluateScheduleInput {
-  scheduleId: string;
-  digestInput: string;
-  wakeupType?: AttentionItemType;
-  nextRunAt?: string | null;
-  payload?: Partial<ScheduleAttentionPayload>;
-}
+import type {
+  ScheduleExternalDigests,
+  ScheduleExternalProbePort,
+} from "./schedule-external-probe.js";
+import { getScheduleStore, type ScheduleStore } from "./schedule-store.js";
 
 const sha256Hex = (input: string) => createHash("sha256").update(input).digest("hex");
-
-export const parseRecurringCadence = SchedulePolicy.parseCadence;
-export const computeNextRunAt = SchedulePolicy.computeNextRunAt;
 
 function computeScheduleWorkspaceDigest(workspacePath: string | null | undefined): string | null {
   if (!isBoundWorkspaceDir(workspacePath)) return null;
@@ -101,7 +37,7 @@ function computeScheduleWorkspaceDigest(workspacePath: string | null | undefined
 export function buildScheduleDigestInput(
   store: SessionStore,
   schedule: Schedule,
-  externalDigests?: ScheduleDigestMap | null,
+  externalDigests?: ScheduleExternalDigests | null,
   memory?: MemoryStore,
 ): string {
   const { topic, workers, rules, experiences } = store.transaction(() => {
@@ -133,29 +69,6 @@ export function buildScheduleDigestInput(
     workspaceDigest,
     ...(externalDigests ? { externalDigests } : {}),
   });
-}
-
-export async function probeScheduleExternalDigestsSafe(
-  externalProbe: ScheduleProbeLike | undefined,
-  store: SessionStore,
-  schedule: Schedule,
-): Promise<ScheduleDigestMap | undefined> {
-  if (!externalProbe) return undefined;
-  const topic = store.transaction(() => store.getTopic(schedule.topicId), "BEGIN");
-  try {
-    const probed = await externalProbe.probe({ schedule, topic });
-    return probed ?? undefined;
-  } catch (error) {
-    const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
-    console.error(
-      JSON.stringify({
-        type: "schedule_external_probe_error",
-        scheduleId: schedule.id,
-        message,
-      }),
-    );
-    return undefined;
-  }
 }
 
 export class ScheduleRunner {
@@ -202,420 +115,195 @@ export class ScheduleRunner {
   }
 }
 
-export type ScheduleEmitFn = (
-  reason: DeskUpdateReason,
-  refs: {
-    topicId?: string | null;
-    attentionItemId?: string | null;
-  },
-) => void;
+type RunScheduleOptions = {
+  readonly digestInput?: string | undefined;
+  readonly nowMs?: number | undefined;
+  readonly externalProbe?: ScheduleExternalProbePort | undefined;
+  readonly signal?: AbortSignal | undefined;
+};
 
-export function manageSchedule(store: SessionStore, command: ManageScheduleCommand) {
-  return getScheduleStore(store).manageCommand(store, command);
+type RunResult =
+  | { status: 200; data: DeskRunScheduleResponse }
+  | { status: 404; code: "schedule_not_found" };
+
+function skipped(schedule: Schedule, reason: string): RunResult {
+  return { status: 200, data: { schedule, executed: false, reason, attentionCreated: false } };
 }
 
-export function evaluateSchedule(
-  store: SessionStore,
-  input: EvaluateScheduleInput,
-): ScheduleEvaluationResult {
-  return store.transaction(() => {
-    const schedule = getScheduleStore(store).getById(input.scheduleId);
-    if (!schedule) {
-      return { executed: false, reason: "schedule_not_found", attentionCreated: false };
+// A manual run starts with the current row. A poll must still own the exact
+// slot it observed, even if a previous probe in the same batch took a while.
+export async function runScheduleWithContextOp(
+  ctx: DeskRuntimeContext,
+  target: string | Schedule,
+  options: RunScheduleOptions = {},
+): Promise<RunResult> {
+  const { store, memory } = ctx;
+  const schedules = ctx.schedules ?? getScheduleStore(store);
+  const observed = typeof target === "string" ? schedules.getById(target) : target;
+  if (!observed) return { status: 404, code: "schedule_not_found" };
+  const cancelled = () => ctx.isClosed() || options.signal?.aborted;
+  if (cancelled()) return skipped(observed, "cancelled");
+
+  let digests: ScheduleExternalDigests | null | undefined;
+  if (options.digestInput === undefined && options.externalProbe) {
+    try {
+      digests = await options.externalProbe.probe({
+        schedule: observed,
+        topic: store.getTopic(observed.topicId),
+        ...(options.signal && { signal: options.signal }),
+      });
+    } catch (error) {
+      if (!cancelled()) {
+        const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+        console.error(
+          JSON.stringify({
+            type: "schedule_external_probe_error",
+            scheduleId: observed.id,
+            message,
+          }),
+        );
+      }
     }
-    const topic = store.getTopic(schedule.topicId);
-    const topicWorkers = store.listWorkerSessions(schedule.topicId);
-    const digestHash = sha256Hex(input.digestInput);
-    const nowMs = Date.now();
-    const focusLeaseExpiresAtMs = store.getTopicFocusLease(schedule.topicId);
-    const activeHumanWorkerIds = store.listActiveHumanWorkerIds();
-    const activeRunThreadIds = store.listActiveRunThreadIds();
+    if (cancelled()) return skipped(observed, "cancelled");
+  }
 
-    const decision = SchedulePolicy.evaluateTick({
-      schedule,
-      topic: topic ? { id: topic.id, autoDispatch: topic.autoDispatch } : null,
-      topicWorkers,
-      digestHash,
-      nowMs,
-      focusLeaseExpiresAtMs,
-      activeHumanTurnWorkerIds: activeHumanWorkerIds,
-      activeRunThreadIds,
-      ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
-    });
-
-    if (decision.action === "skip") {
-      return { executed: false, reason: decision.reason, attentionCreated: false };
-    }
-    if (decision.action === "backoff") {
-      getScheduleStore(store).updateStatus(schedule.id, "active", decision.nextRunAt);
-      return { executed: false, reason: decision.reason, attentionCreated: false };
-    }
-
-    const ranAt = new Date(nowMs).toISOString();
-    const runRecord = {
-      digestHash,
-      ranAt,
-      markCompleted: decision.markCompleted,
-      ...(input.nextRunAt !== undefined
-        ? { nextRunAt: input.nextRunAt }
-        : decision.nextRunAt !== null
-          ? { nextRunAt: decision.nextRunAt }
-          : {}),
-    };
-    if (decision.action === "noop") {
-      getScheduleStore(store).recordRun(schedule.id, runRecord);
-      return { executed: true, changed: false, digestHash, attentionCreated: false };
-    }
-
-    getScheduleStore(store).recordRun(schedule.id, runRecord);
-    return executeScheduleFireInTx({
-      store,
-      schedule,
-      autoDispatch: Boolean(topic?.autoDispatch),
-      input,
-      dispatchMode: decision.dispatchMode,
-      targetWorkerBusy: decision.targetWorkerBusy,
-      digestHash,
-      activeHumanWorkerIds,
-      activeRunThreadIds,
-    });
-  });
-}
-
-function executeScheduleFireInTx(params: {
-  store: SessionStore;
-  schedule: Schedule;
-  autoDispatch: boolean;
-  input: EvaluateScheduleInput;
-  dispatchMode: "auto_dispatch" | "require_approval" | "attention_only";
-  targetWorkerBusy: boolean;
-  digestHash: string;
-  activeHumanWorkerIds: ReadonlySet<string>;
-  activeRunThreadIds: ReadonlySet<string>;
-}): ScheduleEvaluationResult {
-  const { store, schedule, input, digestHash } = params;
-  if (schedule.workflowPresetId && params.dispatchMode === "auto_dispatch") {
-    return {
-      executed: true,
-      changed: true,
-      digestHash,
-      attentionCreated: false,
-      workflowLaunch: {
+  // Network and filesystem work never hold the SQLite write lock.
+  const digestInput =
+    options.digestInput ?? buildScheduleDigestInput(store, observed, digests, memory);
+  const digestHash = sha256Hex(digestInput);
+  const nowMs = options.nowMs ?? Date.now();
+  const result = store.transaction(() => commitRun(store, schedules, observed, digestHash, nowMs));
+  if (result.status !== 200 || !result.data.executed) return result;
+  const { schedule, attentionItemId } = result.data;
+  store.afterCommit(() => {
+    if (cancelled()) return;
+    ctx.emitUpdate("schedule_updated", { topicId: schedule.topicId });
+    if (attentionItemId)
+      ctx.emitUpdate("attention_updated", { topicId: schedule.topicId, attentionItemId });
+    if (cancelled()) return;
+    if (result.launch === "workflow" && schedule.workflowPresetId) {
+      dispatchWorkflowOp(ctx, {
         topicId: schedule.topicId,
         presetId: schedule.workflowPresetId,
         prompt: schedule.taskPrompt,
         ...(schedule.workflowArgs ? { args: schedule.workflowArgs } : {}),
+        triggerSource: "schedule",
         scheduleId: schedule.id,
-      },
-    };
-  }
-  let dispatchedWorkerSessionId: string | undefined;
-  if (params.dispatchMode === "auto_dispatch" && !params.targetWorkerBusy) {
-    const existingBound = schedule.workerSessionId
-      ? store.getWorkerSession(schedule.workerSessionId)
-      : null;
-    const reusableBoundWorkerId =
-      existingBound &&
-      existingBound.sessionKind === "coworker" &&
-      existingBound.topicId === schedule.topicId &&
-      existingBound.dismissedAt === null
-        ? existingBound.id
-        : undefined;
-    const dispatched = dispatchWorker(
-      store,
-      {
-        topicId: schedule.topicId,
-        task: schedule.taskPrompt,
-        prompt: schedule.taskPrompt,
-        ...(reusableBoundWorkerId ? { workerSessionId: reusableBoundWorkerId } : {}),
-        requestedBy: "schedule",
-        approvalConfirmed: true,
-      },
-      {
-        activeHumanTurnWorkerIds: params.activeHumanWorkerIds,
-        activeRunThreadIds: params.activeRunThreadIds,
-      },
-    );
-    if (dispatched.accepted) {
-      dispatchedWorkerSessionId = dispatched.workerSessionId;
-      if (!reusableBoundWorkerId) {
-        getScheduleStore(store).bindWorkerSession(schedule.id, dispatchedWorkerSessionId);
-      }
-    }
-  }
-
-  const attnPlan = AttentionPolicy.decideMutations({
-    kind: "schedule_digest_changed",
-    autoDispatch: params.autoDispatch,
-    ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
-    payload: {
-      scheduleId: schedule.id,
-      digestHash,
-      taskPrompt: schedule.taskPrompt,
-      prompt: schedule.taskPrompt,
-      task: schedule.taskPrompt,
-      ...(dispatchedWorkerSessionId ? { pendingCompletion: true } : {}),
-      ...input.payload,
-    },
-  });
-  if (!attnPlan.create) {
-    return {
-      executed: true,
-      changed: true,
-      digestHash,
-      attentionCreated: false,
-      ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
-    };
-  }
-  const item = store.createAttentionItem({
-    ...attnPlan.create,
-    topicId: schedule.topicId,
-    workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
-  });
-  return {
-    executed: true,
-    changed: true,
-    digestHash,
-    attentionCreated: true,
-    attentionItemId: item.id,
-    ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
-  };
-}
-
-export function createScheduleOp(
-  store: SessionStore,
-  emitUpdate: ScheduleEmitFn,
-  body: DeskCreateScheduleBody,
-):
-  | { status: 201; data: Schedule }
-  | { status: 404; code: "topic_not_found" }
-  | { status: 409; code: "invalid_schedule_cadence" | "cross_topic_denied" } {
-  const nextRunAt = computeNextRunAt(body);
-  if (!nextRunAt) {
-    return { status: 409, code: "invalid_schedule_cadence" };
-  }
-  const fallbackTaskPrompt =
-    body.taskPrompt ??
-    (body.workflowPresetId ? `定时触发工作流：${body.workflowPresetId}` : "执行定时任务");
-  const res = manageSchedule(store, {
-    action: "create",
-    topicId: body.topicId,
-    workerSessionId: body.workerSessionId ?? null,
-    kind: body.kind,
-    cronExpr: body.cronExpr ?? null,
-    runAt: body.runAt ?? null,
-    taskPrompt: fallbackTaskPrompt,
-    workflowPresetId: body.workflowPresetId ?? null,
-    workflowArgs: body.workflowArgs ?? null,
-    nextRunAt,
-  });
-  if (!res.ok) {
-    return res.code === "cross_topic_denied"
-      ? { status: 409, code: "cross_topic_denied" }
-      : { status: 404, code: "topic_not_found" };
-  }
-  if (!res.schedule) {
-    return { status: 404, code: "topic_not_found" };
-  }
-  emitUpdate("schedule_updated", { topicId: res.schedule.topicId });
-  return { status: 201, data: res.schedule };
-}
-
-export function updateScheduleOp(
-  store: SessionStore,
-  emitUpdate: ScheduleEmitFn,
-  scheduleId: string,
-  action: "pause" | "resume",
-):
-  | { status: 200; data: Schedule }
-  | { status: 404; code: "schedule_not_found" }
-  | { status: 409; code: "schedule_already_completed" } {
-  const res = manageSchedule(store, { action, scheduleId });
-  if (!res.ok) {
-    return res.code === "schedule_already_completed"
-      ? { status: 409, code: "schedule_already_completed" }
-      : { status: 404, code: "schedule_not_found" };
-  }
-  if (!res.schedule) {
-    return { status: 404, code: "schedule_not_found" };
-  }
-  emitUpdate("schedule_updated", { topicId: res.schedule.topicId });
-  return { status: 200, data: res.schedule };
-}
-
-export function deleteScheduleOp(
-  store: SessionStore,
-  emitUpdate: ScheduleEmitFn,
-  scheduleId: string,
-):
-  | { status: 200; data: { deleted: true; scheduleId: string } }
-  | { status: 404; code: "schedule_not_found" } {
-  const existing = store.transaction(() => getScheduleStore(store).getById(scheduleId), "BEGIN");
-  if (!existing) return { status: 404, code: "schedule_not_found" };
-  const res = manageSchedule(store, { action: "delete", scheduleId });
-  if (!res.ok) return { status: 404, code: "schedule_not_found" };
-  emitUpdate("schedule_updated", { topicId: existing.topicId });
-  return { status: 200, data: { deleted: true, scheduleId } };
-}
-
-export function runScheduleNowOp(
-  store: SessionStore,
-  emitUpdate: ScheduleEmitFn,
-  evaluateWithLease: (
-    input: EvaluateScheduleInput,
-    nowMs?: number,
-  ) =>
-    | ScheduleEvaluationResult
-    | { executed: false; reason: "focus_lease_active"; attentionCreated: false },
-  scheduleId: string,
-  options: {
-    digestInput?: string;
-    externalDigests?: ScheduleDigestMap | null;
-    memory?: MemoryStore | undefined;
-    nowMs?: number;
-    onLaunchWorker?: (workerSessionId: string, taskPrompt: string) => void;
-    onLaunchWorkflow?: (launch: {
-      topicId: string;
-      presetId: WorkflowPresetId;
-      prompt: string;
-      args?: Record<string, unknown>;
-      scheduleId: string;
-    }) => void;
-  } = {},
-): { status: 200; data: DeskRunScheduleResponse } | { status: 404; code: "schedule_not_found" } {
-  const schedule = store.transaction(() => getScheduleStore(store).getById(scheduleId), "BEGIN");
-  if (!schedule) return { status: 404, code: "schedule_not_found" };
-  const nowMs = options.nowMs ?? Date.now();
-  const digestInput =
-    options.digestInput ??
-    buildScheduleDigestInput(store, schedule, options.externalDigests, options.memory);
-  const nextRunAt = schedule.kind === "once" ? null : computeNextRunAt(schedule, nowMs);
-  const evalRes = evaluateWithLease(
-    {
-      scheduleId,
-      digestInput,
-      nextRunAt,
-      payload: { taskPrompt: schedule.taskPrompt, kind: schedule.kind },
-    },
-    nowMs,
-  );
-  const latest =
-    store.transaction(() => getScheduleStore(store).getById(scheduleId), "BEGIN") ?? schedule;
-  if (evalRes.executed) {
-    emitUpdate("schedule_updated", { topicId: schedule.topicId });
-    if (evalRes.attentionCreated) {
-      emitUpdate("attention_updated", {
-        topicId: schedule.topicId,
-        attentionItemId: evalRes.attentionItemId,
+      });
+    } else if (result.launch === "worker" && schedule.workerSessionId) {
+      const workerId = schedule.workerSessionId;
+      setImmediate(() => {
+        if (!cancelled())
+          ctx.runGuarded("schedule_worker_dispatch", () =>
+            ctx.spawnDelegatedTurn(workerId, schedule.taskPrompt, "schedule"),
+          );
       });
     }
-    if ("workflowLaunch" in evalRes && evalRes.workflowLaunch) {
-      options.onLaunchWorkflow?.(evalRes.workflowLaunch);
-    }
-    if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
-      options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);
-    }
-  }
-  return {
-    status: 200,
-    data: {
-      schedule: latest,
-      executed: evalRes.executed,
-      ...(evalRes.executed ? { changed: evalRes.changed } : { reason: evalRes.reason }),
-      attentionCreated: evalRes.attentionCreated,
-      ...(evalRes.executed && evalRes.attentionCreated
-        ? { attentionItemId: evalRes.attentionItemId }
-        : {}),
-    },
-  };
+  });
+  return { status: 200, data: result.data };
 }
 
-export function evaluateScheduleWithLease(
+function commitRun(
   store: SessionStore,
-  input: EvaluateScheduleInput,
-  nowMs = Date.now(),
-):
-  | ScheduleEvaluationResult
-  | { executed: false; reason: "focus_lease_active"; attentionCreated: false } {
-  const schedule = store.transaction(
-    () => getScheduleStore(store).getById(input.scheduleId),
-    "BEGIN",
+  schedules: ScheduleStore,
+  observed: Schedule,
+  digestHash: string,
+  nowMs: number,
+): RunResult & { launch?: "worker" | "workflow" } {
+  const schedule = schedules.getById(observed.id);
+  if (!schedule) return { status: 404, code: "schedule_not_found" };
+  if (schedule.status !== "active") return skipped(schedule, "schedule_not_active");
+  if (
+    schedule.nextRunAt !== observed.nextRunAt ||
+    schedule.lastRunAt !== observed.lastRunAt ||
+    schedule.lastDigestHash !== observed.lastDigestHash ||
+    schedule.updatedAt !== observed.updatedAt
+  ) {
+    return skipped(schedule, "superseded");
+  }
+  const expires = store.getTopicFocusLease(schedule.topicId);
+  if (expires !== null && nowMs >= expires) store.deleteTopicFocusLease(schedule.topicId);
+  const topic = store.getTopic(schedule.topicId);
+  const activeHumanTurnWorkerIds = store.listActiveHumanWorkerIds();
+  const activeRunThreadIds = store.listActiveRunThreadIds();
+  const topicWorkers = store.listWorkerSessions(schedule.topicId);
+  const decision = SchedulePolicy.evaluateTick({
+    schedule,
+    topic,
+    topicWorkers,
+    digestHash,
+    nowMs,
+    focusLeaseExpiresAtMs: expires,
+    activeHumanTurnWorkerIds,
+    activeRunThreadIds,
+  });
+  if (decision.action === "skip") return skipped(schedule, decision.reason);
+  const recorded = schedules.recordRun(schedule.id, {
+    digestHash,
+    ranAt: new Date(nowMs).toISOString(),
+    markCompleted: decision.markCompleted,
+    nextRunAt: decision.nextRunAt,
+  });
+  if (!recorded) throw new Error("schedule disappeared while recording run");
+  const data: DeskRunScheduleResponse = {
+    schedule: recorded,
+    executed: true,
+    changed: decision.action === "fire",
+    attentionCreated: false,
+  };
+  if (decision.action === "noop") return { status: 200, data };
+  const { topicId, taskPrompt, workerSessionId } = schedule;
+  if (!topic?.autoDispatch) {
+    const item = store.createAttentionItem({
+      type: "APPROVAL_DISPATCH",
+      topicId,
+      workerSessionId,
+      payload: {
+        scheduleId: schedule.id,
+        digestHash,
+        taskPrompt,
+        prompt: taskPrompt,
+        task: taskPrompt,
+        kind: schedule.kind,
+      },
+    });
+    return { status: 200, data: { ...data, attentionCreated: true, attentionItemId: item.id } };
+  }
+  if (schedule.workflowPresetId) return { status: 200, data, launch: "workflow" };
+  if (decision.targetWorkerBusy) return { status: 200, data };
+  const bound = topicWorkers.find(
+    (w) => w.id === workerSessionId && w.sessionKind === "coworker" && w.dismissedAt === null,
   );
-  if (schedule && isTopicFocusLeaseActive(store, schedule.topicId, nowMs)) {
-    return { executed: false, reason: "focus_lease_active", attentionCreated: false };
-  }
-  return evaluateSchedule(store, input);
-}
-
-export async function runScheduleWithContextOp(
-  ctx: DeskRuntimeContext,
-  scheduleId: string,
-  options?: {
-    digestInput?: string | undefined;
-    nowMs?: number | undefined;
-    externalProbe?: ScheduleProbeLike | undefined;
-  },
-): Promise<
-  { status: 200; data: DeskRunScheduleResponse } | { status: 404; code: "schedule_not_found" }
-> {
-  let externalDigests: ScheduleDigestMap | undefined;
-  if (options?.digestInput === undefined && options?.externalProbe) {
-    const schedule = ctx.store.transaction(
-      () => getScheduleStore(ctx.store).getById(scheduleId),
-      "BEGIN",
-    );
-    if (!schedule) return { status: 404, code: "schedule_not_found" };
-    externalDigests = await probeScheduleExternalDigestsSafe(
-      options.externalProbe,
-      ctx.store,
-      schedule,
-    );
-  }
-  return runScheduleNowOp(
-    ctx.store,
-    (reason, refs) => ctx.emitUpdate(reason, refs),
-    (input, nowMs) => evaluateScheduleWithLease(ctx.store, input, nowMs),
-    scheduleId,
+  const dispatched = dispatchWorker(
+    store,
     {
-      ...(options?.digestInput !== undefined ? { digestInput: options.digestInput } : {}),
-      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-      ...(externalDigests ? { externalDigests } : {}),
-      ...(ctx.memory ? { memory: ctx.memory } : {}),
-      onLaunchWorker: (workerSessionId, taskPrompt) => {
-        setImmediate(() =>
-          ctx.runGuarded("schedule_worker_dispatch", () =>
-            ctx.spawnDelegatedTurn(workerSessionId, taskPrompt, "schedule"),
-          ),
-        );
-      },
-      onLaunchWorkflow: (launch) => {
-        dispatchWorkflowOp(ctx, {
-          topicId: launch.topicId,
-          presetId: launch.presetId,
-          prompt: launch.prompt,
-          ...(launch.args ? { args: launch.args } : {}),
-          triggerSource: "schedule",
-          scheduleId: launch.scheduleId,
-        });
-      },
+      topicId,
+      task: taskPrompt,
+      prompt: taskPrompt,
+      ...(bound ? { workerSessionId: bound.id } : {}),
+      requestedBy: "schedule",
+      approvalConfirmed: true,
     },
+    { activeHumanTurnWorkerIds, activeRunThreadIds },
   );
+  if (!dispatched.accepted) return { status: 200, data };
+  if (!bound) {
+    const linked = schedules.bindWorkerSession(schedule.id, dispatched.workerSessionId);
+    if (!linked) throw new Error("schedule disappeared while binding worker");
+    data.schedule = linked;
+  }
+  return { status: 200, data, launch: "worker" };
 }
 
 export async function runDueSchedulesOp(
   ctx: DeskRuntimeContext,
-  options?: { nowMs?: number | undefined; externalProbe?: ScheduleProbeLike | undefined },
+  options: Omit<RunScheduleOptions, "digestInput"> = {},
 ): Promise<void> {
-  const nowMs = options?.nowMs ?? Date.now();
-  const due = ctx.store.transaction(
-    () => getScheduleStore(ctx.store).listDue(new Date(nowMs).toISOString()),
-    "BEGIN",
-  );
-  for (const schedule of due) {
-    if (ctx.isClosed()) return;
-    await runScheduleWithContextOp(ctx, schedule.id, {
-      nowMs,
-      externalProbe: options?.externalProbe,
-    });
+  if (ctx.isClosed() || options.signal?.aborted) return;
+  const nowMs = options.nowMs ?? Date.now();
+  const schedules = ctx.schedules ?? getScheduleStore(ctx.store);
+  for (const due of schedules.listDue(new Date(nowMs).toISOString())) {
+    if (ctx.isClosed() || options.signal?.aborted) return;
+    await runScheduleWithContextOp(ctx, due, { ...options, nowMs });
   }
 }

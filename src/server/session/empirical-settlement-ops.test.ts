@@ -6,8 +6,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { dispatchWorkflowTool } from "../tools/dispatch-workflow.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { listTopicsTool } from "../tools/list-topics.js";
+import { memoryReadTool } from "../tools/memory-read.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { spawnSubagentTool } from "../tools/spawn-subagent.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -22,6 +31,18 @@ import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-q
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  dispatchWorkflowTool,
+  listTopicsTool,
+  memoryReadTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  editProjectFileTool,
+  runProjectScriptTool,
+  spawnSubagentTool,
+]);
 
 interface WireMsg {
   readonly role?: string;
@@ -748,9 +769,9 @@ describe("empirical-settlement-ops follow-up gate, tree-hash proof, callback loc
         env,
         capabilityRegistry: createTopicCapabilityRegistry(
           (tid) => fx.store.getTopicCapabilityPackIds(tid),
-          TEST_TOOL_POLICY_VIEW,
+          policyView,
         ),
-        tools: TEST_DEFINED_TOOLS,
+        tools,
         workspaceHooks,
       });
       fx = createNarrowRuntimeContextFixture({

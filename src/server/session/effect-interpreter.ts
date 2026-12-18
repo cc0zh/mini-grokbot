@@ -1,5 +1,3 @@
-import type { DeskSseEventName } from "../../shared/session-protocol.js";
-import type { DeskSseDataMap } from "../infra/desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { applySessionCompactionRoll } from "./session-handoff.js";
 import type { KernelEffect } from "./turn-kernel.js";
@@ -24,31 +22,15 @@ function dispatchEmitSseEffect(
   ctx: DeskRuntimeContext,
   effect: Extract<KernelEffect, { type: "emit_sse" }>,
 ): void {
-  const eventName = effect.event as DeskSseEventName;
-  if (eventName === "desk.run_finished") {
-    const data = effect.data as {
-      threadId?: unknown;
-      role?: unknown;
-      status?: unknown;
-    };
-    if (
-      typeof data.threadId === "string" &&
-      (data.role === "coworker" || data.role === "subagent")
-    ) {
-      const settledThreadId = data.threadId;
-      const settledStatus = typeof data.status === "string" ? data.status : "completed";
-      ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
-      if (ctx.onTurnSettled) {
-        setImmediate(() =>
-          ctx.runGuarded("workflow_turn_settled", () =>
-            Promise.resolve(ctx.onTurnSettled?.(settledThreadId, settledStatus)),
-          ),
-        );
-      }
-      return;
-    }
+  const { threadId, role, status } = effect.data;
+  ctx.emitStreamEvent(effect.event, effect.data);
+  if ((role === "coworker" || role === "subagent") && ctx.onTurnSettled) {
+    setImmediate(() =>
+      ctx.runGuarded("workflow_turn_settled", () =>
+        Promise.resolve(ctx.onTurnSettled?.(threadId, status)),
+      ),
+    );
   }
-  ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
 }
 
 /**

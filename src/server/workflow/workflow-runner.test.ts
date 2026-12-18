@@ -6,11 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import {
-  createScheduleOp,
-  evaluateSchedule,
-  runScheduleNowOp,
-} from "../schedule/schedule-runner.js";
+import { runScheduleWithContextOp } from "../schedule/schedule-runner.js";
+import { getScheduleStore } from "../schedule/schedule-store.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
@@ -18,8 +15,16 @@ import { createSkillRuntime } from "../session/skill-loader.js";
 import { SkillSessionManager } from "../session/skill-sessions.js";
 import { settleSubagentTurnOp } from "../session/subagent-operations.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkflowTool } from "../tools/dispatch-workflow.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { grepProjectFilesTool } from "../tools/grep-project-files.js";
+import { inspectReceiptTool } from "../tools/inspect-receipt.js";
+import { listTopicsTool } from "../tools/list-topics.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operations.js";
 import { getSnapshotStore } from "../workspace/snapshot-store.js";
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
@@ -41,6 +46,17 @@ import {
   promoteWorkflowBranchOp,
 } from "./workflow-runner.js";
 import { getWorkflowStore } from "./workflow-store.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkflowTool,
+  inspectReceiptTool,
+  listTopicsTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  editProjectFileTool,
+  grepProjectFilesTool,
+  runProjectScriptTool,
+]);
 
 interface WireMsg {
   readonly role?: string;
@@ -669,9 +685,9 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
     const db = openDatabase(":memory:");
@@ -1234,9 +1250,9 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
         env,
         capabilityRegistry: createTopicCapabilityRegistry(
           (tid) => fx.store.getTopicCapabilityPackIds(tid),
-          TEST_TOOL_POLICY_VIEW,
+          policyView,
         ),
-        tools: TEST_DEFINED_TOOLS,
+        tools,
         workspaceHooks,
       });
       const db = openDatabase(":memory:");
@@ -1688,40 +1704,24 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       }
 
       // C. Scheduled YAML workflow {{target}} substitution
-      const wfSched = createScheduleOp(
-        fx.store,
-        (reason, refs) => fx.ctx.emitUpdate(reason, refs),
-        {
-          topicId: globalTopic.id,
-          kind: "once",
-          runAt: new Date().toISOString(),
-          workflowPresetId: "nightly-audit",
-          workflowArgs: { target: "auth-gateway" },
-        },
-      );
+      const wfSched = getScheduleStore(fx.store).change(fx.ctx, {
+        action: "create",
+        topicId: globalTopic.id,
+        kind: "once",
+        runAt: new Date().toISOString(),
+        workflowPresetId: "nightly-audit",
+        workflowArgs: { target: "auth-gateway" },
+      });
       expect(wfSched.status).toBe(201);
       if (wfSched.status === 201) {
-        let scheduledRunId = "";
-        runScheduleNowOp(
-          fx.store,
-          (reason, refs) => fx.ctx.emitUpdate(reason, refs),
-          (inp) => evaluateSchedule(fx.store, inp),
-          wfSched.data.id,
-          {
-            onLaunchWorkflow: (launch) => {
-              const res = dispatchWorkflowOp(fx.ctx, {
-                topicId: launch.topicId,
-                presetId: launch.presetId,
-                prompt: launch.prompt,
-                ...(launch.args ? { args: launch.args } : {}),
-                triggerSource: "schedule",
-                scheduleId: launch.scheduleId,
-              });
-              if (res.status === 200) scheduledRunId = res.data.workflowRun.id;
-            },
-          },
-        );
-        expect(scheduledRunId).toBeTruthy();
+        const tick = await runScheduleWithContextOp(fx.ctx, wfSched.data.id);
+        expect(tick.status === 200 && tick.data.executed).toBe(true);
+        const current = listWorkflowsOp(fx.ctx, globalTopic.id);
+        const scheduledRunId =
+          current.status === 200
+            ? current.data.workflowRuns.find((r) => r.scheduleId === wfSched.data.id)?.id
+            : undefined;
+        if (!scheduledRunId) throw new Error("scheduled workflow did not start");
         await waitWorkflowStatus(globalTopic.id, scheduledRunId, "completed");
         const wfList = listWorkflowsOp(fx.ctx, globalTopic.id);
         expect(wfList.status).toBe(200);

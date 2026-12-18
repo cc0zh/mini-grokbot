@@ -398,8 +398,25 @@ export function flushWorkerLifecyclePostCommit(
   });
 }
 
-export function stopWorkerLifecycleOp(
-  ctx: DeskRuntimeContext,
+type WorkerLifecycleContext = Pick<
+  DeskRuntimeContext,
+  "store" | "liveHandles" | "skillSessions" | "workspace" | "snapshots" | "emitUpdate"
+>;
+
+export function dismissCoworkerOp(
+  ctx: WorkerLifecycleContext,
+  workerId: string,
+): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" } {
+  const res = teardownCoworkerLifecycleOp(ctx, {
+    workerId,
+    reason: "coworker_dismiss",
+  });
+  if (res.status !== 200) return { status: 404, code: "worker_not_found" };
+  return { status: 200, workerSession: res.workerSession };
+}
+
+export function stopWorkerOp(
+  ctx: WorkerLifecycleContext,
   workerId: string,
   options?: { allowPreemptHuman?: boolean },
 ):
@@ -452,7 +469,7 @@ export function stopWorkerLifecycleOp(
 }
 
 export function teardownCoworkerLifecycleOp(
-  ctx: DeskRuntimeContext,
+  ctx: WorkerLifecycleContext,
   input: {
     readonly workerId: string;
     readonly reason: "coworker_dismiss" | "discard_fork";

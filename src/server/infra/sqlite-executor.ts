@@ -173,7 +173,8 @@ export class SqliteExecutor {
         throw new Error("数据库外键一致性检查失败；请删除损坏的数据库文件后重启。");
       }
     });
-    applied.add(moduleId);
+    // RELEASE can still be rolled back by its parent. Publish only after COMMIT.
+    this.afterCommit(() => applied.add(moduleId));
   }
 
   afterCommit(effect: () => void): void {
@@ -225,10 +226,5 @@ export function getSqliteExecutor(target: SqliteExecutorTarget): SqliteExecutor 
   if (target instanceof SqliteExecutor) return target;
   if ("executor" in target && target.executor instanceof SqliteExecutor) return target.executor;
   const db = target as DatabaseSync;
-  let executor = executorByDb.get(db);
-  if (!executor) {
-    executor = new SqliteExecutor(db);
-    executorByDb.set(db, executor);
-  }
-  return executor;
+  return executorByDb.get(db) ?? new SqliteExecutor(db);
 }

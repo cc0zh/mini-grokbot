@@ -15,6 +15,7 @@ import type {
   SessionReadResult,
   WorkerAskInput,
 } from "./receipt-schemas.js";
+import type { SessionStore } from "./session-store.js";
 import type { TurnKernel } from "./turn-kernel.js";
 
 type ParentNoticePayload = ReturnType<typeof TurnKernel.reduceTurnCompletion>["parentNotice"];
@@ -28,7 +29,7 @@ const SESSION_READ_PAGE_CHAR_LIMIT = 2400;
 const MAX_RECEIPT_LINEAGE_HOPS = 4;
 
 function isSameWorkflowUpstreamAllowed(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
   ownerWorker: WorkerSession,
   actorThreadId: string,
   actorTopicId: string,
@@ -50,7 +51,7 @@ function isSameWorkflowUpstreamAllowed(
 }
 
 function isWorkerReceiptLineageAllowed(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
   ownerWorker: WorkerSession | null,
   actorThreadId: string,
   actorTopicId: string | null,
@@ -74,7 +75,7 @@ function isWorkerReceiptLineageAllowed(
 }
 
 export function inspectReceiptForActor(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
   params: {
     actorRole: SessionKind;
     actorThreadId: string;
@@ -110,45 +111,45 @@ export function inspectReceiptForActor(
   }, "BEGIN");
 }
 
-export function sessionStatsOp(ctx: DeskRuntimeContext, threadId: string): unknown {
-  return ctx.store.transaction(() => {
-    const stats = ctx.store.receipts.computeSessionStats(threadId);
+export function sessionStatsOp(store: SessionStore, threadId: string): unknown {
+  return store.transaction(() => {
+    const stats = store.receipts.computeSessionStats(threadId);
     return stats ?? { ok: false, code: "thread_not_found" };
   }, "BEGIN");
 }
 
-export function sessionActivityOp(ctx: DeskRuntimeContext, threadId: string, limit = 20): unknown {
-  return ctx.store.transaction(() => {
-    if (!ctx.store.getThreadKind(threadId)) {
+export function sessionActivityOp(store: SessionStore, threadId: string, limit = 20): unknown {
+  return store.transaction(() => {
+    if (!store.getThreadKind(threadId)) {
       return { ok: false, code: "thread_not_found" };
     }
-    return ctx.store.receipts.listActivity(threadId, limit);
+    return store.receipts.listActivity(threadId, limit);
   }, "BEGIN");
 }
 
 export function sessionReadOp(
-  ctx: DeskRuntimeContext,
+  store: SessionStore,
   input: {
     threadId: string;
-    limit?: number;
-    messageId?: string;
-    offset?: number;
+    limit?: number | undefined;
+    messageId?: string | undefined;
+    offset?: number | undefined;
   },
 ): SessionReadResult | { ok: false; code: "thread_not_found" | "message_not_found" } {
-  return ctx.store.transaction(() => {
-    const kind = ctx.store.getThreadKind(input.threadId);
+  return store.transaction(() => {
+    const kind = store.getThreadKind(input.threadId);
     if (!kind) return { ok: false, code: "thread_not_found" as const };
-    const worker = kind !== "secretary" ? ctx.store.getWorkerSession(input.threadId) : null;
+    const worker = kind !== "secretary" ? store.getWorkerSession(input.threadId) : null;
     // Direct human asks are bound to their own worker for epoch fencing only.
-    const pendingRelays = ctx.store.mailbox
+    const pendingRelays = store.mailbox
       .listWorkerAskRelays(input.threadId, true)
       .filter((relay) => relay.targetThreadId !== input.threadId);
-    const openAttentionCount = ctx.store
+    const openAttentionCount = store
       .listAttentionItems({ status: "open" })
       .filter(
         (item) => item.workerSessionId === input.threadId && AttentionPolicy.isBlocking(item),
       ).length;
-    const allMsgs = ctx.store.listMessages(input.threadId);
+    const allMsgs = store.listMessages(input.threadId);
 
     let items: SessionReadMessageItem[];
     if (input.messageId) {
@@ -203,7 +204,7 @@ export function sessionReadOp(
 }
 
 export function handleWorkerAskOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   params: {
     worker: WorkerSession;
     topic: Topic;
@@ -275,7 +276,7 @@ export function handleWorkerAskOp(
 }
 
 function buildLiveAskRelayState(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   worker: WorkerSession,
   target: {
     readonly id: number;
@@ -298,7 +299,7 @@ function buildLiveAskRelayState(
 }
 
 export function canResumeHumanDecisionInTx(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   workerId: string,
   attentionId: string,
 ): boolean {
@@ -336,7 +337,7 @@ function resolveEscalatedRecommendedIndex(
 }
 
 export function handleReplyWorkerAskOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate" | "runGuarded" | "spawnDelegatedTurn">,
   params: {
     fence: EpochFenceToken;
     input: ReplyWorkerAskInput;
@@ -481,7 +482,7 @@ export function handleReplyWorkerAskOp(
 }
 
 export function resolveTurnParentNotice(params: {
-  ctx: DeskRuntimeContext;
+  ctx: Pick<DeskRuntimeContext, "store">;
   threadId: string;
   settledEpoch: number;
   attentionItemId: string | null;

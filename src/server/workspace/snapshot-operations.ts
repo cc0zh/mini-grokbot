@@ -105,7 +105,9 @@ function toConflictFailure(evalRes: {
   };
 }
 
-export function requireSnapshots(ctx: DeskRuntimeContext): SnapshotStore {
+type SnapshotContext = Pick<DeskRuntimeContext, "store" | "snapshots">;
+
+export function requireSnapshots(ctx: Pick<DeskRuntimeContext, "snapshots">): SnapshotStore {
   if (!ctx.snapshots) {
     throw new Error("SnapshotStore is not mounted on DeskRuntimeContext");
   }
@@ -191,7 +193,7 @@ function collectSnapshotThreadIds(store: SessionStore, snapshot: SnapshotRecord)
 }
 
 function commitWalPromotionAndNotify(params: {
-  ctx: DeskRuntimeContext;
+  ctx: Pick<DeskRuntimeContext, "snapshots" | "emitUpdate">;
   snapshotIds: readonly string[];
   topic: Topic;
   workspacePath: string;
@@ -227,7 +229,7 @@ function commitWalPromotionAndNotify(params: {
 }
 
 function resolveForkBaseline(
-  ctx: DeskRuntimeContext,
+  ctx: SnapshotContext,
   topic: Topic,
   workspacePath: string,
   parentSnapshotId?: string | null,
@@ -269,7 +271,7 @@ function resolveForkBaseline(
 }
 
 function validateForkWorkerSetup(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   topic: Topic,
   parent: SnapshotRecord,
   input: ForkSnapshotInput,
@@ -328,7 +330,10 @@ function validateForkWorkerSetup(
   return { ok: true, parentThreadId, childDepth, allowedPacks: effectivePacks };
 }
 
-export function forkSnapshotOp(ctx: DeskRuntimeContext, input: ForkSnapshotInput) {
+export function forkSnapshotOp(
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">,
+  input: ForkSnapshotInput,
+) {
   const topic = ctx.store.transaction(() => ctx.store.getTopic(input.topicId), "BEGIN");
   if (!topic) return { ok: false as const, code: "topic_not_found" as const };
   if (!topic.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
@@ -417,7 +422,7 @@ export function forkSnapshotOp(ctx: DeskRuntimeContext, input: ForkSnapshotInput
   }
 }
 
-export function refreshSnapshotStateOp(ctx: DeskRuntimeContext, snapshotId: string) {
+export function refreshSnapshotStateOp(ctx: SnapshotContext, snapshotId: string) {
   const snapshots = requireSnapshots(ctx);
   const loaded = ctx.store.transaction(() => {
     const snapshot = snapshots.getById(snapshotId);
@@ -495,7 +500,10 @@ function resolvePromotionLineageBaseline(
   return { originBaseManifest, cumulativeReadSet };
 }
 
-export function promoteSnapshotOp(ctx: DeskRuntimeContext, input: PromoteSnapshotInput) {
+export function promoteSnapshotOp(
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "emitUpdate">,
+  input: PromoteSnapshotInput,
+) {
   const snapshots = requireSnapshots(ctx);
   const preSnap = ctx.store.transaction(() => snapshots.getById(input.snapshotId), "BEGIN");
   if (!preSnap) return { ok: false as const, code: "snapshot_not_found" as const };
@@ -591,7 +599,7 @@ export function promoteSnapshotOp(ctx: DeskRuntimeContext, input: PromoteSnapsho
 }
 
 function materializeMergedSnapshot(params: {
-  ctx: DeskRuntimeContext;
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">;
   topic: Topic;
   workspacePath: string;
   baseManifest: WorkspaceManifest;
@@ -649,7 +657,10 @@ function materializeMergedSnapshot(params: {
   }
 }
 
-export function mergeSnapshotsOp(ctx: DeskRuntimeContext, input: MergeSnapshotsInput) {
+export function mergeSnapshotsOp(
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env" | "emitUpdate">,
+  input: MergeSnapshotsInput,
+) {
   const uniqueIds = [...new Set(input.snapshotIds)];
   if (uniqueIds.length === 0) return { ok: false as const, code: "invalid_request" as const };
 
@@ -766,7 +777,7 @@ function applyWriteSetToSandboxDir(
   }
 }
 
-export function mergeChildSnapshotOp(ctx: DeskRuntimeContext, input: MergeChildSnapshotInput) {
+export function mergeChildSnapshotOp(ctx: SnapshotContext, input: MergeChildSnapshotInput) {
   const childRef = refreshSnapshotStateOp(ctx, input.childSnapshotId);
   if (!childRef.ok) return childRef;
   const child = childRef.snapshot;
@@ -825,7 +836,7 @@ export function mergeChildSnapshotOp(ctx: DeskRuntimeContext, input: MergeChildS
   };
 }
 
-export function dropSnapshotSubtreeOp(ctx: DeskRuntimeContext, snapshotId: string) {
+export function dropSnapshotSubtreeOp(ctx: SnapshotContext, snapshotId: string) {
   const snapshots = requireSnapshots(ctx);
   const existing = ctx.store.transaction(() => snapshots.getById(snapshotId), "BEGIN");
   if (!existing) return { ok: false as const, code: "snapshot_not_found" as const };
@@ -840,7 +851,7 @@ export function dropSnapshotSubtreeOp(ctx: DeskRuntimeContext, snapshotId: strin
 }
 
 export function listSnapshotsOp(
-  ctx: DeskRuntimeContext,
+  ctx: SnapshotContext,
   topicId: string,
   filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
 ): { ok: true; snapshots: SnapshotRecord[] } | { ok: false; code: "topic_not_found" } {
@@ -853,7 +864,7 @@ export function listSnapshotsOp(
 }
 
 export function getSnapshotFileDiffOp(
-  ctx: DeskRuntimeContext,
+  ctx: SnapshotContext,
   input: {
     topicId: string;
     snapshotId: string;

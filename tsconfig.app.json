@@ -4,8 +4,7 @@
     "composite": true,
     "emitDeclarationOnly": true,
     "outDir": ".mgb-tmp/tsc-types",
-    "tsBuildInfoFile": ".mgb-tmp/tsconfig.app.tsbuildinfo",
-    "assumeChangesOnlyAffectDirectDependencies": true
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.app.tsbuildinfo"
   },
   "references": [
     {

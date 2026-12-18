@@ -15,9 +15,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { listProjectFilesTool } from "../tools/list-project-files.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
 import { listPendingRewindStageDirs } from "../workspace/checkpoints.js";
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
@@ -498,18 +498,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       ),
     ).toBe(true);
 
-    // 2. Retired update_task_progress is absent from policyView & resolved coworker tools
-    expect(TEST_TOOL_POLICY_VIEW.get("update_task_progress")).toBeUndefined();
-    expect(TEST_TOOL_POLICY_VIEW.workerToolSet.has("update_task_progress")).toBe(false);
-    const capabilityRegistry = createTopicCapabilityRegistry(
-      (tid) => fx.store.getTopic(tid)?.capabilityPackIds ?? [],
-      TEST_TOOL_POLICY_VIEW,
-    );
-    const resolvedTools = capabilityRegistry.resolveAllowedWorkerTools(autoTopic.id, {
-      sessionKind: "coworker",
-    }) as readonly string[];
-    expect(resolvedTools.includes("update_task_progress")).toBe(false);
-
     // 3. Markdown table separator |---| is stripped from synthesized receipt summary while preserving "核心结论"
     const autoTopicRow = fx.store.getTopic(autoTopic.id);
     const autoWorkerRes = createCoworkerSessionOp(fx.ctx, {
@@ -581,13 +569,11 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(verbalPrep.preparedCheckpoint).toBeNull();
 
     // 5. Missing/unbound workspace returns workspace_not_bound & escalating must_ask_human emits NEED_DECISION (never READY_FOR_REVIEW) with 0 checkpoints & 0 undelivered_completion
-    const listTool = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === "list_project_files");
-    const readTool = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === "read_project_file");
-    expect((await listTool?.execute({}, {}))?.details).toEqual({
+    expect((await listProjectFilesTool.execute({}, {}))?.details).toEqual({
       ok: false,
       code: "workspace_not_bound",
     });
-    expect((await readTool?.execute({}, { path: "any.md" }))?.details).toEqual({
+    expect((await readProjectFileTool.execute({}, { path: "any.md" }))?.details).toEqual({
       ok: false,
       code: "workspace_not_bound",
     });

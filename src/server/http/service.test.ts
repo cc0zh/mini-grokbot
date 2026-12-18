@@ -404,6 +404,27 @@ describe("transport createService end-to-end orchestration invariants", () => {
     }
   });
 
+  it("keeps secret environment entries, raw attachment writes and filesystem tools out of the desk", () => {
+    const env = {
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_MEMORY_COMPACTION: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+      OPENAI_MODEL: "demo",
+      OPENAI_API_KEY: "synthetic-test-key",
+      UNRELATED_PRIVATE_VALUE: "private-sentinel",
+    };
+    const svc = createService({ dbPath: ":memory:", accessToken: "synthetic-test-auth", env });
+    services.push(svc);
+    const { ctx } = svc.desk;
+    expect(ctx.env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(ctx.env).not.toHaveProperty("UNRELATED_PRIVATE_VALUE");
+    expect(ctx.env.OPENAI_MODEL).toBe("demo");
+    expect(svc.desk).not.toHaveProperty("env");
+    expect(ctx).not.toHaveProperty("attachments");
+    expect(ctx.hasAttachment?.("0".repeat(64))).toBe(false);
+    expect(Object.keys(ctx.workspaceHooks ?? {})).toEqual(["runProjectScript"]);
+  });
+
   it("rejects JSON payloads containing NUL (\\u0000) or lone UTF-16 surrogates (\\ud800) with HTTP 400 across mutation endpoints", async () => {
     const token = "roundtrip-guard-token";
     const svc = createService({

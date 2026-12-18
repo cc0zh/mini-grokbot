@@ -7,7 +7,6 @@ import type {
   RunOwnerKind,
   WorkerReceipt,
 } from "../../shared/session-protocol.js";
-import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { isTurnLive } from "./desk-actions.js";
 import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
@@ -28,13 +27,9 @@ import {
 } from "./role-specs.js";
 import { RunWatchdog } from "./run-watchdog.js";
 import { formatLivenessAbortSummary } from "./session-checkpoint.js";
-import {
-  type DeliverSignalOptions,
-  type DeliverSignalResult,
-  deliverSignal as mailboxDeliverSignal,
-} from "./session-mailbox.js";
+import { admitHumanMessage, persistParentNoticeInTx } from "./session-mailbox.js";
 import type { DeskToolActivityEvent, SessionActivityEvent } from "./session-types.js";
-import { type KernelEffect, TurnKernel } from "./turn-kernel.js";
+import type { KernelEffect } from "./turn-kernel.js";
 import { createTurnTraceSession, type TurnTraceSession } from "./turn-trace-recorder.js";
 
 interface TurnLivenessMonitor {
@@ -64,35 +59,6 @@ function persistAttentionPlanInTx(
     workerSessionId: threadId,
   });
   return created.id;
-}
-
-function persistCoalescedParentNoticeInTx(
-  ctx: DeskRuntimeContext,
-  parentNotice: {
-    readonly targetThreadId: string;
-    readonly dedupKey: string;
-    readonly update: DeskQueuedUpdate;
-  } | null,
-): void {
-  if (!parentNotice) return;
-  const existing = ctx.store.mailbox.getParentNoticeMeta(
-    parentNotice.targetThreadId,
-    parentNotice.dedupKey,
-  );
-  const coalesced = TurnKernel.decideNoticeCoalescing(
-    parentNotice.targetThreadId,
-    existing,
-    parentNotice.update,
-  );
-  if (coalesced.action === "upsert") {
-    ctx.store.mailbox.upsertParentNotice({
-      targetThreadId: parentNotice.targetThreadId,
-      dedupKey: parentNotice.dedupKey,
-      fingerprint: coalesced.fingerprint,
-      wake: coalesced.wake,
-      update: parentNotice.update,
-    });
-  }
 }
 
 function createUniversalTurnMonitor(
@@ -167,6 +133,7 @@ function createUniversalTurnMonitor(
       ) {
         ctx.liveHandles.trySteer(
           turn.threadId,
+          turn.runId,
           "[系统防空转纠偏] 你已连续 3 轮工具执行报错。请停止重复相同尝试，先核对错误信息、检查参数或路径，换一种根因修复方案；若再次连续报错将被自动中止。",
         );
       } else if (reduced.decision.action === "abort" && !controller.signal.aborted) {
@@ -289,7 +256,7 @@ function commitFencedTurnFailure(params: {
     if (reduced.retryBudget > 0) {
       ctx.store.mailbox.setAutoRetryCount(turn.threadId, usedRetries + 1);
     }
-    persistCoalescedParentNoticeInTx(ctx, reduced.parentNotice);
+    persistParentNoticeInTx(ctx.store, reduced.parentNotice);
     ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
     return {
       failureCode: reduced.failReason,
@@ -401,7 +368,7 @@ function commitFencedTurnCompletion(params: {
       defaultNotice: reduction.parentNotice,
       nowIso: nowStr,
     });
-    persistCoalescedParentNoticeInTx(ctx, finalParentNotice);
+    persistParentNoticeInTx(ctx.store, finalParentNotice);
 
     return {
       checkpointId: artifacts.checkpointId,
@@ -778,11 +745,15 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     | { status: 404; code: "thread_not_found" }
     | { status: 409; code: "thread_busy" | "submission_conflict" }
   > {
-    const res = mailboxDeliverSignal(ctx, threadId, body.text, "human", {
-      submissionId: body.submissionId,
-      ...(body.topicId ? { topicId: body.topicId } : {}),
-      ...(body.mode ? { mode: body.mode } : {}),
-      onAdmittedHumanTurn: (admitted) => {
+    const res = admitHumanMessage(ctx, threadId, body);
+    if (!res.ok) {
+      if (res.status === 404) return { status: 404, code: "thread_not_found" };
+      if (res.code === "submission_conflict") return { status: 409, code: res.code };
+      return { status: 409, code: "thread_busy" };
+    }
+    if (res.delivered === "started") {
+      const admitted = res.admitted;
+      ctx.store.afterCommit(() => {
         const topicId = admitted.topic?.id ?? body.topicId ?? null;
         ctx.emitUpdate("message_committed", {
           threadId,
@@ -805,12 +776,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           ...(topicId ? { preferredTopicId: topicId } : {}),
         };
         setImmediate(() => ctx.runGuarded("foreground_turn", () => executeTurn(descriptor)));
-      },
-    });
-    if (!res.ok) {
-      if (res.status === 404) return { status: 404, code: "thread_not_found" };
-      if (res.code === "submission_conflict") return { status: 409, code: res.code };
-      return { status: 409, code: "thread_busy" };
+      });
     }
     return { status: 200, data: res.response };
   }
@@ -820,12 +786,6 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     drainMailbox,
     spawnDelegatedTurn,
     sendMessage,
-    deliverSignal: (
-      threadId: string,
-      text: string,
-      source: Parameters<typeof mailboxDeliverSignal>[3],
-      signalOpts?: DeliverSignalOptions,
-    ): DeliverSignalResult => mailboxDeliverSignal(ctx, threadId, text, source, signalOpts),
   };
 }
 

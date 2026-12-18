@@ -26,16 +26,17 @@ import {
 } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
-import { dispatchWorker, recordWorkerReceipt, stopWorkerOp } from "./desk-actions.js";
+import { dispatchWorker, recordWorkerReceipt } from "./desk-actions.js";
 import { type DeskRuntimeContext, sealRoleKind, unsealRoleKind } from "./desk-types.js";
 import type { TypedToolHandlerMap } from "./driver-port.js";
 import { DispatchPolicy } from "./execution-policies.js";
 import { resolveRoleSpec } from "./role-specs.js";
-import { deliverSignal, steerWorkerOp } from "./session-mailbox.js";
-import { SessionStore } from "./session-store.js";
+import { admitHumanMessage, enqueueParentNotice, steerWorkerOp } from "./session-mailbox.js";
+import { createSessionStore, type SessionStore } from "./session-store.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 import { TurnKernel } from "./turn-kernel.js";
+import { stopWorkerOp } from "./worker-lifecycle.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -111,7 +112,6 @@ function createDstContext(
   dir: string,
   liveHandles: LiveHandleRegistry,
   events: DeskEventBus,
-  noticesLog: Array<{ dedupKey: string; kind: string }>,
 ): DeskRuntimeContext {
   let focusLeaseUntilMs = 0;
   return {
@@ -156,21 +156,6 @@ function createDstContext(
     },
     emitUpdate: () => {},
     emitStreamEvent: () => {},
-    enqueueParentNotice: (dedupKey, update) => {
-      const targetId = update.targetSessionId ?? "secretary";
-      const existing = store.mailbox.getParentNoticeMeta(targetId, dedupKey);
-      const coalesced = TurnKernel.decideNoticeCoalescing(targetId, existing, update);
-      if (coalesced.action === "upsert") {
-        store.mailbox.upsertParentNotice({
-          targetThreadId: targetId,
-          dedupKey,
-          fingerprint: coalesced.fingerprint,
-          wake: coalesced.wake,
-          update,
-        });
-      }
-      noticesLog.push({ dedupKey, kind: update.kind });
-    },
     drainMailbox: () => {},
     runGuarded: (_label, fn) => {
       fn().catch(() => {});
@@ -349,13 +334,12 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
           const wsDir = join(dir, "ws");
           mkdirSync(wsDir, { recursive: true });
           const db = openDatabase(IS_FORMAL_FULL ? join(dir, "dst.sqlite") : ":memory:");
-          const store = new SessionStore(db);
+          const store = createSessionStore(db);
           store.ensureSecretarySession();
 
           const liveHandles = new LiveHandleRegistry();
           const events = new DeskEventBus();
-          const noticesLog: Array<{ dedupKey: string; kind: string }> = [];
-          const ctx = createDstContext(store, dir, liveHandles, events, noticesLog);
+          const ctx = createDstContext(store, dir, liveHandles, events);
           const watchdog = new TaskWatchdog(ctx, { stallThresholdMs: 30_000 });
 
           const topicAuto = store.createTopic({
@@ -561,7 +545,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
               return;
             }
             if (reduced.parentNotice) {
-              ctx.enqueueParentNotice(`worker:${fiber.threadId}`, reduced.parentNotice.update);
+              enqueueParentNotice(ctx, `worker:${fiber.threadId}`, reduced.parentNotice.update);
               store.transaction(() => store.tasks.setUndeliveredCompletion(fiber.threadId, false));
             }
           };
@@ -650,7 +634,8 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                 if (recordedSubmissions.length > 0 && step.slot === 0) {
                   const prev = recordedSubmissions[recordedSubmissions.length - 1];
                   if (!prev) break;
-                  const replayRes = deliverSignal(ctx, prev.threadId, prev.text, "human", {
+                  const replayRes = admitHumanMessage(ctx, prev.threadId, {
+                    text: prev.text,
                     submissionId: prev.submissionId,
                   });
                   assert.equal(replayRes.ok, true, `replay failed: ${JSON.stringify(replayRes)}`);
@@ -658,13 +643,10 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                     assert.equal(replayRes.delivered, "replay");
                   }
 
-                  const conflictRes = deliverSignal(
-                    ctx,
-                    prev.threadId,
-                    `mutated-${prev.text}`,
-                    "human",
-                    { submissionId: prev.submissionId },
-                  );
+                  const conflictRes = admitHumanMessage(ctx, prev.threadId, {
+                    text: `mutated-${prev.text}`,
+                    submissionId: prev.submissionId,
+                  });
                   assert.equal(conflictRes.ok, false);
                   if (!conflictRes.ok) {
                     assert.equal(conflictRes.status, 409);
@@ -678,24 +660,23 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                 const targetThread = step.alt && chosenWorker ? chosenWorker.id : "secretary";
                 const submissionId = `human-sub-${step.nonce}`;
                 const text = `human-msg-${step.nonce}`;
-                const res = deliverSignal(ctx, targetThread, text, "human", {
-                  submissionId,
-                  onAdmittedHumanTurn: (admitted) => {
-                    retireExistingFibersToZombie(admitted.threadId);
-                    registerFiber(
-                      {
-                        threadId: admitted.threadId,
-                        sessionKind: unsealRoleKind(admitted.roleKind),
-                        runId: admitted.runId,
-                        epoch: admitted.epoch,
-                        ownerKind: "human",
-                        inputText: admitted.inputMessage.text,
-                        inputMessageId: admitted.inputMessage.id,
-                      },
-                      step.steerable,
-                    );
-                  },
-                });
+                const res = admitHumanMessage(ctx, targetThread, { text, submissionId });
+                if (res.ok && res.delivered === "started") {
+                  const admitted = res.admitted;
+                  retireExistingFibersToZombie(admitted.threadId);
+                  registerFiber(
+                    {
+                      threadId: admitted.threadId,
+                      sessionKind: unsealRoleKind(admitted.roleKind),
+                      runId: admitted.runId,
+                      epoch: admitted.epoch,
+                      ownerKind: "human",
+                      inputText: admitted.inputMessage.text,
+                      inputMessageId: admitted.inputMessage.id,
+                    },
+                    step.steerable,
+                  );
+                }
                 assert.equal(res.ok, true, `human_signal failed: ${JSON.stringify(res)}`);
                 recordedSubmissions.push({ threadId: targetThread, submissionId, text });
                 break;

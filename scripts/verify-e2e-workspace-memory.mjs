@@ -37,6 +37,7 @@ const dbPath = join(tempDir, "workspace-memory.sqlite");
 const interviewDir = join(tempDir, "interview");
 const dailyWorkDir = join(tempDir, "daily-work");
 const globalMemoryDir = join(tempDir, "global-memory");
+const pickedDir = join(tempDir, "picker");
 const token = `e2e-ws-mem-${randomUUID().slice(0, 8)}`;
 
 await mkdir(join(interviewDir, "jd"), { recursive: true });
@@ -44,6 +45,7 @@ await mkdir(join(interviewDir, "resume"), { recursive: true });
 await mkdir(join(interviewDir, "projects"), { recursive: true });
 await mkdir(dailyWorkDir, { recursive: true });
 await mkdir(globalMemoryDir, { recursive: true });
+await mkdir(pickedDir);
 
 await writeFile(
   join(interviewDir, "jd", "backend-jd.md"),
@@ -154,6 +156,7 @@ try {
     ...fixture.env,
     DESK_GLOBAL_MEMORY_DIR: globalMemoryDir,
     DESK_OPEN_DRY_RUN: "1",
+    DESK_BROWSE_ROOTS: pickedDir,
   });
 
   const executablePath = resolveChromiumExecutable();
@@ -212,7 +215,7 @@ try {
     await page.getByTestId("folder-picker-confirm-btn").click();
     await page.getByTestId("folder-picker-modal").waitFor({ state: "hidden" });
     const pickedPath = await page.getByTestId("create-topic-workspace-input").inputValue();
-    assert(pickedPath.trim().length > 0, "folder picker must populate workspace path");
+    assert.equal(pickedPath, pickedDir, "folder picker must stay inside the test workspace");
 
     await page.getByTestId("create-topic-memory-doc").fill("新建项目初始约束文档");
     await page.getByTestId("create-topic-title-input").fill("极简新建测试项目");

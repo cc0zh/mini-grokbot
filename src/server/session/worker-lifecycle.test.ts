@@ -9,7 +9,7 @@ import {
 } from "../infra/virtual-clock.js";
 import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
-import { dismissCoworkerOp, dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
+import { dispatchWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import type {
   AgentTurnDriver,
@@ -19,7 +19,7 @@ import type {
 import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
-import { WORKER_LIFECYCLE_POLICIES } from "./worker-lifecycle.js";
+import { dismissCoworkerOp, stopWorkerOp, WORKER_LIFECYCLE_POLICIES } from "./worker-lifecycle.js";
 
 const makeInertDriver = createInertTurnDriver;
 
@@ -107,13 +107,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
         DESK_DISABLE_WATCHDOG: "1",
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
-      null,
-      null,
-      null,
-      undefined,
-      undefined,
-      undefined,
-      { workspace: getWorkspaceEngine(db) },
+      { globalMemoryDir: null, defaultWorkspacesDir: null, workspace: getWorkspaceEngine(db) },
     );
     coordinators.push(desk);
 

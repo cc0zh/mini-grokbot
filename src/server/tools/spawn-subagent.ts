@@ -63,7 +63,8 @@ export const spawnSubagentTool = defineTool({
     writeScope: z.array(z.string().trim().min(1).max(200)).max(32).optional(),
     wait: z.boolean().optional(),
   }),
-  async execute(context, parsed) {
+  select: ({ toolHandlers }) => toolHandlers?.spawn_subagent,
+  async execute(fn, parsed) {
     const rawAgentType = parsed.agentType ?? (parsed.mode === "subworker" ? "worker" : "scout");
     const isReadOnlyRole = rawAgentType === "scout" || rawAgentType === "reviewer";
     const resolvedAgentType = rawAgentType === "general" ? "worker" : rawAgentType;
@@ -98,7 +99,6 @@ export const spawnSubagentTool = defineTool({
       ...(parsed.writeScope !== undefined ? { writeScope: parsed.writeScope } : {}),
       wait: resolvedWait,
     };
-    const fn = context.toolHandlers?.spawn_subagent;
     return formatJsonToolResult(
       fn ? ((await fn(input)) as SpawnSubagentResult) : { accepted: false, code: "unavailable" },
     );

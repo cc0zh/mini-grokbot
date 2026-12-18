@@ -1,14 +1,15 @@
 import { workerReceiptSchema } from "../../shared/session-protocol.js";
-import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { persistParentNoticeInTx } from "./session-mailbox.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
 
 /**
  * Reconciles orphaned running turns, uncommitted CAS rewind journals, and interrupted
  * data-plane workers during single-node runtime startup before accepting live traffic.
  */
-export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
-  const orphanUpdates: DeskQueuedUpdate[] = [];
+export function reconcileOrphansOnStartupOp(
+  ctx: Pick<DeskRuntimeContext, "store" | "workspace" | "workflows" | "snapshots">,
+): void {
   let workspacePaths: Array<string | null> = [];
   let workflowSandboxDirs: string[] = [];
   ctx.store.transaction(() => {
@@ -49,19 +50,22 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
           },
         });
       }
-      orphanUpdates.push({
-        kind: "worker_interrupted",
-        wakeSecretary: true,
-        targetSessionId: orphan.worker.parentThreadId ?? "secretary",
-        topicId: orphan.worker.topicId,
-        topicTitle: orphan.topicTitle,
-        workerSessionId: orphan.worker.id,
-        workerName: orphan.worker.name,
-        summary,
-        blocker: "restart_interrupted",
-        retryBudget: 0,
-        ...(orphan.lastUserTask ? { originalTask: orphan.lastUserTask } : {}),
-        timestamp: new Date().toISOString(),
+      persistParentNoticeInTx(ctx.store, {
+        dedupKey: `worker:${orphan.worker.id}`,
+        update: {
+          kind: "worker_interrupted",
+          wakeSecretary: true,
+          targetSessionId: orphan.worker.parentThreadId ?? "secretary",
+          topicId: orphan.worker.topicId,
+          topicTitle: orphan.topicTitle,
+          workerSessionId: orphan.worker.id,
+          workerName: orphan.worker.name,
+          summary,
+          blocker: "restart_interrupted",
+          retryBudget: 0,
+          ...(orphan.lastUserTask ? { originalTask: orphan.lastUserTask } : {}),
+          timestamp: new Date().toISOString(),
+        },
       });
     }
   });
@@ -69,10 +73,5 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
     ctx.workspace.reconcileStartup(workspacePaths, workflowSandboxDirs);
   } else if (workflowSandboxDirs.length > 0) {
     ctx.snapshots?.teardownSandboxDirs(workflowSandboxDirs);
-  }
-  for (const update of orphanUpdates) {
-    if (update.workerSessionId) {
-      ctx.enqueueParentNotice(`worker:${update.workerSessionId}`, update);
-    }
   }
 }

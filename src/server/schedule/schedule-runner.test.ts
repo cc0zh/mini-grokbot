@@ -10,79 +10,29 @@ import { startUnrefTimer } from "../infra/timers.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { buildSituationSnapshotWithContext } from "../session/control-role-spec.js";
 import {
-  dismissCoworkerOp,
   dispatchWorker,
+  isTopicFocusLeaseActive,
   recordWorkerReceipt,
-  stopWorkerOp,
 } from "../session/desk-actions.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createCoworkerSessionOp, getDeskSnapshotOp } from "../session/project-operations.js";
-import type { SessionStore } from "../session/session-store.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
+import { dismissCoworkerOp, stopWorkerOp } from "../session/worker-lifecycle.js";
 import { SchedulePolicy } from "./schedule-digest-policy.js";
 import type { ScheduleExternalProbePort } from "./schedule-external-probe.js";
 import { createHttpScheduleExternalProbe } from "./schedule-external-probe.js";
 import {
   buildScheduleDigestInput,
-  createScheduleOp,
-  deleteScheduleOp,
-  type EvaluateScheduleInput,
-  evaluateSchedule,
-  manageSchedule,
-  probeScheduleExternalDigestsSafe,
-  runScheduleNowOp,
+  runDueSchedulesOp,
   runScheduleWithContextOp,
-  type ScheduleEvaluationResult,
   ScheduleRunner,
-  updateScheduleOp,
 } from "./schedule-runner.js";
 import { getScheduleStore } from "./schedule-store.js";
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();
   await new Promise<void>((resolve) => srv.close(() => resolve()));
-}
-
-function isTopicFocusLeaseActive(
-  store: SessionStore,
-  topicId: string,
-  nowMs = Date.now(),
-): boolean {
-  return store.transaction(() => {
-    const expiresAt = store.getTopicFocusLease(topicId);
-    if (expiresAt === null) return false;
-    if (nowMs >= expiresAt) {
-      store.deleteTopicFocusLease(topicId);
-      return false;
-    }
-    return true;
-  });
-}
-
-function evaluateScheduleWithLease(
-  store: SessionStore,
-  input: EvaluateScheduleInput,
-  nowMs = Date.now(),
-):
-  | ScheduleEvaluationResult
-  | {
-      executed: false;
-      reason: "focus_lease_active";
-      attentionCreated: false;
-    } {
-  const schedule = store.transaction(
-    () => getScheduleStore(store).getById(input.scheduleId),
-    "BEGIN",
-  );
-  if (schedule && isTopicFocusLeaseActive(store, schedule.topicId, nowMs)) {
-    return {
-      executed: false,
-      reason: "focus_lease_active",
-      attentionCreated: false,
-    };
-  }
-  return evaluateSchedule(store, input);
 }
 
 describe("schedule-runner digest isolation, focus lease persistence, human preemption, headless workflow & external probes", () => {
@@ -103,7 +53,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     }
   });
 
-  it("covers situation snapshot fields, cross-restart focus lease persistence, digest dedup, autoDispatch:false approval gate, and single-turn human preemption", () => {
+  it("covers situation snapshot fields, cross-restart focus lease persistence, digest dedup, autoDispatch:false approval gate, and single-turn human preemption", async () => {
     const dir = makeTempDir("mgb-sched-lease-");
     const dbPath = path.join(dir, "desk.sqlite");
     const fx1 = createNarrowRuntimeContextFixture({
@@ -142,18 +92,18 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect("memoryExcerpt" in (topicView ?? {})).toBe(false);
       expect(topicView?.workers[0]?.latestReceiptOneLiner).toBe("已按新预算 2 万更新酒店备选");
 
-      const schedCreated = manageSchedule(fx1.store, {
+      const schedCreated = getScheduleStore(fx1.store).change(fx1.ctx, {
         action: "create",
         topicId: topicAId,
         kind: "recurring",
         cronExpr: "0 9 * * *",
         taskPrompt: "巡检机票价格",
       });
-      expect(schedCreated.ok).toBe(true);
-      if (!schedCreated.ok || !schedCreated.schedule) return;
-      expect(schedCreated.schedule.status).toBe("active");
-      expect(schedCreated.schedule.kind).toBe("recurring");
-      scheduleId = schedCreated.schedule.id;
+      expect(schedCreated.status).toBe(201);
+      if (schedCreated.status !== 201) return;
+      expect(schedCreated.data.status).toBe("active");
+      expect(schedCreated.data.kind).toBe("recurring");
+      scheduleId = schedCreated.data.id;
 
       // Touch focus lease and close DB -> lease persists across reopen
       fx1.ctx.touchTopicFocusLease(topicAId, now);
@@ -168,12 +118,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     cleanups.push(() => fx2.close());
 
     expect(isTopicFocusLeaseActive(fx2.store, topicAId, now)).toBe(true);
-    const deferred = evaluateScheduleWithLease(
-      fx2.store,
-      { scheduleId, digestInput: "flight-price-v1" },
-      now,
-    );
-    expect(deferred).toEqual({
+    const deferred = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+      digestInput: "flight-price-v1",
+      nowMs: now,
+    });
+    expect(deferred.status).toBe(200);
+    expect(deferred.status === 200 && deferred.data).toMatchObject({
       executed: false,
       reason: "focus_lease_active",
       attentionCreated: false,
@@ -184,12 +134,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     const clock = createDeterministicVirtualClock(10_000, now + 150);
     clock.install();
     try {
-      const resumed = evaluateScheduleWithLease(
-        fx2.store,
-        { scheduleId, digestInput: "flight-price-v1" },
-        now + 150,
-      );
-      expect(resumed).toMatchObject({
+      const resumed = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+        digestInput: "flight-price-v1",
+        nowMs: now + 150,
+      });
+      expect(resumed.status).toBe(200);
+      expect(resumed.status === 200 && resumed.data).toMatchObject({
         executed: true,
         changed: true,
         attentionCreated: true,
@@ -197,12 +147,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       const countAfterFirst = fx2.store.listAttentionItems({ topicId: topicAId }).length;
 
       clock.advanceByMs(50);
-      const deduped = evaluateScheduleWithLease(
-        fx2.store,
-        { scheduleId, digestInput: "flight-price-v1" },
-        now + 200,
-      );
-      expect(deduped).toMatchObject({
+      const deduped = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+        digestInput: "flight-price-v1",
+        nowMs: now + 200,
+      });
+      expect(deduped.status).toBe(200);
+      expect(deduped.status === 200 && deduped.data).toMatchObject({
         executed: true,
         changed: false,
         attentionCreated: false,
@@ -210,12 +160,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect(fx2.store.listAttentionItems({ topicId: topicAId })).toHaveLength(countAfterFirst);
 
       clock.advanceByMs(50);
-      const changed = evaluateScheduleWithLease(
-        fx2.store,
-        { scheduleId, digestInput: "flight-price-v2" },
-        now + 250,
-      );
-      expect(changed).toMatchObject({
+      const changed = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
+        digestInput: "flight-price-v2",
+        nowMs: now + 250,
+      });
+      expect(changed.status).toBe(200);
+      expect(changed.status === 200 && changed.data).toMatchObject({
         executed: true,
         changed: true,
         attentionCreated: true,
@@ -352,11 +302,6 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     cleanups.push(() => fx.close());
     fx.store.ensureSecretarySession();
 
-    const emit = (
-      reason: Parameters<typeof fx.ctx.emitUpdate>[0],
-      refs?: Parameters<typeof fx.ctx.emitUpdate>[1],
-    ) => fx.ctx.emitUpdate(reason, refs);
-
     const topic = fx.ctx.createTopic({
       title: "定时巡检测试主题",
       capabilityPackIds: ["project_fs", "topic_memory"],
@@ -366,7 +311,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     });
 
     // 1. Invalid cron cadence -> 409 invalid_schedule_cadence
-    const badCadence = createScheduleOp(fx.store, emit, {
+    const badCadence = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "create",
       topicId: topic.id,
       kind: "recurring",
       cronExpr: "invalid-cron-syntax",
@@ -378,7 +324,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     const clock = createDeterministicVirtualClock(10_000, 1_765_900_000_000);
     clock.install();
     try {
-      const onceCreated = createScheduleOp(fx.store, emit, {
+      const onceCreated = getScheduleStore(fx.store).change(fx.ctx, {
+        action: "create",
         topicId: topic.id,
         kind: "once",
         runAt: new Date(Date.now() + 25).toISOString(),
@@ -390,18 +337,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
 
       const runner = new ScheduleRunner({
         pollIntervalMs: 40,
-        onTick: () => {
-          const due = getScheduleStore(fx.store).listDue(new Date(Date.now()).toISOString());
-          for (const sched of due) {
-            runScheduleNowOp(
-              fx.store,
-              emit,
-              (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-              sched.id,
-              { nowMs: Date.now() },
-            );
-          }
-        },
+        onTick: () => runDueSchedulesOp(fx.ctx),
       });
       runner.start();
       try {
@@ -421,14 +357,21 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         runner.stop();
       }
 
-      const resumeOnce = updateScheduleOp(fx.store, emit, onceId, "resume");
+      const resumeOnce = getScheduleStore(fx.store).change(fx.ctx, {
+        action: "resume",
+        scheduleId: onceId,
+      });
+      expect(
+        getScheduleStore(fx.store).change(fx.ctx, { action: "pause", scheduleId: onceId }),
+      ).toEqual({ status: 409, code: "schedule_already_completed" });
       expect(resumeOnce).toEqual({ status: 409, code: "schedule_already_completed" });
     } finally {
       clock.uninstall();
     }
 
-    // 3. Recurring digest dedupe, pause/resume/delete CRUD, and worker_human_busy gate on runScheduleNowOp
-    const recCreated = createScheduleOp(fx.store, emit, {
+    // 3. Recurring digest dedupe, pause/resume/delete CRUD, and worker_human_busy gate on a manual run
+    const recCreated = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "create",
       topicId: topic.id,
       kind: "recurring",
       cronExpr: "every:1h",
@@ -438,22 +381,12 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     if (recCreated.status !== 201) return;
     const recId = recCreated.data.id;
 
-    const r1 = runScheduleNowOp(
-      fx.store,
-      emit,
-      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-      recId,
-    );
+    const r1 = await runScheduleWithContextOp(fx.ctx, recId);
     expect(r1.status).toBe(200);
     if (r1.status === 200) {
       expect(r1.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
     }
-    const r2 = runScheduleNowOp(
-      fx.store,
-      emit,
-      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-      recId,
-    );
+    const r2 = await runScheduleWithContextOp(fx.ctx, recId);
     if (r2.status === 200) {
       expect(r2.data).toMatchObject({ executed: true, changed: false, attentionCreated: false });
     }
@@ -483,13 +416,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     });
     expect(digestWithOwner).not.toBe(digestBase);
 
-    const r3 = runScheduleNowOp(
-      fx.store,
-      emit,
-      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-      recId,
-      { digestInput: digestWithOwner },
-    );
+    const r3 = await runScheduleWithContextOp(fx.ctx, recId, { digestInput: digestWithOwner });
     if (r3.status === 200) {
       expect(r3.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
     }
@@ -506,13 +433,9 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       userText: "人工正在排查",
       ownerKind: "human",
     });
-    const blockedByHuman = runScheduleNowOp(
-      fx.store,
-      emit,
-      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-      recId,
-      { digestInput: "takeover-digest" },
-    );
+    const blockedByHuman = await runScheduleWithContextOp(fx.ctx, recId, {
+      digestInput: "takeover-digest",
+    });
     if (blockedByHuman.status === 200) {
       expect(blockedByHuman.data).toMatchObject({
         executed: false,
@@ -522,11 +445,20 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     fx.store.failRun(busyWorker.id, busyRun.runId, "interrupted");
     fx.store.updateWorkerState(busyWorker.id, "done");
 
-    const paused = updateScheduleOp(fx.store, emit, recId, "pause");
-    expect(paused.status === 200 && paused.data.status).toBe("paused");
-    const resumed = updateScheduleOp(fx.store, emit, recId, "resume");
-    expect(resumed.status === 200 && resumed.data.status).toBe("active");
-    const deleted = deleteScheduleOp(fx.store, emit, recId);
+    const paused = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "pause",
+      scheduleId: recId,
+    });
+    expect(paused).toMatchObject({ status: 200, data: { status: "paused" } });
+    const resumed = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "resume",
+      scheduleId: recId,
+    });
+    expect(resumed).toMatchObject({ status: 200, data: { status: "active" } });
+    const deleted = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "delete",
+      scheduleId: recId,
+    });
     expect(deleted).toEqual({ status: 200, data: { deleted: true, scheduleId: recId } });
     expect(
       getScheduleStore(fx.store)
@@ -549,7 +481,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     });
     expect(otherRes.status).toBe(201);
 
-    const patrolSched = createScheduleOp(fx.store, emit, {
+    const patrolSched = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "create",
       topicId: patrolTopic.id,
       kind: "recurring",
       cronExpr: "every:1h",
@@ -560,17 +493,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     expect(patrolSched.data.workerSessionId).toBeNull();
 
     const firePatrol = async () => {
-      const res = runScheduleNowOp(
-        fx.store,
-        emit,
-        (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-        patrolSched.data.id,
-        {
-          onLaunchWorker: (wId, prompt) => {
-            fx.ctx.runGuarded("patrol", () => fx.ctx.spawnDelegatedTurn(wId, prompt, "schedule"));
-          },
-        },
-      );
+      const res = await runScheduleWithContextOp(fx.ctx, patrolSched.data.id);
+      await new Promise<void>((resolve) => setImmediate(resolve));
       await fx.flushBackground();
       return res;
     };
@@ -610,15 +534,16 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       const latestSched = getScheduleStore(fx.store).getById(patrolSched.data.id);
       if (latestSched) {
         const dNext = buildScheduleDigestInput(fx.store, latestSched);
-        const rebound = evaluateSchedule(fx.store, {
-          scheduleId: latestSched.id,
+        const rebound = await runScheduleWithContextOp(fx.ctx, latestSched.id, {
           digestInput: `${dNext}-rebind`,
         });
-        expect(rebound.executed).toBe(true);
-        if (rebound.executed && rebound.changed) {
-          expect(rebound.workerSessionId).toBeTruthy();
-          expect(rebound.workerSessionId).not.toBe(boundWorkerId);
+        expect(rebound.status === 200 && rebound.data.executed && rebound.data.changed).toBe(true);
+        if (rebound.status === 200) {
+          expect(rebound.data.schedule.workerSessionId).toBeTruthy();
+          expect(rebound.data.schedule.workerSessionId).not.toBe(boundWorkerId);
         }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await fx.flushBackground();
       }
     }
   });
@@ -644,29 +569,9 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     cleanups.push(() => fx.close());
     fx.store.ensureSecretarySession();
 
-    const emit = (
-      reason: Parameters<typeof fx.ctx.emitUpdate>[0],
-      refs?: Parameters<typeof fx.ctx.emitUpdate>[1],
-    ) => fx.ctx.emitUpdate(reason, refs);
-
     const runWithProbe = async (scheduleId: string, probe: ScheduleExternalProbePort) => {
-      const sched = getScheduleStore(fx.store).getById(scheduleId);
-      if (!sched) throw new Error("missing schedule");
-      const externalDigests = await probeScheduleExternalDigestsSafe(probe, fx.store, sched);
-      const res = runScheduleNowOp(
-        fx.store,
-        emit,
-        (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-        scheduleId,
-        {
-          ...(externalDigests ? { externalDigests } : {}),
-          onLaunchWorker: (wId, prompt) => {
-            fx.ctx.runGuarded("probe_worker", () =>
-              fx.ctx.spawnDelegatedTurn(wId, prompt, "schedule"),
-            );
-          },
-        },
-      );
+      const res = await runScheduleWithContextOp(fx.ctx, scheduleId, { externalProbe: probe });
+      await new Promise<void>((resolve) => setImmediate(resolve));
       await fx.flushBackground();
       return res;
     };
@@ -691,7 +596,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         return { "https://feed.example.local/releases": currentExternalEtag };
       },
     };
-    const customSched = createScheduleOp(fx.store, emit, {
+    const customSched = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "create",
       topicId: customTopic.id,
       kind: "recurring",
       cronExpr: "every:1h",
@@ -780,7 +686,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         memoryDoc: "",
         workspacePath: wsDir,
       });
-      const hpSched = createScheduleOp(fx.store, emit, {
+      const hpSched = getScheduleStore(fx.store).change(fx.ctx, {
+        action: "create",
         topicId: hpTopic.id,
         kind: "recurring",
         cronExpr: "every:1h",
@@ -813,7 +720,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect(hTimeout.status === 200 && hTimeout.data.executed).toBe(true);
 
       feedMode = "last-modified";
-      const lmSched = createScheduleOp(fx.store, emit, {
+      const lmSched = getScheduleStore(fx.store).change(fx.ctx, {
+        action: "create",
         topicId: hpTopic.id,
         kind: "recurring",
         cronExpr: "every:1h",
@@ -859,7 +767,8 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       autoDispatch: true,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const schedCreated = createScheduleOp(fx.store, (r, refs) => fx.ctx.emitUpdate(r, refs), {
+    const schedCreated = getScheduleStore(fx.store).change(fx.ctx, {
+      action: "create",
       topicId: schedTopic.id,
       kind: "once",
       runAt: new Date(Date.now() + 60_000).toISOString(),

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type {
   DeskBlockedToolAttempt,
   DeskRunFinishedStatus,
-  DeskSseEventName,
+  DeskSseDataMap,
   DeskUpdateReason,
   RunFailure,
   RunOwnerKind,
@@ -45,8 +45,8 @@ export type KernelEffect =
     }
   | {
       readonly type: "emit_sse";
-      readonly event: DeskSseEventName;
-      readonly data: Record<string, unknown>;
+      readonly event: "desk.run_finished";
+      readonly data: DeskSseDataMap["desk.run_finished"];
     }
   | {
       readonly type: "emit_desk_update";

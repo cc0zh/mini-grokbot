@@ -32,7 +32,6 @@ import {
   tokenizeMemoryText,
   tokenizeToFtsColumn,
 } from "../infra/text-tokenizer.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import {
   clearMemoryTombstone,
@@ -48,7 +47,7 @@ import { writeGlobalMemoryMirrorFiles, writeTopicMemoryMirrorFiles } from "./mem
 import {
   readAgentMemoryOp,
   reconcileTopicWatermarkFromMemoryInTx,
-  resolveWorkerL1FromMemoryInTx,
+  resolveWorkerL1MemoryInTx,
   searchAgentMemoryOp,
   syncMirrorsForScope,
   writeTopicRuleForWorkerOp,
@@ -335,8 +334,6 @@ function buildListMemoryWhere(filter?: ListMemoryFilter): {
   }
   return { conditions, params };
 }
-
-const memoryStoreByExecutor = new WeakMap<SqliteExecutor, MemoryStore>();
 
 export class MemoryStore {
   constructor(readonly executor: SqliteExecutor) {
@@ -948,47 +945,20 @@ export class MemoryStore {
     writeTopicMemoryMirrorFiles(topicTitle, workspacePath, rules, experiences);
   }
 
-  resolveWorkerL1InTx(
-    store: SessionStore,
-    input: Parameters<typeof resolveWorkerL1FromMemoryInTx>[2],
-  ) {
-    return resolveWorkerL1FromMemoryInTx(store, this, input);
+  resolveWorkerL1InTx(store: SessionStore, input: Parameters<typeof resolveWorkerL1MemoryInTx>[2]) {
+    return resolveWorkerL1MemoryInTx(store, this, input);
   }
 
   reconcileTopicWatermarkInTx(topicId: string) {
     return reconcileTopicWatermarkFromMemoryInTx(this, topicId);
   }
 
-  syncScopeMirrors(
-    ctx: DeskRuntimeContext,
-    scope: "global" | "topic",
-    topicId: string | null,
-  ): void {
-    syncMirrorsForScope(ctx, scope, topicId);
-  }
-
-  searchForAgent(ctx: DeskRuntimeContext, input: Parameters<typeof searchAgentMemoryOp>[1]) {
-    return searchAgentMemoryOp(ctx, input);
-  }
-
-  readForAgent(ctx: DeskRuntimeContext, input: Parameters<typeof readAgentMemoryOp>[1]) {
-    return readAgentMemoryOp(ctx, input);
-  }
-
-  writeTopicRuleForWorker(
-    ctx: DeskRuntimeContext,
-    input: Parameters<typeof writeTopicRuleForWorkerOp>[1],
-  ) {
-    return writeTopicRuleForWorkerOp(ctx, input);
-  }
+  readonly syncScopeMirrors = syncMirrorsForScope;
+  readonly searchForAgent = searchAgentMemoryOp;
+  readonly readForAgent = readAgentMemoryOp;
+  readonly writeTopicRuleForWorker = writeTopicRuleForWorkerOp;
 }
 
 export function getMemoryStore(target: SqliteExecutorTarget): MemoryStore {
-  const executor = getSqliteExecutor(target);
-  let store = memoryStoreByExecutor.get(executor);
-  if (!store) {
-    store = new MemoryStore(executor);
-    memoryStoreByExecutor.set(executor, store);
-  }
-  return store;
+  return new MemoryStore(getSqliteExecutor(target));
 }

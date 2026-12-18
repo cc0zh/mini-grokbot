@@ -11,7 +11,7 @@ import {
 } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
-import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import type { WorkflowRunRecord } from "../workflow/workflow-types.js";
@@ -26,11 +26,7 @@ import {
 import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
 import type { SessionStore } from "./session-store.js";
 import type { ApprovalDispatchPayload, TopicWorkflowSummaryItem } from "./session-types.js";
-import {
-  dismissWorkerAttentionTypesInTx,
-  stopWorkerLifecycleOp,
-  teardownCoworkerLifecycleOp,
-} from "./worker-lifecycle.js";
+import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
 
 export interface DispatchWorkerPolicyOptions {
   activeRunThreadIds?: ReadonlySet<string>;
@@ -549,58 +545,17 @@ export function getWorkerReceipt(
   }, "BEGIN");
 }
 
-export function stopWorkerOp(
-  ctx: DeskRuntimeContext,
-  workerId: string,
-  options?: { allowPreemptHuman?: boolean },
-):
-  | { status: 200; workerSession: WorkerSession }
-  | { status: 404; code: "worker_not_found" }
-  | { status: 409; code: "worker_human_busy" } {
-  return stopWorkerLifecycleOp(ctx, workerId, options);
-}
-
-export function dismissCoworkerOp(
-  ctx: DeskRuntimeContext,
-  workerId: string,
-): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" } {
-  const res = teardownCoworkerLifecycleOp(ctx, {
-    workerId,
-    reason: "coworker_dismiss",
-  });
-  if (res.status !== 200) return { status: 404, code: "worker_not_found" };
-  return { status: 200, workerSession: res.workerSession };
-}
-
 export function isTurnLive(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "isClosed">,
   fence: EpochFenceToken,
   signal?: AbortSignal,
-): boolean;
-export function isTurnLive(
-  ctx: DeskRuntimeContext,
-  threadId: string,
-  expectedEpoch: number,
-  signal?: AbortSignal,
-): boolean;
-export function isTurnLive(
-  ctx: DeskRuntimeContext,
-  threadOrFence: string | EpochFenceToken,
-  epochOrSignal?: number | AbortSignal,
-  maybeSignal?: AbortSignal,
 ): boolean {
-  const fence =
-    typeof threadOrFence === "string"
-      ? mintEpochFenceToken(threadOrFence, epochOrSignal as number)
-      : threadOrFence;
-  const signal =
-    typeof threadOrFence === "string" ? maybeSignal : (epochOrSignal as AbortSignal | undefined);
   if (ctx.isClosed() || signal?.aborted) return false;
   return ctx.store.transaction(() => ctx.store.mailbox.isFenceCurrent(fence), "BEGIN");
 }
 
 export function withFencedTurn<T, R>(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   fence: EpochFenceToken,
   onCommit: () => T,
   onStale: R,
@@ -642,15 +597,10 @@ export function isTopicFocusLeaseActive(
 }
 
 export function dispatchWorkerOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "skillSessions">,
   input: Parameters<typeof dispatchWorker>[1],
 ): DispatchWorkerResult {
   const res = dispatchWorker(ctx.store, input, {
-    activeRunThreadIds: ctx.store.transaction(() => ctx.store.listActiveRunThreadIds(), "BEGIN"),
-    activeHumanTurnWorkerIds: ctx.store.transaction(
-      () => ctx.store.listActiveHumanWorkerIds(),
-      "BEGIN",
-    ),
     focusLeaseActive: isTopicFocusLeaseActive(ctx.store, input.topicId),
     snapshots: ctx.snapshots,
   });

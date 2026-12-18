@@ -87,11 +87,26 @@ describe("startup-recovery cross-restart mailbox/epoch persistence & orphan work
         fx1.close();
       }
 
+      // A failed outbox write must roll back the entire orphan transition.
+      const interrupted = createNarrowRuntimeContextFixture({ dbPath });
+      try {
+        interrupted.db.exec(`CREATE TEMP TRIGGER reject_notice BEFORE INSERT ON session_mailbox
+          WHEN NEW.signal_kind = 'parent_notice'
+          BEGIN SELECT RAISE(ABORT, 'notice failed'); END`);
+        expect(() => reconcileOrphansOnStartupOp(interrupted.ctx)).toThrow("notice failed");
+        expect(interrupted.store.getWorkerSession(orphanWorkerId)?.workerState).toBe("running");
+        expect(interrupted.store.getActiveRunId(orphanWorkerId)).not.toBeNull();
+        expect(interrupted.store.listAttentionItems({ status: "open", topicId })).toHaveLength(0);
+      } finally {
+        interrupted.close();
+      }
+
       // Reopen on the same SQLite DB and run startup recovery
       const fx2 = createNarrowRuntimeContextFixture({ dbPath });
       try {
         reconcileOrphansOnStartupOp(fx2.ctx);
 
+        reconcileOrphansOnStartupOp(fx2.ctx);
         const persistedIdle = fx2.store.getWorkerSession(idleWorkerId);
         expect(persistedIdle).not.toBeNull();
         expect(fx2.store.mailbox.getThreadEpoch(idleWorkerId)).toBe(3);
@@ -99,6 +114,10 @@ describe("startup-recovery cross-restart mailbox/epoch persistence & orphan work
         expect(fx2.store.mailbox.shiftHumanTurn(idleWorkerId)).toBeNull();
 
         const notices = fx2.store.mailbox.listParentNotices("secretary");
+        const recovered = notices.filter((n) => n.update.workerSessionId === orphanWorkerId);
+        expect(recovered).toHaveLength(1);
+        expect(recovered[0]?.wake).toBe(true);
+        expect(recovered[0]?.update.kind).toBe("worker_interrupted");
         const keptNotice = notices.find((n) => n.dedupKey === "worker:test-1");
         expect(keptNotice?.update.summary).toBe("持久化回调");
 
@@ -108,6 +127,7 @@ describe("startup-recovery cross-restart mailbox/epoch persistence & orphan work
         expect(recoveredOrphan?.lastReceipt?.blocker).toBe("restart_interrupted");
         expect(fx2.store.getActiveRunId(orphanWorkerId)).toBeNull();
         const attn = fx2.store.listAttentionItems({ status: "open", topicId });
+        expect(attn).toHaveLength(1);
         expect(
           attn.some((a) => a.workerSessionId === orphanWorkerId && a.type === "STALLED_OR_ERROR"),
         ).toBe(true);

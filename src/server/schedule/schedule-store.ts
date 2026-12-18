@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
+  type DeskCreateScheduleBody,
   type Schedule,
-  type ScheduleKind,
+  type ScheduleChange,
   type ScheduleStatus,
   scheduleKindSchema,
   scheduleSchema,
   scheduleStatusSchema,
 } from "../../shared/schedule-protocol.js";
-import type { WorkflowPresetId } from "../../shared/workflow-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import {
   decodeText,
   encodeText,
@@ -76,26 +77,6 @@ export const scheduleFromRow = (row: Row): Schedule =>
     updatedAt: row.updated_at,
   });
 
-const storeByExecutor = new WeakMap<SqliteExecutor, ScheduleStore>();
-
-export type ManageScheduleCommand =
-  | {
-      action: "create";
-      topicId: string;
-      workerSessionId?: string | null;
-      kind: ScheduleKind;
-      cronExpr?: string | null;
-      runAt?: string | null;
-      taskPrompt: string;
-      workflowPresetId?: WorkflowPresetId | null;
-      workflowArgs?: Record<string, unknown> | null;
-      nextRunAt?: string | null;
-    }
-  | { action: "pause"; scheduleId: string }
-  | { action: "resume"; scheduleId: string }
-  | { action: "delete"; scheduleId: string }
-  | { action: "list"; topicId?: string };
-
 export class ScheduleStore {
   constructor(readonly executor: SqliteExecutor) {
     this.executor.ensureModuleDdl("schedules", SCHEDULE_SCHEMA_DDL);
@@ -105,17 +86,11 @@ export class ScheduleStore {
     return this.executor.db;
   }
 
-  create(input: {
-    topicId: string;
-    workerSessionId?: string | null;
-    kind: ScheduleKind;
-    cronExpr?: string | null;
-    runAt?: string | null;
-    taskPrompt?: string;
-    workflowPresetId?: string | null;
-    workflowArgs?: Record<string, unknown> | null;
-    nextRunAt?: string | null;
-  }): Schedule {
+  create(
+    input: DeskCreateScheduleBody & {
+      nextRunAt?: string | null;
+    },
+  ): Schedule {
     const ts = nowIso();
     const effectivePrompt =
       input.taskPrompt?.trim() ||
@@ -237,71 +212,68 @@ export class ScheduleStore {
     return row ? scheduleFromRow(row) : null;
   }
 
-  manageCommand(
-    store: SessionStore,
-    command: ManageScheduleCommand,
+  change(
+    ctx: {
+      store: Pick<SessionStore, "getTopic" | "getWorkerSession" | "executor">;
+      emitUpdate: DeskEventBus["emitUpdate"];
+    },
+    command: ScheduleChange,
   ):
-    | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
+    | { status: 201; data: Schedule }
+    | { status: 200; data: Schedule | { deleted: true; scheduleId: string } }
+    | { status: 404; code: "topic_not_found" | "schedule_not_found" }
     | {
-        ok: false;
-        code:
-          | "schedule_not_found"
-          | "topic_not_found"
-          | "cross_topic_denied"
-          | "schedule_already_completed";
+        status: 409;
+        code: "invalid_schedule_cadence" | "cross_topic_denied" | "schedule_already_completed";
       } {
-    return store.transaction(() => {
-      if (command.action === "list") {
-        return { ok: true, schedules: this.list(command.topicId) };
-      }
+    if (ctx.store.executor !== this.executor)
+      throw new Error("schedule and session must share a transaction");
+    const notify = (topicId: string) =>
+      this.executor.afterCommit(() => ctx.emitUpdate("schedule_updated", { topicId }));
+    return this.executor.transaction(() => {
       if (command.action === "create") {
-        const topic = store.getTopic(command.topicId);
-        if (!topic) return { ok: false, code: "topic_not_found" };
-        if (command.workerSessionId) {
-          const worker = store.getWorkerSession(command.workerSessionId);
-          if (!worker || worker.topicId !== command.topicId) {
-            return { ok: false, code: "cross_topic_denied" };
-          }
+        const nextRunAt = SchedulePolicy.computeNextRunAt(command);
+        if (!nextRunAt) return { status: 409, code: "invalid_schedule_cadence" };
+        if (!ctx.store.getTopic(command.topicId)) return { status: 404, code: "topic_not_found" };
+        if (
+          command.workerSessionId &&
+          ctx.store.getWorkerSession(command.workerSessionId)?.topicId !== command.topicId
+        ) {
+          return { status: 409, code: "cross_topic_denied" };
         }
-        const nextRunAt = command.nextRunAt ?? SchedulePolicy.computeNextRunAt(command);
         const schedule = this.create({
           ...command,
-          ...(nextRunAt !== null ? { nextRunAt } : {}),
+          taskPrompt: command.taskPrompt ?? `定时触发工作流：${command.workflowPresetId}`,
+          nextRunAt,
         });
-        return { ok: true, schedule };
+        notify(schedule.topicId);
+        return { status: 201, data: schedule };
       }
+      const current = this.getById(command.scheduleId);
+      if (!current) return { status: 404, code: "schedule_not_found" };
       if (command.action === "delete") {
-        const deleted = this.delete(command.scheduleId);
-        return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
+        if (!this.delete(current.id)) return { status: 404, code: "schedule_not_found" };
+        notify(current.topicId);
+        return { status: 200, data: { deleted: true, scheduleId: current.id } };
       }
-      if (command.action === "pause") {
-        const updated = this.updateStatus(command.scheduleId, "paused");
-        return updated
-          ? { ok: true, schedule: updated }
-          : { ok: false, code: "schedule_not_found" };
-      }
-      const existing = this.getById(command.scheduleId);
-      if (!existing) return { ok: false, code: "schedule_not_found" };
-      if (existing.status === "completed") {
-        return { ok: false, code: "schedule_already_completed" };
-      }
-      const curIso = new Date().toISOString();
+      if (current.status === "completed")
+        return { status: 409, code: "schedule_already_completed" };
+      const resume = command.action === "resume";
+      const now = Date.now();
       const nextRunAt =
-        existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= curIso)
-          ? SchedulePolicy.computeNextRunAt(existing)
-          : existing.nextRunAt;
-      const updated = this.updateStatus(command.scheduleId, "active", nextRunAt);
-      return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+        resume &&
+        current.kind === "recurring" &&
+        (!current.nextRunAt || Date.parse(current.nextRunAt) <= now)
+          ? SchedulePolicy.computeNextRunAt(current, now)
+          : current.nextRunAt;
+      const updated = this.updateStatus(current.id, resume ? "active" : "paused", nextRunAt);
+      if (!updated) return { status: 404, code: "schedule_not_found" };
+      notify(current.topicId);
+      return { status: 200, data: updated };
     });
   }
 }
 
 export function getScheduleStore(target: SqliteExecutorTarget): ScheduleStore {
-  const executor = getSqliteExecutor(target);
-  let store = storeByExecutor.get(executor);
-  if (!store) {
-    store = new ScheduleStore(executor);
-    storeByExecutor.set(executor, store);
-  }
-  return store;
+  return new ScheduleStore(getSqliteExecutor(target));
 }

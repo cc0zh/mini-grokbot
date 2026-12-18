@@ -2,9 +2,24 @@ import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
+import { askTool } from "../tools/ask.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { bindSecretaryTools, bindWorkerToolsForTopic } from "../tools/define-tool.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { createTopicTool } from "../tools/create-topic.js";
+import {
+  bindSecretaryTools,
+  bindWorkerToolsForTopic,
+  defineToolSet,
+} from "../tools/define-tool.js";
+import { inspectReceiptTool } from "../tools/inspect-receipt.js";
+import { listTopicsTool } from "../tools/list-topics.js";
+import { memoryReadTool } from "../tools/memory-read.js";
+import { memoryRuleWriteTool } from "../tools/memory-rule-write.js";
+import { memorySearchTool } from "../tools/memory-search.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { spawnSubagentTool } from "../tools/spawn-subagent.js";
+import { todoWriteTool } from "../tools/todo-write.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -16,20 +31,32 @@ import {
 import { buildSituationXml } from "./desk-prompt-parts.js";
 import type { DeskSituationSnapshot } from "./driver-port.js";
 
+const { tools, policyView } = defineToolSet([
+  memoryReadTool,
+  memoryRuleWriteTool,
+  readProjectFileTool,
+  askTool,
+  spawnSubagentTool,
+  todoWriteTool,
+  createTopicTool,
+  listTopicsTool,
+  memorySearchTool,
+  inspectReceiptTool,
+  writeProjectFileTool,
+  runProjectScriptTool,
+]);
+
 describe("desk-context, prompt prefix immutability & telemetry", () => {
   it("sorts Position-0 tool bindings deterministically and strips write/coworker-only tools for readonly, depth-2, and scout roles", () => {
-    const secTools = bindSecretaryTools(TEST_DEFINED_TOOLS, {});
+    const secTools = bindSecretaryTools(tools, {});
     const secNames = secTools.map((t) => t.name);
     expect(secNames).toEqual([...secNames].sort((a, b) => a.localeCompare(b)));
     expect(secNames).not.toContain("read_project_file");
     expect(secNames).not.toContain("memory_read");
 
-    const registry = createTopicCapabilityRegistry(
-      () => [...CAPABILITY_PACK_IDS],
-      TEST_TOOL_POLICY_VIEW,
-    );
+    const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS], policyView);
     const fullTools = bindWorkerToolsForTopic(
-      TEST_DEFINED_TOOLS,
+      tools,
       "top_1",
       registry,
       {},
@@ -46,7 +73,7 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
 
     // Scout & subagent omit todo_write and memory_rule_write; readonly_shared omits all write tools
     const scoutNames = bindWorkerToolsForTopic(
-      TEST_DEFINED_TOOLS,
+      tools,
       "top_1",
       registry,
       {},
@@ -58,10 +85,10 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
     ).map((t) => t.name);
     expect(scoutNames).not.toContain("todo_write");
     expect(scoutNames).not.toContain("memory_rule_write");
-    expect(scoutNames.every((n) => TEST_TOOL_POLICY_VIEW.get(n)?.risk !== "write")).toBe(true);
+    expect(scoutNames.every((n) => policyView.get(n)?.risk !== "write")).toBe(true);
 
     const depth2Names = bindWorkerToolsForTopic(
-      TEST_DEFINED_TOOLS,
+      tools,
       "top_1",
       registry,
       {},
@@ -270,9 +297,9 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
       }),
     ).toContain("ws_1");
 
-    const registry = createTopicCapabilityRegistry(() => ["project_fs"], TEST_TOOL_POLICY_VIEW);
+    const registry = createTopicCapabilityRegistry(() => ["project_fs"], policyView);
     const telemetry = buildContextWindowTelemetry({
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       env: { OPENAI_CONTEXT_WINDOW: "64000", OPENAI_MODEL: "gpt-unit" },
       capabilityRegistry: registry,
       collected: {

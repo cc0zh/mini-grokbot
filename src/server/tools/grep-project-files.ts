@@ -21,10 +21,11 @@ export const grepProjectFilesTool = defineTool({
     caseSensitive: z.boolean().optional(),
     maxResults: z.number().int().min(1).max(100).optional(),
   }),
-  execute(context, parsed) {
+  select: ({ grepProjectFiles }) => grepProjectFiles,
+  execute(grepProjectFiles, parsed) {
     return formatJsonToolResult(
-      context.grepProjectFiles
-        ? context.grepProjectFiles({
+      grepProjectFiles
+        ? grepProjectFiles({
             pattern: parsed.pattern,
             ...(parsed.path !== undefined ? { path: parsed.path } : {}),
             ...(parsed.glob !== undefined ? { glob: parsed.glob } : {}),

@@ -7,7 +7,7 @@ import { openDatabase } from "../infra/sqlite-executor.js";
 import { readWorkspaceFileRange } from "../workspace/workspace-fs.js";
 import { extractInspectableText } from "./receipt-analysis.js";
 import type { ToolExecutionCapture } from "./receipt-schemas.js";
-import { SessionStore } from "./session-store.js";
+import { createSessionStore, type SessionStore } from "./session-store.js";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 8, retryDelay: 50 };
 
@@ -67,7 +67,7 @@ function withWorkspaceStore<T>(
   const wsDir = path.join(dir, "ws");
   mkdirSync(path.join(wsDir, "src"), { recursive: true });
   const db = openDatabase(":memory:");
-  const store = new SessionStore(db, dir);
+  const store = createSessionStore(db, dir);
   try {
     const topic = store.createTopic({
       title: "Read Seeding Suite",

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AttentionItem } from "../../shared/attention-protocol.js";
 import type { DeskSessionSnapshot, DeskSnapshot } from "../../shared/http.js";
-import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type { Run } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { collectVisibleWorkflows, resolveChoiceShortcutAction } from "./desk-update-router.js";
@@ -35,7 +34,6 @@ interface InFlightDeskReq {
   readonly cursor: number;
   readonly wfVersion: number;
   readonly openCards: readonly CardId[];
-  readonly memoryCount: number;
   readonly isResync: boolean;
 }
 
@@ -54,7 +52,6 @@ interface WebWorld {
   serverMsgs: Record<ThreadKey, number>;
   serverLatestRun: Record<ThreadKey, { id: RunKey; status: "running" | "completed" } | null>;
   serverWfVersion: number;
-  serverMemoryCount: number;
   serverOpenCards: CardId[];
   committedMaxMsgsSeen: Record<ThreadKey, number>;
   committedMaxWfSeen: number;
@@ -126,23 +123,6 @@ function makeAttentionItems(cards: readonly CardId[]): AttentionItem[] {
     createdAt: "2026-12-15T00:00:00.000Z",
     updatedAt: "2026-12-15T00:00:00.000Z",
     resolvedAt: null,
-  }));
-}
-
-function makeMemoryItems(count: number): MemoryItem[] {
-  return Array.from({ length: count }, (_, i) => ({
-    id: `mem-${i + 1}`,
-    scope: "topic",
-    topicId: "t-1",
-    kind: "rule",
-    source: "owner",
-    summary: `Rule ${i + 1}`,
-    detail: `Detail ${i + 1}`,
-    originMessageId: null,
-    status: "active",
-    supersededBy: null,
-    createdAt: "2026-12-15T00:00:00.000Z",
-    updatedAt: "2026-12-15T00:00:00.000Z",
   }));
 }
 
@@ -316,7 +296,6 @@ function createInitWorld(cfg: ExploreConfig): WebWorld {
     threadId: "A",
     topicId: "t-1",
     atStreamSeq: 0,
-    isResync: false,
   };
   proj = reduceDeskProjection(proj, { type: "begin_session_sync", req });
   proj = reduceDeskProjection(proj, {
@@ -338,7 +317,6 @@ function createInitWorld(cfg: ExploreConfig): WebWorld {
     serverMsgs: { A: 1, B: 1 },
     serverLatestRun: { A: null, B: null },
     serverWfVersion: 1,
-    serverMemoryCount: 0,
     serverOpenCards: ["c1", "c2"],
     committedMaxMsgsSeen: { A: 1, B: 0 },
     committedMaxWfSeen: 1,
@@ -374,7 +352,6 @@ function keyOf(w: WebWorld): string {
     deskKey,
     live,
     w.proj.settledRunIds.join(","),
-    w.proj.memoryItems.length,
     w.proj.appliedCursor
       ? `${w.proj.appliedCursor.eventEpoch}:${w.proj.appliedCursor.eventCursor}`
       : "none",
@@ -383,7 +360,6 @@ function keyOf(w: WebWorld): string {
     w.serverMsgs.A,
     w.serverMsgs.B,
     w.serverWfVersion,
-    w.serverMemoryCount,
     w.serverOpenCards.join(","),
     w.inFlightSession.map((r) => `${r.req.threadId}#${r.req.gen}:${r.msgCount}`).join(";"),
     w.inFlightDesk.map((r) => `d#${r.gen}:${r.epoch}:${r.cursor}`).join(";"),
@@ -427,7 +403,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       threadId: t,
       topicId: next.proj.selectedTopicId,
       atStreamSeq: next.proj.nextStreamSeq,
-      isResync: false,
     };
     next.proj = reduceDeskProjection(next.proj, { type: "begin_session_sync", req });
     next.inFlightSession.push({
@@ -503,7 +478,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       cursor: next.serverCursor,
       wfVersion: next.serverWfVersion,
       openCards: [...next.serverOpenCards],
-      memoryCount: next.serverMemoryCount,
       isResync: false,
     });
     out.push([`fetch_desk(gen=${gen}, cursor=${next.serverCursor})`, next]);
@@ -631,18 +605,18 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       });
       if (f.kind === "run_started") {
         next.proj = reduceDeskProjection(next.proj, {
-          type: "sse_run_started",
-          evt: { threadId: f.threadId, runId: f.runId, role: "coworker", topicId: "t-1" },
+          event: "desk.run_started",
+          data: { threadId: f.threadId, runId: f.runId, role: "coworker", topicId: "t-1" },
         });
       } else if (f.kind === "text_delta") {
         next.proj = reduceDeskProjection(next.proj, {
-          type: "sse_text_delta",
-          evt: { threadId: f.threadId, runId: f.runId, role: "coworker", delta: f.delta },
+          event: "desk.text_delta",
+          data: { threadId: f.threadId, runId: f.runId, role: "coworker", delta: f.delta },
         });
       } else {
         next.proj = reduceDeskProjection(next.proj, {
-          type: "sse_run_finished",
-          evt: {
+          event: "desk.run_finished",
+          data: {
             threadId: f.threadId,
             runId: f.runId,
             role: "coworker",
@@ -739,13 +713,12 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     out.push(["submit_reject_preserve_draft", rejNext]);
   }
 
-  // 7. SSE epoch reset / disconnect + 409 full resync (Memory + Workflow + Session + Desk)
+  // 7. SSE epoch reset / disconnect + 409 full resync (Workflow + Session + Desk)
   if (cfg.includeResyncAndReconnect && w.stepBudget < cfg.maxSteps && !w.needsResync) {
     const disc = cloneWorld(w);
     disc.stepBudget += 1;
     disc.serverEpoch = "ep2";
     disc.serverCursor += 1;
-    disc.serverMemoryCount += 1;
     disc.serverWfVersion += 1;
     disc.needsResync = true;
     out.push(["server_restart_new_epoch_409", disc]);
@@ -768,21 +741,12 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
         openCards: next.serverOpenCards,
       }),
     });
-    const memGen = next.proj.memoryReqGen + 1;
-    next.proj = reduceDeskProjection(next.proj, { type: "begin_memory_sync", gen: memGen });
-    next.proj = reduceDeskProjection(next.proj, {
-      type: "receive_memory_response",
-      gen: memGen,
-      query: next.proj.memoryQuery,
-      items: makeMemoryItems(next.serverMemoryCount),
-    });
     const t = next.proj.activeThreadId as ThreadKey;
     const sReq: SessionSyncRequestMeta = {
       gen: next.proj.sessionReqGen + 1,
       threadId: t,
       topicId: next.proj.selectedTopicId,
       atStreamSeq: next.proj.nextStreamSeq,
-      isResync: true,
     };
     next.proj = reduceDeskProjection(next.proj, { type: "begin_session_sync", req: sReq });
     next.proj = reduceDeskProjection(next.proj, {
@@ -816,17 +780,6 @@ function violation(w: WebWorld): string | null {
   if (w.violated) return w.violated;
   if (w.proj.session && w.proj.session.session.id !== w.proj.activeThreadId) {
     return `Session owner ${w.proj.session.session.id} !== activeThreadId ${w.proj.activeThreadId}`;
-  }
-  const quiet =
-    w.inFlightSession.length === 0 &&
-    w.inFlightDesk.length === 0 &&
-    w.inFlightSse.length === 0 &&
-    !w.needsResync &&
-    !w.submitting;
-  if (quiet && w.proj.desk && w.proj.desk.eventEpoch === w.serverEpoch) {
-    if (w.proj.memoryItems.length !== w.serverMemoryCount) {
-      return `Memory count drifted after resync: got ${w.proj.memoryItems.length}, expected ${w.serverMemoryCount}`;
-    }
   }
   return null;
 }
@@ -879,6 +832,52 @@ const configs: readonly ExploreConfig[] = IS_FORMAL_FULL
     ];
 
 describe("WebProjectionKernel & DeskUpdateRouter bounded state-space model checking", () => {
+  it("keeps a pending delta eligible when a newer desk snapshot arrives first", () => {
+    let state = createInitialDeskProjectionState({
+      activeThreadId: "secretary",
+      selectedTopicId: "",
+    });
+    const desk = makeDeskSnapshot({ epoch: "a", cursor: 2, wfVersion: 1, openCards: [] });
+    state = reduceDeskProjection(state, { type: "receive_desk_response", gen: 0, desk });
+    state = reduceDeskProjection(state, {
+      type: "receive_desk_response",
+      gen: 0,
+      desk: { ...desk, eventCursor: 4 },
+    });
+    expect(evaluateSseCursorFrame(state.appliedCursor, "a:3").accept).toBe(true);
+    state = reduceDeskProjection(state, {
+      type: "receive_desk_response",
+      gen: 0,
+      isResync: true,
+      desk: { ...desk, eventEpoch: "b", eventCursor: 1 },
+    });
+    expect(state.appliedCursor).toEqual({ eventEpoch: "b", eventCursor: 1 });
+  });
+
+  it("preserves accepted deltas across duplicate starts, stream retries, and stale finishes", () => {
+    let state = createInitialDeskProjectionState({
+      activeThreadId: "secretary",
+      selectedTopicId: "",
+    });
+    const run = { threadId: "secretary", role: "secretary", runId: "current" } as const;
+    for (const event of ["desk.thinking_delta", "desk.text_delta"] as const) {
+      state = reduceDeskProjection(state, { event, data: { ...run, delta: "aborted" } });
+      state = reduceDeskProjection(state, { event, data: { ...run, delta: "retry", reset: true } });
+      state = reduceDeskProjection(state, { event, data: { ...run, delta: "!" } });
+    }
+    const before = state.liveStreams.secretary;
+    expect(before).toMatchObject({ text: "retry!", thinking: "retry!" });
+    state = reduceDeskProjection(state, {
+      event: "desk.run_started",
+      data: { ...run, topicId: null },
+    });
+    state = reduceDeskProjection(state, {
+      event: "desk.run_finished",
+      data: { ...run, runId: "old", topicId: null, status: "completed", blockedToolAttempts: [] },
+    });
+    expect(state.liveStreams.secretary).toBe(before);
+  });
+
   it("verifies out-of-order session responses, SSE cursor fencing, shortcut settlement, and epoch resync", () => {
     for (const cfg of configs) {
       const res = explore(cfg);

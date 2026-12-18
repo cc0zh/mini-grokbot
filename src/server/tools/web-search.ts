@@ -13,12 +13,12 @@ export const webSearchTool = defineTool({
   },
   description: "主题工作区联网搜索（仅限已挂载 web_search_fetch 能力包的执行会话使用）。",
   schema: z.strictObject({ query: z.string().min(1) }),
-  async execute(context, { query }) {
-    const fn = context.toolHandlers?.web_search;
+  select: ({ toolHandlers, webSearch }) => ({ fn: toolHandlers?.web_search, webSearch }),
+  async execute({ fn, webSearch }, { query }) {
     const result = fn
       ? await fn({ query })
-      : context.webSearch
-        ? await context.webSearch(query)
+      : webSearch
+        ? await webSearch(query)
         : { ok: false, code: "web_search_not_configured" };
     return formatJsonToolResult(result);
   },

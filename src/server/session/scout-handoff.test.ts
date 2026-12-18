@@ -12,7 +12,16 @@ import {
   resolveCallbackDispatchAllowancesInTx,
   seedWorkerFromPriorTopicScoutInTx,
 } from "./scout-handoff.js";
-import { SessionStore } from "./session-store.js";
+import { createSessionStore } from "./session-store.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  listTopicsTool,
+  readProjectFileTool,
+  editProjectFileTool,
+  runProjectScriptTool,
+  spawnSubagentTool,
+]);
 
 describe("scout-handoff & inherited file-read seeding", () => {
   const tempDirs: string[] = [];
@@ -29,7 +38,7 @@ describe("scout-handoff & inherited file-read seeding", () => {
   it("allows exactly 1 implementation dispatch after scout worker_done callback and blocks chained scout or second dispatch", () => {
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new SessionStore(db);
+    const store = createSessionStore(db);
 
     const { topic, scout } = store.transaction(() => {
       const sec = store.ensureSecretarySession();
@@ -146,7 +155,7 @@ describe("scout-handoff & inherited file-read seeding", () => {
 
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new SessionStore(db);
+    const store = createSessionStore(db);
 
     store.transaction(() => {
       const sec = store.ensureSecretarySession();
@@ -246,8 +255,14 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { listTopicsTool } from "../tools/list-topics.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { spawnSubagentTool } from "../tools/spawn-subagent.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -259,11 +274,11 @@ import {
 } from "../workspace/workspace-fs.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { dismissCoworkerOp, stopWorkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
+import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
 
 interface Stage6WireMsg {
   readonly role?: string;
@@ -825,9 +840,9 @@ describe("stage6 two-stage awaited subagent scout & Secretary scout -> general r
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({

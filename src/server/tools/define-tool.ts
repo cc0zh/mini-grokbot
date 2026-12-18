@@ -18,7 +18,7 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
   truncateToolOutputText,
 } from "./tool-output.js";
-import type { ToolDescriptor } from "./tool-spec.js";
+import { createToolPolicyRegistryView, type ToolDescriptor } from "./tool-spec.js";
 
 export const MAX_PROJECT_FILE_EDITS = 24;
 
@@ -88,6 +88,12 @@ export interface DefinedTool<TSchema extends z.ZodType = z.ZodType> {
   execute(context: ToolContext, args: unknown): Promise<ToolExecResult> | ToolExecResult;
 }
 
+/** Derive the gate and advertised tools from exactly the definitions that can execute. */
+export function defineToolSet(definitions: readonly DefinedTool[]) {
+  const tools = Object.freeze([...definitions]);
+  return { tools, policyView: createToolPolicyRegistryView(tools.map((tool) => tool.descriptor)) };
+}
+
 function isHandlerResultError(result: unknown): boolean {
   if (result === null) return true;
   if (typeof result !== "object") return false;
@@ -103,15 +109,16 @@ export function formatJsonToolResult(result: unknown): ToolExecResult {
   };
 }
 
-export function defineTool<TSchema extends z.ZodType>(spec: {
+export function defineTool<TSchema extends z.ZodType, Capabilities>(spec: {
   readonly descriptor: ToolDescriptor;
   readonly description: string;
   readonly schema: TSchema;
   readonly jsonSchemaSource?: z.ZodType;
   readonly omitPrepareArguments?: boolean;
   readonly prepareArguments?: (args: unknown) => unknown;
+  select(context: ToolContext): Capabilities;
   execute(
-    context: ToolContext,
+    capabilities: Capabilities,
     parsed: z.output<TSchema>,
   ): Promise<ToolExecResult> | ToolExecResult;
 }): DefinedTool<TSchema> {
@@ -130,41 +137,44 @@ export function defineTool<TSchema extends z.ZodType>(spec: {
     ...(prepareArgs ? { prepareArguments: prepareArgs } : {}),
     async execute(context: ToolContext, args: unknown) {
       await context.beforeToolExecution?.(descriptor.id);
-      return spec.execute(context, spec.schema.parse(args === undefined ? {} : args));
+      const parsed = spec.schema.parse(args === undefined ? {} : args);
+      return spec.execute(spec.select(context), parsed);
     },
   });
 }
 
-export function defineHandlerTool<
-  K extends keyof ToolHandlerInputMap,
-  TSchema extends z.ZodType,
->(spec: {
-  readonly descriptor: ToolDescriptor & { readonly id: K };
-  readonly description: string;
-  readonly schema: TSchema;
-  readonly omitPrepareArguments?: boolean;
-  readonly prepareArguments?: (args: unknown) => unknown;
-  readonly toHandlerInput?: (parsed: z.output<TSchema>) => ToolHandlerInputMap[K];
-  readonly unavailableResult?: unknown;
-}): DefinedTool<TSchema> {
+export function defineHandlerTool<K extends keyof ToolHandlerInputMap, T>(
+  spec: {
+    readonly descriptor: ToolDescriptor & { readonly id: K };
+    readonly description: string;
+    readonly omitPrepareArguments?: boolean;
+    readonly prepareArguments?: (args: unknown) => unknown;
+    readonly unavailableResult?: unknown;
+  } & (
+    | { schema: z.ZodType<ToolHandlerInputMap[K]>; toHandlerInput?: never }
+    | { schema: z.ZodType<T>; toHandlerInput: (parsed: T) => ToolHandlerInputMap[K] }
+  ),
+): DefinedTool {
+  const id: K = spec.descriptor.id;
   const unavailable =
     "unavailableResult" in spec
       ? spec.unavailableResult
       : { ok: false, accepted: false, code: "unavailable" };
-  return defineTool({
-    descriptor: spec.descriptor,
-    description: spec.description,
-    schema: spec.schema,
-    ...(spec.omitPrepareArguments ? { omitPrepareArguments: true } : {}),
-    ...(spec.prepareArguments ? { prepareArguments: spec.prepareArguments } : {}),
-    async execute(context, parsed) {
-      const input = spec.toHandlerInput
-        ? spec.toHandlerInput(parsed)
-        : (parsed as unknown as ToolHandlerInputMap[K]);
-      const fn = context.toolHandlers?.[spec.descriptor.id];
-      return formatJsonToolResult(fn ? await fn(input as never) : unavailable);
-    },
-  });
+  const select = (context: ToolContext) => context.toolHandlers?.[id];
+  async function invoke(
+    handler: TypedToolHandlerMap[K] | undefined,
+    input: ToolHandlerInputMap[K],
+  ) {
+    return formatJsonToolResult(handler ? await handler(input) : unavailable);
+  }
+  if (spec.toHandlerInput) {
+    return defineTool({
+      ...spec,
+      select,
+      execute: (handler, parsed) => invoke(handler, spec.toHandlerInput(parsed)),
+    });
+  }
+  return defineTool({ ...spec, select, execute: invoke });
 }
 
 function spillOversizedToolText(

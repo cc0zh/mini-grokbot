@@ -14,9 +14,21 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
+import { askTool } from "../tools/ask.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { inspectReceiptTool } from "../tools/inspect-receipt.js";
+import { listTopicsTool } from "../tools/list-topics.js";
+import { memorySearchTool } from "../tools/memory-search.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { spawnSubagentTool } from "../tools/spawn-subagent.js";
+import { webFetchTool } from "../tools/web-fetch.js";
+import { webSearchTool } from "../tools/web-search.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operations.js";
 import {
   dropSnapshotSubtreeOp,
@@ -40,11 +52,26 @@ import {
 } from "../workspace/workspace-fs.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { dismissCoworkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { getStageLoopViewOp } from "./project-operations.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
+import { dismissCoworkerOp } from "./worker-lifecycle.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  inspectReceiptTool,
+  listTopicsTool,
+  memorySearchTool,
+  webSearchTool,
+  webFetchTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  editProjectFileTool,
+  runProjectScriptTool,
+  askTool,
+  spawnSubagentTool,
+]);
 
 interface WireMsg {
   readonly role?: string;
@@ -527,9 +554,9 @@ describe("subagent-operations scout/subworker isolation, verifyCommand gate, Sta
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
     const db = openDatabase(":memory:");

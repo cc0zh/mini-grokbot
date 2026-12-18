@@ -7,6 +7,7 @@ import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { DispatchWorkerResult } from "./driver-port.js";
 import { canResumeHumanDecisionInTx } from "./receipt-and-ask-ops.js";
+import { enqueueParentNotice } from "./session-mailbox.js";
 import type { ApprovalDispatchPayload } from "./session-types.js";
 import { settleHumanAttentionAskRelayInTx } from "./worker-lifecycle.js";
 
@@ -139,7 +140,7 @@ function enqueueCanceledDispatchNotice(
       : typeof p.task === "string"
         ? p.task.slice(0, 60)
         : "派活请求";
-  ctx.enqueueParentNotice(`cancel:${item.id}`, {
+  enqueueParentNotice(ctx, `cancel:${item.id}`, {
     kind: "dispatch_canceled",
     wakeSecretary: false,
     topicId: item.topicId,

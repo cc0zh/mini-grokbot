@@ -19,6 +19,7 @@ import {
   INHERITED_READS_MAX_CHARS,
   SCOUT_REPORT_MAX_CHARS,
 } from "./scout-handoff.js";
+import { enqueueParentNotice } from "./session-mailbox.js";
 import type { SessionStore } from "./session-store.js";
 import { SkillPolicy } from "./skill-policy.js";
 import {
@@ -506,7 +507,7 @@ function deliverNoticeToParent(
   dedupKey: string,
   update: DeskQueuedUpdate,
 ): void {
-  ctx.enqueueParentNotice(dedupKey, {
+  enqueueParentNotice(ctx, dedupKey, {
     ...update,
     targetSessionId: parentThreadId,
   });

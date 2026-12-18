@@ -10,7 +10,7 @@ import type {
 import type { SessionStore } from "../session/session-store.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
-import { getMemoryStore } from "./memory.js";
+import { getMemoryStore, type MemoryStore } from "./memory.js";
 import { reconcileTopicWatermarkFromMemoryInTx, syncMirrorsForScope } from "./memory-operations.js";
 import { MemoryPolicy } from "./memory-policy.js";
 import {
@@ -76,31 +76,21 @@ export function resolveCompactionTurnThreshold(env: NodeJS.ProcessEnv): number {
 export function isTopicIdleInTx(
   store: SessionStore,
   topicId: string,
-  workflows?: WorkflowStore,
+  workflows?: Pick<WorkflowStore, "listSummariesByTopic">,
 ): boolean {
   if (store.hasRunningWorkerOrExecOnTopic(topicId)) return false;
   return !(workflows?.listSummariesByTopic(topicId).some((wf) => wf.status === "running") ?? false);
 }
 
-export function reconcileTopicMemoryWatermarkInTx(
-  store: SessionStore,
-  topicId: string,
-): {
-  readonly watermark: MemoryCompactionWatermark;
-  readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
-} {
-  return reconcileTopicWatermarkFromMemoryInTx(getMemoryStore(store), topicId);
-}
-
 export function reconcileTopicMemoryWatermarkOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "isClosed" | "store">,
   topicId: string,
 ): MemoryCompactionWatermark | null {
   if (ctx.isClosed()) return null;
   return ctx.store.transaction(() => {
     const topic = ctx.store.getTopic(topicId);
     if (!topic) return null;
-    return reconcileTopicMemoryWatermarkInTx(ctx.store, topicId).watermark;
+    return reconcileTopicWatermarkFromMemoryInTx(getMemoryStore(ctx.store), topicId).watermark;
   });
 }
 
@@ -131,12 +121,24 @@ export interface MemoryCompactionWorkspaceHooks {
   ): unknown;
 }
 
-export type MemoryCompactionContext = DeskRuntimeContext & {
-  readonly workspaceHooks?: MemoryCompactionWorkspaceHooks | undefined;
+export type MemoryCompactionContext = Pick<
+  DeskRuntimeContext,
+  | "store"
+  | "memory"
+  | "events"
+  | "emitUpdate"
+  | "runGuarded"
+  | "isClosed"
+  | "env"
+  | "globalMemoryDir"
+> & {
+  readonly workflows?: Pick<WorkflowStore, "listSummariesByTopic"> | undefined;
+  readonly driver: Pick<DeskRuntimeContext["driver"], "distillTopicMemory">;
+  readonly readProjectFile?: MemoryCompactionWorkspaceHooks["readProjectFile"] | undefined;
 };
 
 function readDirtyFileExcerpts(
-  ctx: MemoryCompactionContext,
+  ctx: Pick<MemoryCompactionContext, "readProjectFile">,
   topicId: string,
   workspacePath: string | null,
   dirtyRecords: ReadonlyArray<{ readonly id: string; readonly relPath: string }>,
@@ -160,7 +162,7 @@ function readDirtyFileExcerpts(
       continue;
     }
     let excerpt: string | null = null;
-    const rawRead = ctx.workspaceHooks?.readProjectFile(topicId, workspacePath, safe.relPath, {
+    const rawRead = ctx.readProjectFile?.(topicId, workspacePath, safe.relPath, {
       offset: 1,
       limit: 80,
     });
@@ -174,20 +176,21 @@ function readDirtyFileExcerpts(
 }
 
 export function rollbackMemoryCompactionBatchOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate" | "memory" | "globalMemoryDir">,
   batchId: string,
 ): RollbackCompactionBatchResult {
   const txRes = ctx.store.transaction<RollbackCompactionBatchResult>(() => {
-    const existing = getMemoryStore(ctx.store).getCompactionBatchById(batchId);
+    const memory = ctx.memory ?? getMemoryStore(ctx.store);
+    const existing = memory.getCompactionBatchById(batchId);
     if (!existing) return { ok: false, code: "batch_not_found" };
     if (existing.status === "rolled_back") {
       return { ok: false, code: "batch_already_rolled_back" };
     }
-    const reverted = getMemoryStore(ctx.store).rollbackCompactionBatchMutations({
+    const reverted = memory.rollbackCompactionBatchMutations({
       createdIds: existing.createdIds,
       priorRecords: existing.priorRecords,
     });
-    const marked = getMemoryStore(ctx.store).markCompactionBatchRolledBack(batchId);
+    const marked = memory.markCompactionBatchRolledBack(batchId);
     return {
       ok: true,
       batch: marked ?? {
@@ -248,7 +251,7 @@ function isPreparedBatchStillValid(
 }
 
 function advanceWatermarkPastBatchInTx(
-  store: SessionStore,
+  memory: MemoryStore,
   prepared: PreparedTopicCompaction,
   reconciled: {
     readonly watermark: MemoryCompactionWatermark;
@@ -262,7 +265,7 @@ function advanceWatermarkPastBatchInTx(
     0,
     reconciled.watermark.settledSeq - remainingAfterRowid.length,
   );
-  return getMemoryStore(store).saveWatermark({
+  return memory.saveWatermark({
     topicId: prepared.topicId,
     settledSeq: reconciled.watermark.settledSeq,
     compactedSeq: nextCompactedSeq,
@@ -275,6 +278,7 @@ function advanceWatermarkPastBatchInTx(
 export class MemoryCompactionRunner {
   private pollTimer: UnrefTimer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
+  private readonly memory: MemoryStore;
   private readonly idleTimers = new Map<string, UnrefTimer>();
   private readonly activeTopicLocks = new Map<
     string,
@@ -288,7 +292,9 @@ export class MemoryCompactionRunner {
       readonly idleDebounceMs: number;
       readonly pollIntervalMs: number;
     },
-  ) {}
+  ) {
+    this.memory = ctx.memory ?? getMemoryStore(ctx.store);
+  }
 
   start(): void {
     if (this.closed || this.pollTimer) return;
@@ -316,8 +322,8 @@ export class MemoryCompactionRunner {
       }
       const topic = this.ctx.store.getTopic(worker.topicId);
       if (!topic || topic.archivedAt) return null;
-      const { watermark } = reconcileTopicMemoryWatermarkInTx(this.ctx.store, topic.id);
-      const dirtyCount = getMemoryStore(this.ctx.store).countDirtyTopicExperiences(topic.id);
+      const { watermark } = this.memory.reconcileTopicWatermarkInTx(topic.id);
+      const dirtyCount = this.memory.countDirtyTopicExperiences(topic.id);
       return { topicId: topic.id, watermark, dirtyCount };
     });
     if (!topicInfo) return;
@@ -351,8 +357,8 @@ export class MemoryCompactionRunner {
       for (const topic of this.ctx.store.listTopics()) {
         if (topic.archivedAt || this.activeTopicLocks.has(topic.id)) continue;
         if (!isTopicIdleInTx(this.ctx.store, topic.id, this.ctx.workflows)) continue;
-        const { watermark } = reconcileTopicMemoryWatermarkInTx(this.ctx.store, topic.id);
-        const dirtyCount = getMemoryStore(this.ctx.store).countDirtyTopicExperiences(topic.id);
+        const { watermark } = this.memory.reconcileTopicWatermarkInTx(topic.id);
+        const dirtyCount = this.memory.countDirtyTopicExperiences(topic.id);
         if (watermark.unmergedTurns >= threshold || dirtyCount > 0) {
           ids.push(topic.id);
         }
@@ -438,11 +444,8 @@ export class MemoryCompactionRunner {
       if (!isTopicIdleInTx(this.ctx.store, topicId, this.ctx.workflows))
         return { kind: "busy" as const };
 
-      const { watermark, unmergedSlices } = reconcileTopicMemoryWatermarkInTx(
-        this.ctx.store,
-        topicId,
-      );
-      const activeExps = getMemoryStore(this.ctx.store).listActiveTopicExperiences(topicId, 120);
+      const { watermark, unmergedSlices } = this.memory.reconcileTopicWatermarkInTx(topicId);
+      const activeExps = this.memory.listActiveTopicExperiences(topicId, 120);
       const dirtyRecords = activeExps
         .filter((r) => r.dirtyReason !== null && Boolean(r.relPath))
         .map((r) => ({ id: r.item.id, relPath: r.relPath ?? "" }));
@@ -623,11 +626,11 @@ export class MemoryCompactionRunner {
       if (!isTopicIdleInTx(this.ctx.store, prepared.topicId, this.ctx.workflows)) {
         return { executed: false, reason: "topic_busy" };
       }
-      const reconciled = reconcileTopicMemoryWatermarkInTx(this.ctx.store, prepared.topicId);
+      const reconciled = this.memory.reconcileTopicWatermarkInTx(prepared.topicId);
       if (!isPreparedBatchStillValid(prepared, reconciled)) {
         return { executed: false, reason: "watermark_shifted" };
       }
-      const nextWatermark = advanceWatermarkPastBatchInTx(this.ctx.store, prepared, reconciled);
+      const nextWatermark = advanceWatermarkPastBatchInTx(this.memory, prepared, reconciled);
       return onAuthorized({ topic, nextWatermark });
     });
   }
@@ -638,7 +641,7 @@ export class MemoryCompactionRunner {
   ): TopicCompactionOutcome {
     return this.commitInAuthorizedTx(prepared, () => {
       const rawOutputSha256 = createHash("sha256").update(info.rawText, "utf8").digest("hex");
-      const deadLetter = getMemoryStore(this.ctx.store).recordCompactionDeadLetter({
+      const deadLetter = this.memory.recordCompactionDeadLetter({
         topicId: prepared.topicId,
         fromRowid: prepared.fromRowid,
         toRowid: prepared.toRowid,
@@ -691,14 +694,12 @@ export class MemoryCompactionRunner {
     rawCandidates: readonly MemoryCompactionCandidateInput[],
   ): TopicCompactionOutcome {
     return this.commitInAuthorizedTx(prepared, ({ topic, nextWatermark }) => {
-      const existingRecords = getMemoryStore(this.ctx.store).listAllActiveForCompaction(
-        prepared.topicId,
-      );
-      const topicTombstones = getMemoryStore(this.ctx.store).listTombstones({
+      const existingRecords = this.memory.listAllActiveForCompaction(prepared.topicId);
+      const topicTombstones = this.memory.listTombstones({
         scope: "topic",
         topicId: prepared.topicId,
       });
-      const globalTombstones = getMemoryStore(this.ctx.store).listTombstones({ scope: "global" });
+      const globalTombstones = this.memory.listTombstones({ scope: "global" });
       const evaluated = MemoryPolicy.evaluateCompactionBatch({
         candidates: rawCandidates,
         existingRecords,
@@ -708,7 +709,7 @@ export class MemoryCompactionRunner {
       });
 
       if (evaluated.isNoop) {
-        getMemoryStore(this.ctx.store).incrementFunnel({
+        this.memory.incrementFunnel({
           scope: "topic",
           topicId: prepared.topicId,
           compactionNoops: 1,
@@ -727,12 +728,12 @@ export class MemoryCompactionRunner {
         };
       }
 
-      const applied = getMemoryStore(this.ctx.store).applyCompactionBatchMutations({
+      const applied = this.memory.applyCompactionBatchMutations({
         topicId: prepared.topicId,
         accepted: evaluated.accepted,
         dirtyActions: evaluated.dirtyActions,
       });
-      const batch = getMemoryStore(this.ctx.store).recordCompactionBatch({
+      const batch = this.memory.recordCompactionBatch({
         topicId: prepared.topicId,
         watermarkFromSeq: prepared.fromSeq,
         watermarkToSeq: prepared.toSeq,
@@ -741,7 +742,7 @@ export class MemoryCompactionRunner {
         createdIds: applied.createdItems.map((it) => it.id),
         priorRecords: applied.priorRecords,
       });
-      getMemoryStore(this.ctx.store).incrementFunnel({
+      this.memory.incrementFunnel({
         scope: "topic",
         topicId: prepared.topicId,
         compactionWrites: Math.max(1, applied.createdItems.length),

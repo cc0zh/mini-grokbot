@@ -13,7 +13,7 @@ import { type TaskMeta, type Topic, workerReceiptSchema } from "../../shared/ses
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { type Checkpoint, checkpointSchema } from "../../shared/workspace-protocol.js";
 import { decodeText, stmt } from "../infra/sql-primitives.js";
-import { ReceiptStore } from "./receipt-store.js";
+import { createReceiptStore } from "./receipt-store.js";
 import { parseRawThreadMeta, parseTaskMetaFromThreadRow, topicFromRow } from "./row-mappers.js";
 
 type Row = Record<string, SQLOutputValue>;
@@ -276,10 +276,9 @@ function buildSubagentsByParent(
       : null;
     const parsedAgentType = agentTypeSchema.safeParse(row.agent_type);
     const agentType: AgentType = parsedAgentType.success ? parsedAgentType.data : "worker";
-    const toolReceipts = ReceiptStore.listTurnReceipts(db, {
+    const toolReceipts = createReceiptStore(db, fallbackBlobDir).listTurnReceipts({
       threadId,
       workspacePath,
-      fallbackBlobDir,
       limit: 24,
     });
     const lastAssistant = stmt(

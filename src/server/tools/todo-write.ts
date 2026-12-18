@@ -26,9 +26,9 @@ export const todoWriteTool = defineTool({
   prepareArguments: (args: unknown): TodoWriteInput => ({
     todos: TodoPolicy.normalizeTodoWriteInput(args),
   }),
-  async execute(context, rawArgs) {
+  select: ({ toolHandlers }) => toolHandlers?.todo_write,
+  async execute(fn, rawArgs) {
     const todos = TodoPolicy.normalizeTodoWriteInput(rawArgs);
-    const fn = context.toolHandlers?.todo_write;
     const result: TodoWriteResult = fn
       ? ((await fn({ todos })) as TodoWriteResult)
       : {

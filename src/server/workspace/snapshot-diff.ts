@@ -12,7 +12,7 @@ import {
   type SnapshotVerifyReceiptExcerpt,
 } from "../../shared/workspace-protocol.js";
 import { decodeText, type Row, stmt } from "../infra/sql-primitives.js";
-import { ReceiptStore } from "../session/receipt-store.js";
+import { getReceiptById } from "../session/receipt-store.js";
 import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-output.js";
 import { type SnapshotRecord, snapshotRecordSchema } from "./snapshot-types.js";
 import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";
@@ -321,7 +321,7 @@ function readVerifyReceiptExcerpt(
   fallbackBlobDir?: string | null,
 ): SnapshotVerifyReceiptExcerpt | null {
   if (!snap.verifyReceiptId) return null;
-  const rec = ReceiptStore.getReceiptById(db, snap.verifyReceiptId);
+  const rec = getReceiptById(db, snap.verifyReceiptId);
   if (!rec) return null;
   const primaryBlob = path.join(blobsDir, rec.outputBlobId);
   const fallbackBlob = fallbackBlobDir ? path.join(fallbackBlobDir, rec.outputBlobId) : null;

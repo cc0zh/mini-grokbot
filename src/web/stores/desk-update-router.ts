@@ -3,10 +3,9 @@ import type {
   DeskResolveAttentionDecision,
 } from "../../shared/attention-protocol.js";
 import type { DeskSnapshot, DeskTopicView } from "../../shared/http.js";
-import type { DeskWorkerSummary } from "../../shared/session-protocol.js";
+import type { DeskSseDataMap, DeskWorkerSummary } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
-import type { DeskSseUpdatedData } from "./desk-api.js";
 import type { SettledChoiceRecord, StreamBlock } from "./desk-view-model.js";
 import { mergeWorkflowRuns } from "./web-projection-kernel.js";
 
@@ -31,7 +30,7 @@ const EMPTY_PLAN: DeskUpdatePlan = {
 };
 
 function planTopicRefresh(
-  evt: DeskSseUpdatedData,
+  evt: DeskSseDataMap["desk.updated"],
   curThread: string,
   sameTopic: boolean,
 ): DeskUpdatePlan {
@@ -50,7 +49,7 @@ function planTopicRefresh(
 }
 
 export function planDeskUpdatedRefresh(
-  evt: DeskSseUpdatedData,
+  evt: DeskSseDataMap["desk.updated"],
   curThread: string,
   curTopic: string,
 ): DeskUpdatePlan {

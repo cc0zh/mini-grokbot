@@ -70,7 +70,7 @@ export async function awaitSpawnedSubagentCompletion(
     readonly onExecEnd?: (() => void) | undefined;
   },
 ): Promise<SpawnSubagentResult> {
-  const effectiveSignal = params.signal ?? ctx.liveHandles.get(params.parent.id)?.controller.signal;
+  const effectiveSignal = params.signal ?? ctx.liveHandles.get(params.parent.id)?.signal;
   if (effectiveSignal?.aborted || ctx.isClosed()) {
     abortChildSubagentOnCancel(ctx, params.childThreadId, params.snapshotId);
     return {

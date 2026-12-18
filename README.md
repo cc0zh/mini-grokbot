@@ -7,7 +7,7 @@ A private, local-first **Durable Multi-Agent Execution Runtime** built on a **7-
 - **Functional Core, Imperative Shell**: Zero-I/O pure policy and state-machine reducers (`TurnKernel`, `AskRelayKernel`, `WorkflowKernel`, `SnapshotMergePolicy`, `MemoryCompactionPolicy`, `SkillPolicy`, `TodoPolicy`, `ImagePolicy`, `ExecutionPolicies`) emit algebraic `KernelEffect[]` interpreted strictly post-commit by `EffectInterpreter`.
 - **Fractal Snapshot Sandboxes, Multimodal CAS & Prefix Cache Stability**: Content-addressed workspace snapshots (`.desk/blobs` CAS), isolated Copy-on-Write (`cow_isolated`) and `readonly_shared` sandboxes (`depth <= 2`), and write-ahead `rewind_journal` bind file mutations and append-only timeline cuts (`isMessageExcludedByRewind`) for declarative 5-primitive Workflow DAGs and non-destructive Checkpoint Rewind/Fork—paired with CAS image passthrough and a 4-segment byte-immutable prompt assembly for Automatic Prefix Caching.
 
-See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the 7-plane boundaries and live code-derived architecture snapshot, [Product Context](PRODUCT.md) for product invariants, [Design System](DESIGN.md) for UI surface craft, and [Workflow & Snapshot Design](docs/WORKFLOW_SNAPSHOT_DESIGN.md) for the fractal snapshot and 5-primitive DAG specification.
+See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the live code-derived architecture snapshot and [Workflow & Snapshot Design](docs/WORKFLOW_SNAPSHOT_DESIGN.md) for the fractal snapshot and 5-primitive DAG specification.
 
 ## Quick Start
 

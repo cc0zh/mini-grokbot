@@ -58,7 +58,8 @@ export const editProjectFileTool = defineTool({
     "对项目文件执行精确局部文本替换：支持单处 { path, oldText, newText, replaceAll? } 或单文件多处一次性原子批量 { path, edits: [{ oldText, newText, replaceAll? }] }（最多 24 块，任一块失配则整文件零落盘回滚）；同文件多处修改请用 edits 一次性原子编辑以避免多轮串行往返。",
   schema: editProjectFileSchema,
   jsonSchemaSource: editProjectFileBaseArgs,
-  execute(context, parsed) {
+  select: ({ editProjectFile }) => editProjectFile,
+  execute(editProjectFile, parsed) {
     const editInput: EditProjectFileInput = parsed.edits
       ? {
           path: parsed.path,
@@ -75,9 +76,7 @@ export const editProjectFileTool = defineTool({
           ...(parsed.replaceAll !== undefined ? { replaceAll: parsed.replaceAll } : {}),
         };
     return formatJsonToolResult(
-      context.editProjectFile
-        ? context.editProjectFile(editInput)
-        : { ok: false, code: "workspace_not_bound" },
+      editProjectFile ? editProjectFile(editInput) : { ok: false, code: "workspace_not_bound" },
     );
   },
 });
