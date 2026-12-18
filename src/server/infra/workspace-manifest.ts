@@ -13,7 +13,7 @@ export type MemoryFileState =
   | { readonly state: "missing" }
   | { readonly state: "present"; readonly sha256: string };
 
-export const workspaceManifestEntrySchema = z.strictObject({
+const workspaceManifestEntrySchema = z.strictObject({
   sha256: z.string().min(1),
   size: z.int().nonnegative(),
   mtimeMs: z.number().nonnegative(),

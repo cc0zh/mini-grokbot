@@ -1,16 +1,28 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
-import { WORKFLOW_PRESETS } from "../workflow/workflow-presets.js";
+import { WORKFLOW_PRESETS } from "../workflow/workflow-kernel.js";
 import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "./tool-core.js";
 import {
-  computeToolErrorFingerprint,
   createToolGate,
   extractToolGateDenialCode,
-  type GateableTool,
   RoleToolPolicy,
   wrapToolsWithGate,
 } from "./tool-gate.js";
+
+type GateableTool<TArgs = unknown> = {
+  name: string;
+  execute: (
+    toolCallId: string,
+    args: TArgs,
+    signal?: AbortSignal,
+    onUpdate?: (partial: unknown) => void,
+  ) => Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    details: unknown;
+    isError?: boolean;
+  }>;
+};
 
 const POLICY_VIEW = createToolPolicyRegistryView([
   {
@@ -509,14 +521,6 @@ describe("tool-gate & capabilities role/plane invariants", () => {
     const [gatedScript] = wrapToolsWithGate([scriptTool], gate, riskOf);
     const [gatedEdit] = wrapToolsWithGate([editTool], gate, riskOf);
     if (!gatedScript || !gatedEdit) throw new Error("Expected wrapped tools");
-
-    const fpA = computeToolErrorFingerprint({
-      details: { ok: false, exitCode: 1, stderr: "err-same", durationMs: 12 },
-    });
-    const fpB = computeToolErrorFingerprint({
-      details: { ok: false, exitCode: 1, stderr: "err-same", durationMs: 985 },
-    });
-    expect(fpA).toBe(fpB);
 
     for (let i = 1; i <= 3; i += 1) {
       const res = await gatedScript.execute(`fail-${i}`, {

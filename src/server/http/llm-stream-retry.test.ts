@@ -9,11 +9,11 @@ import {
   isTransientLlmStreamError,
 } from "../infra/llm-stream-retry.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
-import { runProjectScriptTool } from "../tools/project-exec.js";
+import { PROJECT_EXEC_TOOLS } from "../tools/project-exec.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
 import { textReply } from "./openai-stream-fixture.js";
 
-const { tools, policyView } = defineToolSet([runProjectScriptTool]);
+const { tools, policyView } = defineToolSet(PROJECT_EXEC_TOOLS);
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();

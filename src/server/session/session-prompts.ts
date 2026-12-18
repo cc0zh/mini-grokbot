@@ -21,6 +21,7 @@ import {
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
+import { isFileTargetTool, isTreeHashExecTool } from "../infra/exec-argv.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import {
   DESK_UPDATES_CLOSE_TAG,
@@ -32,7 +33,7 @@ import {
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
 import type { MemoryStore } from "../memory/memory.js";
-import { isFileTargetTool, isTreeHashExecTool, type ToolDescriptor } from "../tools/tool-core.js";
+import type { ToolDescriptor } from "../tools/tool-core.js";
 import { AttentionPolicy, CompactionPolicy, DispatchPolicy } from "./session-policies.js";
 import {
   type DiscoveredSkillMeta,
@@ -748,24 +749,6 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 ## 5. 防噪与人话表达原则
 - 非里程碑动态不刷屏、不重复播报；每轮对外汇报控制在 2–3 句清晰人话。
 - 面向用户的回复与说明一律使用自然平实的日常中文，禁止出现 Topic、Worker、看门狗、落盘、topicId 或 UUID 等内部术语或编号。`;
-
-export function extractBrief(prompt: string, maxChars = 30): string {
-  const firstMeaningful =
-    prompt
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line.length > 0 && !line.startsWith("【") && !line.startsWith("[")) ?? prompt;
-  const cleaned = firstMeaningful
-    .replace(/^(?:好的|行|嗯|ok|OK)\s*[，,：:、]?\s*/u, "")
-    .replace(/^(?:请帮我|请|帮我|麻烦|协助|执行[:：]?)\s*/u, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const clause = cleaned.split(/[。！？；;\n]/u)[0]?.trim() || cleaned || "执行主题任务";
-  const chars = [...clause];
-  return chars.length <= maxChars
-    ? clause
-    : `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
-}
 
 export function formatDeskDispatchEnvelope(info: {
   topicId: string;

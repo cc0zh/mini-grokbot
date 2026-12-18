@@ -18,10 +18,10 @@ import {
   SCHEMA_VERSION,
 } from "../infra/sqlite-executor.js";
 import { getMemoryStore } from "../memory/memory.js";
-import { getScheduleStore } from "../schedule/schedule-store.js";
+import { getScheduleStore } from "../schedule/schedule-runner.js";
 import { createSessionStore } from "../session/session-store.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
-import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
 
 const fileSha256 = (filePath: string): string =>
   createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -514,12 +514,12 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           );
         }
 
-        const workspace2 = getWorkspaceEngine(stage2bDb);
-        const rootSnap = workspace2.snapshots.ensureRootSnapshot({
+        const snapshots2 = getSnapshotStore(stage2bDb);
+        const rootSnap = snapshots2.ensureRootSnapshot({
           topicId,
           baseManifest: {},
         });
-        expect(workspace2.snapshots.getById(rootSnap.id)?.topicId).toBe(topicId);
+        expect(snapshots2.getById(rootSnap.id)?.topicId).toBe(topicId);
 
         const workflows2 = getWorkflowStore(stage2bDb);
         expect(workflows2.listByTopic(topicId)).toEqual([]);

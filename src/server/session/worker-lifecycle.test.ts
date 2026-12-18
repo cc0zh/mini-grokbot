@@ -9,8 +9,8 @@ import {
   createDeterministicVirtualClock,
   type DeterministicVirtualClock,
 } from "../infra/virtual-clock.js";
-import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
-import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
+import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
 import { dispatchWorker } from "./desk-operations.js";
 import {
   createControlledTurnDriver,
@@ -118,7 +118,6 @@ describe("worker-lifecycle, mailbox steering/fencing, startup recovery & cascadi
     const db = openDatabase(":memory:");
     dbs.push(db);
     const liveHandles = new LiveHandleRegistry();
-    const wsEngine = getWorkspaceEngine(db);
     const desk = createSessionRuntime({
       db,
       driver: createInertTurnDriver(),
@@ -130,7 +129,7 @@ describe("worker-lifecycle, mailbox steering/fencing, startup recovery & cascadi
       },
       globalMemoryDir: null,
       defaultWorkspacesDir: null,
-      workspace: wsEngine,
+      snapshots: getSnapshotStore(db),
     });
     runtimes.push(desk);
 
@@ -170,29 +169,20 @@ describe("worker-lifecycle, mailbox steering/fencing, startup recovery & cascadi
       kind: "task_complete",
       intentSummary: "Baseline v1",
     });
-    desk.store.transaction(() => commitPreparedCheckpoint(db, cp1));
+    desk.store.transaction(() => insertCheckpoint(db, cp1));
     writeFileSync(appFile, "export const v = 2;\n", "utf8");
-
-    const rewindDeps = {
-      store: desk.store,
-      liveHandles,
-      emitUpdate: desk.events.emitUpdate,
-      snapshots: wsEngine.snapshots,
-      isClosed: desk.isClosed,
-      drainMailbox: desk.drainMailbox,
-    };
 
     const msg2Id = desk.store.transaction(() =>
       desk.store.appendUserMessage(workerId, "Post-v1 message to cut on full rewind"),
     );
-    const filesOnly = rewindCheckpointOp(rewindDeps, cp1.id, { mode: "files_only" });
+    const filesOnly = desk.rewindCheckpoint(cp1.id, { mode: "files_only" });
     expect(filesOnly.status).toBe(200);
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
     const taskAfterFilesOnly = desk.store.transaction(() => desk.store.tasks.get(workerId));
     expect(taskAfterFilesOnly?.rewoundMessageGroups.length ?? 0).toBe(0);
 
     writeFileSync(appFile, "export const v = 99;\n", "utf8");
-    const fullRewind = rewindCheckpointOp(rewindDeps, cp1.id, { mode: "full" });
+    const fullRewind = desk.rewindCheckpoint(cp1.id, { mode: "full" });
     expect(fullRewind.status).toBe(200);
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
     const taskAfterFull = desk.store.transaction(() => desk.store.tasks.get(workerId));

@@ -20,15 +20,19 @@ import {
 } from "../../shared/session-protocol.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import { isFileWriteTool, isTreeHashExecTool } from "../infra/exec-argv.js";
 import type { DeskQueuedUpdate, DeskQueuedUpdateKind } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
-import { diffManifests } from "../infra/workspace-manifest.js";
-import { isFileWriteTool, isTreeHashExecTool } from "../tools/tool-core.js";
+import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
+import type {
+  InspectReceiptInput,
+  ReplyWorkerAskInput,
+  WorkerAskInput,
+} from "../tools/tool-core.js";
 import {
   computeManifestTreeSha256,
   isBoundWorkspaceDir,
   scanWorkspaceManifest,
-  type WorkspaceManifestEntry,
 } from "../workspace/workspace-fs.js";
 import {
   type AttentionMutationPlan,
@@ -43,15 +47,12 @@ import type {
   AgentTurnExecutionResult,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
-  InspectReceiptInput,
   ObservedFileMutation,
   ObservedScriptRun,
-  ReplyWorkerAskInput,
   SessionLoopTerminalStatus,
   ToolExecutionCapture,
   ToolReceiptReplayRow,
   TurnToolBindingSpec,
-  WorkerAskInput,
 } from "./session-types.js";
 
 type SettlementTurnRef = {

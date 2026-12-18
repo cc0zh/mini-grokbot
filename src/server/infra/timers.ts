@@ -31,7 +31,7 @@ export function startUnrefInterval(callback: () => void, intervalMs: number): Un
   };
 }
 
-export interface KeyedAsyncMutex {
+interface KeyedAsyncMutex {
   withLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
 }
 

@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { runDueSchedulesOp, runScheduleWithContextOp } from "./schedule-runner.js";
-import { getScheduleStore } from "./schedule-store.js";
+import { getScheduleStore } from "./schedule-runner.js";
 
 function delayedProbe() {
   let resolve!: (value: Record<string, string>) => void;
@@ -47,8 +46,8 @@ async function replay(trace: Event[]) {
     const cancel = new AbortController();
     function poll(signal?: AbortSignal) {
       const response = delayedProbe();
-      const done = runDueSchedulesOp(fx.ctx, {
-        externalProbe: { probe: () => response.promise },
+      const done = fx.scheduleRunner.runDue({
+        externalProbe: () => response.promise,
         ...(signal && { signal }),
       });
       return async (source: string) => {
@@ -74,7 +73,9 @@ async function replay(trace: Event[]) {
           commits++;
           consumed = true;
         }
-        await runScheduleWithContextOp(fx.ctx, task.id, { digestInput: "explicit run" });
+        await fx.scheduleRunner.runSchedule(task.id, {
+          digestInput: "explicit run",
+        });
       } else {
         if (active && !consumed && !(event === "A" && cancelledA)) {
           commits++;
@@ -114,7 +115,9 @@ describe("schedule probe ordering", () => {
       runAt: "2020-01-01T00:00:00.000Z",
     });
     const response = delayedProbe();
-    const poll = runDueSchedulesOp(fx.ctx, { externalProbe: { probe: () => response.promise } });
+    const poll = fx.scheduleRunner.runDue({
+      externalProbe: () => response.promise,
+    });
     fx.close();
     response.resolve({ source: "late" });
     await expect(poll).resolves.toBeUndefined();

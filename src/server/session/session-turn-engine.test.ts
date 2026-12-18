@@ -5,10 +5,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { TraceStore, type TurnTraceBundle } from "../infra/trace-store.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { getScheduleStore } from "../schedule/schedule-store.js";
-import { manageScheduleTool } from "../tools/control-tools.js";
-import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
-import { getWorkspaceEngine, listCheckpointsOp } from "../workspace/workspace-engine.js";
+import { getScheduleStore } from "../schedule/schedule-runner.js";
+import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
+import {
+  createTopicCapabilityRegistry,
+  defineToolSet,
+  type ToolContext,
+} from "../tools/tool-core.js";
+import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
 import { dispatchWorker } from "./desk-operations.js";
 import {
   createControlledTurnDriver,
@@ -16,7 +21,7 @@ import {
   type ControlledPendingTurn as PendingTurn,
 } from "./driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import { createAgentTurnDriver } from "./session-driver.js";
 import { sealRoleKind } from "./session-policies.js";
 import { createSessionRuntime, type SessionRuntime, TaskWatchdog } from "./session-runtime.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
@@ -27,19 +32,28 @@ import type {
 } from "./session-types.js";
 import { transitionWorkerLifecycle } from "./worker-lifecycle.js";
 
-const { tools, policyView } = defineToolSet([
-  dispatchWorkerTool,
-  steerWorkerTool,
-  listTopicsTool,
-  memorySearchTool,
-  webSearchTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-  editProjectFileTool,
-  grepProjectFilesTool,
-  findProjectFilesTool,
-  runProjectScriptTool,
+const manageScheduleTool = (() => {
+  const t = ALL_DEFINED_TOOLS.find((x) => x.descriptor.id === "manage_schedule");
+  if (!t) throw new Error("Missing manage_schedule");
+  return t;
+})();
+
+const TURN_ENGINE_TOOL_IDS = new Set([
+  "dispatch_worker",
+  "steer_worker",
+  "list_topics",
+  "memory_search",
+  "web_search",
+  "read_project_file",
+  "write_project_file",
+  "edit_project_file",
+  "grep_project_files",
+  "find_project_files",
+  "run_project_script",
 ]);
+const { tools, policyView } = defineToolSet(
+  ALL_DEFINED_TOOLS.filter((t) => TURN_ENGINE_TOOL_IDS.has(t.descriptor.id)),
+);
 
 function emptyEvidence(): EmpiricalTurnEvidence {
   return {
@@ -531,7 +545,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       globalMemoryDir: null,
       defaultWorkspacesDir: null,
       traces: new TraceStore(traceDir, {}),
-      workspace: getWorkspaceEngine(db),
+      snapshots: getSnapshotStore(db),
     });
     coordinators.push(desk);
 
@@ -572,7 +586,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       kind: "task_complete",
       intentSummary: "Baseline cp1",
     });
-    desk.store.transaction(() => commitPreparedCheckpoint(db, cp1));
+    desk.store.transaction(() => insertCheckpoint(db, cp1));
 
     // Start in-flight coworker turn R1 (captures workspace baselineManifest)
     await desk.sendMessage(workerId, {
@@ -616,20 +630,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { workerReceiptSchema } from "../../shared/session-protocol.js";
-import { dispatchWorkerTool, listTopicsTool, steerWorkerTool } from "../tools/control-tools.js";
-import { runProjectScriptTool } from "../tools/project-exec.js";
-import {
-  editProjectFileTool,
-  findProjectFilesTool,
-  grepProjectFilesTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-} from "../tools/project-file-tools.js";
-import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { webSearchTool } from "../tools/web-tools.js";
-import { memorySearchTool } from "../tools/worker-session-tools.js";
 import { isBoundWorkspaceDir, writeWorkspaceFile } from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 
 import {
   sseText as buildSseText,
@@ -638,10 +639,6 @@ import {
   type WireReq,
   readWireMsgText as wireText,
 } from "./driver-test-fixture.js";
-
-function buildWorkspaceHooks(env: NodeJS.ProcessEnv): WorkspaceToolHooks {
-  return createWorkspaceHooks(env);
-}
 
 async function waitForDeskPredicate(desk: SessionRuntime, predicate: () => boolean): Promise<void> {
   if (predicate()) return;
@@ -989,7 +986,6 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
       return buildSseText("ok");
     };
 
-    const workspaceHooks = buildWorkspaceHooks(env);
     const spawnDesk = () => {
       const db = openDatabase(":memory:");
       dbs.push(db);
@@ -1001,7 +997,6 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
           policyView,
         ),
         tools,
-        workspaceHooks,
       });
       d = createSessionRuntime({
         db,
@@ -1009,8 +1004,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         env,
         globalMemoryDir: null,
         defaultWorkspacesDir: null,
-        workspaceHooks,
-        workspace: getWorkspaceEngine(db),
+        snapshots: getSnapshotStore(db),
       });
       coordinators.push(d);
       return d;
@@ -1586,41 +1580,58 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     const db = openDatabase(":memory:");
     dbs.push(db);
     let desk!: SessionRuntime;
-    const baseHooks = buildWorkspaceHooks(env);
-    const workspaceHooks: WorkspaceToolHooks = {
-      ...baseHooks,
-      writeProjectFile: (tid, wp, relPath, content) => {
-        if (relPath === "docs/design.md") surgicalWriteCalls += 1;
-        return baseHooks.writeProjectFile(tid, wp, relPath, content);
-      },
-      runProjectScript: async (wp, input) => {
-        if (input.args?.[0] === "__wait_for_fence_stop__") {
-          if (isBoundWorkspaceDir(wp)) {
-            writeWorkspaceFile(wp, "notes/fence-started.txt", "1");
-          }
-          fenceStartedResolve();
-          await new Promise<void>((resolve) => {
-            if (input.signal?.aborted) {
-              resolve();
-              return;
-            }
-            input.signal?.addEventListener("abort", () => resolve(), {
-              once: true,
-            });
-          });
-          return { ok: false, code: "aborted", stdout: "", stderr: "aborted" };
-        }
-        return baseHooks.runProjectScript(wp, input);
-      },
-    };
+    const tappedTools = tools.map((tool) => {
+      if (tool.descriptor.id === "write_project_file") {
+        return {
+          ...tool,
+          execute: (ctx: ToolContext, rawArgs: unknown) => {
+            const parsed = rawArgs as { path?: string };
+            if (parsed?.path === "docs/design.md") surgicalWriteCalls += 1;
+            return tool.execute(ctx, rawArgs);
+          },
+        };
+      }
+      if (tool.descriptor.id === "run_project_script") {
+        return {
+          ...tool,
+          execute: (ctx: ToolContext, rawArgs: unknown) =>
+            tool.execute(
+              {
+                ...ctx,
+                runTappedProjectScript: async (inp, live) => {
+                  if (inp.args?.[0] === "__wait_for_fence_stop__") {
+                    const wp = ctx.executionRootDir ?? ctx.workspacePath ?? null;
+                    if (isBoundWorkspaceDir(wp)) {
+                      writeWorkspaceFile(wp, "notes/fence-started.txt", "1");
+                    }
+                    fenceStartedResolve();
+                    await new Promise<void>((resolve) => {
+                      if (ctx.signal?.aborted) {
+                        resolve();
+                        return;
+                      }
+                      ctx.signal?.addEventListener("abort", () => resolve(), {
+                        once: true,
+                      });
+                    });
+                    return { ok: false, code: "aborted", stdout: "", stderr: "aborted" };
+                  }
+                  return live();
+                },
+              },
+              rawArgs,
+            ),
+        };
+      }
+      return tool;
+    });
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => desk.store.getTopicCapabilityPackIds(tid),
         policyView,
       ),
-      tools,
-      workspaceHooks,
+      tools: tappedTools,
     });
     desk = createSessionRuntime({
       db,
@@ -1628,8 +1639,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
       env,
       globalMemoryDir: null,
       defaultWorkspacesDir: null,
-      workspaceHooks,
-      workspace: getWorkspaceEngine(db),
+      snapshots: getSnapshotStore(db),
     });
     coordinators.push(desk);
 
@@ -1788,7 +1798,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     expect(softSteerSeenInRun).toBe(true);
 
     // b) Human foreground turn rejects secretary steer_worker with worker_human_busy, creates Checkpoint, and settles to done
-    const cpsBefore = listCheckpointsOp({ store: desk.store }, topicId);
+    const cpsBefore = desk.listCheckpoints(topicId);
     const cpsBeforeCount = cpsBefore.status === 200 ? cpsBefore.data.checkpoints.length : 0;
 
     expect(
@@ -1837,7 +1847,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
         desk.store.getActiveRunId("secretary") === null,
     );
 
-    const cpsAfter = listCheckpointsOp({ store: desk.store }, topicId);
+    const cpsAfter = desk.listCheckpoints(topicId);
     expect(cpsAfter.status).toBe(200);
     if (cpsAfter.status === 200) {
       expect(cpsAfter.data.checkpoints.length).toBeGreaterThanOrEqual(cpsBeforeCount + 1);
@@ -2274,7 +2284,7 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
     const fx = createNarrowRuntimeContextFixture({
       db,
       ownsDb: false,
-      workspace: getWorkspaceEngine(db),
+      snapshots: getSnapshotStore(db),
       traceDir,
       env,
       driver: recordDriver,
@@ -2372,7 +2382,7 @@ describe("SessionTurnEngine secretary schedule fence, TaskWatchdog & turn trace 
     const replayFx = createNarrowRuntimeContextFixture({
       db: replayDb,
       ownsDb: false,
-      workspace: getWorkspaceEngine(replayDb),
+      snapshots: getSnapshotStore(replayDb),
       traceDir: replayTraceDir,
       env: { DESK_TRACE_DIR: replayTraceDir },
       driver: replayDriver,

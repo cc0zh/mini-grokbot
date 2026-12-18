@@ -2,17 +2,14 @@ import { existsSync } from "node:fs";
 import type { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
-import { deskProjectViews, httpEndpoints, type StageLoopView } from "../../shared/http.js";
-import type { AttachmentCasPort } from "../infra/attachment-cas.js";
+import { deskProjectViews, httpEndpoints } from "../../shared/http.js";
+import type { AttachmentCasStore } from "../infra/attachment-cas.js";
 import { type DeskEventBus, EventCursorResetError } from "../infra/desk-events.js";
+import { spawnSafeChild } from "../infra/exec-argv.js";
 import { ImagePolicy } from "../infra/image-policy.js";
+import type { SessionRuntime } from "../session/session-runtime.js";
 import type { SessionStore } from "../session/session-store.js";
-import { spawnSafeChild } from "../tools/project-exec.js";
-import { listWorkflowsOp } from "../workflow/workflow-runner.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
-import { getSnapshotFileDiffOp } from "../workspace/snapshot-operations.js";
-import type { SnapshotStore } from "../workspace/snapshot-store.js";
-import { explainFileOp, listCheckpointsOp } from "../workspace/workspace-engine.js";
 import {
   isBoundWorkspaceDir,
   listWorkspaceTree,
@@ -21,7 +18,7 @@ import {
   resolveSafeWorkspacePath,
 } from "../workspace/workspace-fs.js";
 
-export const MAX_IMAGE_BASE64_CHARS = 4_718_592;
+const MAX_IMAGE_BASE64_CHARS = 4_718_592;
 
 export function openInOsApp(absPath: string): void {
   if (process.platform === "win32") {
@@ -68,14 +65,14 @@ export function openWorkspaceAction(
 const canRoundTripText = (text: string | undefined): boolean =>
   text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
 
-export const canRoundTripJson = (value: unknown): boolean => {
+const canRoundTripJson = (value: unknown): boolean => {
   if (typeof value === "string") return canRoundTripText(value);
   if (Array.isArray(value)) return value.every(canRoundTripJson);
   if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
   return true;
 };
 
-export type RoundTripJsonParseResult<T> =
+type RoundTripJsonParseResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly reason: "invalid_request" | "precheck_rejected" };
 
@@ -107,7 +104,7 @@ function isOversizedBase64Object(rawJson: unknown): boolean {
 
 export function registerAttachmentRoutes(
   app: Hono,
-  attachments: AttachmentCasPort,
+  attachments: AttachmentCasStore,
   parseJsonBody: AttachmentBodyParser,
 ): void {
   const ep = httpEndpoints;
@@ -203,14 +200,13 @@ export function registerWorkspaceViewRoutes(
   deps: {
     readonly store: SessionStore;
     readonly workflows: WorkflowStore;
-    readonly snapshots: SnapshotStore;
-    getStageLoopView(
-      topicId: string,
-    ): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" };
-  },
+  } & Pick<
+    SessionRuntime,
+    "getStageLoopView" | "listCheckpoints" | "explainFile" | "getSnapshotFileDiff"
+  >,
 ): void {
   const ep = httpEndpoints;
-  const { store, workflows, snapshots } = deps;
+  const { store, workflows } = deps;
   const getTopic = (topicId: string) => store.transaction(() => store.getTopic(topicId), "BEGIN");
   const errPayload = (code: string) => ({ error: { code } });
 
@@ -231,7 +227,7 @@ export function registerWorkspaceViewRoutes(
       );
     }
     if (view === "checkpoints") {
-      const res = listCheckpointsOp({ store }, topicId);
+      const res = deps.listCheckpoints(topicId);
       return res.status === 200
         ? c.json(deskProjectViews.checkpoints.parse(res.data), 200)
         : viewErr(404, res.code);
@@ -243,13 +239,13 @@ export function registerWorkspaceViewRoutes(
         : viewErr(404, res.code);
     }
     if (view === "explain") {
-      const res = explainFileOp({ store }, topicId, c.req.query("path") ?? "");
+      const res = deps.explainFile(topicId, c.req.query("path") ?? "");
       return res.status === 200
         ? c.json(deskProjectViews.explain.parse(res.data), 200)
         : viewErr(res.status, res.code);
     }
     if (view === "workflows") {
-      const res = listWorkflowsOp({ store, workflows }, topicId);
+      const res = workflows.queryTopicSummaries(topicId);
       return res.status === 200
         ? c.json(deskProjectViews.workflows.parse(res.data), 200)
         : viewErr(404, res.code);
@@ -260,15 +256,12 @@ export function registerWorkspaceViewRoutes(
       if (!snapshotId || (against !== undefined && against !== "base" && against !== "live")) {
         return viewErr(400, "invalid_request");
       }
-      const res = getSnapshotFileDiffOp(
-        { store, snapshots },
-        {
-          topicId,
-          snapshotId,
-          path: c.req.query("path") ?? "",
-          ...(against ? { against } : {}),
-        },
-      );
+      const res = deps.getSnapshotFileDiff({
+        topicId,
+        snapshotId,
+        path: c.req.query("path") ?? "",
+        ...(against ? { against } : {}),
+      });
       return res.ok
         ? c.json(deskProjectViews["snapshot-diff"].parse(res.diff), 200)
         : viewErr(res.status, res.code);

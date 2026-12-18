@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
-import { MemoryPolicy } from "./memory-policy.js";
+import { MemoryCompactionPrompt } from "./memory-compaction.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -60,7 +60,7 @@ function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
   const out: Array<[string, CompactionWorld]> = [];
 
   // 1. Valid JSON candidates
-  const validParsed = MemoryPolicy.parseCompactionModelOutput(
+  const validParsed = MemoryCompactionPrompt.parseReply(
     JSON.stringify({
       noop: false,
       candidates: [
@@ -85,7 +85,7 @@ function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
   ]);
 
   // 2. Explicit { noop: true }
-  const noopParsed = MemoryPolicy.parseCompactionModelOutput('{"noop": true}');
+  const noopParsed = MemoryCompactionPrompt.parseReply('{"noop": true}');
   assert(noopParsed.ok && noopParsed.noop);
   out.push([
     "distill_explicit_noop",
@@ -98,8 +98,8 @@ function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
   ]);
 
   // 3. Transient network 429/503 — backoff without touching parseRetryCount or deadLetterCount
-  assert.equal(MemoryPolicy.isTransientCompactionNetworkError("429 Too Many Requests"), true);
-  assert.equal(MemoryPolicy.isTransientCompactionNetworkError("503 Service Unavailable"), true);
+  assert.equal(MemoryCompactionPrompt.isTransientError("429 Too Many Requests"), true);
+  assert.equal(MemoryCompactionPrompt.isTransientError("503 Service Unavailable"), true);
   const parseBeforeTransient = w.parseRetryCount;
   if (w.transientRetryCount < 2) {
     out.push([
@@ -122,10 +122,10 @@ function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
   }
 
   // 4. Invalid output / malformed JSON / schema mismatch — strict N=2 parse retries before DLQ
-  const badJson = MemoryPolicy.parseCompactionModelOutput("{not valid json");
-  const badSchema = MemoryPolicy.parseCompactionModelOutput('{"unexpected": 1}');
+  const badJson = MemoryCompactionPrompt.parseReply("{not valid json");
+  const badSchema = MemoryCompactionPrompt.parseReply('{"unexpected": 1}');
   assert(!badJson.ok && !badSchema.ok);
-  assert.equal(MemoryPolicy.isTransientCompactionNetworkError(badJson.errorMessage), false);
+  assert.equal(MemoryCompactionPrompt.isTransientError(badJson.errorMessage), false);
   if (w.parseRetryCount < 2) {
     const nextWatermark = w.watermarkRowid;
     out.push([

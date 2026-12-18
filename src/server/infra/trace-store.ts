@@ -15,11 +15,12 @@ import type {
   WorkerState,
 } from "../../shared/session-protocol.js";
 import type { DeskQueuedUpdate } from "./prompt-xml.js";
-export interface TraceWorkspaceManifestEntry {
+
+type TraceWorkspaceManifestEntry = {
   sha256: string;
   size: number;
   mtimeMs: number;
-}
+};
 
 export type TraceOutcomeStatus =
   | "done"
@@ -29,7 +30,7 @@ export type TraceOutcomeStatus =
   | "truncated"
   | "stalled";
 
-export interface TraceMeta {
+type TraceMeta = {
   traceVersion: 1;
   runId: string;
   threadId: string;
@@ -40,7 +41,7 @@ export interface TraceMeta {
   recordedAt: string;
   inputText: string;
   durationMs: number;
-}
+};
 
 export interface TraceRecordedOutcome {
   status: TraceOutcomeStatus;
@@ -118,27 +119,27 @@ export interface TraceLlmFrame {
   usage?: RawLlmUsage;
 }
 
-export interface TraceWebSearchRecord {
+type TraceWebSearchRecord = {
   query: string;
   result: unknown;
   elapsedMs: number;
-}
+};
 
-export interface TraceWebFetchRecord {
+type TraceWebFetchRecord = {
   url: string;
   result: unknown;
   elapsedMs: number;
-}
+};
 
-export interface TraceProjectScriptRecord {
+type TraceProjectScriptRecord = {
   command: string;
   args?: string[];
   timeoutMs?: number;
   result: unknown;
   elapsedMs: number;
-}
+};
 
-export type TraceExternalSignal =
+type TraceExternalSignal =
   | {
       kind: "steer";
       text: string;

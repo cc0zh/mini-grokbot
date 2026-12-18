@@ -1,10 +1,20 @@
 import { z } from "zod";
-import type { EditProjectFileInput } from "../workspace/workspace-edit-types.js";
+import { TOOL_OUTPUT_MAX_LINES } from "../infra/exec-argv.js";
+import {
+  type EditProjectFileInput,
+  editWorkspaceFile,
+  findWorkspaceFiles,
+  grepWorkspaceFiles,
+  isBoundWorkspaceDir,
+  listWorkspaceTree,
+  readWorkspaceProjectFile,
+  writeWorkspaceFile,
+} from "../workspace/workspace-fs.js";
 import {
   type DefinedTool,
   defineTool,
   formatJsonToolResult,
-  TOOL_OUTPUT_MAX_LINES,
+  type ToolContext,
   type ToolDescriptor,
 } from "./tool-core.js";
 
@@ -14,10 +24,10 @@ const SNAPSHOT_NOT_FOUND = { ok: false, code: "snapshot_not_found" } as const;
 const WRITABLE_FILE_AGENTS = ["general", "worker", "tester"] as const;
 const TESTER_SCOPE_GATED = ["tester"] as const;
 
-interface DeskToolImageEnvelope {
+type DeskToolImageEnvelope = {
   readonly __deskToolImage: { readonly mimeType: string; readonly data: string };
   readonly meta: Record<string, unknown>;
-}
+};
 
 function isDeskToolImageEnvelope(val: unknown): val is DeskToolImageEnvelope {
   if (!val || typeof val !== "object") return false;
@@ -26,6 +36,14 @@ function isDeskToolImageEnvelope(val: unknown): val is DeskToolImageEnvelope {
   if (!rec.meta || typeof rec.meta !== "object") return false;
   const img = rec.__deskToolImage as { mimeType?: unknown; data?: unknown };
   return typeof img.mimeType === "string" && typeof img.data === "string";
+}
+
+function resolveEffectiveRoot(
+  ctx: Pick<ToolContext, "executionRootDir" | "workspacePath">,
+): string | null {
+  return ctx.executionRootDir && ctx.executionRootDir.length > 0
+    ? ctx.executionRootDir
+    : (ctx.workspacePath ?? null);
 }
 
 function projectFsDescriptor<Id extends string>(
@@ -42,7 +60,7 @@ const listProjectFilesSchema = z.strictObject({
   snapshotId: z.string().trim().min(1).max(128).optional(),
 });
 
-export const listProjectFilesTool = defineTool({
+const listProjectFilesTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "list_project_files",
     label: "列出项目文件",
@@ -53,21 +71,25 @@ export const listProjectFilesTool = defineTool({
     "列出当前项目绑定文件夹下的目录与文件清单（自动屏蔽 .desk 元信息区；支持可选 snapshotId 查看同项目候选分支快照内的文件清单）。",
   schema: listProjectFilesSchema,
   prepareArguments: (args: unknown) => listProjectFilesSchema.parse(args ?? {}),
-  select: ({ listSnapshotFiles, listProjectFiles }) => ({ listSnapshotFiles, listProjectFiles }),
-  execute({ listSnapshotFiles, listProjectFiles }, { snapshotId }) {
+  select: (ctx) => ({
+    listSnapshotFiles: ctx.listSnapshotFiles,
+    rootDir: resolveEffectiveRoot(ctx),
+  }),
+  execute({ listSnapshotFiles, rootDir }, { snapshotId }) {
+    if (snapshotId) {
+      return formatJsonToolResult(
+        listSnapshotFiles ? listSnapshotFiles(snapshotId) : SNAPSHOT_NOT_FOUND,
+      );
+    }
     return formatJsonToolResult(
-      snapshotId
-        ? listSnapshotFiles
-          ? listSnapshotFiles(snapshotId)
-          : SNAPSHOT_NOT_FOUND
-        : listProjectFiles
-          ? listProjectFiles()
-          : WORKSPACE_NOT_BOUND,
+      isBoundWorkspaceDir(rootDir)
+        ? { ok: true, entries: listWorkspaceTree(rootDir) }
+        : WORKSPACE_NOT_BOUND,
     );
   },
 });
 
-export const readProjectFileTool = defineTool({
+const readProjectFileTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "read_project_file",
     label: "读取项目文件",
@@ -84,13 +106,16 @@ export const readProjectFileTool = defineTool({
     limit: z.number().int().min(1).max(TOOL_OUTPUT_MAX_LINES).optional(),
     snapshotId: z.string().trim().min(1).max(128).optional(),
   }),
-  select: ({ readSnapshotFile, supportsVision, readProjectFile }) => ({
-    readSnapshotFile,
-    supportsVision,
-    readProjectFile,
+  select: (ctx) => ({
+    readSnapshotFile: ctx.readSnapshotFile,
+    supportsVision: ctx.supportsVision,
+    attachmentCas: ctx.attachmentCas,
+    env: ctx.env,
+    topicId: ctx.topicId ?? "",
+    rootDir: resolveEffectiveRoot(ctx),
   }),
   execute(
-    { readSnapshotFile, supportsVision, readProjectFile },
+    { readSnapshotFile, supportsVision, attachmentCas, env, topicId, rootDir },
     { path, offset, limit, snapshotId },
   ) {
     if (snapshotId) {
@@ -105,6 +130,7 @@ export const readProjectFileTool = defineTool({
           : SNAPSHOT_NOT_FOUND,
       );
     }
+    if (!rootDir) return formatJsonToolResult(WORKSPACE_NOT_BOUND);
     const hasOpts = offset !== undefined || limit !== undefined || supportsVision !== undefined;
     const options = hasOpts
       ? {
@@ -113,7 +139,14 @@ export const readProjectFileTool = defineTool({
           ...(supportsVision !== undefined ? { supportsVision } : {}),
         }
       : undefined;
-    const result = readProjectFile ? readProjectFile(path, options) : WORKSPACE_NOT_BOUND;
+    const result = readWorkspaceProjectFile({
+      topicId,
+      workspacePath: rootDir,
+      relPath: path,
+      ...(env ? { env } : {}),
+      ...(attachmentCas ? { attachmentCas } : {}),
+      ...(options ? { options } : {}),
+    });
     if (isDeskToolImageEnvelope(result)) {
       return {
         content: [
@@ -132,7 +165,7 @@ export const readProjectFileTool = defineTool({
   },
 });
 
-export const writeProjectFileTool = defineTool({
+const writeProjectFileTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "write_project_file",
     label: "写入项目文件",
@@ -149,11 +182,17 @@ export const writeProjectFileTool = defineTool({
     path: z.string().trim().min(1),
     content: z.string(),
   }),
-  select: ({ writeProjectFile }) => writeProjectFile,
-  execute(writeProjectFile, { path, content }) {
-    return formatJsonToolResult(
-      writeProjectFile ? writeProjectFile(path, content) : WORKSPACE_NOT_BOUND,
-    );
+  select: (ctx) => ({
+    rootDir: resolveEffectiveRoot(ctx),
+    guardFileMutation: ctx.guardFileMutation,
+    recordObservedFileChange: ctx.recordObservedFileChange,
+  }),
+  execute({ rootDir, guardFileMutation, recordObservedFileChange }, { path, content }) {
+    const blocked = guardFileMutation?.(path);
+    if (blocked) return formatJsonToolResult(blocked);
+    const res = rootDir ? writeWorkspaceFile(rootDir, path, content) : WORKSPACE_NOT_BOUND;
+    recordObservedFileChange?.(path, res);
+    return formatJsonToolResult(res);
   },
 });
 
@@ -195,7 +234,7 @@ const editProjectFileSchema = editProjectFileBaseArgs.superRefine((val, ctx) => 
   }
 });
 
-export const editProjectFileTool = defineTool({
+const editProjectFileTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "edit_project_file",
     label: "局部编辑项目文件",
@@ -211,8 +250,12 @@ export const editProjectFileTool = defineTool({
     "对项目文件执行精确局部文本替换：支持单处 { path, oldText, newText, replaceAll? } 或单文件多处一次性原子批量 { path, edits: [{ oldText, newText, replaceAll? }] }（最多 24 块，任一块失配则整文件零落盘回滚）；同文件多处修改请用 edits 一次性原子编辑以避免多轮串行往返。",
   schema: editProjectFileSchema,
   jsonSchemaSource: editProjectFileBaseArgs,
-  select: ({ editProjectFile }) => editProjectFile,
-  execute(editProjectFile, parsed) {
+  select: (ctx) => ({
+    rootDir: resolveEffectiveRoot(ctx),
+    guardFileMutation: ctx.guardFileMutation,
+    recordObservedFileChange: ctx.recordObservedFileChange,
+  }),
+  execute({ rootDir, guardFileMutation, recordObservedFileChange }, parsed) {
     const editInput: EditProjectFileInput = parsed.edits
       ? {
           path: parsed.path,
@@ -228,11 +271,17 @@ export const editProjectFileTool = defineTool({
           newText: parsed.newText ?? "",
           ...(parsed.replaceAll !== undefined ? { replaceAll: parsed.replaceAll } : {}),
         };
-    return formatJsonToolResult(editProjectFile ? editProjectFile(editInput) : WORKSPACE_NOT_BOUND);
+    const blocked = guardFileMutation?.(editInput.path);
+    if (blocked) return formatJsonToolResult(blocked);
+    const res = rootDir
+      ? editWorkspaceFile(rootDir, editInput.path, editInput)
+      : WORKSPACE_NOT_BOUND;
+    recordObservedFileChange?.(editInput.path, res);
+    return formatJsonToolResult(res);
   },
 });
 
-export const grepProjectFilesTool = defineTool({
+const grepProjectFilesTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "grep_project_files",
     label: "搜索项目文件内容",
@@ -250,11 +299,11 @@ export const grepProjectFilesTool = defineTool({
     caseSensitive: z.boolean().optional(),
     maxResults: z.number().int().min(1).max(100).optional(),
   }),
-  select: ({ grepProjectFiles }) => grepProjectFiles,
-  execute(grepProjectFiles, parsed) {
+  select: (ctx) => resolveEffectiveRoot(ctx),
+  execute(rootDir, parsed) {
     return formatJsonToolResult(
-      grepProjectFiles
-        ? grepProjectFiles({
+      rootDir
+        ? grepWorkspaceFiles(rootDir, {
             pattern: parsed.pattern,
             ...(parsed.path !== undefined ? { path: parsed.path } : {}),
             ...(parsed.glob !== undefined ? { glob: parsed.glob } : {}),
@@ -266,7 +315,7 @@ export const grepProjectFilesTool = defineTool({
   },
 });
 
-export const findProjectFilesTool = defineTool({
+const findProjectFilesTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "find_project_files",
     label: "查找项目文件",
@@ -281,11 +330,11 @@ export const findProjectFilesTool = defineTool({
     path: z.string().trim().min(1).optional(),
     maxResults: z.number().int().min(1).max(200).optional(),
   }),
-  select: ({ findProjectFiles }) => findProjectFiles,
-  execute(findProjectFiles, parsed) {
+  select: (ctx) => resolveEffectiveRoot(ctx),
+  execute(rootDir, parsed) {
     return formatJsonToolResult(
-      findProjectFiles
-        ? findProjectFiles({
+      rootDir
+        ? findWorkspaceFiles(rootDir, {
             ...(parsed.pattern !== undefined ? { pattern: parsed.pattern } : {}),
             ...(parsed.path !== undefined ? { path: parsed.path } : {}),
             ...(parsed.maxResults !== undefined ? { maxResults: parsed.maxResults } : {}),

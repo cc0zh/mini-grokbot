@@ -1,10 +1,29 @@
+import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
+
+export const TOOL_OUTPUT_MAX_LINES = 2_000;
+export const TOOL_OUTPUT_MAX_BYTES = 51_200;
+export const TOOL_OUTPUT_SPILL_MAX_BYTES = 2 * 1024 * 1024;
+export const TOOL_OUTPUT_SPILL_REL_DIR = ".mgb-tmp/tool-outputs";
+export const DEFAULT_TREE_HASH_EXEC_TOOL_ID = "run_project_script";
+
+export const isFileReadTool = (toolName: string): boolean => toolName === "read_project_file";
+export const isFileWriteTool = (toolName: string): boolean =>
+  toolName === "write_project_file" || toolName === "edit_project_file";
+export const isFileTargetTool = (toolName: string): boolean =>
+  isFileReadTool(toolName) || isFileWriteTool(toolName);
+export const isMultiFileReadTool = (toolName: string): boolean => toolName === "grep_project_files";
+export const isTreeHashExecTool = (toolName: string): boolean =>
+  toolName === DEFAULT_TREE_HASH_EXEC_TOOL_ID;
+export const isScriptExecTool = isTreeHashExecTool;
 
 export const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
 export const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
 const SHELL_META_OUTSIDE_QUOTES_RE = /[|&;<>`\r\n]/;
 
-export const FORBIDDEN_SHELL_BINARIES: ReadonlySet<string> = new Set([
+const FORBIDDEN_SHELL_BINARIES: ReadonlySet<string> = new Set([
   "sh",
   "bash",
   "zsh",
@@ -201,4 +220,50 @@ export function canonicalizeExecArgv(
       ? rawBin.slice(0, -4).toLowerCase()
       : rawBin;
   return { ok: true, argv: [normalizedBin, ...argList] };
+}
+
+export function spawnSafeChild(
+  command: string,
+  args: readonly string[],
+  options?: Omit<SpawnOptions, "shell">,
+): ChildProcess {
+  const { shell: _ignored, ...rest } = (options ?? {}) as SpawnOptions;
+  return spawn(command, args, { ...rest, shell: false });
+}
+
+function isStrictlyInsideDir(parentReal: string, targetReal: string): boolean {
+  const rel = path.relative(parentReal, targetReal);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+export function isPathInsideActivatedSkillScripts(
+  candidateAbs: string,
+  activatedGlobalSkillDirs?: readonly string[],
+): boolean {
+  if (!activatedGlobalSkillDirs?.length || !existsSync(candidateAbs)) return false;
+  let targetReal: string;
+  try {
+    targetReal = realpathSync(candidateAbs);
+  } catch {
+    return false;
+  }
+  for (const rawSkillDir of activatedGlobalSkillDirs) {
+    if (!rawSkillDir || !existsSync(rawSkillDir)) continue;
+    try {
+      const skillRealDir = realpathSync(rawSkillDir);
+      if (!statSync(skillRealDir).isDirectory()) continue;
+      const scriptsAbs = path.join(skillRealDir, "scripts");
+      if (!existsSync(scriptsAbs)) continue;
+      const scriptsReal = realpathSync(scriptsAbs);
+      if (
+        isStrictlyInsideDir(skillRealDir, scriptsReal) &&
+        isStrictlyInsideDir(scriptsReal, targetReal)
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore unreadable or broken skill directories.
+    }
+  }
+  return false;
 }

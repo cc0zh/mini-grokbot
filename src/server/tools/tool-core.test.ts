@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { TOOL_OUTPUT_MAX_BYTES, TOOL_OUTPUT_MAX_LINES } from "../infra/exec-argv.js";
 import { utf8ByteLength } from "../infra/prompt-xml.js";
-import {
-  createToolPolicyRegistryView,
-  TOOL_OUTPUT_MAX_BYTES,
-  TOOL_OUTPUT_MAX_LINES,
-  truncateToolOutputText,
-} from "./tool-core.js";
+import { createToolPolicyRegistryView, truncateToolOutputText } from "./tool-core.js";
 
 const utf8Encoder = new TextEncoder();
 const byteLen = (s: string): number => utf8Encoder.encode(s).length;

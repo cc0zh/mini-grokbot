@@ -22,14 +22,14 @@ export function registerSchemaDdl(moduleId: string, ddl: string): void {
   registeredDdls.set(moduleId, ddl);
 }
 
-export function getRegisteredSchemaDdl(moduleIds?: readonly string[]): string {
+function getRegisteredSchemaDdl(moduleIds?: readonly string[]): string {
   const parts = moduleIds
     ? moduleIds.map((id) => registeredDdls.get(id) ?? "").filter(Boolean)
     : [...registeredDdls.values()];
   return parts.join("\n");
 }
 
-export function markRegisteredDdlsApplied(db: DatabaseSync, moduleIds?: Iterable<string>): void {
+function markRegisteredDdlsApplied(db: DatabaseSync, moduleIds?: Iterable<string>): void {
   let applied = appliedModulesByDb.get(db);
   if (!applied) {
     applied = new Set();
@@ -40,7 +40,7 @@ export function markRegisteredDdlsApplied(db: DatabaseSync, moduleIds?: Iterable
   }
 }
 
-export function parseSchemaDdlTables(ddl: string): {
+function parseSchemaDdlTables(ddl: string): {
   readonly strictTables: ReadonlyMap<string, readonly string[]>;
   readonly virtualTables: ReadonlySet<string>;
 } {

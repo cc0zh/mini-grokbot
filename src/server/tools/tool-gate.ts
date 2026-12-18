@@ -6,7 +6,7 @@ import type {
 } from "../../shared/agent-primitives.js";
 import type { SessionKind } from "../../shared/session-protocol.js";
 import { MAX_CALLER_DEPTH, TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
-import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
+import { SnapshotMergePolicy } from "../workspace/snapshots.js";
 import type {
   ToolDescriptor,
   ToolPolicyRegistryView,
@@ -16,7 +16,7 @@ import type {
 type ToolRisk = ToolDescriptor["risk"];
 type TrustLevel = "human" | "delegated";
 
-export type ToolGateDenialCode =
+type ToolGateDenialCode =
   | "secretary_tool_forbidden"
   | "worker_control_tool_forbidden"
   | "capability_not_mounted"
@@ -33,13 +33,13 @@ export type ToolGateDenialCode =
   | "workflow_nested_spawn_forbidden"
   | "repeated_identical_error_blocked";
 
-interface GateableToolResult {
+type GateableToolResult = {
   content: unknown[];
   details: unknown;
   isError?: boolean | undefined;
-}
+};
 
-export interface GateableTool<TArgs = unknown, TPartial = unknown> {
+type GateableTool<TArgs = unknown, TPartial = unknown> = {
   name: string;
   execute(
     toolCallId: string,
@@ -47,7 +47,7 @@ export interface GateableTool<TArgs = unknown, TPartial = unknown> {
     signal?: AbortSignal,
     onUpdate?: (partialResult: TPartial) => void,
   ): Promise<GateableToolResult>;
-}
+};
 
 const DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN = 32;
 const DEFAULT_MAX_IDENTICAL_ERROR_STREAK = 3;
@@ -95,7 +95,7 @@ export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode |
   return Object.hasOwn(DENIAL_FORMATTERS, rec.code) ? (rec.code as ToolGateDenialCode) : null;
 }
 
-interface SharedToolPolicyOptions {
+type SharedToolPolicyOptions = {
   trustLevel?: TrustLevel | undefined;
   agentType?: AgentType | undefined;
   workflowRunId?: string | null | undefined;
@@ -108,7 +108,7 @@ interface SharedToolPolicyOptions {
   callerDepth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
   onDecisionLog?: ((jsonLine: string) => void) | undefined;
-}
+};
 
 type PolicyDecision =
   | { allowed: true }
@@ -368,7 +368,7 @@ function stableJson(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-export function computeToolErrorFingerprint(result: unknown): string {
+function computeToolErrorFingerprint(result: unknown): string {
   if (typeof result === "string") {
     return createHash("sha256").update(result.trim()).digest("hex").slice(0, 16);
   }

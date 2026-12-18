@@ -10,16 +10,25 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  acquireExecPermit,
-  buildSanitizedExecEnv,
-  resolveWindowsNodeCliShim,
-  runProjectScript,
-  runProjectScriptTool,
-  spawnSafeChild,
-  unwrapWindowsCmdShim,
-} from "./project-exec.js";
-import type { ProjectToolRuntimeContext } from "./tool-core.js";
+import { spawnSafeChild } from "../infra/exec-argv.js";
+import { PROJECT_EXEC_TOOLS, runProjectScript } from "./project-exec.js";
+import type { ToolContext } from "./tool-core.js";
+
+const runProjectScriptTool = (() => {
+  const tool = PROJECT_EXEC_TOOLS.find((t) => t.descriptor.id === "run_project_script");
+  if (!tool) throw new Error("Missing run_project_script tool");
+  return tool;
+})();
+
+async function waitForFile(absPath: string, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(absPath)) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${absPath}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 15));
+  }
+}
 
 describe("project-exec", () => {
   const tempDirs: string[] = [];
@@ -39,6 +48,20 @@ describe("project-exec", () => {
   it("blocks shell interpreters, metacharacters, .desk metadata access, and parent traversal while stripping sensitive env keys", async () => {
     const ws = makeTempDir("mgb-exec-guard-");
     writeFileSync(path.join(ws, "ok.mjs"), 'console.log("SAFE_OK");\n', "utf8");
+    writeFileSync(
+      path.join(ws, "dump-env.mjs"),
+      [
+        "console.log(JSON.stringify({",
+        "  OPENAI_API_KEY: process.env.OPENAI_API_KEY,",
+        "  DESK_ACCESS_TOKEN: process.env.DESK_ACCESS_TOKEN,",
+        "  CUSTOM_SECRET_KEY: process.env.CUSTOM_SECRET_KEY,",
+        "  SAFE_APP_FLAG: process.env.SAFE_APP_FLAG,",
+        "  CI: process.env.CI,",
+        "  DESK_PROJECT_ROOT: process.env.DESK_PROJECT_ROOT,",
+        "}));",
+      ].join("\n"),
+      "utf8",
+    );
 
     const shellRes = await runProjectScript({ rootDir: ws, command: "bash -c echo" });
     expect(shellRes.ok).toBe(false);
@@ -65,16 +88,20 @@ describe("project-exec", () => {
     expect(travRes.code).toBe("invalid_path");
 
     const syntheticKey = ["s", "k", "-synthetic-unit-value"].join("");
-    const sanitized = buildSanitizedExecEnv(
-      {
+    const envRes = await runProjectScript({
+      rootDir: ws,
+      command: "node",
+      args: ["dump-env.mjs"],
+      env: {
         PATH: process.env.PATH,
         OPENAI_API_KEY: syntheticKey,
         DESK_ACCESS_TOKEN: "tok_unit",
         CUSTOM_SECRET_KEY: "sec_unit",
         SAFE_APP_FLAG: "enabled",
       },
-      ws,
-    );
+    });
+    expect(envRes.ok).toBe(true);
+    const sanitized = JSON.parse(envRes.stdout.trim()) as Record<string, string | undefined>;
     expect(sanitized.OPENAI_API_KEY).toBeUndefined();
     expect(sanitized.DESK_ACCESS_TOKEN).toBeUndefined();
     expect(sanitized.CUSTOM_SECRET_KEY).toBeUndefined();
@@ -91,7 +118,11 @@ describe("project-exec", () => {
     mkdirSync(pkgDir, { recursive: true });
 
     const entryJs = path.join(pkgDir, "vitest.mjs");
-    writeFileSync(entryJs, 'console.log("vitest");\n', "utf8");
+    writeFileSync(
+      entryJs,
+      "console.log(JSON.stringify({ argv: process.argv.slice(2), hasNodePath: Boolean(process.env.NODE_PATH) }));\n",
+      "utf8",
+    );
     const cmdPath = path.join(binDir, "vitest.cmd");
     const cmdContent = [
       "@ECHO off",
@@ -107,33 +138,27 @@ describe("project-exec", () => {
     ].join("\r\n");
     writeFileSync(cmdPath, cmdContent, "utf8");
 
-    const unwrapped = unwrapWindowsCmdShim(cmdPath, cmdContent);
-    expect(unwrapped).not.toBeNull();
-    expect(unwrapped?.scriptPath).toBe(path.resolve(entryJs));
-    expect(unwrapped?.prefixArgs).toEqual(["--run"]);
+    if (process.platform === "win32") {
+      const shimRun = await runProjectScript({
+        rootDir: ws,
+        command: "vitest",
+        args: ["src/a.test.ts"],
+      });
+      expect(shimRun.ok).toBe(true);
+      expect(JSON.parse(shimRun.stdout.trim())).toEqual({
+        argv: ["--run", "src/a.test.ts"],
+        hasNodePath: true,
+      });
 
-    const resolved = resolveWindowsNodeCliShim({
-      rawBin: "vitest",
-      argList: ["src/a.test.ts"],
-      rootDir: ws,
-      platform: "win32",
-      nodeExecPath: process.execPath,
-      pathEnv: "",
-    });
-    expect(resolved).not.toBeNull();
-    expect(resolved?.execBin).toBe(process.execPath);
-    expect(resolved?.execArgs).toEqual([path.resolve(entryJs), "--run", "src/a.test.ts"]);
-
-    writeFileSync(path.join(binDir, "vitest.exe"), "MZ", "utf8");
-    const preferExe = resolveWindowsNodeCliShim({
-      rawBin: "vitest",
-      argList: [],
-      rootDir: ws,
-      platform: "win32",
-      nodeExecPath: process.execPath,
-      pathEnv: "",
-    });
-    expect(preferExe).toBeNull();
+      writeFileSync(path.join(binDir, "vitest.exe"), "MZ", "utf8");
+      const preferExe = await runProjectScript({
+        rootDir: ws,
+        command: "vitest",
+        args: ["src/a.test.ts"],
+      });
+      expect(preferExe.ok).toBe(false);
+      expect(preferExe.stdout).toBe("");
+    }
 
     const sharedOrigin = makeTempDir("mgb-shared-nm-");
     const sharedNm = path.join(sharedOrigin, "node_modules");
@@ -232,32 +257,59 @@ describe("project-exec", () => {
       expect(escapedRes.code).toBe("invalid_path");
     }
 
-    const p1 = await acquireExecPermit(2);
-    const p2 = await acquireExecPermit(2);
-    expect(p1.acquired).toBe(true);
-    expect(p2.acquired).toBe(true);
+    writeFileSync(
+      path.join(ws, "hold-permit.mjs"),
+      [
+        'import { existsSync, writeFileSync } from "node:fs";',
+        "const [startedFlag, releaseFlag] = process.argv.slice(2);",
+        'writeFileSync(startedFlag, "1", "utf8");',
+        "const timer = setInterval(() => {",
+        "  if (existsSync(releaseFlag)) {",
+        "    clearInterval(timer);",
+        '    console.log("RELEASED");',
+        "  }",
+        "}, 15);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const flag = (name: string) => path.join(ws, name);
+    const runHold = (id: number, signal?: AbortSignal) =>
+      runProjectScript({
+        rootDir: ws,
+        command: "node",
+        args: ["hold-permit.mjs", `started-${id}.flag`, `release-${id}.flag`],
+        maxConcurrentExecs: 2,
+        ...(signal ? { signal } : {}),
+      });
+
+    const r1 = runHold(1);
+    const r2 = runHold(2);
+    await Promise.all([waitForFile(flag("started-1.flag")), waitForFile(flag("started-2.flag"))]);
 
     const abortQueued = new AbortController();
-    const p3Promise = acquireExecPermit(2, abortQueued.signal);
-    let p4Resolved = false;
-    const p4Promise = acquireExecPermit(2).then((permit) => {
-      p4Resolved = true;
-      return permit;
-    });
+    const r3 = runHold(3, abortQueued.signal);
+    const r4 = runHold(4);
 
-    await Promise.resolve();
-    expect(p4Resolved).toBe(false);
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    expect(existsSync(flag("started-3.flag"))).toBe(false);
+    expect(existsSync(flag("started-4.flag"))).toBe(false);
 
     abortQueued.abort();
-    const p3 = await p3Promise;
-    expect(p3.acquired).toBe(false);
-    expect(p4Resolved).toBe(false);
+    const res3 = await r3;
+    expect(res3.ok).toBe(false);
+    expect(res3.stderr).toContain("aborted while queued");
+    expect(existsSync(flag("started-4.flag"))).toBe(false);
 
-    if (p1.acquired) p1.release();
-    const p4 = await p4Promise;
-    expect(p4.acquired).toBe(true);
-    if (p2.acquired) p2.release();
-    if (p4.acquired) p4.release();
+    writeFileSync(flag("release-1.flag"), "1", "utf8");
+    expect((await r1).ok).toBe(true);
+    await waitForFile(flag("started-4.flag"));
+
+    writeFileSync(flag("release-2.flag"), "1", "utf8");
+    writeFileSync(flag("release-4.flag"), "1", "utf8");
+    const [res2, res4] = await Promise.all([r2, r4]);
+    expect(res2.ok).toBe(true);
+    expect(res4.ok).toBe(true);
   });
 
   it("enforces shell:false in spawnSafeChild and runs runProjectScriptTool lifecycle hooks", async () => {
@@ -288,7 +340,7 @@ describe("project-exec", () => {
 
     let execDepth = 0;
     let maxObservedExecDepth = 0;
-    const ctx: ProjectToolRuntimeContext = {
+    const ctx: ToolContext = {
       onExecStart: () => {
         execDepth += 1;
         maxObservedExecDepth = Math.max(maxObservedExecDepth, execDepth);
@@ -296,7 +348,14 @@ describe("project-exec", () => {
       onExecEnd: () => {
         execDepth -= 1;
       },
-      runProjectScript: async (inp) => ({ ok: true, exitCode: 0, command: inp.command }),
+      runTappedProjectScript: async (inp) => ({
+        ok: true,
+        exitCode: 0,
+        stdout: inp.command,
+        stderr: "",
+        timedOut: false,
+        durationMs: 1,
+      }),
     };
     const scriptOk = await runProjectScriptTool.execute(ctx, { command: "node" });
     expect(scriptOk.isError).toBe(false);

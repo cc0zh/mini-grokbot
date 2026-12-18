@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { startUnrefTimer } from "./timers.js";
 
-export const DEFAULT_LLM_STREAM_MAX_RETRIES = 2;
+const DEFAULT_LLM_STREAM_MAX_RETRIES = 2;
 const DEFAULT_BASE_DELAY_MS = 400;
 const SECOND_RETRY_MULTIPLIER = 2.5;
 const DEFAULT_MAX_DELAY_MS = 4_000;
@@ -319,7 +319,7 @@ function trailingClosePrefixLen(buf: string): number {
   return 0;
 }
 
-export interface TurnThinkSplitter {
+type TurnThinkSplitter = {
   resetTurn(): void;
   resetFailedAttempt(): void;
   pushNativeThinking(delta: string): void;
@@ -329,7 +329,7 @@ export interface TurnThinkSplitter {
     turnThinking: string;
   };
   finalize(): { thinkingText: string | null; thinkingDurationMs: number };
-}
+};
 
 export function createTurnThinkSplitter(callbacks: {
   onTextDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;

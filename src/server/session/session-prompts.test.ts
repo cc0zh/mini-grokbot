@@ -7,35 +7,20 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { createTopicTool, dispatchWorkerTool, listTopicsTool } from "../tools/control-tools.js";
-import { runProjectScriptTool } from "../tools/project-exec.js";
-import { readProjectFileTool, writeProjectFileTool } from "../tools/project-file-tools.js";
+import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
   createTopicCapabilityRegistry,
   defineToolSet,
 } from "../tools/tool-core.js";
-import {
-  askTool,
-  inspectReceiptTool,
-  memoryReadTool,
-  memoryRuleWriteTool,
-  memorySearchTool,
-  spawnSubagentTool,
-  todoWriteTool,
-} from "../tools/worker-session-tools.js";
-import {
-  getWorkspaceEngine,
-  listCheckpointsOp,
-  rewindCheckpointOp,
-} from "../workspace/workspace-engine.js";
+import { getSnapshotStore } from "../workspace/snapshots.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";
 import {
   createNarrowRuntimeContextFixture as createBaseFixture,
   type NarrowRuntimeFixtureOptions,
 } from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import { createAgentTurnDriver } from "./session-driver.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -48,29 +33,38 @@ import {
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import type { AgentTurnDriver, DeskSituationSnapshot } from "./session-types.js";
 
-const { tools: promptTools, policyView: promptPolicyView } = defineToolSet([
-  memoryReadTool,
-  memoryRuleWriteTool,
-  readProjectFileTool,
-  askTool,
-  spawnSubagentTool,
-  todoWriteTool,
-  createTopicTool,
-  listTopicsTool,
-  memorySearchTool,
-  inspectReceiptTool,
-  writeProjectFileTool,
-  runProjectScriptTool,
-]);
+function pickPromptTools(ids: readonly string[]) {
+  const idSet = new Set(ids);
+  return ALL_DEFINED_TOOLS.filter((t) => idSet.has(t.descriptor.id));
+}
 
-const { tools: replayTools, policyView: replayPolicyView } = defineToolSet([
-  dispatchWorkerTool,
-  inspectReceiptTool,
-  listTopicsTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-  runProjectScriptTool,
-]);
+const { tools: promptTools, policyView: promptPolicyView } = defineToolSet(
+  pickPromptTools([
+    "memory_read",
+    "memory_rule_write",
+    "read_project_file",
+    "ask",
+    "spawn_subagent",
+    "todo_write",
+    "create_topic",
+    "list_topics",
+    "memory_search",
+    "inspect_receipt",
+    "write_project_file",
+    "run_project_script",
+  ]),
+);
+
+const { tools: replayTools, policyView: replayPolicyView } = defineToolSet(
+  pickPromptTools([
+    "dispatch_worker",
+    "inspect_receipt",
+    "list_topics",
+    "read_project_file",
+    "write_project_file",
+    "run_project_script",
+  ]),
+);
 
 function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
   const ownsDb = options.ownsDb ?? !options.db;
@@ -79,7 +73,7 @@ function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions 
     ...options,
     db,
     ownsDb,
-    workspace: options.workspace ?? getWorkspaceEngine(db),
+    snapshots: options.snapshots ?? getSnapshotStore(db),
   });
 }
 
@@ -471,7 +465,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     let engine!: ReturnType<typeof createSessionTurnEngine>;
-    const workspaceHooks = createWorkspaceHooks(env);
     const capabilityRegistry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopicCapabilityPackIds(tid),
       replayPolicyView,
@@ -480,12 +473,10 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       env,
       capabilityRegistry,
       tools: replayTools,
-      workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({
       driver,
       env,
-      workspaceHooks,
       onDrainMailbox: (target) => engine.drainMailbox(target),
       onSpawnDelegatedTurn: (workerSessionId, task, ownerKind, options) =>
         engine.spawnDelegatedTurn(workerSessionId, task, ownerKind, options),
@@ -725,7 +716,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       expect(/\[receipt #r_[a-zA-Z0-9]+_3\b/.test(retryWireStr)).toBe(false);
       expect(retryWireStr).toContain("[本轮执行中断，以上为已落盘工具回执。]");
 
-      const cpsRes = listCheckpointsOp(fx.ctx, topic4.id);
+      const cpsRes = fx.ctx.listCheckpoints(topic4.id);
       expect(cpsRes.status).toBe(200);
       if (cpsRes.status !== 200) return;
       const cpBeforeDirty = cpsRes.data.checkpoints[0];
@@ -747,7 +738,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       );
       expect(fx.store.transaction(() => fx.store.listMessages(worker4Id), "BEGIN")).toHaveLength(4);
 
-      const rwRes = rewindCheckpointOp(fx.ctx, cpBeforeDirty.id, {
+      const rwRes = fx.ctx.rewindCheckpoint(cpBeforeDirty.id, {
         mode: "files_and_context",
         note: "剔除失败脏分支",
       });

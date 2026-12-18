@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type {
+  MemoryCompactionDistillRequest,
+  MemoryCompactionDistillResult,
+} from "../memory/memory-compaction.js";
+import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-  MemoryCompactionDistillRequest,
-  MemoryCompactionDistillResult,
 } from "./session-types.js";
 
 const NOOP_DISTILL_RESULT: MemoryCompactionDistillResult = Object.freeze({

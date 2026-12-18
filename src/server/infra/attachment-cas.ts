@@ -6,16 +6,17 @@ import {
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
-export interface AttachmentCasRecord {
+
+type AttachmentCasRecord = {
   readonly sha256: string;
   readonly mimeType: RasterImageMimeType;
   readonly width: number;
   readonly height: number;
   readonly byteLength: number;
   readonly bytes: Uint8Array;
-}
+};
 
-export interface AttachmentCasPort {
+export interface AttachmentCasStore {
   putVerifiedImage(input: {
     readonly bytes: Uint8Array;
     readonly mimeType: RasterImageMimeType;
@@ -24,11 +25,6 @@ export interface AttachmentCasPort {
   }): DeskAttachmentMeta;
   get(sha256: string): AttachmentCasRecord | null;
   has(sha256: string): boolean;
-}
-
-export interface VisionHydrationOptions {
-  readonly supportsVision: boolean;
-  readonly attachmentCas?: AttachmentCasPort | undefined;
 }
 
 const EXT_TO_MIME: ReadonlyArray<readonly [string, RasterImageMimeType]> = [
@@ -82,7 +78,7 @@ export function createAttachmentCasStore({
 }: {
   readonly dbPath: string;
   readonly env?: NodeJS.ProcessEnv;
-}): AttachmentCasPort {
+}): AttachmentCasStore {
   const casDir = resolveAttachmentCasDir(dbPath, env);
   const memoryMap = new Map<string, AttachmentCasRecord>();
   const metaIndex = new Map<string, Omit<AttachmentCasRecord, "bytes">>();

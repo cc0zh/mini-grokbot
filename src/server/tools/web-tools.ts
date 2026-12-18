@@ -20,11 +20,11 @@ const DEFAULT_GITHUB_SEARCH_ENDPOINT = "https://api.github.com/search/repositori
 const WEB_FETCH_FALLBACK_HINT =
   "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_search / memory_read 查阅既有经验），切勿空手退出。";
 
-export interface WebSearchResult {
+type WebSearchResult = {
   title: string;
   url: string;
   snippet: string;
-}
+};
 
 type WebSearchSource = "custom" | "deepseek" | "exa_mcp" | "direct_fetch";
 
@@ -186,7 +186,7 @@ function htmlFragmentToPlainText(fragment: string, maxChars: number): string {
     .slice(0, maxChars);
 }
 
-export function stripHtmlToText(html: string, maxChars = MAX_WEB_FETCH_BODY_CHARS): string {
+function stripHtmlToText(html: string, maxChars = MAX_WEB_FETCH_BODY_CHARS): string {
   const cleaned = stripHtmlNoiseBlocks(html);
   const articles = [...cleaned.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)]
     .map((m) => m[1] ?? "")
@@ -250,7 +250,7 @@ function formatPlainOrHtmlPage(
   };
 }
 
-export function parseExaMcpSearchResults(text: string): WebSearchResult[] {
+function parseExaMcpSearchResults(text: string): WebSearchResult[] {
   const results: WebSearchResult[] = [];
   for (const block of text.split(/(?=^Title:\s*)/m)) {
     const title = (/^Title:\s*(.+)$/m.exec(block)?.[1] ?? "").trim();
@@ -895,7 +895,7 @@ export function createWebCapabilityProvider(
   };
 }
 
-export const webSearchTool = defineTool({
+const webSearchTool = defineTool({
   descriptor: {
     id: "web_search",
     label: "联网搜索",
@@ -918,7 +918,7 @@ export const webSearchTool = defineTool({
   },
 });
 
-export const webFetchTool = defineTool({
+const webFetchTool = defineTool({
   descriptor: {
     id: "web_fetch",
     label: "读取网页",

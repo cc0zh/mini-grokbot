@@ -23,7 +23,7 @@ const BODY_SPECIFIC_HEADERS = new Set([
 ]);
 const ALWAYS_BLOCKED_EXACT_HOSTS = new Set(["internal", "ip6-localhost", "ip6-loopback", "local"]);
 
-export type WebFetchDenyCode =
+type WebFetchDenyCode =
   | "invalid_url"
   | "unsupported_protocol"
   | "credentials_forbidden"
@@ -34,7 +34,7 @@ export type WebFetchDenyCode =
   | "redirect_loop"
   | "too_many_redirects";
 
-export class WebFetchDeniedError extends Error {
+class WebFetchDeniedError extends Error {
   readonly code: WebFetchDenyCode;
 
   constructor(code: WebFetchDenyCode, message: string) {
@@ -44,14 +44,14 @@ export class WebFetchDeniedError extends Error {
   }
 }
 
-export function isWebFetchDenied(err: unknown): err is WebFetchDeniedError {
+export function isWebFetchDenied(err: unknown): err is Error & { readonly code: WebFetchDenyCode } {
   return err instanceof WebFetchDeniedError;
 }
 
-export interface DnsResolvedAddress {
+type DnsResolvedAddress = {
   readonly address: string;
   readonly family?: number;
-}
+};
 
 export type WebFetchDnsLookup = (hostname: string) => Promise<readonly DnsResolvedAddress[]>;
 export type WebFetchFn = typeof fetch;
@@ -72,12 +72,12 @@ export interface WebFetchGuardOptions extends WebFetchValidateOptions {
   readonly body?: RequestInit["body"] | undefined;
 }
 
-export interface GuardedWebFetchResult {
+type GuardedWebFetchResult = {
   readonly response: Response;
   readonly finalUrl: string;
   readonly parsedFinalUrl: URL;
   readonly redirectCount: number;
-}
+};
 
 function createIpv4BlockList(includeLoopback: boolean): BlockList {
   const bl = new BlockList();

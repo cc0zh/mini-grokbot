@@ -1,5 +1,5 @@
 import { CONTROL_TOOLS } from "./control-tools.js";
-import { runProjectScriptTool } from "./project-exec.js";
+import { PROJECT_EXEC_TOOLS } from "./project-exec.js";
 import { PROJECT_FILE_TOOLS } from "./project-file-tools.js";
 import { type DefinedTool, defineToolSet } from "./tool-core.js";
 import { WEB_TOOLS } from "./web-tools.js";
@@ -68,6 +68,6 @@ export const { tools: ALL_DEFINED_TOOLS, policyView: ALL_TOOL_POLICY_VIEW } = de
     ...WORKER_SESSION_TOOLS,
     ...WEB_TOOLS,
     ...PROJECT_FILE_TOOLS,
-    runProjectScriptTool,
+    ...PROJECT_EXEC_TOOLS,
   ]),
 );

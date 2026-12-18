@@ -33,33 +33,19 @@ import {
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
-import type { SessionStore } from "../session/session-store.js";
 import { ensureCheckpointsDdl } from "../workspace/checkpoints.js";
+import { getSnapshotStore, type SnapshotRecord } from "../workspace/snapshots.js";
 import {
-  getSnapshotById,
-  resolveSnapshotLineageOrigin,
-  snapshotFromRow,
-} from "../workspace/snapshot-diff.js";
-import type { SnapshotStore } from "../workspace/snapshot-store.js";
-import { SNAPSHOT_SCHEMA_DDL } from "../workspace/snapshot-store.js";
-import type { SnapshotRecord } from "../workspace/snapshot-types.js";
-import { isUpstreamWorkflowThread } from "./workflow-predecessors.js";
-import { WorkflowQueue } from "./workflow-queue.js";
-import {
-  cancelWorkflowOp,
-  dispatchWorkflowOp,
-  handleWorkerTurnSettledOp,
-  reconcileOrphanWaitingWorkflowsInTx,
-  reconcileRunningWorkflowsOnStartupInTx,
-  resumeWorkflowOp,
-} from "./workflow-runner.js";
-import { type WorkflowRunRecord, workflowRunRecordSchema } from "./workflow-types.js";
+  WorkflowKernel,
+  type WorkflowRunRecord,
+  workflowRunRecordSchema,
+} from "./workflow-kernel.js";
 
 const workflowRunStatuses = sqlEnumList(workflowRunStatusSchema.options);
 const workflowTriggerSources = sqlEnumList(workflowTriggerSourceSchema.options);
 const workflowPresetSources = sqlEnumList(workflowPresetSourceSchema.options);
 
-export const WORKFLOW_SCHEMA_DDL = `
+const WORKFLOW_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS workflow_runs (
     id TEXT PRIMARY KEY NOT NULL,
     topic_id TEXT NOT NULL REFERENCES topics(id),
@@ -336,11 +322,8 @@ function buildWorkflowRunSummary(
   run: WorkflowRunRecord,
   workspacePathCache: Map<string, string | null>,
 ): WorkflowRunSummary {
-  const snapRows = stmt(
-    db,
-    "SELECT * FROM snapshots WHERE workflow_run_id = ? ORDER BY created_at ASC, rowid ASC",
-  ).all(run.id);
-  const allSnapshots = snapRows.map(snapshotFromRow);
+  const snapshots = getSnapshotStore(db);
+  const allSnapshots = snapshots.listByWorkflowRun(run.id);
   const nonRoot = allSnapshots.filter((snap) => snap.id !== run.rootSnapshotId);
   const selected = nonRoot.length > 0 ? nonRoot : allSnapshots;
 
@@ -356,9 +339,9 @@ function buildWorkflowRunSummary(
   const allNodeStates = Object.values(run.nodeStates);
   const workspacePath = resolveTopicWorkspacePath(db, run.topicId, workspacePathCache);
 
-  const rootSnap = getSnapshotById(db, run.rootSnapshotId);
+  const rootSnap = snapshots.getById(run.rootSnapshotId);
   const parentOfRoot = rootSnap?.parentSnapshotId
-    ? getSnapshotById(db, rootSnap.parentSnapshotId)
+    ? snapshots.getById(rootSnap.parentSnapshotId)
     : null;
   const derivedFrom =
     parentOfRoot && parentOfRoot.parentSnapshotId !== null
@@ -376,7 +359,7 @@ function buildWorkflowRunSummary(
     const effectiveWriteSet =
       derivedFrom !== null
         ? (() => {
-            const { origin } = resolveSnapshotLineageOrigin(db, snap.id);
+            const { origin } = snapshots.resolveLineageOrigin(snap.id);
             return origin ? diffManifests(origin.baseManifest, snap.headManifest) : snap.writeSet;
           })()
         : snap.writeSet;
@@ -433,19 +416,12 @@ function matchesWorkerThread(run: WorkflowRunRecord, threadId: string): boolean 
   return false;
 }
 
-// All writers for the same SQLite connection must cancel the same pending turns.
-const queues = new WeakMap<DatabaseSync, WorkflowQueue>();
-
-/** Sole SQL writer for the workflow_runs table (Write Fan-in = 1). */
+/** Pure SQLite persistence module for workflow_runs (Write Fan-in = 1, zero runner coupling). */
 export class WorkflowStore {
-  readonly queue: WorkflowQueue;
-
   constructor(readonly executor: SqliteExecutor) {
     ensureCheckpointsDdl(this.executor.db);
-    this.executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+    getSnapshotStore(this.executor);
     this.executor.ensureModuleDdl("workflows", WORKFLOW_SCHEMA_DDL);
-    this.queue = queues.get(this.db) ?? new WorkflowQueue();
-    queues.set(this.db, this.queue);
   }
 
   private get db(): DatabaseSync {
@@ -615,9 +591,6 @@ export class WorkflowStore {
       nextRecord.updatedAt,
       input.runId,
     );
-    if (row && nextRecord.status !== "running") {
-      this.executor.afterCommit(() => this.queue.end(nextRecord.id));
-    }
     return row ? workflowRunFromRow(row) : null;
   }
 
@@ -633,22 +606,20 @@ export class WorkflowStore {
     return runs.map((run) => buildWorkflowRunSummary(this.db, run, workspacePathCache));
   }
 
-  // Optional capabilities. Importing the session core must not load the workflow runner.
-  readonly dispatch = dispatchWorkflowOp;
-  readonly cancel = cancelWorkflowOp;
-  readonly resume = resumeWorkflowOp;
-  readonly handleWorkerTurnSettled = handleWorkerTurnSettledOp;
-
-  reconcileOnStartupInTx(store: SessionStore, snapshots?: SnapshotStore) {
-    return reconcileRunningWorkflowsOnStartupInTx(store, this, snapshots);
-  }
-
-  reconcileOrphanWaitingInTx(
-    store: SessionStore,
-    snapshots: SnapshotStore | undefined,
+  queryTopicSummaries(
     topicId: string,
-  ) {
-    return reconcileOrphanWaitingWorkflowsInTx(store, this, snapshots, topicId);
+  ):
+    | { status: 200; data: { workflowRuns: WorkflowRunSummary[] } }
+    | { status: 404; code: "topic_not_found" } {
+    const workflowRuns = this.executor.transaction(() => {
+      if (topicId !== "__all__") {
+        const exists = stmt(this.db, "SELECT 1 FROM topics WHERE id = ?").get(topicId);
+        if (!exists) return null;
+      }
+      return this.listSummariesByTopic(topicId);
+    }, "BEGIN");
+    if (!workflowRuns) return { status: 404, code: "topic_not_found" };
+    return { status: 200, data: { workflowRuns } };
   }
 
   isUpstreamThread(params: {
@@ -660,7 +631,7 @@ export class WorkflowStore {
   }): boolean {
     const wfRun = this.getById(params.runId);
     if (!wfRun || wfRun.topicId !== params.topicId) return false;
-    return isUpstreamWorkflowThread({
+    return WorkflowKernel.isUpstreamWorkflowThread({
       blueprint: wfRun.blueprint,
       nodeStates: wfRun.nodeStates,
       actorThreadId: params.actorThreadId,

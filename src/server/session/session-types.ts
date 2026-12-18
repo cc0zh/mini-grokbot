@@ -12,7 +12,6 @@ import type {
   stalledOrErrorPayloadSchema,
 } from "../../shared/attention-protocol.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
-import type { ScheduleKind } from "../../shared/schedule-protocol.js";
 import type {
   DeskBlockedToolAttempt,
   Message,
@@ -25,13 +24,16 @@ import type {
   WorkerSession,
   WorkerState,
 } from "../../shared/session-protocol.js";
-import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { DeskQueuedUpdate, MemorySummaryItem } from "../infra/prompt-xml.js";
 import type { TurnTraceCollector } from "../infra/trace-store.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import type { MemoryCompactionCandidateInput } from "../memory/memory-types.js";
-import type { ActivateSkillInput, DiscoveredSkillMeta } from "./session-skills.js";
+import type {
+  MemoryCompactionDistillRequest,
+  MemoryCompactionDistillResult,
+} from "../memory/memory-compaction.js";
+import type { TypedToolHandlerMap } from "../tools/tool-core.js";
+import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
   "DESK_MAX_LLM_TURNS",
@@ -78,22 +80,6 @@ export interface PromptVisionLookup {
 }
 
 export type HistoryModelMeta = { api: Api; provider: ProviderId; id: string };
-
-export interface TodoWriteInput {
-  todos: Array<{
-    id?: string | undefined;
-    text: string;
-    status: "pending" | "in_progress" | "done" | "completed";
-  }>;
-}
-
-export interface TodoWriteResult {
-  readonly ok: boolean;
-  readonly todos: readonly TaskTodo[];
-  readonly summary: string;
-  readonly code?: string | undefined;
-  readonly error?: string | undefined;
-}
 
 export type SessionLoopTerminalStatus = "completed" | "truncated" | "aborted" | "error";
 
@@ -295,76 +281,6 @@ export interface EmpiricalTurnEvidence {
   } | null;
 }
 
-export interface InspectReceiptInput {
-  readonly receiptId: string;
-  readonly offsetLine?: number;
-  readonly limitLines?: number;
-  readonly tailLines?: number;
-  readonly grep?: string;
-}
-
-export interface WorkerAskInput {
-  readonly question: string;
-  readonly options?: readonly string[];
-  readonly recommendedIndex?: number;
-  readonly receiptIds?: readonly string[];
-  readonly mustAskHuman?: boolean;
-}
-
-export interface ReplyWorkerAskInput {
-  readonly workerSessionId: string;
-  readonly askId?: string;
-  readonly action: "answer" | "escalate_to_human";
-  readonly answer?: string;
-  readonly escalationNote?: string;
-  readonly recommendedIndex?: number;
-}
-
-type SubagentMode = "scout" | "subworker";
-export type AwaitedSubagentStatus = "completed" | "failed" | "cancelled";
-
-export interface SpawnSubagentInput {
-  readonly mode?: SubagentMode;
-  readonly agentType?: AgentType;
-  readonly brief: string;
-  readonly prompt: string;
-  readonly packs?: readonly CapabilityPackId[];
-  readonly verifyCommand?: string;
-  readonly writeScope?: readonly string[];
-  readonly wait?: boolean;
-}
-
-export type SpawnSubagentResult =
-  | {
-      readonly accepted: true;
-      readonly mode: SubagentMode;
-      readonly agentType: Exclude<AgentType, "general">;
-      readonly subagentSessionId: string;
-      readonly snapshotId: string | null;
-      readonly allowedPacks: readonly CapabilityPackId[];
-      readonly waited?: boolean;
-      readonly status?: AwaitedSubagentStatus;
-      readonly report?: string;
-      readonly verifiedFiles?: readonly string[];
-    }
-  | {
-      readonly accepted: false;
-      readonly code:
-        | "unavailable"
-        | "depth_limit_exceeded"
-        | "capability_pack_escalation"
-        | "invalid_command"
-        | "desk_meta_forbidden"
-        | "invalid_path"
-        | "fanout_limit_reached"
-        | "parent_not_found"
-        | "snapshot_fork_failed"
-        | "workflow_subagent_forbidden"
-        | "agent_type_forbidden"
-        | "readonly_sandbox_violation";
-      readonly reason?: string;
-    };
-
 type DispatchWorkerFailureCode =
   | "topic_not_found"
   | "worker_not_found"
@@ -397,101 +313,6 @@ export interface TopicSummaryView {
   }>;
   workflows?: TopicWorkflowSummaryItem[];
 }
-
-export interface NormalizedDispatchWorkerInput {
-  readonly topicId: string;
-  readonly brief?: string | undefined;
-  readonly prompt?: string | undefined;
-  readonly task: string;
-  readonly requiresApproval?: boolean | undefined;
-  readonly workerSessionId?: string | undefined;
-  readonly agentType?: AgentType | undefined;
-  readonly lifecycleMode?: TaskLifecycleMode | undefined;
-  readonly stage?: string | undefined;
-  readonly originSessionId?: string | undefined;
-  readonly originMessageId?: string | undefined;
-  readonly originText?: string | undefined;
-  readonly skills?: readonly string[] | undefined;
-  readonly attachments?: readonly string[] | undefined;
-  readonly extraPayload?: Partial<ApprovalDispatchPayload> | undefined;
-}
-
-type NormalizedMemorySearchInput = {
-  readonly query: string;
-  readonly scope?: "all" | "global" | "topic";
-  readonly topicId?: string;
-  readonly includeSuperseded?: boolean;
-  readonly limit?: number;
-};
-
-export interface ToolHandlerInputMap {
-  readonly create_topic: {
-    title: string;
-    workspacePath?: string | undefined;
-    autoDispatch?: boolean | undefined;
-  };
-  readonly dispatch_worker: NormalizedDispatchWorkerInput;
-  readonly dispatch_workflow: {
-    topicId?: string | undefined;
-    baseSnapshotId?: string | undefined;
-    presetId?: WorkflowPresetId | undefined;
-    blueprint?: WorkflowBlueprint | undefined;
-    title?: string | undefined;
-    prompt?: string | undefined;
-    verifyCommand?: string | undefined;
-    branches?: string[] | undefined;
-    maxBounces?: number | undefined;
-    args?: Record<string, unknown> | undefined;
-    skills?: string[] | undefined;
-  };
-  readonly cancel_workflow: { workflowRunId: string };
-  readonly resume_workflow: { workflowRunId: string };
-  readonly steer_worker: {
-    workerSessionId: string;
-    instruction: string;
-    attachments?: string[] | undefined;
-  };
-  readonly stop_worker: { workerSessionId: string };
-  readonly dismiss_coworker: { workerSessionId: string };
-  readonly get_worker_receipt: { workerSessionId: string };
-  readonly manage_schedule: {
-    action: "create" | "pause" | "resume" | "delete" | "list";
-    topicId?: string | undefined;
-    scheduleId?: string | undefined;
-    kind?: ScheduleKind | undefined;
-    cronExpr?: string | undefined;
-    runAt?: string | undefined;
-    taskPrompt?: string | undefined;
-    workflowPresetId?: WorkflowPresetId | undefined;
-    workflowArgs?: Record<string, unknown> | undefined;
-  };
-  readonly list_topics: Record<string, never>;
-  readonly memory_search: NormalizedMemorySearchInput;
-  readonly memory_read: { id: string };
-  readonly memory_rule_write: { summary: string; detail?: string | undefined };
-  readonly web_search: { query: string };
-  readonly web_fetch: { url: string };
-  readonly inspect_receipt: InspectReceiptInput;
-  readonly ask: WorkerAskInput;
-  readonly spawn_subagent: SpawnSubagentInput;
-  readonly session_stats: { threadId: string };
-  readonly session_activity: { threadId: string; limit?: number | undefined };
-  readonly session_read: {
-    threadId: string;
-    limit?: number | undefined;
-    messageId?: string | undefined;
-    offset?: number | undefined;
-  };
-  readonly reply_worker_ask: ReplyWorkerAskInput;
-  readonly activate_skill: ActivateSkillInput;
-  readonly todo_write: TodoWriteInput;
-}
-
-export type TypedToolHandlerMap = {
-  readonly [K in keyof ToolHandlerInputMap]?: (
-    input: ToolHandlerInputMap[K],
-  ) => Promise<unknown> | unknown;
-};
 
 type DeskSituationTopic = {
   topicId: string;
@@ -624,51 +445,6 @@ export interface AgentTurnExecutionResult {
   usage?: RawLlmUsage | undefined;
   toolExecutions?: readonly ToolExecutionCapture[];
 }
-
-export interface MemoryCompactionTurnDigest {
-  readonly turnIndex: number;
-  readonly threadId: string;
-  readonly userText: string;
-  readonly assistantText: string;
-  readonly touchedFiles: readonly string[];
-  readonly originMessageId: string | null;
-}
-
-export interface MemoryCompactionDistillRequest {
-  readonly topicId: string;
-  readonly topicTitle: string;
-  readonly turns: readonly MemoryCompactionTurnDigest[];
-  readonly existingExperiences: ReadonlyArray<{
-    readonly id: string;
-    readonly summary: string;
-    readonly detail: string;
-    readonly keywords: string;
-    readonly relPath: string | null;
-    readonly dirtyReason: string | null;
-  }>;
-  readonly dirtyFiles: ReadonlyArray<{
-    readonly memoryId: string;
-    readonly relPath: string;
-    readonly exists: boolean;
-    readonly excerpt: string | null;
-  }>;
-  readonly retryFeedback?: string | null;
-  readonly signal: AbortSignal;
-}
-
-export type MemoryCompactionDistillResult =
-  | {
-      readonly ok: true;
-      readonly rawText: string;
-      readonly noop: boolean;
-      readonly candidates: readonly MemoryCompactionCandidateInput[];
-    }
-  | {
-      readonly ok: false;
-      readonly errorKind?: "invalid_output" | "transient_network" | "fatal";
-      readonly errorMessage: string;
-      readonly rawText?: string;
-    };
 
 export interface AgentTurnDriver {
   getPaidLlmCallCount(): number;

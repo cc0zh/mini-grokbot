@@ -1,23 +1,21 @@
 import { z } from "zod";
 import { agentTypeSchema, capabilityPackIdSchema } from "../../shared/agent-primitives.js";
+import { TodoPolicy } from "../../shared/session-protocol.js";
+import { activateSkillInputSchema } from "../../shared/skill-protocol.js";
 import {
   canonicalizeExecArgv,
   type ExecArgvErrorCode,
   parseShellFreeArgv,
 } from "../infra/exec-argv.js";
-import { TodoPolicy } from "../session/session-policies.js";
-import { activateSkillInputSchema } from "../session/session-skills.js";
-import type {
-  SpawnSubagentInput,
-  SpawnSubagentResult,
-  TodoWriteInput,
-  TodoWriteResult,
-} from "../session/session-types.js";
 import {
   type DefinedTool,
   defineHandlerTool,
   defineTool,
   formatJsonToolResult,
+  type SpawnSubagentInput,
+  type SpawnSubagentResult,
+  type TodoWriteInput,
+  type TodoWriteResult,
   type ToolDescriptor,
 } from "./tool-core.js";
 
@@ -41,7 +39,7 @@ function sessionAuditDescriptor<Id extends string>(
   };
 }
 
-export const sessionStatsTool = defineHandlerTool({
+const sessionStatsTool = defineHandlerTool({
   descriptor: sessionAuditDescriptor("session_stats", "巡检会话健康度", "正在检查会话健康度"),
   description:
     "只读查看目标会话的健康度脉冲、高频工具榜、失败次数、空闲时长及确定性异常信号（如 repeated_failure_streak）。",
@@ -49,7 +47,7 @@ export const sessionStatsTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const sessionActivityTool = defineHandlerTool({
+const sessionActivityTool = defineHandlerTool({
   descriptor: sessionAuditDescriptor("session_activity", "巡检工具活动流", "正在查看工具活动记录"),
   description:
     "只读查询目标会话最近的 tool_receipts 轻量活动流（不含原始输出正文），用于快速定位失败存根 ID。",
@@ -60,7 +58,7 @@ export const sessionActivityTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const sessionReadTool = defineHandlerTool({
+const sessionReadTool = defineHandlerTool({
   descriptor: sessionAuditDescriptor("session_read", "只读查看会话对话", "正在读取会话对话摘要"),
   description:
     "只读查看目标会话的状态、待处理提问与最近 user/assistant 纯文本对话（绝不返回 toolCall/toolResult）。",
@@ -73,7 +71,7 @@ export const sessionReadTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const inspectReceiptTool = defineHandlerTool({
+const inspectReceiptTool = defineHandlerTool({
   descriptor: {
     id: "inspect_receipt",
     label: "查看存根切片",
@@ -103,7 +101,7 @@ export const inspectReceiptTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const memorySearchTool = defineHandlerTool({
+const memorySearchTool = defineHandlerTool({
   descriptor: {
     id: "memory_search",
     label: "检索记忆摘要",
@@ -136,7 +134,7 @@ export const memorySearchTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const memoryReadTool = defineHandlerTool({
+const memoryReadTool = defineHandlerTool({
   descriptor: {
     id: "memory_read",
     label: "读取记忆正文",
@@ -153,7 +151,7 @@ export const memoryReadTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const memoryRuleWriteTool = defineHandlerTool({
+const memoryRuleWriteTool = defineHandlerTool({
   descriptor: {
     id: "memory_rule_write",
     label: "写入项目规则",
@@ -176,7 +174,7 @@ export const memoryRuleWriteTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
-export const askTool = defineTool({
+const askTool = defineTool({
   descriptor: {
     id: "ask",
     label: "发起提问或求助",
@@ -248,7 +246,7 @@ const noNul = (max: number, label: string) =>
     .max(max)
     .refine((t) => !t.includes("\0"), `${label} cannot contain NUL`);
 
-export const spawnSubagentTool = defineTool({
+const spawnSubagentTool = defineTool({
   descriptor: {
     id: "spawn_subagent",
     label: "派生子代理",
@@ -320,7 +318,7 @@ export const spawnSubagentTool = defineTool({
   },
 });
 
-export const activateSkillTool = defineHandlerTool({
+const activateSkillTool = defineHandlerTool({
   descriptor: {
     id: "activate_skill",
     label: "加载技能指令",
@@ -341,7 +339,7 @@ export const activateSkillTool = defineHandlerTool({
   },
 });
 
-export const todoWriteTool = defineTool({
+const todoWriteTool = defineTool({
   descriptor: {
     id: "todo_write",
     label: "更新任务清单",

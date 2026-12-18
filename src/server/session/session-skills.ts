@@ -10,7 +10,6 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { z } from "zod";
 import {
   MAX_NODE_SKILLS,
   type PublicSkillMeta,
@@ -35,13 +34,7 @@ export interface DiscoveredSkillMeta {
   readonly skillFilePath: string;
 }
 
-export const activateSkillInputSchema = z.strictObject({
-  name: skillNameSchema,
-  resourcePath: z.string().trim().min(1).max(512).optional(),
-});
-export type ActivateSkillInput = z.infer<typeof activateSkillInputSchema>;
-
-interface SkillDiscoveryDiagnostic {
+type SkillDiscoveryDiagnostic = {
   readonly origin: SkillOrigin;
   readonly skillDir: string;
   readonly skillFilePath: string;
@@ -52,7 +45,7 @@ interface SkillDiscoveryDiagnostic {
     | "invalid_name"
     | "read_error";
   readonly message: string;
-}
+};
 
 export interface FrozenSkillCatalog {
   readonly skills: readonly DiscoveredSkillMeta[];
@@ -620,38 +613,6 @@ export const SkillPolicy = Object.freeze({
 function isStrictlyInsideDir(parentReal: string, targetReal: string): boolean {
   const rel = path.relative(parentReal, targetReal);
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-export function isPathInsideActivatedSkillScripts(
-  candidateAbs: string,
-  activatedGlobalSkillDirs?: readonly string[],
-): boolean {
-  if (!activatedGlobalSkillDirs?.length || !existsSync(candidateAbs)) return false;
-  let targetReal: string;
-  try {
-    targetReal = realpathSync(candidateAbs);
-  } catch {
-    return false;
-  }
-  for (const rawSkillDir of activatedGlobalSkillDirs) {
-    if (!rawSkillDir || !existsSync(rawSkillDir)) continue;
-    try {
-      const skillRealDir = realpathSync(rawSkillDir);
-      if (!statSync(skillRealDir).isDirectory()) continue;
-      const scriptsAbs = path.join(skillRealDir, "scripts");
-      if (!existsSync(scriptsAbs)) continue;
-      const scriptsReal = realpathSync(scriptsAbs);
-      if (
-        isStrictlyInsideDir(skillRealDir, scriptsReal) &&
-        isStrictlyInsideDir(scriptsReal, targetReal)
-      ) {
-        return true;
-      }
-    } catch {
-      // Ignore unreadable or broken skill directories.
-    }
-  }
-  return false;
 }
 
 function normalizeRelativeResourcePath(rawResource: string): string | null {
