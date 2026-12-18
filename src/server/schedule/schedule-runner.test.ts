@@ -8,17 +8,25 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { startUnrefTimer } from "../infra/timers.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { buildSituationSnapshotWithContext } from "../session/control-role-spec.js";
-import {
-  dispatchWorker,
-  isTopicFocusLeaseActive,
-  recordWorkerReceipt,
-} from "../session/desk-actions.js";
+import { dispatchWorker } from "../session/desk-operations.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { createCoworkerSessionOp, getDeskSnapshotOp } from "../session/project-operations.js";
+import type { SessionStore } from "../session/session-store.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
-import { dismissCoworkerOp, stopWorkerOp } from "../session/worker-lifecycle.js";
+import {
+  dismissCoworkerOp,
+  recordWorkerReceipt,
+  stopWorkerOp,
+} from "../session/worker-lifecycle.js";
+
+function isTopicFocusLeaseActive(
+  store: SessionStore,
+  topicId: string,
+  nowMs = Date.now(),
+): boolean {
+  return (store.getTopicFocusLease(topicId) ?? 0) > nowMs;
+}
+
 import { SchedulePolicy } from "./schedule-digest-policy.js";
 import type { ScheduleExternalProbePort } from "./schedule-external-probe.js";
 import { createHttpScheduleExternalProbe } from "./schedule-external-probe.js";
@@ -86,7 +94,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         { emitAttention: false },
       );
 
-      const situation = buildSituationSnapshotWithContext(fx1.ctx);
+      const situation = fx1.ctx.buildSituationSnapshot();
       const topicView = situation.topics.find((t) => t.topicId === topicAId);
       expect(topicView).toBeDefined();
       expect("memoryExcerpt" in (topicView ?? {})).toBe(false);
@@ -144,7 +152,9 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         changed: true,
         attentionCreated: true,
       });
-      const countAfterFirst = fx2.store.listAttentionItems({ topicId: topicAId }).length;
+      const countAfterFirst = fx2.store.listAttentionItems({
+        topicId: topicAId,
+      }).length;
 
       clock.advanceByMs(50);
       const deduped = await runScheduleWithContextOp(fx2.ctx, scheduleId, {
@@ -318,7 +328,10 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       cronExpr: "invalid-cron-syntax",
       taskPrompt: "非法周期测试",
     });
-    expect(badCadence).toEqual({ status: 409, code: "invalid_schedule_cadence" });
+    expect(badCadence).toEqual({
+      status: 409,
+      code: "invalid_schedule_cadence",
+    });
 
     // 2. Real ScheduleRunner fires due once schedule via virtual clock -> status=completed, nextRunAt=null, 0 duplicate wakeups, resume -> 409
     const clock = createDeterministicVirtualClock(10_000, 1_765_900_000_000);
@@ -346,7 +359,9 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         const afterOnce = getScheduleStore(fx.store).getById(onceId);
         expect(afterOnce?.status).toBe("completed");
         expect(afterOnce?.nextRunAt).toBeNull();
-        const attnAfterOnce = fx.store.listAttentionItems({ topicId: topic.id }).length;
+        const attnAfterOnce = fx.store.listAttentionItems({
+          topicId: topic.id,
+        }).length;
         expect(attnAfterOnce).toBe(1);
 
         // Multiple subsequent poll ticks produce 0 duplicate attention items
@@ -362,9 +377,15 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         scheduleId: onceId,
       });
       expect(
-        getScheduleStore(fx.store).change(fx.ctx, { action: "pause", scheduleId: onceId }),
+        getScheduleStore(fx.store).change(fx.ctx, {
+          action: "pause",
+          scheduleId: onceId,
+        }),
       ).toEqual({ status: 409, code: "schedule_already_completed" });
-      expect(resumeOnce).toEqual({ status: 409, code: "schedule_already_completed" });
+      expect(resumeOnce).toEqual({
+        status: 409,
+        code: "schedule_already_completed",
+      });
     } finally {
       clock.uninstall();
     }
@@ -384,11 +405,19 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     const r1 = await runScheduleWithContextOp(fx.ctx, recId);
     expect(r1.status).toBe(200);
     if (r1.status === 200) {
-      expect(r1.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
+      expect(r1.data).toMatchObject({
+        executed: true,
+        changed: true,
+        attentionCreated: true,
+      });
     }
     const r2 = await runScheduleWithContextOp(fx.ctx, recId);
     if (r2.status === 200) {
-      expect(r2.data).toMatchObject({ executed: true, changed: false, attentionCreated: false });
+      expect(r2.data).toMatchObject({
+        executed: true,
+        changed: false,
+        attentionCreated: false,
+      });
     }
 
     // Verify SchedulePolicy.serializeDigestInput reacts to owner memories while ignoring agent_inferred
@@ -416,9 +445,15 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     });
     expect(digestWithOwner).not.toBe(digestBase);
 
-    const r3 = await runScheduleWithContextOp(fx.ctx, recId, { digestInput: digestWithOwner });
+    const r3 = await runScheduleWithContextOp(fx.ctx, recId, {
+      digestInput: digestWithOwner,
+    });
     if (r3.status === 200) {
-      expect(r3.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
+      expect(r3.data).toMatchObject({
+        executed: true,
+        changed: true,
+        attentionCreated: true,
+      });
     }
 
     // Human busy worker on topic blocks schedule with worker_human_busy
@@ -459,7 +494,10 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       action: "delete",
       scheduleId: recId,
     });
-    expect(deleted).toEqual({ status: 200, data: { deleted: true, scheduleId: recId } });
+    expect(deleted).toEqual({
+      status: 200,
+      data: { deleted: true, scheduleId: recId },
+    });
     expect(
       getScheduleStore(fx.store)
         .list()
@@ -474,7 +512,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       memoryDoc: "",
       workspacePath: wsPatrol,
     });
-    const otherRes = createCoworkerSessionOp(fx.ctx, {
+    const otherRes = fx.ctx.createCoworkerSession({
       topicId: patrolTopic.id,
       name: "OtherWorker",
       agentType: "general",
@@ -562,7 +600,11 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
           userText: prompt,
           ownerKind: "schedule",
         });
-        fx.store.completeRun({ threadId: wId, runId: run.runId, replyText: "probe handled" });
+        fx.store.completeRun({
+          threadId: wId,
+          runId: run.runId,
+          replyText: "probe handled",
+        });
         fx.store.saveWorkerReceipt(wId, { status: "done", summary: "probe handled" }, "done");
       },
     });
@@ -570,7 +612,9 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     fx.store.ensureSecretarySession();
 
     const runWithProbe = async (scheduleId: string, probe: ScheduleExternalProbePort) => {
-      const res = await runScheduleWithContextOp(fx.ctx, scheduleId, { externalProbe: probe });
+      const res = await runScheduleWithContextOp(fx.ctx, scheduleId, {
+        externalProbe: probe,
+      });
       await new Promise<void>((resolve) => setImmediate(resolve));
       await fx.flushBackground();
       return res;
@@ -666,7 +710,10 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         res.end();
         return;
       }
-      res.writeHead(200, { "Last-Modified": feedLastModified, "Content-Length": "256" });
+      res.writeHead(200, {
+        "Last-Modified": feedLastModified,
+        "Content-Length": "256",
+      });
       res.end();
     });
     await once(feedServer.listen(0, "127.0.0.1"), "listening");
@@ -786,13 +833,15 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     for (let i = 0; i < 12; i += 1) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       await fx.flushBackground();
-      const w = getDeskSnapshotOp(fx.ctx).topics.find((t) => t.id === schedTopic.id)?.workers[0];
+      const w = fx.ctx.getDeskSnapshot().topics.find((t) => t.id === schedTopic.id)?.workers[0];
       if (w?.workerState === "done" && fx.store.getActiveRunId("secretary") === null) break;
     }
 
-    const openSchedReady = getDeskSnapshotOp(fx.ctx).attentionItems.filter(
-      (i) => i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
-    );
+    const openSchedReady = fx.ctx
+      .getDeskSnapshot()
+      .attentionItems.filter(
+        (i) => i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
+      );
     expect(openSchedReady).toHaveLength(1);
   });
 

@@ -1,7 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AgentType } from "../../shared/agent-primitives.js";
 import type { AttentionItemType } from "../../shared/attention-protocol.js";
 import {
+  type DeskBlockedToolAttempt,
+  type DeskRunFinishedStatus,
+  type DeskSseDataMap,
+  type DeskUpdateReason,
+  MAX_WORKER_RECEIPT_SUMMARY,
+  type RunFailure,
   type RunOwnerKind,
   type SessionKind,
   type Topic,
@@ -14,7 +20,7 @@ import {
 } from "../../shared/session-protocol.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
-import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
+import type { DeskQueuedUpdate, DeskQueuedUpdateKind } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
 import { isFileWriteTool, isTreeHashExecTool } from "../tools/tool-core.js";
@@ -24,64 +30,70 @@ import {
   scanWorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../workspace/workspace-fs.js";
-import type { AgentTurnExecutionResult, TurnToolBindingSpec } from "./driver-port.js";
-import { AttentionPolicy, FailurePolicy, type RoleCapabilities } from "./execution-policies.js";
+import {
+  type AttentionMutationPlan,
+  AttentionPolicy,
+  FailurePolicy,
+  type ReceiptAttentionPayload,
+  type RoleCapabilities,
+  TextSanitizationPolicy,
+} from "./session-policies.js";
 import type { SessionStore } from "./session-store.js";
 import type {
+  AgentTurnExecutionResult,
+  DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
   InspectReceiptInput,
   ObservedFileMutation,
   ObservedScriptRun,
   ReplyWorkerAskInput,
+  SessionLoopTerminalStatus,
   ToolExecutionCapture,
   ToolReceiptReplayRow,
+  TurnToolBindingSpec,
   WorkerAskInput,
 } from "./session-types.js";
 
-interface SettlementTurnRef {
+type SettlementTurnRef = {
   readonly runId: string;
   readonly ownerKind: RunOwnerKind;
   readonly empiricalFollowUpAttempt?: number | undefined;
   readonly carriedChangedFiles?: readonly string[] | undefined;
-}
+};
 
-interface SettlementPreparedRef {
+type SettlementPreparedRef = {
   readonly toolSpec: TurnToolBindingSpec;
   readonly replayReceipts: readonly ToolReceiptReplayRow[];
   readonly internalState: {
     readonly baselineManifest: Record<string, WorkspaceManifestEntry> | null;
     readonly workflowRunId: string | null;
   };
-}
+};
 
-interface AskRelayDescriptor {
+type AskRelayDescriptor = {
   readonly askId: string;
   readonly question: string;
   readonly options: readonly string[];
   readonly receiptIds: readonly string[];
   readonly recommendedIndex?: number | null;
-}
+};
 
-interface HumanAskEscalationDescriptor {
+type HumanAskEscalationDescriptor = {
   readonly askId: string;
   readonly question: string;
   readonly options: readonly string[];
   readonly recommendedIndex?: number | null;
-}
+};
 
-/* -------------------------------------------------------------------------- */
-/* 1. Empirical Verification Outcome & Settlement Policy                      */
-/* -------------------------------------------------------------------------- */
-
-interface VerificationOutcomeResult {
+type VerificationOutcomeResult = {
   readonly verificationStatus: VerificationStatus;
   readonly verification?: string;
   readonly unverified?: string;
   readonly treeVerified?: boolean;
   readonly verifiedTreeSha256?: string;
-}
+};
 
-interface FailureVerificationEvidenceInput {
+type FailureVerificationEvidenceInput = {
   readonly changedFiles?: readonly string[] | undefined;
   readonly fileMutations?: readonly ObservedFileMutation[] | undefined;
   readonly verification?: string | undefined;
@@ -89,15 +101,15 @@ interface FailureVerificationEvidenceInput {
   readonly scriptRuns?: readonly ObservedScriptRun[] | undefined;
   readonly currentTreeSha256?: string | null | undefined;
   readonly hostTreeSha256?: string | null | undefined;
-}
+};
 
-interface VerificationCommandClassification {
+type VerificationCommandClassification = {
   readonly isSubstantive: boolean;
   readonly satisfiesStaticCheck: boolean;
   readonly satisfiesTypecheck: boolean;
   readonly satisfiesLintOrArch: boolean;
   readonly satisfiesTests: boolean;
-}
+};
 
 const DEFAULT_VERIFICATION_RETRY_BUDGET = 2;
 const MAX_VERIFICATION_RETRY_BUDGET = 3;
@@ -858,10 +870,6 @@ export const SettlementPolicy = Object.freeze({
   shouldForceVerificationFailureError,
 });
 
-/* -------------------------------------------------------------------------- */
-/* 2. Empirical Turn Evidence Synthesis & Tree-Hash Settlement                */
-/* -------------------------------------------------------------------------- */
-
 function resolveVerificationRetryLimitFromEnv(env: {
   readonly DESK_VERIFICATION_RETRY_BUDGET?: string | undefined;
 }): number {
@@ -1246,69 +1254,14 @@ export function resolveEmpiricalSettlementOutcome<
   return { finalReceipt, preparedCompletion, followUp, retryBudget };
 }
 
-function formatTodosSignature(
-  todos:
-    | ReadonlyArray<{
-        readonly id: string;
-        readonly status: string;
-        readonly text: string;
-      }>
-    | undefined,
-): string {
-  if (!todos || todos.length === 0) return "";
-  return todos.map((t) => `${t.id}:${t.status}:${t.text}`).join("\n");
-}
-
-export function resolveInitialUnfinishedTodosSig(
-  sessionKind: string,
-  clearedCompletedTodos: boolean,
-  todos:
-    | ReadonlyArray<{
-        readonly id: string;
-        readonly status: string;
-        readonly text: string;
-      }>
-    | undefined,
-): string {
-  if (sessionKind !== "coworker" || clearedCompletedTodos) return "";
-  return formatTodosSignature(todos);
-}
-
-export function clearUntouchedStaleTodosOnSettleInTx(params: {
-  readonly store: SessionStore;
-  readonly workerId: string;
-  readonly sessionKind: string;
-  readonly initialUnfinishedSignature: string;
-  readonly askRequest: unknown;
-  readonly receiptStatus: string | undefined;
-  readonly inSessionFollowUp: unknown;
-}): void {
-  if (params.sessionKind !== "coworker" || !params.initialUnfinishedSignature) return;
-  if (params.askRequest || params.receiptStatus === "waiting_user" || params.inSessionFollowUp) {
-    return;
-  }
-  const currentTodos = params.store.tasks.get(params.workerId)?.todos;
-  if (
-    currentTodos &&
-    currentTodos.length > 0 &&
-    formatTodosSignature(currentTodos) === params.initialUnfinishedSignature
-  ) {
-    params.store.tasks.update([], params.workerId, { todos: [] });
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* 3. Pure Ask Relay State Machine Kernel                                     */
-/* -------------------------------------------------------------------------- */
-
 type AskRelayWorkerPhase = "running" | "waiting_secretary" | "waiting_human" | "done" | "canceled";
 
-interface ActiveAskState {
+type ActiveAskState = {
   readonly askId: number;
   readonly epoch: number;
   readonly mustAskHuman: boolean;
   readonly status: "pending_secretary" | "pending_human_settle" | "escalated_human";
-}
+};
 
 export interface AskRelayState {
   readonly workerPhase: AskRelayWorkerPhase;
@@ -1608,10 +1561,6 @@ export function transitionAskRelay(
       };
   }
 }
-
-/* -------------------------------------------------------------------------- */
-/* 4. Receipt Lineage Inspection, Session Queries & Fenced Ask Operations     */
-/* -------------------------------------------------------------------------- */
 
 type ParentNoticePayload = {
   readonly targetThreadId: string;
@@ -1916,26 +1865,6 @@ function buildLiveAskRelayState(
   });
 }
 
-export function canResumeHumanDecisionInTx(
-  store: SessionStore,
-  workerId: string,
-  attentionId: string,
-): boolean {
-  const worker = store.getWorkerSession(workerId);
-  if (!worker || worker.dismissedAt) return false;
-  const relays = store.mailbox.listWorkerAskRelays(workerId, false);
-  const target = relays.find((relay) => relay.attentionItemId === attentionId);
-  if (!target) {
-    return !relays.some((r) => r.status === "pending_secretary" || r.status === "escalated_human");
-  }
-  if (target.topicId !== worker.topicId) return false;
-  return transitionAskRelay(buildLiveAskRelayState(store, worker, target), {
-    type: "human_resolve",
-    askId: target.id,
-    decision: "approve",
-  }).accepted;
-}
-
 function resolveEscalatedRecommendedIndex(
   options: readonly string[],
   inherited: number | null,
@@ -2209,3 +2138,1039 @@ export function extractHumanAskEscalationFromEvidence(
     ...(askReq.recommendedIndex !== undefined ? { recommendedIndex: askReq.recommendedIndex } : {}),
   };
 }
+
+type SynthesizedWorkerTurnOutcome = {
+  readonly replyText: string;
+  readonly receipt: WorkerReceipt;
+  readonly decisionOptions?: readonly string[];
+  readonly escalated: boolean;
+};
+
+function buildWaitingUserReceiptOutcome(params: {
+  topicTitle: string;
+  finalReply: string;
+  receiptEvidence: {
+    changedFiles?: string[];
+    verification?: string;
+    verificationStatus?: VerificationStatus;
+    treeVerified?: boolean;
+    verifiedTreeSha256?: string;
+    unverified?: string;
+  };
+  ask: EmpiricalTurnEvidence["askRequest"];
+}): SynthesizedWorkerTurnOutcome | null {
+  if (!params.ask) return null;
+  const a = params.ask;
+  const optionsSuffix = a.options.length > 0 ? `（可选：${a.options.join(" / ")}）` : "";
+  return {
+    replyText: params.finalReply || a.question,
+    decisionOptions: a.options,
+    escalated: true,
+    receipt: workerReceiptSchema.parse({
+      status: "waiting_user",
+      summary: TextSanitizationPolicy.sanitizePlainText(
+        `[${params.topicTitle}] ${a.question}`,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        "等待协调回复",
+      ),
+      needs_user_input: TextSanitizationPolicy.sanitizePlainText(
+        `${a.question}${optionsSuffix}`,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        a.question,
+      ),
+      ...params.receiptEvidence,
+    }),
+  };
+}
+
+function resolveTruncatedReceiptMeta(
+  topicTitle: string,
+  errorMessage: string | null,
+  textReply: string,
+): { blocker: string; summaryText: string } {
+  const err = (errorMessage ?? "").trim();
+  if (err === "llm_turn_budget_exceeded") {
+    const tail = textReply ? `：${textReply}` : "。";
+    return {
+      blocker: "llm_turn_budget_exceeded",
+      summaryText: `[${topicTitle}] 单次运行达到对话轮次上限，已保留当前改动与验证存根，可继续派发完成剩余步骤${tail}`,
+    };
+  }
+  if (err === "tool_call_budget_exceeded") {
+    const tail = textReply ? `：${textReply}` : "。";
+    return {
+      blocker: "tool_call_budget_exceeded",
+      summaryText: `[${topicTitle}] 单次运行达到工具调用上限，已保留当前改动与验证存根，可继续派发完成剩余步骤${tail}`,
+    };
+  }
+  return {
+    blocker: "model_output_truncated",
+    summaryText: textReply
+      ? `[${topicTitle}] 模型输出达到长度上限被截断：${textReply}`
+      : `[${topicTitle}] 模型输出达到长度上限被截断，任务未完成。`,
+  };
+}
+
+function synthesizeWorkerReceiptFromEvidence(input: {
+  readonly topicTitle: string;
+  readonly status: SessionLoopTerminalStatus;
+  readonly finalTurnText: string;
+  readonly lastAnyTurnText: string;
+  readonly errorMessage: string | null;
+  readonly evidence: EmpiricalTurnEvidence;
+  readonly extraVerificationNotes?: readonly string[];
+}): SynthesizedWorkerTurnOutcome {
+  const changedFiles = [...input.evidence.changedFiles].slice(0, 32);
+  const allNotes = [...input.evidence.verificationNotes, ...(input.extraVerificationNotes ?? [])];
+  const outcome = SettlementPolicy.resolveVerificationOutcome({
+    scriptRuns: input.evidence.scriptRuns,
+    verificationNotes: allNotes,
+    changedFiles,
+    fileMutations: input.evidence.fileMutations,
+    currentTreeSha256: input.evidence.currentTreeSha256,
+  });
+  const verification = outcome.verification;
+  const receiptEvidence = {
+    ...(changedFiles.length > 0 ? { changedFiles } : {}),
+    ...(verification ? { verification } : {}),
+    verificationStatus: outcome.verificationStatus,
+    ...(outcome.treeVerified !== undefined ? { treeVerified: outcome.treeVerified } : {}),
+    ...(outcome.verifiedTreeSha256 ? { verifiedTreeSha256: outcome.verifiedTreeSha256 } : {}),
+    ...(outcome.unverified ? { unverified: outcome.unverified } : {}),
+  };
+
+  const textReply = input.finalTurnText || input.lastAnyTurnText;
+  const evidenceSummary = [
+    changedFiles.length > 0 ? `已修改文件：${changedFiles.join(", ")}` : "",
+    verification ? `验证结果：${verification}` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
+  const waiting = buildWaitingUserReceiptOutcome({
+    topicTitle: input.topicTitle,
+    finalReply: textReply || evidenceSummary,
+    receiptEvidence,
+    ask: input.evidence.askRequest,
+  });
+  if (waiting) return waiting;
+
+  if (input.status === "truncated") {
+    const truncatedMeta = resolveTruncatedReceiptMeta(
+      input.topicTitle,
+      input.errorMessage,
+      textReply,
+    );
+    const receipt = workerReceiptSchema.parse({
+      status: "error",
+      blocker: truncatedMeta.blocker,
+      summary: TextSanitizationPolicy.sanitizePlainText(
+        truncatedMeta.summaryText,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        "输出被截断",
+      ),
+      ...receiptEvidence,
+    });
+    return {
+      replyText: textReply || receipt.summary,
+      receipt,
+      escalated: false,
+    };
+  }
+
+  const finalReply = textReply || evidenceSummary;
+  if (!finalReply) {
+    throw new Error("model_error: empty_model_response");
+  }
+  return {
+    replyText: finalReply,
+    escalated: false,
+    receipt: workerReceiptSchema.parse({
+      status: "done",
+      summary: TextSanitizationPolicy.sanitizePlainText(
+        `[${input.topicTitle}] ${finalReply}`,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        "已完成主题任务。",
+      ),
+      ...receiptEvidence,
+    }),
+  };
+}
+
+function finalizeControlPlaneReplyText(input: {
+  readonly status: SessionLoopTerminalStatus;
+  readonly finalTurnText: string;
+  readonly lastAnyTurnText: string;
+  readonly errorMessage: string | null;
+  readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
+}): string {
+  if (input.status === "truncated") {
+    throw new Error(
+      input.errorMessage
+        ? `model_output_truncated: ${input.errorMessage}`
+        : "model_output_truncated",
+    );
+  }
+  const rawReply = input.finalTurnText || input.lastAnyTurnText;
+  const lastDispatched = input.dispatchedWorkers.at(-1);
+  if (!rawReply && input.dispatchedWorkers.length === 0) {
+    throw new Error("model_error: empty_model_response");
+  }
+  if (rawReply) return rawReply;
+  if (lastDispatched?.attentionItemId && !lastDispatched.workerSessionId) {
+    return `已提交派发审批：${lastDispatched.brief ?? lastDispatched.topicId}`;
+  }
+  return `已派发任务：${lastDispatched?.brief ?? lastDispatched?.topicId ?? ""}`;
+}
+
+export const ReceiptSynthesisPolicy = Object.freeze({
+  synthesizeWorkerReceipt: synthesizeWorkerReceiptFromEvidence,
+  finalizeControlReply: finalizeControlPlaneReplyText,
+});
+
+export type KernelEffect =
+  | {
+      readonly type: "spawn_turn";
+      readonly threadId: string;
+      readonly runId: string;
+      readonly epoch: number;
+      readonly ownerKind: RunOwnerKind;
+      readonly inputText: string;
+      readonly preferredTopicId?: string | undefined;
+      readonly empiricalFollowUpAttempt?: number | undefined;
+      readonly carriedChangedFiles?: readonly string[] | undefined;
+      readonly carriedCheckpointId?: string | null | undefined;
+    }
+  | {
+      readonly type: "drain_mailbox";
+      readonly threadId: string;
+    }
+  | {
+      readonly type: "emit_sse";
+      readonly event: "desk.run_finished";
+      readonly data: DeskSseDataMap["desk.run_finished"];
+    }
+  | {
+      readonly type: "emit_desk_update";
+      readonly reason: DeskUpdateReason;
+      readonly refs: {
+        readonly topicId?: string | null;
+        readonly threadId?: string | null;
+        readonly workerSessionId?: string | null;
+        readonly attentionItemId?: string | null;
+      };
+    }
+  | {
+      readonly type: "sync_memory_mirror";
+      readonly scope: "global" | "topic";
+      readonly topicId?: string;
+    }
+  | {
+      readonly type: "roll_compaction";
+      readonly threadId: string;
+      readonly epoch: number;
+      readonly forceOverflow?: boolean;
+    };
+
+function computeSignalFingerprint(update: {
+  readonly kind: string;
+  readonly topicId: string;
+  readonly workerSessionId?: string | null;
+  readonly summary: string;
+  readonly blocker?: string | null;
+  readonly needsUserInput?: string | null;
+  readonly checkpointId?: string | null;
+  readonly verificationStatus?: string | null;
+  readonly treeVerified?: boolean | null;
+}): string {
+  const canonical = JSON.stringify([
+    update.kind,
+    update.topicId,
+    update.workerSessionId ?? "",
+    update.summary.trim(),
+    update.blocker ?? "",
+    update.needsUserInput ?? "",
+    update.checkpointId ?? "",
+    update.verificationStatus,
+    update.treeVerified,
+  ]);
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+}
+
+type NoticeCoalesceDecision =
+  | { readonly action: "coalesce_noop"; readonly fingerprint: string }
+  | {
+      readonly action: "upsert";
+      readonly fingerprint: string;
+      readonly wake: boolean;
+      readonly effects: readonly KernelEffect[];
+    };
+
+function decideNoticeCoalescing(
+  targetThreadId: string,
+  existing: { readonly fingerprint: string; readonly wake: boolean } | null,
+  incoming: DeskQueuedUpdate,
+): NoticeCoalesceDecision {
+  const fingerprint = computeSignalFingerprint(incoming);
+  if (
+    existing &&
+    existing.fingerprint === fingerprint &&
+    (existing.wake || !incoming.wakeSecretary)
+  ) {
+    return { action: "coalesce_noop", fingerprint };
+  }
+  const wake = incoming.wakeSecretary;
+  const effects: KernelEffect[] = wake ? [{ type: "drain_mailbox", threadId: targetThreadId }] : [];
+  return { action: "upsert", fingerprint, wake, effects };
+}
+
+type SessionAdmissionSnapshot = {
+  readonly threadExists: boolean;
+  readonly threadId: string;
+  readonly sessionKind: SessionKind;
+  readonly topicId: string | null;
+  readonly currentEpoch: number;
+  readonly activeRun: {
+    readonly runId: string;
+    readonly ownerKind: RunOwnerKind;
+  } | null;
+  readonly hasLiveHandle?: boolean;
+  readonly canSteerLive: boolean;
+  readonly existingSubmissionText: string | null;
+};
+
+type HumanSubmissionCommand = {
+  readonly submissionId: string;
+  readonly text: string;
+  readonly mode?: "steer" | undefined;
+  readonly preferredTopicId?: string | undefined;
+};
+
+type HumanAdmissionDecision =
+  | {
+      readonly kind: "not_found";
+      readonly status: 404;
+      readonly code: "thread_not_found";
+    }
+  | {
+      readonly kind: "conflict";
+      readonly status: 409;
+      readonly code: "submission_conflict";
+    }
+  | {
+      readonly kind: "busy";
+      readonly status: 409;
+      readonly code: "thread_busy";
+    }
+  | { readonly kind: "replay" }
+  | { readonly kind: "steered_live" }
+  | { readonly kind: "queued_turn" }
+  | {
+      readonly kind: "admit_turn";
+      readonly preemptActiveRunId: string | null;
+      readonly nextEpoch: number;
+    };
+
+function decideHumanAdmission(
+  snapshot: SessionAdmissionSnapshot,
+  command: HumanSubmissionCommand,
+): HumanAdmissionDecision {
+  if (!snapshot.threadExists) {
+    return { kind: "not_found", status: 404, code: "thread_not_found" };
+  }
+  if (snapshot.existingSubmissionText !== null) {
+    return snapshot.existingSubmissionText === command.text
+      ? { kind: "replay" }
+      : { kind: "conflict", status: 409, code: "submission_conflict" };
+  }
+  if (!snapshot.activeRun) {
+    return {
+      kind: "admit_turn",
+      preemptActiveRunId: null,
+      nextEpoch: snapshot.currentEpoch + 1,
+    };
+  }
+  const prefersSteerOrQueue =
+    command.mode === "steer" ||
+    snapshot.activeRun.ownerKind === "human" ||
+    (snapshot.sessionKind !== "secretary" && Boolean(snapshot.hasLiveHandle));
+  if (prefersSteerOrQueue) {
+    return snapshot.canSteerLive ? { kind: "steered_live" } : { kind: "queued_turn" };
+  }
+  return {
+    kind: "admit_turn",
+    preemptActiveRunId: snapshot.activeRun.runId,
+    nextEpoch: snapshot.currentEpoch + 1,
+  };
+}
+
+type ReceiptOutcomeMapping = {
+  readonly workerState: WorkerState;
+  readonly noticeKind: DeskQueuedUpdateKind;
+  readonly sseFinishStatus: DeskRunFinishedStatus;
+};
+
+const outcomeRow = (
+  workerState: WorkerState,
+  noticeKind: DeskQueuedUpdateKind,
+  sseFinishStatus: DeskRunFinishedStatus,
+): ReceiptOutcomeMapping => Object.freeze({ workerState, noticeKind, sseFinishStatus });
+
+const RECEIPT_OUTCOME_TABLE: Readonly<Record<WorkerReceiptStatus, ReceiptOutcomeMapping>> =
+  Object.freeze({
+    done: outcomeRow("done", "worker_done", "completed"),
+    waiting_user: outcomeRow("waiting_user", "worker_waiting_user", "waiting_user"),
+    stalled: outcomeRow("stalled", "worker_stalled", "stalled"),
+    error: outcomeRow("stalled", "worker_error", "error"),
+    interrupted: outcomeRow("stalled", "worker_interrupted", "interrupted"),
+  });
+
+function mapReceiptToWorkerState(status: WorkerReceiptStatus): WorkerState {
+  return RECEIPT_OUTCOME_TABLE[status].workerState;
+}
+
+function mapReceiptToNoticeKind(status: WorkerReceiptStatus): DeskQueuedUpdateKind {
+  return RECEIPT_OUTCOME_TABLE[status].noticeKind;
+}
+
+function mapReceiptToSseFinishStatus(
+  status: WorkerReceiptStatus | undefined,
+  aborted: boolean,
+): DeskRunFinishedStatus {
+  if (aborted) return "interrupted";
+  return status ? RECEIPT_OUTCOME_TABLE[status].sseFinishStatus : "completed";
+}
+
+type TurnCompletionReductionInput = {
+  readonly threadId: string;
+  readonly sessionKind: SessionKind;
+  readonly runId: string;
+  readonly currentEpoch: number;
+  readonly ownerKind: RunOwnerKind;
+  readonly capabilities: RoleCapabilities;
+  readonly topicId: string | null;
+  readonly topicTitle: string | null;
+  readonly workerName: string | null;
+  readonly parentThreadId: string | null;
+  readonly originalTask: string;
+  readonly receipt: WorkerReceipt | null;
+  readonly checkpointId: string | null;
+  readonly needsMirrorSync: boolean;
+  readonly escalated: boolean;
+  readonly decisionOptions?: readonly string[] | undefined;
+  readonly blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+  readonly childDispatches: ReadonlyArray<{
+    readonly workerSessionId: string;
+    readonly prompt: string;
+  }>;
+  readonly createdAttentionId: string | null;
+  readonly humanAskEscalation?:
+    | {
+        readonly askId: string;
+        readonly question: string;
+        readonly options: readonly string[];
+        readonly recommendedIndex?: number | null | undefined;
+      }
+    | null
+    | undefined;
+  readonly retryBudget?: number | undefined;
+  readonly inSessionFollowUp?:
+    | {
+        readonly prompt: string;
+        readonly nextAttempt: number;
+        readonly carriedChangedFiles: readonly string[];
+      }
+    | null
+    | undefined;
+};
+
+type TurnCompletionReduction = {
+  readonly nextEpoch: number;
+  readonly nextWorkerState: WorkerState | null;
+  readonly resetAutoRetryCount: boolean;
+  readonly attentionPlan: AttentionMutationPlan | null;
+  readonly parentNotice: {
+    readonly targetThreadId: string;
+    readonly dedupKey: string;
+    readonly update: DeskQueuedUpdate;
+  } | null;
+  readonly effects: readonly KernelEffect[];
+};
+
+function omitEmptyFields<T extends Record<string, unknown>>(raw: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== undefined && !(Array.isArray(v) && v.length === 0)) {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
+function resolveSuggestedActionFromIndex(
+  options: readonly string[],
+  recommendedIndex?: number | null,
+): string | undefined {
+  if (
+    typeof recommendedIndex !== "number" ||
+    !Number.isInteger(recommendedIndex) ||
+    recommendedIndex < 0 ||
+    recommendedIndex >= options.length
+  ) {
+    return undefined;
+  }
+  return options[recommendedIndex];
+}
+
+function buildHumanEscalationPayload(
+  escalation: NonNullable<TurnCompletionReductionInput["humanAskEscalation"]>,
+) {
+  const suggestedAction = resolveSuggestedActionFromIndex(
+    escalation.options,
+    escalation.recommendedIndex,
+  );
+  return omitEmptyFields({
+    kind: "user_decision" as const,
+    summary: `[${escalation.askId}] ${escalation.question}`,
+    needs_user_input: escalation.question,
+    options: escalation.options.length > 0 ? [...escalation.options] : undefined,
+    ...(suggestedAction !== undefined ? { suggestedAction } : {}),
+  });
+}
+
+function buildReceiptAttentionPayload(
+  receipt: WorkerReceipt,
+  input: Pick<TurnCompletionReductionInput, "checkpointId" | "decisionOptions" | "originalTask">,
+): ReceiptAttentionPayload {
+  return omitEmptyFields({
+    status: receipt.status,
+    summary: receipt.summary,
+    originalTask: input.originalTask,
+    needs_user_input: receipt.needs_user_input,
+    blocker: receipt.blocker,
+    changedFiles: receipt.changedFiles ? [...receipt.changedFiles] : undefined,
+    verification: receipt.verification,
+    verificationStatus: receipt.verificationStatus,
+    treeVerified: receipt.treeVerified,
+    verifiedTreeSha256: receipt.verifiedTreeSha256,
+    unverified: receipt.unverified,
+    checkpointId: input.checkpointId ?? undefined,
+    options: input.decisionOptions ? [...input.decisionOptions] : undefined,
+  }) as ReceiptAttentionPayload;
+}
+
+function buildParentNoticeFromCompletion(
+  input: TurnCompletionReductionInput,
+  receipt: WorkerReceipt,
+  nowIso: string,
+): TurnCompletionReduction["parentNotice"] {
+  if (!input.capabilities.emitParentNoticeOnDelegatedEnd || input.ownerKind === "human") {
+    return null;
+  }
+  const targetThreadId = input.parentThreadId ?? "secretary";
+  return {
+    targetThreadId,
+    dedupKey: `worker:${input.threadId}`,
+    update: omitEmptyFields({
+      kind: mapReceiptToNoticeKind(receipt.status),
+      wakeSecretary: true,
+      targetSessionId: targetThreadId,
+      topicId: input.topicId ?? "",
+      topicTitle: input.topicTitle ?? "",
+      workerSessionId: input.threadId,
+      workerName: input.workerName,
+      summary: receipt.summary,
+      blocker: receipt.blocker ?? null,
+      needsUserInput: receipt.needs_user_input,
+      decisionOptions: input.decisionOptions,
+      changedFiles: receipt.changedFiles,
+      verification: receipt.verification,
+      verificationStatus: receipt.verificationStatus,
+      treeVerified: receipt.treeVerified,
+      verifiedTreeSha256: receipt.verifiedTreeSha256,
+      unverified: receipt.unverified,
+      checkpointId: input.checkpointId ?? undefined,
+      retryBudget: input.retryBudget ?? 0,
+      originalTask: input.originalTask,
+      timestamp: nowIso,
+    }) as DeskQueuedUpdate,
+  };
+}
+
+function buildCompletionPostEffects(params: {
+  input: TurnCompletionReductionInput;
+  nextEpoch: number;
+  receipt: WorkerReceipt | null;
+  hasCreatedAttention: boolean;
+  parentNotice: TurnCompletionReduction["parentNotice"];
+}): KernelEffect[] {
+  const { input, nextEpoch, receipt, parentNotice } = params;
+  const effects: KernelEffect[] = [];
+  if (input.needsMirrorSync && input.topicId) {
+    effects.push({
+      type: "sync_memory_mirror",
+      scope: "topic",
+      topicId: input.topicId,
+    });
+    effects.push({
+      type: "emit_desk_update",
+      reason: "memory_updated",
+      refs: {
+        topicId: input.topicId,
+        threadId: input.threadId,
+        workerSessionId: input.threadId,
+      },
+    });
+  }
+  if (input.checkpointId && input.topicId) {
+    effects.push({
+      type: "emit_desk_update",
+      reason: "checkpoint_updated",
+      refs: {
+        topicId: input.topicId,
+        threadId: input.threadId,
+        workerSessionId: input.threadId,
+      },
+    });
+  }
+  const shouldCheckCompaction =
+    input.capabilities.compactionStrategy === "in_place" || input.ownerKind === "human";
+  if (shouldCheckCompaction) {
+    effects.push({
+      type: "roll_compaction",
+      threadId: input.threadId,
+      epoch: nextEpoch,
+    });
+  }
+  if (parentNotice?.update.wakeSecretary) {
+    effects.push({
+      type: "drain_mailbox",
+      threadId: parentNotice.targetThreadId,
+    });
+  }
+  if (input.inSessionFollowUp) {
+    effects.push({
+      type: "spawn_turn",
+      threadId: input.threadId,
+      runId: "",
+      epoch: 0,
+      ownerKind: input.ownerKind,
+      inputText: input.inSessionFollowUp.prompt,
+      preferredTopicId: input.topicId ?? undefined,
+      empiricalFollowUpAttempt: input.inSessionFollowUp.nextAttempt,
+      carriedChangedFiles: [...input.inSessionFollowUp.carriedChangedFiles],
+      carriedCheckpointId: input.checkpointId,
+    });
+  }
+  for (const child of input.childDispatches) {
+    effects.push({
+      type: "spawn_turn",
+      threadId: child.workerSessionId,
+      runId: "",
+      epoch: 0,
+      ownerKind: "secretary",
+      inputText: child.prompt,
+    });
+  }
+  effects.push({
+    type: "emit_sse",
+    event: "desk.run_finished",
+    data: {
+      threadId: input.threadId,
+      runId: input.runId,
+      role: input.sessionKind,
+      topicId: input.topicId,
+      status: mapReceiptToSseFinishStatus(receipt?.status, false),
+      blockedToolAttempts: [...input.blockedToolAttempts],
+    },
+  });
+  const reason: DeskUpdateReason = receipt
+    ? "worker_updated"
+    : input.createdAttentionId
+      ? "attention_updated"
+      : "message_committed";
+  effects.push({
+    type: "emit_desk_update",
+    reason,
+    refs: {
+      topicId: input.topicId,
+      threadId: input.threadId,
+      workerSessionId: receipt ? input.threadId : null,
+      attentionItemId: input.createdAttentionId,
+    },
+  });
+  if (receipt && params.hasCreatedAttention) {
+    effects.push({
+      type: "emit_desk_update",
+      reason: "attention_updated",
+      refs: {
+        topicId: input.topicId,
+        threadId: input.threadId,
+        workerSessionId: input.threadId,
+        attentionItemId: input.createdAttentionId,
+      },
+    });
+  }
+  if (input.capabilities.drainOwnMailboxAfterTurn && !input.inSessionFollowUp) {
+    effects.push({ type: "drain_mailbox", threadId: input.threadId });
+  }
+  return effects;
+}
+
+function reduceTurnCompletion(
+  input: TurnCompletionReductionInput,
+  nowIso: string,
+): TurnCompletionReduction {
+  const nextEpoch = input.currentEpoch + 1;
+  const receipt = input.capabilities.recordStructuredReceipt ? input.receipt : null;
+  const followUpActive = Boolean(input.inSessionFollowUp);
+  const nextWorkerState = receipt
+    ? followUpActive
+      ? "running"
+      : mapReceiptToWorkerState(receipt.status)
+    : null;
+  const resetAutoRetryCount =
+    !followUpActive &&
+    (input.retryBudget ?? 0) === 0 &&
+    Boolean(receipt && (receipt.status === "done" || receipt.status === "waiting_user"));
+  const attentionPlan =
+    !followUpActive && receipt && input.capabilities.emitDirectAttention
+      ? input.humanAskEscalation
+        ? AttentionPolicy.decideMutations({
+            kind: "worker_escalation",
+            payload: buildHumanEscalationPayload(input.humanAskEscalation),
+          })
+        : AttentionPolicy.decideMutations({
+            kind: "worker_receipt",
+            receiptStatus: receipt.status,
+            isHumanTurn: input.ownerKind === "human",
+            escalated: input.escalated,
+            payload: buildReceiptAttentionPayload(receipt, input),
+          })
+      : null;
+  const parentNotice =
+    !followUpActive && receipt ? buildParentNoticeFromCompletion(input, receipt, nowIso) : null;
+  const effects = buildCompletionPostEffects({
+    input,
+    nextEpoch,
+    receipt,
+    hasCreatedAttention: Boolean(attentionPlan?.create),
+    parentNotice,
+  });
+
+  return {
+    nextEpoch,
+    nextWorkerState,
+    resetAutoRetryCount,
+    attentionPlan,
+    parentNotice,
+    effects,
+  };
+}
+
+type TurnFailureEvidenceSnapshot = {
+  readonly changedFiles?: readonly string[] | undefined;
+  readonly fileMutations?: readonly ObservedFileMutation[] | undefined;
+  readonly verification?: string | undefined;
+  readonly verificationNotes?: readonly string[] | undefined;
+  readonly scriptRuns?: readonly ObservedScriptRun[] | undefined;
+  readonly currentTreeSha256?: string | null | undefined;
+};
+
+type TurnFailureReductionInput = {
+  readonly threadId: string;
+  readonly sessionKind: SessionKind;
+  readonly runId: string;
+  readonly currentEpoch: number;
+  readonly ownerKind: RunOwnerKind;
+  readonly capabilities: RoleCapabilities;
+  readonly topicId: string | null;
+  readonly topicTitle: string | null;
+  readonly workerName: string | null;
+  readonly parentThreadId: string | null;
+  readonly originalTask: string;
+  readonly rawError: string | null;
+  readonly stopReason: string | null;
+  readonly livenessReason: string | null;
+  readonly aborted: boolean;
+  readonly usedRetries: number;
+  readonly maxRetries: number;
+  readonly hasBudgetProgress?: boolean | undefined;
+  readonly summaryOverride?: string | undefined;
+  readonly evidence?: TurnFailureEvidenceSnapshot | undefined;
+  readonly blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+};
+
+type TurnFailureReduction = {
+  readonly nextEpoch: number;
+  readonly failReason: RunFailure;
+  readonly failureDetail: string;
+  readonly receipt: WorkerReceipt | null;
+  readonly nextWorkerState: WorkerState | null;
+  readonly retryBudget: number;
+  readonly shouldTriggerCompaction: boolean;
+  readonly attentionPlan: AttentionMutationPlan | null;
+  readonly parentNotice: TurnCompletionReduction["parentNotice"];
+  readonly effects: readonly KernelEffect[];
+};
+
+function defaultFailureSummary(
+  failReason: RunFailure,
+  isRetryable: boolean,
+  rawError: string | null,
+  ownerKind: RunOwnerKind,
+): string {
+  if (failReason === "context_overflow") {
+    return isRetryable
+      ? "任务上下文达到窗口上限，已自动压缩会话并保留进度锚点，可继续执行剩余步骤。"
+      : "任务上下文超出模型长度上限，已触发会话压缩，请重试或补充指示。";
+  }
+  if (failReason === "timeout") {
+    return ownerKind === "human"
+      ? "前台交互任务超时已自动中止。"
+      : "后台任务因超时已自动中止，建议重新派发或直接接管。";
+  }
+  if (failReason === "interrupted") {
+    return "任务已被中止。";
+  }
+  if (isRetryable) {
+    const snippet = (rawError ?? "upstream_timeout").replace(/\s+/g, " ").trim().slice(0, 96);
+    return `后台任务遇到临时异常（${snippet}），可收窄范围重试。`;
+  }
+  return "执行异常中断，请检查模型配置或直接发消息继续。";
+}
+
+function synthesizeFailureReceipt(
+  enabled: boolean,
+  failReason: RunFailure,
+  summary: string,
+  blocker: string,
+  evidence?: TurnFailureEvidenceSnapshot,
+): { receipt: WorkerReceipt | null; nextWorkerState: WorkerState | null } {
+  if (!enabled) return { receipt: null, nextWorkerState: null };
+  const status: WorkerReceipt["status"] =
+    failReason === "timeout" ? "stalled" : failReason === "interrupted" ? "interrupted" : "error";
+  const nextWorkerState: WorkerState = failReason === "interrupted" ? "paused" : "stalled";
+  const verifFields = SettlementPolicy.resolveFailureVerificationFields(evidence);
+  return {
+    receipt: omitEmptyFields({
+      status,
+      summary,
+      blocker,
+      ...verifFields,
+    }) as WorkerReceipt,
+    nextWorkerState,
+  };
+}
+
+function buildFailureParentNotice(params: {
+  input: TurnFailureReductionInput;
+  receipt: WorkerReceipt | null;
+  failReason: RunFailure;
+  failureDetail: string;
+  blocker: string;
+  retryBudget: number;
+  nowIso: string;
+}): TurnCompletionReduction["parentNotice"] {
+  const { input, receipt, failReason, failureDetail, blocker, retryBudget, nowIso } = params;
+  if (
+    !receipt ||
+    !input.capabilities.emitParentNoticeOnDelegatedEnd ||
+    input.ownerKind === "human" ||
+    failReason === "interrupted"
+  ) {
+    return null;
+  }
+  const targetThreadId = input.parentThreadId ?? "secretary";
+  const reason = failureDetail ? failureDetail.slice(0, 180) : undefined;
+  return {
+    targetThreadId,
+    dedupKey: `worker:${input.threadId}`,
+    update: omitEmptyFields({
+      kind: failReason === "timeout" ? "worker_stalled" : "worker_error",
+      wakeSecretary: true,
+      targetSessionId: targetThreadId,
+      topicId: input.topicId ?? "",
+      topicTitle: input.topicTitle ?? "",
+      workerSessionId: input.threadId,
+      workerName: input.workerName,
+      summary: receipt.summary,
+      blocker,
+      reason,
+      changedFiles: receipt.changedFiles,
+      verification: receipt.verification,
+      verificationStatus: receipt.verificationStatus,
+      treeVerified: receipt.treeVerified,
+      verifiedTreeSha256: receipt.verifiedTreeSha256,
+      unverified: receipt.unverified,
+      retryBudget,
+      originalTask: input.originalTask,
+      timestamp: nowIso,
+    }) as DeskQueuedUpdate,
+  };
+}
+
+function buildFailurePostEffects(params: {
+  input: TurnFailureReductionInput;
+  nextEpoch: number;
+  failReason: RunFailure;
+  failureDetail: string;
+  receipt: WorkerReceipt | null;
+  shouldTriggerCompaction: boolean;
+  hasCreatedAttention: boolean;
+  parentNotice: TurnCompletionReduction["parentNotice"];
+}): KernelEffect[] {
+  const { input, nextEpoch, failReason, failureDetail, receipt } = params;
+  const effects: KernelEffect[] = [];
+  if (params.shouldTriggerCompaction) {
+    effects.push({
+      type: "roll_compaction",
+      threadId: input.threadId,
+      epoch: nextEpoch,
+      forceOverflow: true,
+    });
+  }
+  if (params.parentNotice) {
+    effects.push({
+      type: "drain_mailbox",
+      threadId: params.parentNotice.targetThreadId,
+    });
+  }
+  const sseStatus =
+    failReason === "interrupted"
+      ? "interrupted"
+      : failReason === "timeout" && receipt
+        ? "stalled"
+        : "error";
+  effects.push({
+    type: "emit_sse",
+    event: "desk.run_finished",
+    data: {
+      threadId: input.threadId,
+      runId: input.runId,
+      role: input.sessionKind,
+      topicId: input.topicId,
+      status: sseStatus,
+      failureReason: failReason,
+      ...(failureDetail ? { failureDetail } : {}),
+      blockedToolAttempts: [...input.blockedToolAttempts],
+    },
+  });
+  const reason: DeskUpdateReason = params.hasCreatedAttention
+    ? "attention_updated"
+    : receipt
+      ? "worker_updated"
+      : "message_committed";
+  effects.push({
+    type: "emit_desk_update",
+    reason,
+    refs: {
+      topicId: input.topicId,
+      threadId: input.threadId,
+      workerSessionId: receipt ? input.threadId : null,
+    },
+  });
+  if (input.capabilities.drainOwnMailboxAfterTurn) {
+    effects.push({ type: "drain_mailbox", threadId: input.threadId });
+  }
+  return effects;
+}
+
+function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): TurnFailureReduction {
+  const nextEpoch = input.currentEpoch + 1;
+  const classified = FailurePolicy.classify(
+    input.rawError,
+    input.stopReason,
+    input.livenessReason,
+    input.usedRetries,
+    input.maxRetries,
+  );
+  const failReason: RunFailure =
+    input.aborted && !input.livenessReason ? "interrupted" : classified.failReason;
+  const failureDetail = FailurePolicy.sanitizeFailureDetail(input.rawError ?? input.livenessReason);
+  const progressRecoverableRetry =
+    (failReason === "timeout" || failReason === "model_error") &&
+    input.hasBudgetProgress === true &&
+    input.usedRetries < input.maxRetries
+      ? 1
+      : 0;
+  const summary =
+    input.summaryOverride ??
+    defaultFailureSummary(
+      failReason,
+      classified.isRetryable || progressRecoverableRetry > 0,
+      input.rawError,
+      input.ownerKind,
+    );
+  const { receipt, nextWorkerState } = synthesizeFailureReceipt(
+    input.capabilities.recordStructuredReceipt,
+    failReason,
+    summary,
+    classified.blocker,
+    input.evidence,
+  );
+  const effectiveRetryBudget =
+    !input.capabilities.emitParentNoticeOnDelegatedEnd ||
+    (failReason === "model_output_truncated" && input.hasBudgetProgress === false)
+      ? 0
+      : Math.max(classified.retryBudget, progressRecoverableRetry);
+  const isHumanTurn = input.ownerKind === "human";
+  const attentionPlan =
+    receipt && input.capabilities.emitDirectAttention
+      ? AttentionPolicy.decideMutations({
+          kind: "worker_receipt",
+          receiptStatus: receipt.status,
+          emitAttention: !isHumanTurn && failReason !== "interrupted",
+          isHumanTurn,
+          payload: omitEmptyFields({
+            ...buildReceiptAttentionPayload(receipt, {
+              checkpointId: null,
+              originalTask: input.originalTask,
+            }),
+            blocker: classified.blocker,
+          }) as ReceiptAttentionPayload,
+        })
+      : null;
+  const parentNotice = buildFailureParentNotice({
+    input,
+    receipt,
+    failReason,
+    failureDetail,
+    blocker: classified.blocker,
+    retryBudget: effectiveRetryBudget,
+    nowIso,
+  });
+  const effects = buildFailurePostEffects({
+    input,
+    nextEpoch,
+    failReason,
+    failureDetail,
+    receipt,
+    shouldTriggerCompaction: classified.shouldTriggerCompaction,
+    hasCreatedAttention: Boolean(attentionPlan?.create),
+    parentNotice,
+  });
+
+  return {
+    nextEpoch,
+    failReason,
+    failureDetail,
+    receipt,
+    nextWorkerState,
+    retryBudget: effectiveRetryBudget,
+    shouldTriggerCompaction: classified.shouldTriggerCompaction,
+    attentionPlan,
+    parentNotice,
+    effects,
+  };
+}
+
+export const TurnKernel = Object.freeze({
+  computeSignalFingerprint,
+  decideNoticeCoalescing,
+  decideHumanAdmission,
+  mapReceiptToWorkerState,
+  mapReceiptToNoticeKind,
+  mapReceiptToSseFinishStatus,
+  reduceTurnCompletion,
+  reduceTurnFailure,
+});

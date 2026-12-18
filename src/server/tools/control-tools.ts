@@ -10,7 +10,7 @@ import {
   workflowBlueprintSchema,
   workflowPresetIdSchema,
 } from "../../shared/workflow-protocol.js";
-import { extractBrief } from "../session/desk-context.js";
+import { extractBrief } from "../session/session-prompts.js";
 import { type DefinedTool, defineHandlerTool, type ToolDescriptor } from "./tool-core.js";
 
 const UNAVAILABLE_OK = { ok: false, code: "unavailable" } as const;

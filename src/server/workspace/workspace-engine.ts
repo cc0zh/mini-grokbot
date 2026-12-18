@@ -7,20 +7,23 @@ import type {
   FileExplainEntry,
   RewindCheckpointMode,
 } from "../../shared/workspace-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
+import type { ScopedLiveHandles } from "../infra/live-handles.js";
 import {
   getSqliteExecutor,
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
-import { RewindPolicy } from "../session/content-policies.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { enqueueParentNotice } from "../session/session-mailbox.js";
-import { isMessageExcludedByRewind } from "../session/session-store.js";
-import { collectCascadingRewindSubtreeInTx } from "../session/subagent-settlement.js";
+import type { MemoryStore } from "../memory/memory.js";
+import { RewindPolicy } from "../session/session-policies.js";
+import type { SkillAssignmentTracker } from "../session/session-skills.js";
+import { isMessageExcludedByRewind, type SessionStore } from "../session/session-store.js";
 import {
-  applyWorkerLifecycleInTx,
-  flushWorkerLifecyclePostCommit,
+  cascadeRewindSubagents,
+  enqueueParentNotice,
+  transitionWorkerLifecycle,
 } from "../session/worker-lifecycle.js";
+import type { WorkflowStore } from "../workflow/workflow-store.js";
 import {
   applyPreparedRewindFs,
   cleanupPreparedRewindStage,
@@ -77,8 +80,21 @@ function cleanupOrphanRewindStages(
   }
 }
 
+export interface RewindCheckpointDeps {
+  readonly store: SessionStore;
+  readonly liveHandles: ScopedLiveHandles;
+  readonly emitUpdate: DeskEventBus["emitUpdate"];
+  readonly snapshots?: SnapshotStore | undefined;
+  readonly workflows?: WorkflowStore | undefined;
+  readonly memory?: MemoryStore | undefined;
+  readonly skillSessions?: SkillAssignmentTracker | undefined;
+  readonly globalMemoryDir?: string | null | undefined;
+  isClosed?(): boolean;
+  drainMailbox?(targetThreadId?: string): void;
+}
+
 function applyFilesOnlyWorkerNotice(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   topicStages: readonly string[],
   threadId: string,
   filesOnlyNotice: string,
@@ -114,7 +130,7 @@ function formatRewindBounceNote(
 }
 
 function applySingleWorkerRewindCut(input: {
-  ctx: DeskRuntimeContext;
+  ctx: { readonly store: SessionStore };
   cp: Checkpoint;
   topicStages: readonly string[];
   cut: {
@@ -139,7 +155,7 @@ function applySingleWorkerRewindCut(input: {
   const isTargetWorker = cut.threadId === cp.taskId;
   const hasCutMessages = cut.excludedMessageIds.length > 0;
   if (!isTargetWorker && !hasCutMessages) {
-    applyWorkerLifecycleInTx(ctx.store, cut.threadId, "rewind_files_only");
+    transitionWorkerLifecycle({ store: ctx.store }, cut.threadId, "rewind_files_only");
     return {
       affected: false,
       isTargetWorker,
@@ -151,11 +167,15 @@ function applySingleWorkerRewindCut(input: {
   const targetWorker = ctx.store.getWorkerSession(cut.threadId);
   const workerName = targetWorker?.name ?? null;
   if (!rewindPlan.cutContext) {
-    applyWorkerLifecycleInTx(ctx.store, cut.threadId, "rewind_files_only");
+    transitionWorkerLifecycle({ store: ctx.store }, cut.threadId, "rewind_files_only");
     if (isTargetWorker) applyFilesOnlyWorkerNotice(ctx, topicStages, cut.threadId, filesOnlyNotice);
     return { affected: true, isTargetWorker, workerName, excludedCount: 0, dismissedReviews: 0 };
   }
-  const cutLifecycle = applyWorkerLifecycleInTx(ctx.store, cut.threadId, "rewind_context_cut");
+  const cutLifecycle = transitionWorkerLifecycle(
+    { store: ctx.store },
+    cut.threadId,
+    "rewind_context_cut",
+  );
   const addRewoundGroup = hasCutMessages
     ? {
         checkpointId: cp.id,
@@ -196,7 +216,7 @@ function applySingleWorkerRewindCut(input: {
 }
 
 function dryRunRewindPreview(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   checkpointId: string,
 ):
   | { status: 200; data: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse> }
@@ -214,7 +234,7 @@ function dryRunRewindPreview(
     : { status: 404, code: previewRes.code };
 }
 
-function readPreRewindTarget(ctx: Pick<DeskRuntimeContext, "store">, checkpointId: string) {
+function readPreRewindTarget(ctx: { readonly store: SessionStore }, checkpointId: string) {
   return ctx.store.transaction(() => {
     const cp = getCheckpointById(ctx.store.executor.db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
@@ -268,7 +288,7 @@ function buildRewindNoticeTexts(
 }
 
 function emitPostRewindNotifications(
-  ctx: DeskRuntimeContext,
+  ctx: RewindCheckpointDeps,
   res: {
     rewoundTo: Checkpoint;
     topicTitle: string;
@@ -321,7 +341,11 @@ function emitPostRewindNotifications(
     ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
   };
   if (res.revertedMemoryIds.length > 0) {
-    ctx.memory?.syncScopeMirrors(ctx, "topic", res.rewoundTo.topicId);
+    ctx.memory?.syncScopeMirrors(
+      { store: ctx.store, globalMemoryDir: ctx.globalMemoryDir ?? null },
+      "topic",
+      res.rewoundTo.topicId,
+    );
     ctx.emitUpdate("memory_updated", scopeMeta);
   }
   if (res.dismissedReviews > 0) ctx.emitUpdate("attention_updated", scopeMeta);
@@ -362,7 +386,7 @@ export type RewindCheckpointResult =
   | { status: 409; code: "worker_running" };
 
 export function listCheckpointsOp(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   topicId: string,
 ): { status: 200; data: { checkpoints: Checkpoint[] } } | { status: 404; code: "topic_not_found" } {
   ensureCheckpointsDdl(ctx.store.executor.db);
@@ -376,7 +400,7 @@ export function listCheckpointsOp(
 }
 
 export function explainFileOp(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   topicId: string,
   relPath: string,
 ):
@@ -403,7 +427,7 @@ export function explainFileOp(
 }
 
 export function rewindCheckpointOp(
-  ctx: DeskRuntimeContext,
+  ctx: RewindCheckpointDeps,
   checkpointId: string,
   options?: RewindCheckpointOptions,
 ): RewindCheckpointResult {
@@ -517,7 +541,7 @@ export function rewindCheckpointOp(
       affectedWorkerIds.push(cp.taskId);
     }
 
-    const droppedSnapshots = collectCascadingRewindSubtreeInTx(ctx.store, ctx.snapshots, {
+    const droppedSnapshots = cascadeRewindSubagents(ctx, {
       topicId: cp.topicId,
       checkpointCreatedAt: cp.createdAt,
       rewoundThreadIds: affectedWorkerIds,
@@ -544,6 +568,7 @@ export function rewindCheckpointOp(
       unrevertedMemoryCount: 0,
       droppedSandboxDirs: droppedSnapshots.sandboxDirs,
       pausedChildIds: droppedSnapshots.pausedThreadIds,
+      flushPostRewindCleanup: droppedSnapshots.flushPostRewindCleanup,
     };
   });
   if (!dbRes.ok) {
@@ -570,14 +595,8 @@ export function rewindCheckpointOp(
     deleteRewindJournal(db, journalId);
     return cp;
   });
-  flushWorkerLifecyclePostCommit(ctx, {
-    abortTargets: dbRes.pausedChildIds.map((tid) => ({
-      threadId: tid,
-      reason: "checkpoint_rewound",
-    })),
-    sandboxDirsToCleanup: dbRes.droppedSandboxDirs,
-    skillThreadsToRelease: dbRes.pausedChildIds,
-  });
+  dbRes.flushPostRewindCleanup();
+
   const res = {
     ...dbRes,
     rewindCheckpoint,

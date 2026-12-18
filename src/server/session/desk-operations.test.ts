@@ -18,14 +18,29 @@ import { openDatabase } from "../infra/sqlite-executor.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { listProjectFilesTool, readProjectFileTool } from "../tools/project-file-tools.js";
 import { listPendingRewindStageDirs } from "../workspace/checkpoints.js";
-import { scanWorkspaceManifest, writeWorkspaceFile } from "../workspace/workspace-fs.js";
-import { resolveAttentionItemOp } from "./attention-resolution.js";
-import { ReceiptSynthesisPolicy } from "./content-policies.js";
-import { dispatchWorker, recordWorkerReceipt } from "./desk-actions.js";
+import {
+  explainFileOp,
+  getWorkspaceEngine,
+  listCheckpointsOp,
+  rewindCheckpointOp,
+} from "../workspace/workspace-engine.js";
+import {
+  editWorkspaceFile,
+  readWorkspaceFileRange,
+  scanWorkspaceManifest,
+  writeWorkspaceFile,
+} from "../workspace/workspace-fs.js";
+import { dispatchWorker } from "./desk-operations.js";
+import { makeCompletedTurnResult } from "./driver-test-fixture.js";
 import {
   createNarrowRuntimeContextFixture as createBaseFixture,
   type NarrowRuntimeFixtureOptions,
 } from "./narrow-runtime-fixture.js";
+import { applySessionCompactionRoll, buildWorkerUserPrompt } from "./session-prompts.js";
+import { handleWorkerAskOp, ReceiptSynthesisPolicy } from "./session-settlement.js";
+import { createSessionTurnEngine } from "./session-turn-engine.js";
+import type { AgentTurnDriver } from "./session-types.js";
+import { reconcileOrphansOnStartupOp, recordWorkerReceipt } from "./worker-lifecycle.js";
 
 function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
   const ownsDb = options.ownsDb ?? !options.db;
@@ -38,26 +53,7 @@ function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions 
   });
 }
 
-import {
-  explainFileOp,
-  getWorkspaceEngine,
-  listCheckpointsOp,
-  rewindCheckpointOp,
-} from "../workspace/workspace-engine.js";
-import {
-  createCoworkerSessionOp,
-  getStageLoopViewOp,
-  updateTaskMetaOp,
-} from "./project-operations.js";
-import {
-  commitPreparedTaskCompletionInTx,
-  prepareTaskCompletionCheckpoint,
-} from "./session-checkpoint.js";
-import { applySessionCompactionRoll } from "./session-handoff.js";
-import { handleWorkerAskOp } from "./session-settlement.js";
-import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
-
-describe("project-operations stage review closure, rewind dryRun/undo/A06-03 crash recovery, workspace provisioning, escalation, .desk script guard & explainFile", () => {
+describe("desk-operations stage review closure, rewind dryRun/undo/A06-03 crash recovery, workspace provisioning, escalation, .desk script guard & ABA stale-read guard", () => {
   const tempDirs: string[] = [];
   const cleanups: Array<() => void> = [];
 
@@ -107,6 +103,8 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       });
     });
 
+    const wsEngine = getWorkspaceEngine(fx.db);
+
     const completeWorkerEditTurn = (
       topicId: string,
       workerId: string,
@@ -137,33 +135,46 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       });
       const worker = fx.store.getWorkerSession(workerId);
       if (!worker) throw new Error("Worker missing");
+      const meta = fx.store.tasks.get(workerId);
       const rawReceipt = {
         status: "done" as const,
         summary: replyText,
         ...(fileEdit ? { changedFiles: [fileEdit.relPath] } : {}),
       };
-      const prepared = prepareTaskCompletionCheckpoint(fx.ctx, {
-        worker,
-        topic,
-        baselineManifest,
-        receipt: rawReceipt,
-        task: userText,
-        replyText,
-      });
+      const preparedCp = fileEdit
+        ? wsEngine.prepareCheckpointDiffAssets({
+            topicId: topic.id,
+            workspacePath: topic.workspacePath,
+            baselineManifest,
+            currentManifest: topic.workspacePath ? scanWorkspaceManifest(topic.workspacePath) : {},
+            taskId: workerId,
+            parentSessionId: meta?.originSessionId ?? worker.parentThreadId,
+            originMessageId: meta?.originMessageId ?? null,
+            stage: meta?.stage ?? null,
+            kind: "task_complete",
+            intentSummary: replyText,
+            decisionNotes: replyText,
+            transcript: {
+              task: userText,
+              replyText,
+              messages: fx.store.listMessages(workerId),
+            },
+          })
+        : null;
       return fx.store.transaction(() => {
-        const cpRes = commitPreparedTaskCompletionInTx(fx.ctx, {
-          workerId,
-          topic,
-          prepared,
+        const cp = preparedCp ? wsEngine.commitPreparedCheckpoint(preparedCp) : null;
+        fx.store.tasks.update([], workerId, {
+          ...(cp ? { checkpointId: cp.id } : {}),
+          markDone: true,
+          note: replyText,
         });
-        const recorded = recordWorkerReceipt(fx.store, workerId, prepared.enrichedReceipt, {
+        const recorded = recordWorkerReceipt(fx.store, workerId, rawReceipt, {
           emitAttention: true,
         });
-        return { checkpoint: cpRes.checkpoint, attentionItem: recorded?.attentionItem };
+        return { checkpoint: cp, attentionItem: recorded?.attentionItem };
       });
     };
 
-    // 1. Dispatch task in proj-a -> completes v1 -> enters pending_review gate
     const d1 = fx.store.transaction(() =>
       dispatchWorker(fx.store, {
         topicId: "proj-a",
@@ -185,7 +196,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       { relPath: "doc.md", content: "# Draft v1\n初版方案\n" },
     );
 
-    const loop1 = getStageLoopViewOp(fx.ctx, "proj-a");
+    const loop1 = fx.deskOps.getStageLoopView("proj-a");
     expect(loop1.status).toBe(200);
     if (loop1.status !== 200) return;
     expect(loop1.data.counts.pendingReview).toBe(1);
@@ -194,8 +205,11 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     const reviewId1 = loop1.data.items[0]?.pendingReviewAttentionId ?? "";
     expect(reviewId1).toBeTruthy();
 
-    // 2. Reject & Redo -> deterministically increments bounceCount=1, records stage note, and auto-redispatches worker
-    const rej = resolveAttentionItemOp(fx.ctx, reviewId1, "reject", "缺少压测指标");
+    const rej = fx.deskOps.resolveAttentionItem({
+      attentionId: reviewId1,
+      decision: "reject",
+      note: "缺少压测指标",
+    });
     expect(rej.status).toBe(200);
     await new Promise<void>((resolve) => setImmediate(resolve));
     await fx.flushBackground();
@@ -203,7 +217,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(fx.delegatedSpawns[0]?.workerSessionId).toBe(workerAId);
     expect(fx.delegatedSpawns[0]?.task).toContain("【用户打回重做】缺少压测指标");
 
-    // Re-dispatched worker produces v2
     completeWorkerEditTurn(
       "proj-a",
       workerAId,
@@ -212,7 +225,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       { relPath: "doc.md", content: "# Draft v2\n已补齐压测指标 P99 < 15ms\n" },
     );
 
-    const loop2 = getStageLoopViewOp(fx.ctx, "proj-a");
+    const loop2 = fx.deskOps.getStageLoopView("proj-a");
     expect(loop2.status).toBe(200);
     if (loop2.status !== 200) return;
     expect(loop2.data.items[0]?.bounceCount).toBe(1);
@@ -222,17 +235,18 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     const stageNotes = loop2.data.items[0]?.nodes.flatMap((n) => n.notes.map((x) => x.note)) ?? [];
     expect(stageNotes.some((n) => n.includes("缺少压测指标"))).toBe(true);
 
-    // 3. Approve review -> reviewState becomes approved & pendingReview drops to 0
-    const appr = resolveAttentionItemOp(fx.ctx, reviewId2, "resolve");
+    const appr = fx.deskOps.resolveAttentionItem({
+      attentionId: reviewId2,
+      decision: "resolve",
+    });
     expect(appr.status).toBe(200);
-    const loop3 = getStageLoopViewOp(fx.ctx, "proj-a");
+    const loop3 = fx.deskOps.getStageLoopView("proj-a");
     expect(loop3.status).toBe(200);
     if (loop3.status !== 200) return;
     expect(loop3.data.counts.pendingReview).toBe(0);
     expect(loop3.data.items[0]?.reviewState).toBe("approved");
     expect(loop3.data.items[0]?.pendingReviewAttentionId).toBeNull();
 
-    // 4. Dry-run preview & synchronized rewind (files_and_context) + undo rewind via backupCheckpoint
     const cps = [...(loop3.data.items[0]?.checkpoints ?? [])].sort((a, b) =>
       a.createdAt.localeCompare(b.createdAt),
     );
@@ -259,13 +273,12 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(rw.data.excludedMessageCount).toBeGreaterThan(0);
     expect(rw.data.revertedMemoryIds).toEqual([]);
 
-    const loop4 = getStageLoopViewOp(fx.ctx, "proj-a");
+    const loop4 = fx.deskOps.getStageLoopView("proj-a");
     expect(loop4.status).toBe(200);
     if (loop4.status === 200) {
       expect(loop4.data.items[0]?.bounceCount).toBe(2);
     }
 
-    // Undo rewind via backupCheckpoint restores files and clears rewoundMessageGroups
     const undoRw = rewindCheckpointOp(fx.ctx, rw.data.backupCheckpoint.id, {
       mode: "files_and_context",
       note: "撤销误回退",
@@ -273,7 +286,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(undoRw.status).toBe(200);
     expect(fx.store.tasks.get(workerAId)?.rewoundMessageGroups ?? []).toHaveLength(0);
 
-    // 5. Global __all__ stage-loop aggregates tasks across proj-a and proj-b + dynamic stage emergence + >16-char rejection
     const d2 = fx.store.transaction(() =>
       dispatchWorker(fx.store, {
         topicId: "proj-b",
@@ -287,7 +299,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     const workerBId = d2.workerSessionId;
     completeWorkerEditTurn("proj-b", workerBId, "整理项目B要点", "已完成项目B口头调研结论。");
 
-    const globalView = getStageLoopViewOp(fx.ctx, "__all__");
+    const globalView = fx.deskOps.getStageLoopView("__all__");
     expect(globalView.status).toBe(200);
     if (globalView.status === 200) {
       expect(globalView.data.projectId).toBe("__all__");
@@ -302,13 +314,19 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     }
 
     expect(
-      updateTaskMetaOp(fx.ctx, workerBId, {
-        stage: "不存在的超长句子阶段名称：超出十六字限制",
+      fx.deskOps.updateTaskMeta({
+        taskId: workerBId,
+        patch: { stage: "不存在的超长句子阶段名称：超出十六字限制" },
       }),
     ).toEqual({ status: 400, code: "invalid_request" });
 
-    expect(updateTaskMetaOp(fx.ctx, workerBId, { stage: "动态阶段" }).status).toBe(200);
-    const dynamicLoop = getStageLoopViewOp(fx.ctx, "proj-b");
+    expect(
+      fx.deskOps.updateTaskMeta({
+        taskId: workerBId,
+        patch: { stage: "动态阶段" },
+      }).status,
+    ).toBe(200);
+    const dynamicLoop = fx.deskOps.getStageLoopView("proj-b");
     expect(dynamicLoop.status).toBe(200);
     if (dynamicLoop.status === 200) {
       expect(dynamicLoop.data.stages).toContain("动态阶段");
@@ -341,13 +359,14 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       });
     });
 
-    const workerRes = createCoworkerSessionOp(fx1.ctx, {
+    const workerRes = fx1.deskOps.createCoworkerSession({
       topicId: "proj-crash",
       name: "CrashWorker",
     });
     expect(workerRes.status).toBe(201);
     if (workerRes.status !== 201) return;
     const crashWorkerId = workerRes.data.id;
+    const wsEngine1 = getWorkspaceEngine(fx1.db);
 
     const runCrashTurn = (userText: string, writes: Array<[string, string]>) => {
       const topic = fx1.store.getTopic("proj-crash");
@@ -368,27 +387,33 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       });
       const worker = fx1.store.getWorkerSession(crashWorkerId);
       if (!worker) throw new Error("Worker missing");
-      const prepared = prepareTaskCompletionCheckpoint(fx1.ctx, {
-        worker,
-        topic,
+      const prepared = wsEngine1.prepareCheckpointDiffAssets({
+        topicId: topic.id,
+        workspacePath: topic.workspacePath,
         baselineManifest: baseManifest,
-        receipt: {
-          status: "done",
-          summary: replyText,
-          changedFiles: writes.map(([rel]) => rel),
+        currentManifest: scanWorkspaceManifest(wsCrash),
+        taskId: crashWorkerId,
+        parentSessionId: worker.parentThreadId,
+        originMessageId: null,
+        stage: null,
+        kind: "task_complete",
+        intentSummary: replyText,
+        decisionNotes: replyText,
+        transcript: {
+          task: userText,
+          replyText,
+          messages: fx1.store.listMessages(crashWorkerId),
         },
-        task: userText,
-        replyText,
       });
-      const committed = fx1.store.transaction(() =>
-        commitPreparedTaskCompletionInTx(fx1.ctx, {
-          workerId: crashWorkerId,
-          topic,
-          prepared,
-        }),
-      );
-      if (!committed.checkpoint) throw new Error("Expected checkpoint");
-      return committed.checkpoint;
+      return fx1.store.transaction(() => {
+        const cp = wsEngine1.commitPreparedCheckpoint(prepared);
+        fx1.store.tasks.update([], crashWorkerId, {
+          checkpointId: cp.id,
+          markDone: true,
+          note: replyText,
+        });
+        return cp;
+      });
     };
 
     const crashCp1 = runCrashTurn("crash-recovery-v1", [["doc.md", "# Crash Test v1\n"]]);
@@ -399,7 +424,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(readFileSync(join(wsCrash, "doc.md"), "utf8")).toBe("# Crash Test v2\n");
     expect(readFileSync(join(wsCrash, "extra.txt"), "utf8")).toBe("extra-ephemeral\n");
 
-    // Inject real Phase-3 FS blocker: replace doc.md file with an empty directory so Phase 1+2 commit rewind_journal + backupCheckpoint, and Phase 3 renameSync throws EPERM/EISDIR!
     rmSync(join(wsCrash, "doc.md"), { force: true });
     mkdirSync(join(wsCrash, "doc.md"), { recursive: true });
 
@@ -410,13 +434,11 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       }),
     ).toThrow();
 
-    // Pending rewind stage directory exists before restart
     expect(listPendingRewindStageDirs(fx1.db).length).toBe(1);
 
     fx1.close();
     closed1 = true;
 
-    // Remove FS blocker and run reconcileOrphansOnStartupOp on reopened DB
     rmSync(join(wsCrash, "doc.md"), { recursive: true, force: true });
     const fx2 = createNarrowRuntimeContextFixture({ dbPath });
     cleanups.push(() => fx2.close());
@@ -455,7 +477,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(orphanStageDirs).toEqual([]);
   });
 
-  it("covers managed workspace auto-mkdir, retired update_task_progress rejection, intentSummary |---| filtering, verbal turn 0-checkpoint, workspace_not_bound NEED_DECISION escalation, .desk script block, explainFile causal chain & coworker rolling handoff", async () => {
+  it("covers managed workspace auto-mkdir, intentSummary |---| filtering, verbal turn 0-checkpoint, workspace_not_bound NEED_DECISION escalation, .desk script block, explainFile causal chain & coworker rolling handoff", async () => {
     const root = makeTempDir("mgb-ws-workflow-");
     const managedDir = join(root, "managed-workspaces");
     const interviewDir = join(root, "interview");
@@ -477,17 +499,79 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       "utf8",
     );
 
+    let autoWsPath: string | null = null;
+    const markdownReply = [
+      "| 维度 | 结论 |",
+      "|---|---|",
+      "| 选题 | 痛点前置 |",
+      "",
+      "**核心结论**：已完成小红书选题分析并写入 notes/xhs.md。",
+    ].join("\n");
+
+    const turnDriver: AgentTurnDriver = {
+      getPaidLlmCallCount: () => 0,
+      executeTurn: async (req) => {
+        const text = req.promptSpec.inputText;
+        if (text === "新建小红书调研并写分析笔记" && autoWsPath) {
+          const out = writeWorkspaceFile(
+            autoWsPath,
+            "notes/xhs.md",
+            "# 小红书分析\n首行钩子对比。\n",
+          );
+          const cap = {
+            seq: 1,
+            toolCallId: "tc_xhs_write",
+            toolName: "write_project_file",
+            args: { path: "notes/xhs.md", content: "# 小红书分析\n首行钩子对比。\n" },
+            ok: true,
+            durationMs: 2,
+            rawOutput: JSON.stringify(out),
+          };
+          req.onToolExecution?.(cap);
+          return {
+            ...makeCompletedTurnResult(markdownReply, { changedFiles: ["notes/xhs.md"] }),
+            toolExecutions: [cap],
+          };
+        }
+        return makeCompletedTurnResult("本次仅完成口头方案对比，无需改动文件。");
+      },
+    };
+
+    let engine!: ReturnType<typeof createSessionTurnEngine>;
     const fx = createNarrowRuntimeContextFixture({
+      driver: turnDriver,
       defaultWorkspacesDir: managedDir,
       env: { SESSION_ROLL_TOKENS: "260" },
+      onDrainMailbox: (t) => engine.drainMailbox(t),
     });
     cleanups.push(() => fx.close());
+    engine = createSessionTurnEngine(fx.ctx);
+
+    const waitWorkerIdle = async (wid: string) => {
+      const done = () =>
+        fx.store.getActiveRunId(wid) === null &&
+        fx.store.getWorkerSession(wid)?.workerState !== "running";
+      if (done()) return;
+      const ac = new AbortController();
+      const cur = fx.events.cursor();
+      try {
+        for await (const _e of fx.events.follow(cur, ac.signal)) {
+          if (done()) {
+            ac.abort();
+            return;
+          }
+        }
+      } finally {
+        ac.abort();
+      }
+    };
 
     // 1. createTopic auto-provisions managed directory when workspacePath is omitted
     const autoTopic = fx.ctx.createTopic({
       title: "小红书调研",
       autoDispatch: true,
     });
+    autoWsPath = autoTopic.workspacePath;
     expect(autoTopic.workspacePath).toBeTruthy();
     expect(
       Boolean(
@@ -497,56 +581,25 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       ),
     ).toBe(true);
 
-    // 3. Markdown table separator |---| is stripped from synthesized receipt summary while preserving "核心结论"
-    const autoTopicRow = fx.store.getTopic(autoTopic.id);
-    const autoWorkerRes = createCoworkerSessionOp(fx.ctx, {
+    // 2. Real worker turn through SessionTurnEngine strips |---| from synthesized receipt & checkpoint intentSummary
+    const autoWorkerRes = fx.deskOps.createCoworkerSession({
       topicId: autoTopic.id,
       name: "小红书同事",
     });
     expect(autoWorkerRes.status).toBe(201);
-    if (!autoTopicRow || !autoTopic.workspacePath || autoWorkerRes.status !== 201) return;
+    if (!autoTopic.workspacePath || autoWorkerRes.status !== 201) return;
     const autoWorker = autoWorkerRes.data;
 
-    const baseAuto = scanWorkspaceManifest(autoTopic.workspacePath);
-    writeWorkspaceFile(autoTopic.workspacePath, "notes/xhs.md", "# 小红书分析\n首行钩子对比。\n");
-    const markdownReply = [
-      "| 维度 | 结论 |",
-      "|---|---|",
-      "| 选题 | 痛点前置 |",
-      "",
-      "**核心结论**：已完成小红书选题分析并写入 notes/xhs.md。",
-    ].join("\n");
-    const synthesized = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
-      status: "completed",
-      topicTitle: autoTopic.title,
-      finalTurnText: markdownReply,
-      lastAnyTurnText: markdownReply,
-      errorMessage: null,
-      evidence: {
-        dispatchedWorkers: [],
-        changedFiles: ["notes/xhs.md"],
-        verificationNotes: [],
-        askRequest: null,
-      },
-    });
-    expect(synthesized.receipt.summary).not.toContain("|---|");
-    expect(synthesized.receipt.summary).toContain("核心结论");
+    expect(
+      (
+        await engine.sendMessage(autoWorker.id, {
+          submissionId: randomUUID(),
+          text: "新建小红书调研并写分析笔记",
+        })
+      ).status,
+    ).toBe(200);
+    await waitWorkerIdle(autoWorker.id);
 
-    const prep1 = prepareTaskCompletionCheckpoint(fx.ctx, {
-      worker: autoWorker,
-      topic: autoTopicRow,
-      baselineManifest: baseAuto,
-      receipt: synthesized.receipt,
-      task: "新建小红书调研并写分析笔记",
-      replyText: markdownReply,
-    });
-    fx.store.transaction(() =>
-      commitPreparedTaskCompletionInTx(fx.ctx, {
-        workerId: autoWorker.id,
-        topic: autoTopicRow,
-        prepared: prep1,
-      }),
-    );
     const cpsAfter1 = listCheckpointsOp(fx.ctx, autoTopic.id);
     expect(cpsAfter1.status).toBe(200);
     if (cpsAfter1.status === 200) {
@@ -555,19 +608,23 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       expect(cpsAfter1.data.checkpoints[0]?.intentSummary).toContain("核心结论");
     }
 
-    // 4. Verbal-only turn without file diffs creates 0 empty checkpoints
-    const baseAfter1 = scanWorkspaceManifest(autoTopic.workspacePath);
-    const verbalPrep = prepareTaskCompletionCheckpoint(fx.ctx, {
-      worker: autoWorker,
-      topic: autoTopicRow,
-      baselineManifest: baseAfter1,
-      receipt: { status: "done", summary: "本次仅完成口头方案对比，无需改动文件。" },
-      task: "请仅口头对比一下两套策略",
-      replyText: "本次仅完成口头方案对比，无需改动文件。",
-    });
-    expect(verbalPrep.preparedCheckpoint).toBeNull();
+    // 3. Verbal-only turn without file diffs creates 0 empty checkpoints
+    expect(
+      (
+        await engine.sendMessage(autoWorker.id, {
+          submissionId: randomUUID(),
+          text: "请仅口头对比一下两套策略",
+        })
+      ).status,
+    ).toBe(200);
+    await waitWorkerIdle(autoWorker.id);
+    const cpsAfterVerbal = listCheckpointsOp(fx.ctx, autoTopic.id);
+    expect(cpsAfterVerbal.status).toBe(200);
+    if (cpsAfterVerbal.status === 200) {
+      expect(cpsAfterVerbal.data.checkpoints).toHaveLength(1);
+    }
 
-    // 5. Missing/unbound workspace returns workspace_not_bound & escalating must_ask_human emits NEED_DECISION (never READY_FOR_REVIEW) with 0 checkpoints & 0 undelivered_completion
+    // 4. Missing/unbound workspace returns workspace_not_bound & escalating must_ask_human emits NEED_DECISION (never READY_FOR_REVIEW) with 0 checkpoints & 0 undelivered_completion
     expect((await listProjectFilesTool.execute({}, {}))?.details).toEqual({
       ok: false,
       code: "workspace_not_bound",
@@ -585,7 +642,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     });
     expect("stages" in brokenTopic).toBe(false);
     const brokenTopicRow = fx.store.getTopic(brokenTopic.id);
-    const brokenWorkerRes = createCoworkerSessionOp(fx.ctx, {
+    const brokenWorkerRes = fx.deskOps.createCoworkerSession({
       topicId: brokenTopic.id,
       name: "BrokenDirWorker",
     });
@@ -646,7 +703,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     });
     expect(fx.store.tasks.listUndeliveredCompleted()).toEqual([]);
 
-    // 6. runProjectScript blocks .desk/blobs access with desk_meta_forbidden & executes normalize.mjs updating tracker.csv
+    // 5. runProjectScript blocks .desk/blobs access with desk_meta_forbidden & executes normalize.mjs updating tracker.csv
     const blockedExec = await runProjectScript({
       rootDir: interviewDir,
       command: "node .desk/blobs/abc",
@@ -661,7 +718,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(normExec.ok).toBe(true);
     expect(readFileSync(join(interviewDir, "tracker.csv"), "utf8")).toContain("BetaAI");
 
-    // 7. Interview long_running task direct follow-up + explainFile causal chain (v1 + v2 + originText) + token-threshold rolling handoff
+    // 6. Interview long_running task direct follow-up + explainFile causal chain (v1 + v2 + originText) + token-threshold rolling handoff
     fx.store.transaction(() => {
       fx.store.createTopic({
         id: "proj-interview",
@@ -688,8 +745,8 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(dispInterview.accepted).toBe(true);
     if (!dispInterview.accepted) return;
     const interviewTaskId = dispInterview.workerSessionId;
+    const wsEngine = getWorkspaceEngine(fx.db);
 
-    // v1 checkpoint (from secretary dispatch) + v2 checkpoint (direct human follow-up on coworker without secretary dispatch)
     for (const [ver, content, userMsg] of [
       [
         "v1",
@@ -714,26 +771,34 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
         });
       });
       const w = fx.store.getWorkerSession(interviewTaskId);
+      const meta = fx.store.tasks.get(interviewTaskId);
       if (w) {
-        const prep = prepareTaskCompletionCheckpoint(fx.ctx, {
-          worker: w,
-          topic: interviewTopic,
+        const prep = wsEngine.prepareCheckpointDiffAssets({
+          topicId: interviewTopic.id,
+          workspacePath: interviewTopic.workspacePath,
           baselineManifest: baseM,
-          receipt: {
-            status: "done",
-            summary: `已完成 ${ver}`,
-            changedFiles: ["resume/main.md"],
+          currentManifest: scanWorkspaceManifest(interviewDir),
+          taskId: interviewTaskId,
+          parentSessionId: meta?.originSessionId ?? w.parentThreadId,
+          originMessageId: meta?.originMessageId ?? null,
+          stage: meta?.stage ?? null,
+          kind: "task_complete",
+          intentSummary: `已完成 ${ver}`,
+          decisionNotes: `已完成 ${ver} 简历精修。`,
+          transcript: {
+            task: userMsg,
+            replyText: `已完成 ${ver} 简历精修。`,
+            messages: fx.store.listMessages(interviewTaskId),
           },
-          task: userMsg,
-          replyText: `已完成 ${ver} 简历精修。`,
         });
-        fx.store.transaction(() =>
-          commitPreparedTaskCompletionInTx(fx.ctx, {
-            workerId: interviewTaskId,
-            topic: interviewTopic,
-            prepared: prep,
-          }),
-        );
+        fx.store.transaction(() => {
+          const cp = wsEngine.commitPreparedCheckpoint(prep);
+          fx.store.tasks.update([], interviewTaskId, {
+            checkpointId: cp.id,
+            markDone: true,
+            note: `已完成 ${ver}`,
+          });
+        });
       }
     }
 
@@ -744,8 +809,7 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       expect(explain.data.history.some((h) => h.originText.includes("精修简历"))).toBe(true);
     }
 
-    // Token-threshold in-place rolling handoff on coworker session (SESSION_ROLL_TOKENS=260)
-    const rollWorkerRes = createCoworkerSessionOp(fx.ctx, {
+    const rollWorkerRes = fx.deskOps.createCoworkerSession({
       topicId: "proj-interview",
       name: "面试主线同事",
     });
@@ -773,25 +837,6 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       expect(handoffCtx.handoffSummary?.length ?? 0).toBeGreaterThan(0);
     }
   });
-});
-
-import { editWorkspaceFile, readWorkspaceFileRange } from "../workspace/workspace-fs.js";
-import { buildWorkerUserPrompt } from "./desk-context.js";
-import type { AgentTurnDriver } from "./driver-port.js";
-import { makeCompletedTurnResult } from "./driver-test-fixture.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
-
-describe("checkpoint-fork-operations files_only ABA stale-read write guard & files_and_context baseline reset", () => {
-  const tempDirs: string[] = [];
-  const cleanups: Array<() => void> = [];
-
-  afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()?.();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
 
   it("preserves persisted messages on files_only rewind, injects <stale-reads>, blocks edit_project_file with stale_file_write_blocked until re-read, and resets baselines on files_and_context rewind", async () => {
     const wsDir = mkdtempSync(join(tmpdir(), "mgb-aba-guard-"));
@@ -804,8 +849,6 @@ describe("checkpoint-fork-operations files_only ABA stale-read write guard & fil
 
     const driver: AgentTurnDriver = {
       getPaidLlmCallCount: () => 0,
-      formatDeskUpdates: () => "<desk-updates></desk-updates>",
-      formatDeskDispatch: () => "",
       executeTurn: async (req) => {
         if (req.promptSpec.plane !== "data" || req.toolSpec.plane !== "data") {
           return makeCompletedTurnResult("ok");
@@ -841,8 +884,8 @@ describe("checkpoint-fork-operations files_only ABA stale-read write guard & fil
 
         if (text === "ABA_STEP_3") {
           if (
-            promptEnvelope.userPrompt.includes("<stale-reads>") &&
-            promptEnvelope.userPrompt.includes("aba.txt")
+            promptEnvelope.promptMessage.includes("<stale-reads>") &&
+            promptEnvelope.promptMessage.includes("aba.txt")
           ) {
             abaStaleInjected = true;
           }
@@ -856,7 +899,6 @@ describe("checkpoint-fork-operations files_only ABA stale-read write guard & fil
             abaStaleWriteBlocked = true;
           }
 
-          // Re-read aba.txt to refresh verified file baseline
           const readOut = readWorkspaceFileRange(wsDir, "aba.txt");
           const readCap = {
             seq: 1,
@@ -896,7 +938,7 @@ describe("checkpoint-fork-operations files_only ABA stale-read write guard & fil
         }
 
         if (text === "ABA_STEP_4_CTX") {
-          abaCtxRewindClearedStale = !promptEnvelope.userPrompt.includes("<stale-reads>");
+          abaCtxRewindClearedStale = !promptEnvelope.promptMessage.includes("<stale-reads>");
           return makeCompletedTurnResult("files_and_context 回滚后基线已清空。");
         }
 
@@ -917,7 +959,7 @@ describe("checkpoint-fork-operations files_only ABA stale-read write guard & fil
       workspacePath: wsDir,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const wRes = createCoworkerSessionOp(fx.ctx, { topicId: topic.id, name: "aba-worker" });
+    const wRes = fx.deskOps.createCoworkerSession({ topicId: topic.id, name: "aba-worker" });
     expect(wRes.status).toBe(201);
     if (wRes.status !== 201) return;
     const workerId = wRes.data.id;

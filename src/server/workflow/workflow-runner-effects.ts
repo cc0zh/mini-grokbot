@@ -1,14 +1,17 @@
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
+import type { RunOwnerKind } from "../../shared/session-protocol.js";
 import type {
   WorkflowJoinNode,
   WorkflowNodeRuntimeState,
   WorkflowTaskNode,
   WorkflowVerifyGateNode,
 } from "../../shared/workflow-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import { escapeXmlAttr } from "../infra/prompt-xml.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { SkillAssignmentTracker } from "../session/session-skills.js";
 import { isMessageExcludedByRewind, type SessionStore } from "../session/session-store.js";
+import type { SessionEnvironment } from "../session/session-types.js";
 import {
   formatInheritedFileReadsBlock,
   INHERITED_READS_MAX_CHARS,
@@ -19,7 +22,9 @@ import {
   requireSnapshots,
   resolveSnapshotExecutionDir,
 } from "../workspace/snapshot-operations.js";
+import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { SnapshotRecord } from "../workspace/snapshot-types.js";
+import type { VerifyGateWorkspaceHooks } from "../workspace/verify-gate-runner.js";
 import { evaluateAndRunVerifyGate } from "../workspace/verify-gate-runner.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
@@ -34,29 +39,37 @@ import {
   finalizeRunStatusEffect,
   requireWorkflows,
 } from "./workflow-settlement-effects.js";
+import type { WorkflowStore } from "./workflow-store.js";
 import type {
   WorkflowEffect,
   WorkflowJoinBranchResult,
   WorkflowRunRecord,
 } from "./workflow-types.js";
 
-export type WorkflowExecution = Pick<
-  DeskRuntimeContext,
-  | "store"
-  | "workflows"
-  | "snapshots"
-  | "emitUpdate"
-  | "drainMailbox"
-  | "env"
-  | "runGuarded"
-  | "spawnDelegatedTurn"
-  | "isClosed"
-  | "skillSessions"
-  | "workspaceHooks"
->;
+export interface WorkflowExecution {
+  readonly store: SessionStore;
+  readonly workflows?: WorkflowStore | undefined;
+  readonly snapshots?: SnapshotStore | undefined;
+  readonly emitUpdate: DeskEventBus["emitUpdate"];
+  drainMailbox(targetThreadId?: string): void;
+  readonly env: SessionEnvironment;
+  runGuarded(label: string, fn: () => Promise<unknown>): void;
+  spawnDelegatedTurn(
+    workerSessionId: string,
+    task: string,
+    ownerKind?: RunOwnerKind,
+  ): Promise<void>;
+  isClosed(): boolean;
+  readonly skillSessions?: SkillAssignmentTracker | undefined;
+  readonly workspaceHooks?: VerifyGateWorkspaceHooks | undefined;
+}
 
 function ensureTaskSnapshot(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">,
+  ctx: {
+    readonly store: SessionStore;
+    readonly snapshots?: SnapshotStore | undefined;
+    readonly env: SessionEnvironment;
+  },
   run: WorkflowRunRecord,
   node: WorkflowTaskNode,
   branchKey: string,
@@ -265,7 +278,7 @@ function buildPredecessorHandoffItem(
 }
 
 function buildSeededWorkflowTaskPrompt(params: {
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">;
+  ctx: { readonly store: SessionStore; readonly snapshots?: SnapshotStore | undefined };
   run: WorkflowRunRecord;
   node: WorkflowTaskNode;
   branchKey: string;
@@ -346,7 +359,7 @@ function buildSeededWorkflowTaskPrompt(params: {
 }
 
 function resolveBranchWorkerForVerify(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   run: WorkflowRunRecord,
   branchKey: string,
   snap: SnapshotRecord,
@@ -462,7 +475,7 @@ async function runHostVerifyGateEffect(
 }
 
 function collectJoinBranchResults(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
+  ctx: { readonly store: SessionStore; readonly snapshots?: SnapshotStore | undefined },
   run: WorkflowRunRecord,
 ): {
   branches: WorkflowJoinBranchResult[];
@@ -511,7 +524,11 @@ function collectJoinBranchResults(
 }
 
 function forkSnapshotsEffect(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">,
+  ctx: {
+    readonly store: SessionStore;
+    readonly snapshots?: SnapshotStore | undefined;
+    readonly env: SessionEnvironment;
+  },
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "fork_snapshots" }>,
 ): WorkflowEffect[] {

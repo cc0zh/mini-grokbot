@@ -1,7 +1,8 @@
 import type { WorkflowJoinNode, WorkflowNodeRuntimeState } from "../../shared/workflow-protocol.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { enqueueParentNotice } from "../session/session-mailbox.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import type { SessionStore } from "../session/session-store.js";
+import type { SessionEnvironment } from "../session/session-types.js";
+import { enqueueParentNotice } from "../session/worker-lifecycle.js";
 import {
   mergeSnapshotsOp,
   promoteSnapshotOp,
@@ -18,13 +19,19 @@ import type {
   WorkflowRunRecord,
 } from "./workflow-types.js";
 
-type SettlementContext = Pick<
-  DeskRuntimeContext,
-  "store" | "workflows" | "snapshots" | "drainMailbox" | "isClosed" | "emitUpdate"
->;
-export function requireWorkflows(ctx: Pick<DeskRuntimeContext, "workflows">): WorkflowStore {
+type SettlementContext = {
+  readonly store: SessionStore;
+  readonly workflows?: WorkflowStore | undefined;
+  readonly snapshots?: SnapshotStore | undefined;
+  drainMailbox(targetThreadId?: string): void;
+  isClosed(): boolean;
+  readonly emitUpdate: DeskEventBus["emitUpdate"];
+};
+export function requireWorkflows(ctx: {
+  readonly workflows?: WorkflowStore | undefined;
+}): WorkflowStore {
   if (!ctx.workflows) {
-    throw new Error("WorkflowStore is not mounted on DeskRuntimeContext");
+    throw new Error("WorkflowStore is not mounted");
   }
   return ctx.workflows;
 }
@@ -55,7 +62,7 @@ export function collectRunWorkerIds(run: WorkflowRunRecord): string[] {
 }
 
 export function dropRunSnapshots(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
+  ctx: { readonly store: SessionStore; readonly snapshots?: SnapshotStore | undefined },
   run: WorkflowRunRecord,
   excludeIds: ReadonlySet<string> = new Set(),
 ): void {
@@ -151,7 +158,7 @@ function summarizeCompletedWorkflowReport(ctx: SettlementContext, run: WorkflowR
 }
 
 export function createWorkflowAttention(
-  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate">,
+  ctx: { readonly store: SessionStore; readonly emitUpdate: DeskEventBus["emitUpdate"] },
   run: WorkflowRunRecord,
   input: {
     type: "READY_FOR_REVIEW" | "NEED_DECISION" | "STALLED_OR_ERROR";
@@ -227,7 +234,7 @@ function makePatchedJoinStates(
 }
 
 export function applyJoinDecision(
-  ctx: SettlementContext & Pick<DeskRuntimeContext, "env">,
+  ctx: SettlementContext & { readonly env: SessionEnvironment },
   run: WorkflowRunRecord,
   joinNode: WorkflowJoinNode,
   decision: WorkflowEvaluateJoinResult,
@@ -359,7 +366,7 @@ function retainWinningSnapshotForHumanReview(
 }
 
 function resolveUnpromotedDirtySnapshot(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
+  ctx: { readonly store: SessionStore; readonly snapshots?: SnapshotStore | undefined },
   run: WorkflowRunRecord,
   winningSnapshotId: string | null | undefined,
 ): SnapshotRecord | null {

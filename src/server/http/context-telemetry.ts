@@ -10,22 +10,19 @@ import type { Message } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { CAPABILITY_PACK_CATALOG } from "../infra/agent-catalog.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../infra/model-config.js";
-import { CompactionPolicy } from "../session/content-policies.js";
-import { assemblePromptEnvelope, SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";
+import { CompactionPolicy } from "../session/session-policies.js";
 import {
-  buildSituationXml,
-  formatHistoryMessageLine,
-  formatMemoryIndexXml,
-  formatRecentCheckpointsXml,
-  isDeskUpdateMessage,
+  assemblePromptEnvelope,
+  PromptSegments,
+  SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
-} from "../session/desk-prompt-parts.js";
+} from "../session/session-prompts.js";
 import type {
   CollectedSessionContextData,
   RawDispatcherContextData,
   RawSessionContextData,
   RawWorkerContextData,
-} from "../session/driver-port.js";
+} from "../session/session-types.js";
 import type { TopicCapabilityRegistry } from "../tools/tool-core.js";
 import { type DefinedTool, getToolSchemaMeta } from "../tools/tool-core.js";
 
@@ -128,9 +125,11 @@ function summarizeHistoryMessages(input: {
   let lastLineTokens = 0;
 
   for (const msg of input.retainedMessages) {
-    const lineTokens = estimateTextTokens(`${formatHistoryMessageLine(msg, input.roleLabels)}\n`);
+    const lineTokens = estimateTextTokens(
+      `${PromptSegments.formatHistoryMessageLine(msg, input.roleLabels)}\n`,
+    );
     lastLineTokens = lineTokens;
-    if (input.trackDeskUpdates && isDeskUpdateMessage(msg)) {
+    if (input.trackDeskUpdates && PromptSegments.isDeskUpdateMessage(msg)) {
       updateMsgTokens += lineTokens;
       updateMsgCount += 1;
     } else if (msg.author === "user") {
@@ -233,7 +232,7 @@ function computeDispatcherMetrics(
     registry,
     toolById,
   );
-  const situationRendered = buildSituationXml(data.situation);
+  const situationRendered = PromptSegments.buildSituationXml(data.situation);
   const situationXml = situationRendered.xml;
   const roleLabels = { user: "user", assistant: "secretary" };
   const { hardRulesXml, handoffXml, trimmed } = assemblePromptEnvelope({
@@ -340,8 +339,11 @@ function computeWorkerMetrics(
     ...(data.worker.workflowRunId ? { workflowRunId: data.worker.workflowRunId } : {}),
   });
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry, toolById);
-  const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex, data.l2RemainingCount ?? 0);
-  const checkpointsXml = formatRecentCheckpointsXml(data.recentCheckpoints);
+  const memoryIndexXml = PromptSegments.formatMemoryIndexXml(
+    data.memoryIndex,
+    data.l2RemainingCount ?? 0,
+  );
+  const checkpointsXml = PromptSegments.formatRecentCheckpointsXml(data.recentCheckpoints);
   const roleLabels = { user: "user", assistant: "worker" };
   const { hardRulesXml, trimmed } = assemblePromptEnvelope({
     systemPrompt,

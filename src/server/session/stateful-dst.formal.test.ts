@@ -26,17 +26,20 @@ import {
 } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
-import { dispatchWorker, recordWorkerReceipt } from "./desk-actions.js";
-import { type DeskRuntimeContext, sealRoleKind, unsealRoleKind } from "./desk-types.js";
-import type { TypedToolHandlerMap } from "./driver-port.js";
-import { DispatchPolicy } from "./execution-policies.js";
-import { resolveRoleSpec } from "./role-specs.js";
-import { admitHumanMessage, enqueueParentNotice, steerWorkerOp } from "./session-mailbox.js";
+import { dispatchWorker } from "./desk-operations.js";
+import { DispatchPolicy, sealRoleKind, unsealRoleKind } from "./session-policies.js";
+import { createSessionRoleFactory, TaskWatchdog } from "./session-runtime.js";
+import { TurnKernel } from "./session-settlement.js";
 import { createSessionStore, type SessionStore } from "./session-store.js";
-import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
-import { TaskWatchdog } from "./task-watchdog.js";
-import { TurnKernel } from "./turn-kernel.js";
-import { stopWorkerOp } from "./worker-lifecycle.js";
+import type { TypedToolHandlerMap } from "./session-types.js";
+import {
+  admitHumanMessage,
+  enqueueParentNotice,
+  reconcileOrphansOnStartupOp,
+  recordWorkerReceipt,
+  steerWorkerOp,
+  stopWorkerOp,
+} from "./worker-lifecycle.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -112,53 +115,28 @@ function createDstContext(
   dir: string,
   liveHandles: LiveHandleRegistry,
   events: DeskEventBus,
-): DeskRuntimeContext {
+) {
   let focusLeaseUntilMs = 0;
+  const wsEngine = getWorkspaceEngine(store);
   return {
     store,
-    driver: {
-      getPaidLlmCallCount: () => 0,
-      formatDeskUpdates: () => "",
-      formatDeskDispatch: () => "",
-      executeTurn: async () => {
-        throw new Error("sync_dst_never_calls_upstream_driver");
-      },
-    },
     events,
     env: {},
     globalMemoryDir: null,
     defaultWorkspacesDir: dir,
     liveHandles,
-    workspace: getWorkspaceEngine(store),
-    snapshots: getWorkspaceEngine(store).snapshots,
-    createTopic: (input) => ({
-      ...store.createTopic({
-        title: input.title,
-        ...(input.capabilityPackIds !== undefined
-          ? { capabilityPackIds: input.capabilityPackIds }
-          : {}),
-        ...(input.autoDispatch !== undefined ? { autoDispatch: input.autoDispatch } : {}),
-        ...(input.memoryDoc !== undefined ? { memoryDoc: input.memoryDoc } : {}),
-        ...(input.workspacePath !== undefined ? { workspacePath: input.workspacePath } : {}),
-      }),
-      workers: [],
-      workflowRuns: [],
-    }),
+    workspace: wsEngine,
+    snapshots: wsEngine.snapshots,
     isClosed: () => false,
-    readWatchdogLimits: () => ({
-      idleWindowMs: { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 },
-      runTimeoutMs: 240_000,
-      chainTimeoutMs: 360_000,
-    }),
-    touchTopicFocusLease: (_tid, nowMs = Date.now()) => {
+    touchTopicFocusLease: (_tid: string, nowMs = Date.now()) => {
       focusLeaseUntilMs = Math.max(focusLeaseUntilMs, nowMs + 60_000);
       return focusLeaseUntilMs;
     },
-    emitUpdate: () => {},
+    emitUpdate: events.emitUpdate,
     emitStreamEvent: () => {},
     drainMailbox: () => {},
-    runGuarded: (_label, fn) => {
-      fn().catch(() => {});
+    runGuarded: (_label: string, fn: () => Promise<unknown>) => {
+      void fn().catch(() => {});
     },
     spawnDelegatedTurn: async () => {},
   };
@@ -352,8 +330,26 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             autoDispatch: false,
           });
 
-          const secSpec = resolveRoleSpec("secretary");
-          const wrkSpec = resolveRoleSpec("coworker");
+          const roles = createSessionRoleFactory({
+            store,
+            env: {},
+            liveHandles,
+            emitUpdate: events.emitUpdate,
+            globalMemoryDir: null,
+            defaultWorkspacesDir: dir,
+            workspace: ctx.workspace,
+            snapshots: ctx.snapshots,
+          })({
+            isClosed: ctx.isClosed,
+            isTurnLive: (fence, signal) => !signal?.aborted && store.mailbox.isFenceCurrent(fence),
+            drainMailbox: ctx.drainMailbox,
+            spawnDelegatedTurn: ctx.spawnDelegatedTurn,
+            runGuarded: ctx.runGuarded,
+            emitUpdate: events.emitUpdate,
+            emitStreamEvent: ctx.emitStreamEvent,
+          });
+          const secSpec = roles.secretary;
+          const wrkSpec = roles.coworker;
 
           let virtualNowMs = Date.now() + 60_000;
           const trackedThreads = new Set<string>(["secretary"]);
@@ -391,9 +387,11 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
 
           const registerFiber = (turn: TurnAdmittedInfo, steerable: boolean): SimulatedFiber => {
             trackedThreads.add(turn.threadId);
+            const fence = mintEpochFenceToken(turn.threadId, turn.epoch);
             const spec = turn.sessionKind === "coworker" ? wrkSpec : secSpec;
-            const prepared = spec.prepareTurnInput(ctx, {
+            const prepared = spec.prepareTurnInput({
               ...turn,
+              fence,
               roleKind: sealRoleKind(turn.sessionKind),
             });
             const controller = new AbortController();
@@ -412,7 +410,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             }
             const fiber: SimulatedFiber = {
               ...turn,
-              fence: mintEpochFenceToken(turn.threadId, turn.epoch),
+              fence,
               toolHandlers: prepared.toolSpec.toolHandlers,
               onExecStart:
                 prepared.toolSpec.plane === "data" ? prepared.toolSpec.onExecStart : undefined,
@@ -556,7 +554,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
               const next = store.mailbox.shiftHumanTurn(threadId);
               const sessionKind = next ? store.getThreadKind(threadId) : null;
               if (!next || !sessionKind) return null;
-              if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+              if (DispatchPolicy.resolveCapabilities(sessionKind).recordStructuredReceipt) {
                 store.updateWorkerState(threadId, "running");
                 store.tasks.touchHeartbeat(threadId);
               }

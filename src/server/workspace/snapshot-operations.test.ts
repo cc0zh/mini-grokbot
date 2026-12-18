@@ -7,11 +7,6 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { createCoworkerSessionOp } from "../session/project-operations.js";
-import {
-  commitPreparedTaskCompletionInTx,
-  prepareTaskCompletionCheckpoint,
-} from "../session/session-checkpoint.js";
 import { createSessionStore } from "../session/session-store.js";
 import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
 import {
@@ -887,7 +882,7 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     expect(treePaths).not.toContain("noise.log");
     expect(treePaths.some((p) => p.startsWith("dist"))).toBe(false);
 
-    const workerRes = createCoworkerSessionOp(fx.ctx, {
+    const workerRes = fx.ctx.createCoworkerSession({
       topicId: topic.id,
       name: "主线工程师",
     });
@@ -921,23 +916,34 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       });
       const worker = fx.store.getWorkerSession(mainWorkerId);
       if (!worker) throw new Error("Worker missing");
-      const prepared = prepareTaskCompletionCheckpoint(fx.ctx, {
-        worker,
-        topic: topicRow,
+      const wsEngine = getWorkspaceEngine(db);
+      const prepared = wsEngine.prepareCheckpointDiffAssets({
+        topicId: topicRow.id,
+        workspacePath: topicRow.workspacePath,
         baselineManifest,
-        receipt: { status: "done", summary: userText, changedFiles: ["src/calc.js"] },
-        task: userText,
-        replyText,
+        currentManifest: scanWorkspaceManifest(ws),
+        taskId: mainWorkerId,
+        parentSessionId: worker.parentThreadId,
+        originMessageId: null,
+        stage: null,
+        kind: "task_complete",
+        intentSummary: userText,
+        decisionNotes: replyText,
+        transcript: {
+          task: userText,
+          replyText,
+          messages: fx.store.listMessages(mainWorkerId),
+        },
       });
-      const committed = fx.store.transaction(() =>
-        commitPreparedTaskCompletionInTx(fx.ctx, {
-          workerId: mainWorkerId,
-          topic: topicRow,
-          prepared,
-        }),
-      );
-      if (!committed.checkpoint) throw new Error("Expected checkpoint");
-      return committed.checkpoint;
+      return fx.store.transaction(() => {
+        const cp = wsEngine.commitPreparedCheckpoint(prepared);
+        fx.store.tasks.update([], mainWorkerId, {
+          checkpointId: cp.id,
+          markDone: true,
+          note: userText,
+        });
+        return cp;
+      });
     };
 
     const cp1 = runMainlineEditTurn(

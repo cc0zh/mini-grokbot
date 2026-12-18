@@ -7,8 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { MemoryKind, MemoryScope } from "../../shared/memory-protocol.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
-import { formatMemoryIndexXml } from "../session/desk-prompt-parts.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { PromptSegments } from "../session/session-prompts.js";
 import { createSessionStore } from "../session/session-store.js";
 import { getMemoryStore, MemoryStore } from "./memory.js";
 import {
@@ -159,7 +158,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       if (!expA.ok) return;
 
       // Coworker in topicB cannot search or read topicA memories
-      const narrowCtx = { store, memory: getMemoryStore(db) } as unknown as DeskRuntimeContext;
+      const narrowCtx = { store, memory: getMemoryStore(db) };
       expect(
         searchAgentMemoryOp(narrowCtx, {
           query: "缓存",
@@ -331,7 +330,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
     const db = openDatabase(":memory:");
     try {
       const store = createSessionStore(db);
-      const narrowCtx = { store, memory: getMemoryStore(db) } as unknown as DeskRuntimeContext;
+      const narrowCtx = { store, memory: getMemoryStore(db) };
       store.ensureSecretarySession();
 
       const topicAlpha = store.createTopic({
@@ -511,7 +510,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
           freeze: true,
         }),
       );
-      const pos2Turn1 = formatMemoryIndexXml(
+      const pos2Turn1 = PromptSegments.formatMemoryIndexXml(
         resolvedTurn1.memoryIndex,
         resolvedTurn1.l2RemainingCount,
       );
@@ -541,7 +540,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
           freeze: true,
         }),
       );
-      const pos2Turn2 = formatMemoryIndexXml(
+      const pos2Turn2 = PromptSegments.formatMemoryIndexXml(
         resolvedTurn2.memoryIndex,
         resolvedTurn2.l2RemainingCount,
       );

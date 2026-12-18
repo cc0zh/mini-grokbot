@@ -1,25 +1,25 @@
 # Mini-Grokbot 开发约定
 
-架构概览见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)。请随模块合拢与结构演进同步更新本文档与架构图，不保留过时的内部文件名或拆分教条。
+架构概览见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)。
 
-## 核心架构与安全红线
+## 核心规则与自动强制器（Rule -> Enforcer）
 
-- **物理分层单向边界**：
-  - **`src/shared/`**：仅存放跨前后端共享的最小传输协议契约（Zod Schema、HTTP/SSE 端点与跨端值类型）；零 Node API、零服务端或前端专用内部类型。
-  - **`src/server/infra/`**：零业务语义的底层设施底座，严禁反向导入上层业务模块。
-  - **`src/server/` 业务模块**：按真实业务内聚组织深模块，封闭自身数据表与状态不变量，对外仅暴露窄语义化接口与显式窄依赖（禁止全局宽 Context 透传与纯转发胶水层）；同目录紧邻放置零内部业务 Mock 的测试（`*.test.ts` / `*.formal.test.ts`）。
-  - **`src/web/`**：浏览器工作台，严禁导入 `node:*` 或 `src/server/**`；同域紧密共变的组件、Hook 与状态优先内聚收拢，核心交互由同目录零 Mock 测试守护。
-- **运行时安全与缓存底线**：
-  - 推理前缀（排序工具定义、零插值角色 System Prompt、稳定规则与冻结 L1 记忆锚点）保持跨轮字节恒定，动态态势与历史仅追加在尾部；
-  - 所有 SQLite 自由文本写入经 `encodeText(...)` 绑定，出站 HTTP 统一走 `guardedWebFetch`，子进程执行保持宿主机敏感环境变量脱敏，CAS 快照与 `rewind_journal` 保持崩溃恢复与回滚一致性。
-- **代码与测试卫生**：全仓严禁 `index.ts` 或重导出 Barrel（`noBarrelFile`）、严禁抑制注释（`@ts-ignore` / `biome-ignore` 等）、严禁内部业务模块 Mock（`vi.mock` / `vi.spyOn` / `vi.fn`）与跳过/聚焦测试。
+| 约束规则                                                                                                                                   | 自动强制器（Enforcer）                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| 物理单向分层（`src/shared/` 纯协议契约、`src/server/infra/` 零业务反向导入、`src/web/` 禁导入 `node:*` 与 `src/server/**`）                | `tsc -b tsconfig.typecheck.json` + `pnpm run audit:agents`                                     |
+| 状态事务步骤物理私有化（内部 `*InTx` 与两阶段辅助函数仅限模块闭包内调用，外部仅走窄语义入口）                                              | TypeScript 模块词法封闭（越界导入在编译期触发 `TS2305: has no exported member`）               |
+| 工具子域依赖按域提前闭合（回合引擎 `session-turn-engine.ts` 对 `memory/schedules/workflows/snapshots` 零感知，禁全局 `*Context` 宽包透传） | `createSessionRoleFactory` 闭包装配 + `tsc` 窄参数签名校验                                     |
+| 推理前缀字节恒定（排序工具定义、零插值角色 System Prompt、稳定规则与冻结 L1 记忆锚点；动态态势仅追加在尾部）                               | `src/server/session/session-prompts.test.ts` 与 `context-telemetry.test.ts`                    |
+| 核心回合围栏、回执落库与抢占不变量                                                                                                         | `src/server/session/*.formal.test.ts` 与 `src/server/workspace/workspace-stage.formal.test.ts` |
+| 零 Barrel 重导出、零抑制注释、零内部业务 Mock（`vi.mock` / `vi.spyOn` / `vi.fn`）、零 `.only` / `.skip`                                    | `biome check .`（`noBarrelFile`）+ `node scripts/audit-diff.mjs origin/main`                   |
+| SQLite 自由文本 `encodeText(...)` 绑定、出站 HTTP `guardedWebFetch`、子进程敏感环境变量脱敏与 CAS/`rewind_journal` 崩溃恢复一致性          | 同目录零 Mock 单元与形式化测试套件（`pnpm run test:unit`）                                     |
 
 ## 常用验证命令
 
 ```bash
 pnpm test:changed                      # 增量关联快测
 pnpm run check                         # biome check . + audit:agents + tsc -b tsconfig.typecheck.json
+pnpm run build:server                  # 服务端生产构建校验
 pnpm run test:unit                     # 全量单元与小界限形式化测试（FORMAL_FULL=1 跑全状态空间）
-pnpm build && node scripts/verify-desk.mjs
-pnpm run verify:e2e                    # Playwright 本地回环浏览器黑盒验收
+node scripts/audit-diff.mjs origin/main
 ```

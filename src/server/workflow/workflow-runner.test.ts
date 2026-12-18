@@ -4,17 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { runScheduleWithContextOp } from "../schedule/schedule-runner.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
 import { createInertTurnDriver, makeCompletedTurnResult } from "../session/driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
+import { createAgentTurnDriver, createWorkspaceHooks } from "../session/session-driver.js";
 import { SkillSessionManager } from "../session/session-skills.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
-import { settleSubagentTurnOp } from "../session/subagent-operations.js";
 import { dispatchWorkflowTool, listTopicsTool } from "../tools/control-tools.js";
-import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import { runProjectScriptTool } from "../tools/project-exec.js";
 import {
   editProjectFileTool,
   grepProjectFilesTool,
@@ -26,17 +25,7 @@ import { inspectReceiptTool } from "../tools/worker-session-tools.js";
 import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operations.js";
 import { getSnapshotStore } from "../workspace/snapshot-store.js";
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
-import {
-  computeManifestTreeSha256,
-  editWorkspaceFile,
-  isBoundWorkspaceDir,
-  listWorkspaceTree,
-  readWorkspaceFileRange,
-  scanWorkspaceManifest,
-  writeWorkspaceFile,
-} from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
+import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import {
   dispatchWorkflowOp,
   handleWorkerTurnSettledOp,
@@ -56,68 +45,20 @@ const { tools, policyView } = defineToolSet([
   runProjectScriptTool,
 ]);
 
-interface WireMsg {
-  readonly role?: string;
-  readonly content?: unknown;
-  readonly tool_calls?: readonly unknown[];
-}
+import {
+  extractLastUserDecoded,
+  extractLastUserRaw,
+  getCurrentTurnToolMessages,
+  readWireMsgText as readMsgText,
+  sseText,
+  sseTools,
+  type WireReq,
+} from "../session/driver-test-fixture.js";
 
-interface WireReq {
-  readonly tools?: ReadonlyArray<{ type?: string; name?: string; function?: { name?: string } }>;
-  readonly messages?: readonly WireMsg[];
-}
+const buildWorkspaceHooks = createWorkspaceHooks;
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function readMsgText(msg: WireMsg | undefined): string {
-  if (!msg) return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .map((p) =>
-        typeof p === "object" && p && "text" in p
-          ? String((p as { text?: unknown }).text ?? "")
-          : "",
-      )
-      .join("");
-  }
-  return String(msg.content ?? "");
-}
-
-function decodePromptEntities(text: string): string {
-  return text
-    .replaceAll("&quot;", '"')
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
-}
-
-function extractLastUserDecoded(messages: readonly WireMsg[]): string {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  if (idx < 0) return "";
-  const raw = readMsgText(messages[idx]);
-  const histIdx = raw.lastIndexOf("</history>");
-  const tail = histIdx >= 0 ? raw.slice(histIdx + "</history>".length) : raw;
-  return decodePromptEntities(tail.trim());
-}
-
-function extractLastUserRaw(messages: readonly WireMsg[]): string {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  return idx >= 0 ? readMsgText(messages[idx]) : "";
-}
-
-function getCurrentTurnToolMessages(messages: readonly WireMsg[]): WireMsg[] {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  const tail = idx >= 0 ? messages.slice(idx + 1) : messages;
-  return tail.filter((m) => m.role === "tool");
 }
 
 function getToolNameSet(req: WireReq): Set<string> {
@@ -126,113 +67,6 @@ function getToolNameSet(req: WireReq): Set<string> {
       .map((t) => (t.type === "function" ? t.function?.name : t.name) ?? "")
       .filter(Boolean),
   );
-}
-
-function sseText(text: string): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const chunks = [
-    { delta: { role: "assistant" }, finishReason: null },
-    { delta: { content: text }, finishReason: null },
-    { delta: {}, finishReason: "stop" },
-  ];
-  const body = chunks
-    .map(
-      (c) =>
-        `data: ${JSON.stringify({
-          id,
-          object: "chat.completion.chunk",
-          created: 1,
-          model: "wf-runner-model",
-          choices: [{ index: 0, delta: c.delta, finish_reason: c.finishReason }],
-        })}\n\n`,
-    )
-    .join("");
-  return new Response(`${body}data: [DONE]\n\n`, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-function sseTools(
-  calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>,
-): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const chunks = [
-    {
-      delta: {
-        role: "assistant",
-        tool_calls: calls.map((c, index) => ({
-          index,
-          id: `call_${index}_${randomUUID().slice(0, 6)}`,
-          type: "function",
-          function: { name: c.name, arguments: JSON.stringify(c.args) },
-        })),
-      },
-      finishReason: null,
-    },
-    { delta: {}, finishReason: "tool_calls" },
-  ];
-  const body = chunks
-    .map(
-      (c) =>
-        `data: ${JSON.stringify({
-          id,
-          object: "chat.completion.chunk",
-          created: 1,
-          model: "wf-runner-model",
-          choices: [{ index: 0, delta: c.delta, finish_reason: c.finishReason }],
-        })}\n\n`,
-    )
-    .join("");
-  return new Response(`${body}data: [DONE]\n\n`, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-function buildWorkspaceHooks(env: NodeJS.ProcessEnv): WorkspaceToolHooks {
-  return {
-    listProjectFiles: (_tid, wp) =>
-      isBoundWorkspaceDir(wp)
-        ? { ok: true, entries: listWorkspaceTree(wp) }
-        : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (_tid, wp, relPath, options) =>
-      isBoundWorkspaceDir(wp)
-        ? readWorkspaceFileRange(wp, relPath, options)
-        : { ok: false, code: "workspace_not_bound" },
-    writeProjectFile: (_tid, wp, relPath, content) =>
-      isBoundWorkspaceDir(wp)
-        ? writeWorkspaceFile(wp, relPath, content)
-        : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? editWorkspaceFile(wp, input.path, input)
-        : { ok: false, code: "workspace_not_bound" },
-    grepProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? grepWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    findProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? findWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    runProjectScript: async (wp, input) => {
-      const rootDir = input.executionRootDir ?? wp;
-      if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
-      const res = await runProjectScript({
-        rootDir,
-        command: input.command,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-        ...(input.readonlyMounts ? { readonlyMounts: input.readonlyMounts } : {}),
-        env,
-      });
-      const postExecTreeSha256 = computeManifestTreeSha256(scanWorkspaceManifest(rootDir));
-      return { ...res, postExecTreeSha256 };
-    },
-  };
 }
 
 type FetchHandler = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -704,7 +538,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),
       onTurnSettled: async (threadId, status) => {
-        const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
+        const handled = await fx.ctx.settleSubagentTurn(threadId, status);
         if (!handled) {
           settleForkedCoworkerTurnOp(fx.ctx, threadId);
           await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
@@ -1269,7 +1103,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
         onSpawnDelegatedTurn: (wid, task, owner, opts) =>
           engine.spawnDelegatedTurn(wid, task, owner, opts),
         onTurnSettled: async (threadId, status) => {
-          const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
+          const handled = await fx.ctx.settleSubagentTurn(threadId, status);
           if (!handled) {
             settleForkedCoworkerTurnOp(fx.ctx, threadId);
             await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
@@ -1628,7 +1462,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),
       onTurnSettled: async (threadId, status) => {
-        const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
+        const handled = await fx.ctx.settleSubagentTurn(threadId, status);
         if (!handled) {
           settleForkedCoworkerTurnOp(fx.ctx, threadId);
           await handleWorkerTurnSettledOp(fx.ctx, threadId, status);

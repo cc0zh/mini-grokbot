@@ -4,14 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
+import { WORKER_RECEIPT_STATUSES } from "../../shared/session-protocol.js";
 import {
   dispatchWorkerTool,
   dispatchWorkflowTool,
   listTopicsTool,
   replyWorkerAskTool,
 } from "../tools/control-tools.js";
-import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import { runProjectScriptTool } from "../tools/project-exec.js";
 import {
   editProjectFileTool,
   readProjectFileTool,
@@ -28,25 +28,33 @@ import {
   spawnSubagentTool,
 } from "../tools/worker-session-tools.js";
 import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
-import {
-  computeManifestTreeSha256,
-  editWorkspaceFile,
-  isBoundWorkspaceDir,
-  listWorkspaceTree,
-  readWorkspaceFileRange,
-  scanWorkspaceManifest,
-  writeWorkspaceFile,
-} from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
-import { resolveAttentionItemOp } from "./attention-resolution.js";
-import { isNoticeTargetClaimable } from "./control-role-spec.js";
-import { DispatchPolicy } from "./execution-policies.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { SettlementPolicy } from "./session-settlement.js";
+import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import { DispatchPolicy } from "./session-policies.js";
+import {
+  createInitialAskRelayState,
+  projectLiveAskRelayState,
+  SettlementPolicy,
+  TurnKernel,
+  transitionAskRelay,
+} from "./session-settlement.js";
+import type { SessionStore } from "./session-store.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import { settleSubagentTurnOp } from "./subagent-operations.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
+
+function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean {
+  if (store.getActiveRunId(threadId)) return false;
+  if (threadId === "secretary") {
+    store.ensureSecretarySession();
+    return true;
+  }
+  const kind = store.getThreadKind(threadId);
+  if (!kind) return false;
+  if (kind === "secretary") return true;
+  const worker = store.getWorkerSession(threadId);
+  if (!worker || worker.workerState === "paused" || worker.dismissedAt !== null) return false;
+  return store.mailbox.listWorkerAskRelays(threadId, true).length === 0;
+}
 
 const { tools: unifiedTools, policyView: unifiedPolicyView } = defineToolSet([
   dispatchWorkerTool,
@@ -66,130 +74,16 @@ const { tools: unifiedTools, policyView: unifiedPolicyView } = defineToolSet([
   askTool,
 ]);
 
-interface WireMsg {
-  readonly role?: string;
-  readonly content?: unknown;
-  readonly tool_calls?: readonly unknown[];
-}
+import {
+  makeSseChunksResponse,
+  readWireMsgText as readMsgText,
+  sseText,
+  sseToolCall,
+  sseTools,
+  type WireReq,
+} from "./driver-test-fixture.js";
 
-interface WireReq {
-  readonly tools?: ReadonlyArray<{ type?: string; name?: string; function?: { name?: string } }>;
-  readonly messages?: readonly WireMsg[];
-}
-
-function readMsgText(msg: WireMsg | undefined): string {
-  if (!msg) return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .map((p) =>
-        typeof p === "object" && p && "text" in p
-          ? String((p as { text?: unknown }).text ?? "")
-          : "",
-      )
-      .join("");
-  }
-  return String(msg.content ?? "");
-}
-
-function makeSseChunksResponse(
-  chunks: ReadonlyArray<{
-    readonly delta: Record<string, unknown>;
-    readonly finishReason?: string | null;
-  }>,
-  model = "settlement-fixture-model",
-): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const body = `${chunks
-    .map(
-      (c) =>
-        `data: ${JSON.stringify({
-          id,
-          object: "chat.completion.chunk",
-          created: 1,
-          model,
-          choices: [{ index: 0, delta: c.delta, finish_reason: c.finishReason ?? null }],
-        })}\n\n`,
-    )
-    .join("")}data: [DONE]\n\n`;
-  return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
-}
-
-function sseText(text: string): Response {
-  return makeSseChunksResponse([
-    { delta: { role: "assistant" } },
-    { delta: { content: text } },
-    { delta: {}, finishReason: "stop" },
-  ]);
-}
-
-function sseTools(
-  calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>,
-): Response {
-  return makeSseChunksResponse([
-    { delta: { role: "assistant" } },
-    {
-      delta: {
-        tool_calls: calls.map((c, index) => ({
-          index,
-          id: `call_${randomUUID().slice(0, 8)}`,
-          type: "function",
-          function: { name: c.name, arguments: JSON.stringify(c.args) },
-        })),
-      },
-    },
-    { delta: {}, finishReason: "tool_calls" },
-  ]);
-}
-
-function sseToolCall(name: string, args: Record<string, unknown>): Response {
-  return sseTools([{ name, args }]);
-}
-
-function buildRealWorkspaceHooks(env: NodeJS.ProcessEnv): WorkspaceToolHooks {
-  return {
-    listProjectFiles: (_tid, wp) =>
-      isBoundWorkspaceDir(wp)
-        ? { ok: true, entries: listWorkspaceTree(wp) }
-        : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (_tid, wp, relPath, options) =>
-      isBoundWorkspaceDir(wp)
-        ? readWorkspaceFileRange(wp, relPath, options)
-        : { ok: false, code: "workspace_not_bound" },
-    writeProjectFile: (_tid, wp, relPath, content) =>
-      isBoundWorkspaceDir(wp)
-        ? writeWorkspaceFile(wp, relPath, content)
-        : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? editWorkspaceFile(wp, input.path, input)
-        : { ok: false, code: "workspace_not_bound" },
-    grepProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? grepWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    findProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? findWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    runProjectScript: async (wp, input) => {
-      const rootDir = input.executionRootDir ?? wp;
-      if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
-      const res = await runProjectScript({
-        rootDir,
-        command: input.command,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-        ...(input.readonlyMounts ? { readonlyMounts: input.readonlyMounts } : {}),
-        env,
-      });
-      const postExecTreeSha256 = computeManifestTreeSha256(scanWorkspaceManifest(rootDir));
-      return { ...res, postExecTreeSha256 };
-    },
-  };
-}
+const buildRealWorkspaceHooks = (env: NodeJS.ProcessEnv) => createWorkspaceHooks(env);
 
 async function waitForEventPredicate(
   fx: ReturnType<typeof createNarrowRuntimeContextFixture>,
@@ -414,7 +308,14 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         changedFiles: ["src/app.ts"],
         fileMutations: [{ seq: 3, path: "src/app.ts" }],
         scriptRuns: [
-          { seq: 2, command: "pnpm", args: ["test"], ok: true, exitCode: 0, timedOut: false },
+          {
+            seq: 2,
+            command: "pnpm",
+            args: ["test"],
+            ok: true,
+            exitCode: 0,
+            timedOut: false,
+          },
         ],
       }).verificationStatus,
     ).toBe("unverified");
@@ -673,7 +574,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     );
 
     const writeDirectNodeGateFixtures = (ws: string, targetRel: string) => {
-      mkdirSync(path.join(ws, "tools", "typescript", "bin"), { recursive: true });
+      mkdirSync(path.join(ws, "tools", "typescript", "bin"), {
+        recursive: true,
+      });
       mkdirSync(path.join(ws, "scripts"), { recursive: true });
       writeFileSync(
         path.join(ws, "tools", "typescript", "bin", "tsc.mjs"),
@@ -789,7 +692,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
 
         if (lastUserText.includes("DISPATCH_FAIL_VERIF")) {
           if (toolResultCount > 0) {
-            const out = JSON.parse(readMsgText(toolResults.at(-1))) as { workerSessionId?: string };
+            const out = JSON.parse(readMsgText(toolResults.at(-1))) as {
+              workerSessionId?: string;
+            };
             verifK2WorkerId = out.workerSessionId ?? verifK2WorkerId;
             return sseText("已派发验证失败排查任务。");
           }
@@ -797,7 +702,11 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           return sseTools([
             {
               name: "dispatch_worker",
-              args: { topicId: verifK2TopicId, brief: "执行测试并修复", prompt: "VERIF_K2_TASK" },
+              args: {
+                topicId: verifK2TopicId,
+                brief: "执行测试并修复",
+                prompt: "VERIF_K2_TASK",
+              },
             },
           ]);
         }
@@ -879,7 +788,11 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
               return sseTools([
                 {
                   name: "dispatch_worker",
-                  args: { topicId: cbTopicId, brief: "违规新建同事", prompt: "ILLEGAL_NEW_WORKER" },
+                  args: {
+                    topicId: cbTopicId,
+                    brief: "违规新建同事",
+                    prompt: "ILLEGAL_NEW_WORKER",
+                  },
                 },
               ]);
             }
@@ -953,7 +866,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
               content: `export const run = ${verifK2Dispatches};\n`,
             },
           },
-          { name: "run_project_script", args: { command: "node", args: ["check-fail.mjs"] } },
+          {
+            name: "run_project_script",
+            args: { command: "node", args: ["check-fail.mjs"] },
+          },
         ]);
       }
 
@@ -988,7 +904,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         }
         if (toolResultCount === 2) {
           return sseTools([
-            { name: "run_project_script", args: { command: "node", args: ["calc.test.mjs"] } },
+            {
+              name: "run_project_script",
+              args: { command: "node", args: ["calc.test.mjs"] },
+            },
           ]);
         }
         return sseText("已补跑静态检查与 calc.test.mjs 验证通过。");
@@ -1000,7 +919,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           return sseTools([
             {
               name: "write_project_file",
-              args: { path: "NOTES.md", content: "# 设计纪要\n纯文本改动无需强制跑脚本。\n" },
+              args: {
+                path: "NOTES.md",
+                content: "# 设计纪要\n纯文本改动无需强制跑脚本。\n",
+              },
             },
           ]);
         }
@@ -1011,14 +933,21 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         if (toolResultCount === 0) {
           postEditStaleTurns += 1;
           return sseTools([
-            { name: "run_project_script", args: { command: "node", args: ["math-tree.test.mjs"] } },
+            {
+              name: "run_project_script",
+              args: { command: "node", args: ["math-tree.test.mjs"] },
+            },
           ]);
         }
         if (toolResultCount === 1) {
           return sseTools([
             {
               name: "edit_project_file",
-              args: { path: "math-tree.mjs", oldText: "n * 2", newText: "(n * 2) + 0" },
+              args: {
+                path: "math-tree.mjs",
+                oldText: "n * 2",
+                newText: "(n * 2) + 0",
+              },
             },
           ]);
         }
@@ -1043,7 +972,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         }
         if (toolResultCount === 2) {
           return sseTools([
-            { name: "run_project_script", args: { command: "node", args: ["math-tree.test.mjs"] } },
+            {
+              name: "run_project_script",
+              args: { command: "node", args: ["math-tree.test.mjs"] },
+            },
           ]);
         }
         return sseText("已对末次编辑后的最终工作树补跑测试通过。");
@@ -1078,7 +1010,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         }
         if (toolResultCount === 2) {
           return sseTools([
-            { name: "run_project_script", args: { command: "node", args: ["calc.test.mjs"] } },
+            {
+              name: "run_project_script",
+              args: { command: "node", args: ["calc.test.mjs"] },
+            },
           ]);
         }
         return sseText("已在原会话完成最终脚本验证。");
@@ -1152,7 +1087,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           ]);
         }
         return sseTools([
-          { name: "run_project_script", args: { command: "node", args: ["math-fail.test.mjs"] } },
+          {
+            name: "run_project_script",
+            args: { command: "node", args: ["math-fail.test.mjs"] },
+          },
         ]);
       }
 
@@ -1202,7 +1140,7 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         onSpawnDelegatedTurn: (wid, task, owner, opts) =>
           engine.spawnDelegatedTurn(wid, task, owner, opts),
         onTurnSettled: async (threadId, status) => {
-          await settleSubagentTurnOp(fx.ctx, threadId, status);
+          await fx.ctx.settleSubagentTurn(threadId, status);
         },
       });
       fixtures.push(fx);
@@ -1323,7 +1261,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         expect(fx.buildTopicView(topicCb.id).workers).toHaveLength(1);
         expect(callbackRejectedResults).toHaveLength(3);
         for (const rejected of callbackRejectedResults) {
-          expect(rejected).toMatchObject({ accepted: false, code: "callback_target_locked" });
+          expect(rejected).toMatchObject({
+            accepted: false,
+            code: "callback_target_locked",
+          });
         }
       })(),
       (async () => {
@@ -1405,7 +1346,11 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         mkdirSync(wsDirtyFail, { recursive: true });
         writeFileSync(
           path.join(wsDirtyFail, "package.json"),
-          JSON.stringify({ name: "df-pkg", type: "module", scripts: { test: "node --test" } }),
+          JSON.stringify({
+            name: "df-pkg",
+            type: "module",
+            scripts: { test: "node --test" },
+          }),
           "utf8",
         );
         writeFileSync(
@@ -1584,7 +1529,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
 
         if (lastUserText.includes("A1 启动任务")) {
           if (lastMsg?.role === "tool") {
-            const out = JSON.parse(readMsgText(lastMsg)) as { workerSessionId: string };
+            const out = JSON.parse(readMsgText(lastMsg)) as {
+              workerSessionId: string;
+            };
             state.a1WorkerId = out.workerSessionId;
             return sseText("已派发 A1 首次交付。");
           }
@@ -1665,7 +1612,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
             state.rec7InheritEscalateResult = parsed;
             return sseText("已继承同事推荐并升级人类审批。");
           }
-          return sseToolCall("session_read", { threadId: state.rec7InheritWorkerId });
+          return sseToolCall("session_read", {
+            threadId: state.rec7InheritWorkerId,
+          });
         }
         if (
           updatesBlock.includes("worker_ask") &&
@@ -1711,7 +1660,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         }
         if (lastUserText.includes("A4 触发人工拍板")) {
           if (lastMsg?.role === "tool") {
-            const out = JSON.parse(readMsgText(lastMsg)) as { workerSessionId: string };
+            const out = JSON.parse(readMsgText(lastMsg)) as {
+              workerSessionId: string;
+            };
             state.a4WorkerId = out.workerSessionId;
             return sseText("已派发 A4 商务拍板。");
           }
@@ -1752,11 +1703,16 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         if (lastUserText.includes("<desk-updates") && lastUserText.includes("worker_ask")) {
           if (state.secretaryStep === 0) {
             state.secretaryStep = 1;
-            return sseToolCall("session_stats", { threadId: state.askWorkerId });
+            return sseToolCall("session_stats", {
+              threadId: state.askWorkerId,
+            });
           }
           if (state.secretaryStep === 1) {
             state.secretaryStep = 2;
-            return sseToolCall("session_activity", { threadId: state.askWorkerId, limit: 10 });
+            return sseToolCall("session_activity", {
+              threadId: state.askWorkerId,
+              limit: 10,
+            });
           }
           if (state.secretaryStep === 2) {
             state.secretaryStep = 3;
@@ -1772,7 +1728,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           }
           if (state.secretaryStep === 3) {
             state.secretaryStep = 4;
-            const inspected = JSON.parse(readMsgText(lastMsg)) as { content?: string };
+            const inspected = JSON.parse(readMsgText(lastMsg)) as {
+              content?: string;
+            };
             if (String(inspected.content ?? "").includes("ERR_PORT_CONFLICT_8080")) {
               state.observedSecretaryInspect = true;
             }
@@ -1798,7 +1756,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       }
       if (lastUserText.includes("采集长日志")) {
         if (lastMsg?.role === "tool") return sseText("已完成长日志采集。");
-        return sseToolCall("run_project_script", { command: "node", args: ["emit-log.mjs"] });
+        return sseToolCall("run_project_script", {
+          command: "node",
+          args: ["emit-log.mjs"],
+        });
       }
       if (lastUserText.includes("第 1050 行错误码")) {
         const allToolTexts = msgs.filter((m) => m.role === "tool").map(readMsgText);
@@ -1841,7 +1802,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           }
           return sseToolCall("ask", { question: "构建报端口冲突，请协助排障" });
         }
-        return sseToolCall("run_project_script", { command: "node", args: ["fail-build.mjs"] });
+        return sseToolCall("run_project_script", {
+          command: "node",
+          args: ["fail-build.mjs"],
+        });
       }
       if (lastUserText.includes("等待停止测试")) {
         if (lastMsg?.role === "tool") return sseText("已提交提问，等待确认。");
@@ -1850,7 +1814,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       if (lastUserText.includes("A1 生成初稿")) return sseText("A1 初稿已完成交付。");
       if (lastUserText.includes("A1 触发技术提问")) {
         if (lastMsg?.role === "tool") return sseText("已发起 A1 技术求助。");
-        return sseToolCall("ask", { question: "A1 技术参数选哪个端口？", must_ask_human: false });
+        return sseToolCall("ask", {
+          question: "A1 技术参数选哪个端口？",
+          must_ask_human: false,
+        });
       }
       if (lastUserText.includes("A1 使用端口 7070")) {
         return sseText("A1 已按端口 7070 完成第二轮交付。");
@@ -1871,7 +1838,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
                     choices: [
                       {
                         index: 0,
-                        delta: { role: "assistant", content: "正在汇总请示问题..." },
+                        delta: {
+                          role: "assistant",
+                          content: "正在汇总请示问题...",
+                        },
                         finish_reason: null,
                       },
                     ],
@@ -2021,7 +1991,12 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       expectedAssistantCount: number,
     ) => {
       expect(
-        (await engine.sendMessage(workerId, { submissionId: randomUUID(), text })).status,
+        (
+          await engine.sendMessage(workerId, {
+            submissionId: randomUUID(),
+            text,
+          })
+        ).status,
       ).toBe(200);
       await waitForPredicate(() => {
         const w = fx.store.getWorkerSession(workerId);
@@ -2034,7 +2009,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         .at(-1);
     };
 
-    const w1 = fx.store.createWorkerSession({ topicId: topic.id, name: "日志专员" });
+    const w1 = fx.store.createWorkerSession({
+      topicId: topic.id,
+      name: "日志专员",
+    });
     const a1 = await sendWorkerAndWait(w1.id, "请采集长日志", 1);
     expect(a1?.text).toBe("已完成长日志采集。");
 
@@ -2046,7 +2024,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     ).toHaveLength(1);
     const w1Receipts = fx.store.receipts.listReplayReceipts(w1.id);
     const inspectedScript = fx.store.receipts.inspect(
-      { receiptId: w1Receipts[0]?.receiptId ?? "", grep: "mgb-tmp/tool-outputs" },
+      {
+        receiptId: w1Receipts[0]?.receiptId ?? "",
+        grep: "mgb-tmp/tool-outputs",
+      },
       workspaceDir,
     );
     expect(inspectedScript.ok).toBe(true);
@@ -2063,11 +2044,18 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     await sendWorkerAndWait(w1.id, "确认文件变化", 4);
     expect(state.observedStaleNotice).toBe(true);
 
-    const w2 = fx.store.createWorkerSession({ topicId: topic.id, name: "构建专员" });
+    const w2 = fx.store.createWorkerSession({
+      topicId: topic.id,
+      name: "构建专员",
+    });
     state.askWorkerId = w2.id;
     expect(
-      (await engine.sendMessage(w2.id, { submissionId: randomUUID(), text: "执行失败构建并求助" }))
-        .status,
+      (
+        await engine.sendMessage(w2.id, {
+          submissionId: randomUUID(),
+          text: "执行失败构建并求助",
+        })
+      ).status,
     ).toBe(200);
     await waitForPredicate(() => {
       const worker = fx.store.getWorkerSession(w2.id);
@@ -2080,11 +2068,18 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     });
     expect(state.observedSecretaryInspect).toBe(true);
 
-    const w3 = fx.store.createWorkerSession({ topicId: topic.id, name: "部署专员" });
+    const w3 = fx.store.createWorkerSession({
+      topicId: topic.id,
+      name: "部署专员",
+    });
     state.stoppedWorkerId = w3.id;
     expect(
-      (await engine.sendMessage(w3.id, { submissionId: randomUUID(), text: "等待停止测试" }))
-        .status,
+      (
+        await engine.sendMessage(w3.id, {
+          submissionId: randomUUID(),
+          text: "等待停止测试",
+        })
+      ).status,
     ).toBe(200);
     await waitForPredicate(() => {
       const worker = fx.store.getWorkerSession(w3.id);
@@ -2119,8 +2114,12 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     expect(fx.store.listMessages(w3.id)).toHaveLength(msgCountAfterStop);
 
     expect(
-      (await engine.sendMessage("secretary", { submissionId: randomUUID(), text: "A1 启动任务" }))
-        .status,
+      (
+        await engine.sendMessage("secretary", {
+          submissionId: randomUUID(),
+          text: "A1 启动任务",
+        })
+      ).status,
     ).toBe(200);
     await waitForPredicate(() => {
       if (!state.a1WorkerId || fx.store.getActiveRunId("secretary") !== null) return false;
@@ -2131,8 +2130,12 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     });
 
     expect(
-      (await engine.sendMessage("secretary", { submissionId: randomUUID(), text: "A1 第二轮求助" }))
-        .status,
+      (
+        await engine.sendMessage("secretary", {
+          submissionId: randomUUID(),
+          text: "A1 第二轮求助",
+        })
+      ).status,
     ).toBe(200);
     await waitForPredicate(() => {
       if (!state.a1ReplyResult || fx.store.getActiveRunId("secretary") !== null) return false;
@@ -2150,8 +2153,11 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         .some((it) => it.type === "NEED_DECISION" && it.workerSessionId === state.a1WorkerId),
     ).toBe(false);
 
-    const observedEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
-    let instantResolution: ReturnType<typeof resolveAttentionItemOp> | null = null;
+    const observedEvents: Array<{
+      event: string;
+      data: Record<string, unknown>;
+    }> = [];
+    let instantResolution: ReturnType<typeof fx.deskOps.resolveAttentionItem> | null = null;
     let instantResolvedAfterStop = false;
     const eventAbort = new AbortController();
     const eventCursor = fx.events.cursor();
@@ -2169,12 +2175,11 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
           instantResolution === null
         ) {
           instantResolvedAfterStop = state.a4StopSent;
-          instantResolution = resolveAttentionItemOp(
-            fx.ctx,
-            payload.attentionItemId,
-            "resolve",
-            "采纳方案 A",
-          );
+          instantResolution = fx.deskOps.resolveAttentionItem({
+            attentionId: payload.attentionItemId,
+            decision: "resolve",
+            note: "采纳方案 A",
+          });
         }
       }
     })();
@@ -2211,7 +2216,7 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       await waitForPredicate(() => instantResolution !== null);
       expect(instantResolvedAfterStop).toBe(true);
       const settledResolution = instantResolution as ReturnType<
-        typeof resolveAttentionItemOp
+        typeof fx.deskOps.resolveAttentionItem
       > | null;
       expect(settledResolution?.status).toBe(200);
       if (settledResolution?.status === 200) {
@@ -2240,7 +2245,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       await eventPump.catch(() => {});
     }
 
-    const w7Direct = fx.store.createWorkerSession({ topicId: topic.id, name: "直连推荐专员" });
+    const w7Direct = fx.store.createWorkerSession({
+      topicId: topic.id,
+      name: "直连推荐专员",
+    });
     await sendWorkerAndWait(w7Direct.id, "REC7_DIRECT_HUMAN", 1);
     const directCard = fx.store
       .listAttentionItems({ status: "open" })
@@ -2294,7 +2302,10 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       );
     expect(state.rec7InvalidWorkerResults).toHaveLength(2);
     for (const bad of state.rec7InvalidWorkerResults) {
-      expect(bad).toMatchObject({ accepted: false, code: "invalid_recommended_index" });
+      expect(bad).toMatchObject({
+        accepted: false,
+        code: "invalid_recommended_index",
+      });
     }
     expect(state.rec7InvalidEscalateResult).toMatchObject({
       accepted: false,
@@ -2323,8 +2334,12 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
 
     const previousRelays = fx.store.mailbox.listWorkerAskRelays(w3.id, false).length;
     expect(
-      (await engine.sendMessage(w3.id, { submissionId: randomUUID(), text: "提问后模型中断" }))
-        .status,
+      (
+        await engine.sendMessage(w3.id, {
+          submissionId: randomUUID(),
+          text: "提问后模型中断",
+        })
+      ).status,
     ).toBe(200);
     await waitForPredicate(() => fx.store.getLatestRun(w3.id)?.status === "failed");
     expect(
@@ -2334,5 +2349,377 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
         .map((r) => r.status),
     ).toEqual(["canceled"]);
     expect(isNoticeTargetClaimable(fx.store, w3.id)).toBe(true);
+  });
+});
+
+describe("TurnKernel & AskRelay pure reducer invariants", () => {
+  it("decides human turn admission idempotently, steers/queues live runs, and preempts background secretary runs", () => {
+    expect(
+      TurnKernel.decideHumanAdmission(
+        {
+          threadExists: false,
+          threadId: "missing",
+          sessionKind: "coworker",
+          topicId: "t-1",
+          currentEpoch: 0,
+          activeRun: null,
+          canSteerLive: false,
+          existingSubmissionText: null,
+        },
+        { submissionId: "sub-1", text: "hi" },
+      ),
+    ).toEqual({ kind: "not_found", status: 404, code: "thread_not_found" });
+
+    expect(
+      TurnKernel.decideHumanAdmission(
+        {
+          threadExists: true,
+          threadId: "w-1",
+          sessionKind: "coworker",
+          topicId: "t-1",
+          currentEpoch: 2,
+          activeRun: null,
+          canSteerLive: false,
+          existingSubmissionText: "same text",
+        },
+        { submissionId: "sub-1", text: "same text" },
+      ),
+    ).toEqual({ kind: "replay" });
+
+    expect(
+      TurnKernel.decideHumanAdmission(
+        {
+          threadExists: true,
+          threadId: "w-1",
+          sessionKind: "coworker",
+          topicId: "t-1",
+          currentEpoch: 2,
+          activeRun: null,
+          canSteerLive: false,
+          existingSubmissionText: "original text",
+        },
+        { submissionId: "sub-1", text: "different text" },
+      ),
+    ).toEqual({ kind: "conflict", status: 409, code: "submission_conflict" });
+
+    expect(
+      TurnKernel.decideHumanAdmission(
+        {
+          threadExists: true,
+          threadId: "secretary",
+          sessionKind: "secretary",
+          topicId: null,
+          currentEpoch: 4,
+          activeRun: { runId: "r-bg", ownerKind: "system" },
+          canSteerLive: false,
+          existingSubmissionText: null,
+        },
+        { submissionId: "sub-2", text: "urgent human turn" },
+      ),
+    ).toEqual({ kind: "admit_turn", preemptActiveRunId: "r-bg", nextEpoch: 5 });
+
+    expect(
+      TurnKernel.decideHumanAdmission(
+        {
+          threadExists: true,
+          threadId: "w-1",
+          sessionKind: "coworker",
+          topicId: "t-1",
+          currentEpoch: 4,
+          activeRun: { runId: "r-worker", ownerKind: "secretary" },
+          hasLiveHandle: true,
+          canSteerLive: true,
+          existingSubmissionText: null,
+        },
+        { submissionId: "sub-3", text: "steer worker" },
+      ),
+    ).toEqual({ kind: "steered_live" });
+  });
+
+  it("coalesces identical mailbox notices while preserving wake upgrades, and reduces completion & failure effects", () => {
+    const baseUpdate = {
+      kind: "worker_done" as const,
+      wakeSecretary: false,
+      targetSessionId: "secretary",
+      topicId: "t-1",
+      topicTitle: "Topic 1",
+      workerSessionId: "w-1",
+      workerName: "Worker 1",
+      summary: "Done work",
+      blocker: null,
+      retryBudget: 0,
+      originalTask: "do work",
+      timestamp: "2026-12-15T00:00:00.000Z",
+    };
+    const first = TurnKernel.decideNoticeCoalescing("secretary", null, baseUpdate);
+    expect(first.action).toBe("upsert");
+    const noop = TurnKernel.decideNoticeCoalescing(
+      "secretary",
+      { fingerprint: first.fingerprint, wake: false },
+      baseUpdate,
+    );
+    expect(noop.action).toBe("coalesce_noop");
+    const wakeUpgrade = TurnKernel.decideNoticeCoalescing(
+      "secretary",
+      { fingerprint: first.fingerprint, wake: false },
+      { ...baseUpdate, wakeSecretary: true },
+    );
+    expect(wakeUpgrade.action).toBe("upsert");
+    if (wakeUpgrade.action === "upsert") {
+      expect(wakeUpgrade.effects).toEqual([{ type: "drain_mailbox", threadId: "secretary" }]);
+    }
+
+    const coworkerCaps = DispatchPolicy.resolveCapabilities("coworker");
+    const subagentCaps = DispatchPolicy.resolveCapabilities("subagent");
+
+    const escDone = TurnKernel.reduceTurnCompletion(
+      {
+        threadId: "w-1",
+        sessionKind: "coworker",
+        runId: "r-1",
+        currentEpoch: 3,
+        ownerKind: "secretary",
+        capabilities: coworkerCaps,
+        topicId: "t-1",
+        topicTitle: "Topic 1",
+        workerName: "Worker 1",
+        parentThreadId: "secretary",
+        originalTask: "implement auth",
+        receipt: {
+          status: "waiting_user",
+          summary: "Need DB choice",
+          needs_user_input: "Pick DB",
+        },
+        checkpointId: null,
+        needsMirrorSync: false,
+        escalated: false,
+        blockedToolAttempts: [],
+        childDispatches: [],
+        createdAttentionId: null,
+        humanAskEscalation: {
+          askId: "ask_1",
+          question: "Pick DB",
+          options: ["SQLite", "Postgres"],
+          recommendedIndex: 0,
+        },
+      },
+      "2026-12-15T00:00:00.000Z",
+    );
+    expect(escDone.nextWorkerState).toBe("waiting_user");
+    expect(escDone.attentionPlan?.create?.type).toBe("NEED_DECISION");
+    expect(
+      (escDone.attentionPlan?.create?.payload as { suggestedAction?: string } | undefined)
+        ?.suggestedAction,
+    ).toBe("SQLite");
+
+    const followUp = TurnKernel.reduceTurnCompletion(
+      {
+        threadId: "w-1",
+        sessionKind: "coworker",
+        runId: "r-2",
+        currentEpoch: 4,
+        ownerKind: "secretary",
+        capabilities: coworkerCaps,
+        topicId: "t-1",
+        topicTitle: "Topic 1",
+        workerName: "Worker 1",
+        parentThreadId: "secretary",
+        originalTask: "fix bug",
+        receipt: {
+          status: "done",
+          summary: "Edited src/a.ts",
+          changedFiles: ["src/a.ts"],
+          verificationStatus: "unverified",
+          unverified: "未运行项目脚本验证",
+        },
+        checkpointId: "cp-1",
+        needsMirrorSync: false,
+        escalated: false,
+        blockedToolAttempts: [],
+        childDispatches: [],
+        createdAttentionId: null,
+        inSessionFollowUp: {
+          prompt: "run verification",
+          nextAttempt: 1,
+          carriedChangedFiles: ["src/a.ts"],
+        },
+      },
+      "2026-12-15T00:00:00.000Z",
+    );
+    expect(followUp.nextWorkerState).toBe("running");
+    expect(followUp.attentionPlan).toBeNull();
+    expect(followUp.parentNotice).toBeNull();
+    expect(followUp.effects.some((e) => e.type === "spawn_turn")).toBe(true);
+
+    const progressFail = TurnKernel.reduceTurnFailure(
+      {
+        threadId: "w-1",
+        sessionKind: "coworker",
+        runId: "r-3",
+        currentEpoch: 5,
+        ownerKind: "secretary",
+        capabilities: coworkerCaps,
+        topicId: "t-1",
+        topicTitle: "Topic 1",
+        workerName: "Worker 1",
+        parentThreadId: "secretary",
+        originalTask: "fix bug",
+        rawError: "model_error: unexpected stream disconnect",
+        stopReason: "error",
+        livenessReason: null,
+        aborted: false,
+        usedRetries: 0,
+        maxRetries: 1,
+        hasBudgetProgress: true,
+        evidence: {
+          changedFiles: ["src/a.ts"],
+          currentTreeSha256: "b".repeat(64),
+          scriptRuns: [
+            {
+              seq: 1,
+              command: "pnpm",
+              args: ["test"],
+              ok: true,
+              exitCode: 0,
+              timedOut: false,
+              postExecTreeSha256: "a".repeat(64),
+            },
+          ],
+        },
+        blockedToolAttempts: [],
+      },
+      "2026-12-15T00:00:00.000Z",
+    );
+    expect(progressFail.retryBudget).toBe(1);
+    expect(progressFail.parentNotice?.update.retryBudget).toBe(1);
+    expect(progressFail.receipt?.treeVerified).toBe(false);
+
+    const configFail = TurnKernel.reduceTurnFailure(
+      {
+        threadId: "w-1",
+        sessionKind: "coworker",
+        runId: "r-4",
+        currentEpoch: 6,
+        ownerKind: "secretary",
+        capabilities: coworkerCaps,
+        topicId: "t-1",
+        topicTitle: "Topic 1",
+        workerName: "Worker 1",
+        parentThreadId: "secretary",
+        originalTask: "fix bug",
+        rawError: "HTTP 403 Forbidden",
+        stopReason: "error",
+        livenessReason: null,
+        aborted: false,
+        usedRetries: 0,
+        maxRetries: 1,
+        hasBudgetProgress: true,
+        blockedToolAttempts: [],
+      },
+      "2026-12-15T00:00:00.000Z",
+    );
+    expect(configFail.failReason).toBe("model_config");
+    expect(configFail.retryBudget).toBe(0);
+
+    const subFail = TurnKernel.reduceTurnFailure(
+      {
+        threadId: "sub-1",
+        sessionKind: "subagent",
+        runId: "r-5",
+        currentEpoch: 1,
+        ownerKind: "system",
+        capabilities: subagentCaps,
+        topicId: "t-1",
+        topicTitle: "Topic 1",
+        workerName: "Sub 1",
+        parentThreadId: "w-1",
+        originalTask: "sub task",
+        rawError: "HTTP 503 Service Unavailable",
+        stopReason: "error",
+        livenessReason: null,
+        aborted: false,
+        usedRetries: 0,
+        maxRetries: 1,
+        blockedToolAttempts: [],
+      },
+      "2026-12-15T00:00:00.000Z",
+    );
+    expect(subFail.parentNotice).toBeNull();
+    expect(subFail.attentionPlan).toBeNull();
+  });
+
+  it("enforces pure AskRelay state machine transitions, ignores non-blocking READY_FOR_REVIEW attention, and maps every WORKER_RECEIPT_STATUSES key", () => {
+    let state = createInitialAskRelayState();
+    const ask1 = transitionAskRelay(state, {
+      type: "worker_ask",
+      askId: 10,
+      mustAskHuman: false,
+      hasSecretaryOwner: true,
+    });
+    expect(ask1.accepted).toBe(true);
+    state = ask1.next;
+    expect(state.workerPhase).toBe("waiting_secretary");
+
+    expect(
+      transitionAskRelay(state, {
+        type: "secretary_answer",
+        askId: 10,
+        expectedEpoch: 999,
+      }).accepted,
+    ).toBe(false);
+
+    const esc = transitionAskRelay(state, {
+      type: "secretary_escalate_human",
+      askId: 10,
+      expectedEpoch: state.epoch,
+    });
+    expect(esc.accepted).toBe(true);
+    state = esc.next;
+    expect(state.workerPhase).toBe("waiting_human");
+    expect(state.openAttention).toBe(true);
+
+    const humanOk = transitionAskRelay(state, {
+      type: "human_resolve",
+      askId: 10,
+      decision: "approve",
+    });
+    expect(humanOk.accepted).toBe(true);
+    expect(humanOk.next.workerPhase).toBe("running");
+    expect(humanOk.next.resumeCount).toBe(1);
+
+    const fin = transitionAskRelay(humanOk.next, { type: "worker_finish" });
+    expect(fin.accepted).toBe(true);
+    expect(fin.next.workerPhase).toBe("done");
+
+    const projected = projectLiveAskRelayState({
+      workerId: "w-1",
+      workerState: "waiting_user",
+      currentEpoch: 2,
+      openAttentionItems: [
+        {
+          status: "open",
+          type: "READY_FOR_REVIEW",
+          workerSessionId: "w-1",
+          payload: { summary: "prior unread" },
+        },
+      ],
+      targetRelay: {
+        id: 7,
+        workerEpoch: 2,
+        status: "pending_secretary",
+      },
+    });
+    expect(projected.workerPhase).toBe("waiting_secretary");
+    expect(projected.openAttention).toBe(false);
+
+    for (const status of WORKER_RECEIPT_STATUSES) {
+      expect(TurnKernel.mapReceiptToWorkerState(status)).toBeTruthy();
+      expect(TurnKernel.mapReceiptToNoticeKind(status)).toBeTruthy();
+      expect(TurnKernel.mapReceiptToSseFinishStatus(status, false)).toBeTruthy();
+      expect(TurnKernel.mapReceiptToSseFinishStatus(status, true)).toBe("interrupted");
+    }
+    expect(TurnKernel.mapReceiptToWorkerState("done")).toBe("done");
+    expect(TurnKernel.mapReceiptToNoticeKind("done")).toBe("worker_done");
+    expect(TurnKernel.mapReceiptToSseFinishStatus("done", false)).toBe("completed");
   });
 });

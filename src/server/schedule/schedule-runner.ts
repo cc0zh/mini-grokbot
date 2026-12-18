@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import type { DeskRunScheduleResponse, Schedule } from "../../shared/schedule-protocol.js";
 import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryStore } from "../memory/memory.js";
-import { dispatchWorker } from "../session/desk-actions.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { dispatchWorker } from "../session/desk-operations.js";
 import type { SessionStore } from "../session/session-store.js";
 import { dispatchWorkflowOp } from "../workflow/workflow-runner.js";
+import type { WorkflowExecution } from "../workflow/workflow-runner-effects.js";
 import {
   computeManifestTreeSha256,
   isBoundWorkspaceDir,
@@ -132,8 +132,13 @@ function skipped(schedule: Schedule, reason: string): RunResult {
 
 // A manual run starts with the current row. A poll must still own the exact
 // slot it observed, even if a previous probe in the same batch took a while.
+export type ScheduleExecutionDeps = WorkflowExecution & {
+  readonly schedules?: ScheduleStore | undefined;
+  readonly memory?: MemoryStore | undefined;
+};
+
 export async function runScheduleWithContextOp(
-  ctx: DeskRuntimeContext,
+  ctx: ScheduleExecutionDeps,
   target: string | Schedule,
   options: RunScheduleOptions = {},
 ): Promise<RunResult> {
@@ -296,7 +301,7 @@ function commitRun(
 }
 
 export async function runDueSchedulesOp(
-  ctx: DeskRuntimeContext,
+  ctx: ScheduleExecutionDeps,
   options: Omit<RunScheduleOptions, "digestInput"> = {},
 ): Promise<void> {
   if (ctx.isClosed() || options.signal?.aborted) return;

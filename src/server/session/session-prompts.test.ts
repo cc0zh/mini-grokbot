@@ -4,28 +4,73 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
+import type { Message } from "../../shared/session-protocol.js";
+import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { dispatchWorkerTool, listTopicsTool } from "../tools/control-tools.js";
-import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import { createTopicTool, dispatchWorkerTool, listTopicsTool } from "../tools/control-tools.js";
+import { runProjectScriptTool } from "../tools/project-exec.js";
 import { readProjectFileTool, writeProjectFileTool } from "../tools/project-file-tools.js";
-import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { inspectReceiptTool } from "../tools/worker-session-tools.js";
 import {
-  computeManifestTreeSha256,
-  editWorkspaceFile,
-  isBoundWorkspaceDir,
-  listWorkspaceTree,
-  readWorkspaceFileRange,
-  scanWorkspaceManifest,
-  writeWorkspaceFile,
-} from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
+  bindSecretaryTools,
+  bindWorkerToolsForTopic,
+  createTopicCapabilityRegistry,
+  defineToolSet,
+} from "../tools/tool-core.js";
+import {
+  askTool,
+  inspectReceiptTool,
+  memoryReadTool,
+  memoryRuleWriteTool,
+  memorySearchTool,
+  spawnSubagentTool,
+  todoWriteTool,
+} from "../tools/worker-session-tools.js";
+import {
+  getWorkspaceEngine,
+  listCheckpointsOp,
+  rewindCheckpointOp,
+} from "../workspace/workspace-engine.js";
+import { makeCompletedTurnResult } from "./driver-test-fixture.js";
 import {
   createNarrowRuntimeContextFixture as createBaseFixture,
   type NarrowRuntimeFixtureOptions,
 } from "./narrow-runtime-fixture.js";
+import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
+import {
+  buildSecretaryUserPrompt,
+  buildWorkerUserPrompt,
+  formatDeskDispatchEnvelope,
+  hydrateUserMessageContent,
+  PromptSegments,
+  SECRETARY_SYSTEM_PROMPT,
+  WORKER_SYSTEM_PROMPT,
+} from "./session-prompts.js";
+import { createSessionTurnEngine } from "./session-turn-engine.js";
+import type { AgentTurnDriver, DeskSituationSnapshot } from "./session-types.js";
+
+const { tools: promptTools, policyView: promptPolicyView } = defineToolSet([
+  memoryReadTool,
+  memoryRuleWriteTool,
+  readProjectFileTool,
+  askTool,
+  spawnSubagentTool,
+  todoWriteTool,
+  createTopicTool,
+  listTopicsTool,
+  memorySearchTool,
+  inspectReceiptTool,
+  writeProjectFileTool,
+  runProjectScriptTool,
+]);
+
+const { tools: replayTools, policyView: replayPolicyView } = defineToolSet([
+  dispatchWorkerTool,
+  inspectReceiptTool,
+  listTopicsTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  runProjectScriptTool,
+]);
 
 function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
   const ownsDb = options.ownsDb ?? !options.db;
@@ -39,147 +84,12 @@ function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions 
 }
 
 import {
-  getWorkspaceEngine,
-  listCheckpointsOp,
-  rewindCheckpointOp,
-} from "../workspace/workspace-engine.js";
-import { createCoworkerSessionOp, handoffSessionOp } from "./project-operations.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
-
-const { tools, policyView } = defineToolSet([
-  dispatchWorkerTool,
-  inspectReceiptTool,
-  listTopicsTool,
-  readProjectFileTool,
-  writeProjectFileTool,
-  runProjectScriptTool,
-]);
-
-interface WireMessage {
-  readonly role?: string;
-  readonly content?: unknown;
-  readonly tool_calls?: readonly unknown[];
-}
-
-interface WireBody {
-  readonly tools?: ReadonlyArray<{ type?: string; function?: { name?: string }; name?: string }>;
-  readonly messages?: readonly WireMessage[];
-}
-
-function readMsgText(msg: WireMessage | undefined): string {
-  if (!msg) return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .map((p) =>
-        typeof p === "object" && p && "text" in p
-          ? String((p as { text?: unknown }).text ?? "")
-          : "",
-      )
-      .join("");
-  }
-  return String(msg.content ?? "");
-}
-
-function makeSseStreamResponse(chunks: readonly Record<string, unknown>[]): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const lines = chunks.map(
-    (c) =>
-      `data: ${JSON.stringify({
-        id,
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "w4-replay-model",
-        choices: [
-          {
-            index: 0,
-            delta: c.delta ?? {},
-            finish_reason: c.finishReason ?? null,
-          },
-        ],
-      })}\n\n`,
-  );
-  lines.push("data: [DONE]\n\n");
-  return new Response(lines.join(""), {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-function sseTextResponse(text: string): Response {
-  return makeSseStreamResponse([
-    { delta: { role: "assistant" } },
-    { delta: { content: text } },
-    { delta: {}, finishReason: "stop" },
-  ]);
-}
-
-function sseToolCallsResponse(
-  calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>,
-): Response {
-  return makeSseStreamResponse([
-    { delta: { role: "assistant" } },
-    {
-      delta: {
-        tool_calls: calls.map((call, index) => ({
-          index,
-          id: `call_${randomUUID().slice(0, 8)}`,
-          type: "function",
-          function: { name: call.name, arguments: JSON.stringify(call.args) },
-        })),
-      },
-    },
-    { delta: {}, finishReason: "tool_calls" },
-  ]);
-}
-
-function makeLocalWorkspaceHooks(env: NodeJS.ProcessEnv): WorkspaceToolHooks {
-  return {
-    listProjectFiles: (_tid, wp) =>
-      isBoundWorkspaceDir(wp)
-        ? { ok: true, entries: listWorkspaceTree(wp) }
-        : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (_tid, wp, relPath, options) =>
-      isBoundWorkspaceDir(wp)
-        ? readWorkspaceFileRange(wp, relPath, options)
-        : { ok: false, code: "workspace_not_bound" },
-    writeProjectFile: (_tid, wp, relPath, content) =>
-      isBoundWorkspaceDir(wp)
-        ? writeWorkspaceFile(wp, relPath, content)
-        : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? editWorkspaceFile(wp, input.path, input)
-        : { ok: false, code: "workspace_not_bound" },
-    grepProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? grepWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    findProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? findWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    runProjectScript: async (wp, input) => {
-      const rootDir = input.executionRootDir ?? wp;
-      if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
-      const res = await runProjectScript({
-        rootDir,
-        command: input.command,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-        ...(input.readonlyMounts ? { readonlyMounts: input.readonlyMounts } : {}),
-        ...(input.activatedGlobalSkillDirs
-          ? { activatedGlobalSkillDirs: input.activatedGlobalSkillDirs }
-          : {}),
-        env,
-      });
-      const postExecTreeSha256 = computeManifestTreeSha256(scanWorkspaceManifest(rootDir));
-      return { ...res, postExecTreeSha256 };
-    },
-  };
-}
+  readWireMsgText as readMsgText,
+  sseText as sseTextResponse,
+  sseTools as sseToolCallsResponse,
+  type WireReq as WireBody,
+  type WireMsg as WireMessage,
+} from "./driver-test-fixture.js";
 
 function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string): void {
   let prev: string | null = null;
@@ -213,7 +123,32 @@ function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string):
   expect(wireMsgs.at(-1)?.role, `${label}: initial turn request must end on user`).toBe("user");
 }
 
-describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CAS inspect", () => {
+async function waitForThreadIdle(
+  fx: ReturnType<typeof createNarrowRuntimeContextFixture>,
+  threadId: string,
+): Promise<void> {
+  const isIdle = () =>
+    fx.store.transaction(() => {
+      const activeRun = fx.store.getActiveRunId(threadId);
+      const worker = fx.store.getWorkerSession(threadId);
+      return activeRun === null && worker?.workerState !== "running";
+    }, "BEGIN");
+  if (isIdle()) return;
+  const ac = new AbortController();
+  const cursor = fx.events.cursor();
+  try {
+    for await (const _evt of fx.events.follow(cursor, ac.signal)) {
+      if (isIdle()) {
+        ac.abort();
+        return;
+      }
+    }
+  } finally {
+    ac.abort();
+  }
+}
+
+describe("session-prompts prefix immutability, telemetry, orphan receipt replay & rolling handoff", () => {
   const tempDirs: string[] = [];
   const fixtures: Array<ReturnType<typeof createNarrowRuntimeContextFixture>> = [];
 
@@ -223,6 +158,286 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
       const dir = tempDirs.pop();
       if (dir) rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("sorts Position-0 tool bindings deterministically and strips write/coworker-only tools for readonly, depth-2, and scout roles", () => {
+    const secTools = bindSecretaryTools(promptTools, {});
+    const secNames = secTools.map((t) => t.name);
+    expect(secNames).toEqual([...secNames].sort((a, b) => a.localeCompare(b)));
+    expect(secNames).not.toContain("read_project_file");
+    expect(secNames).not.toContain("memory_read");
+
+    const registry = createTopicCapabilityRegistry(
+      () => [...CAPABILITY_PACK_IDS],
+      promptPolicyView,
+    );
+    const fullTools = bindWorkerToolsForTopic(
+      promptTools,
+      "top_1",
+      registry,
+      {},
+      {
+        sessionKind: "coworker",
+        agentType: "general",
+      },
+    );
+    const fullNames = fullTools.map((t) => t.name);
+    expect(fullNames).toEqual([...fullNames].sort((a, b) => a.localeCompare(b)));
+    expect(fullNames).toContain("todo_write");
+    expect(fullNames).toContain("memory_rule_write");
+    expect(fullNames).toContain("spawn_subagent");
+
+    const scoutNames = bindWorkerToolsForTopic(
+      promptTools,
+      "top_1",
+      registry,
+      {},
+      {
+        sessionKind: "coworker",
+        agentType: "scout",
+        sandboxMode: "readonly_shared",
+      },
+    ).map((t) => t.name);
+    expect(scoutNames).not.toContain("todo_write");
+    expect(scoutNames).not.toContain("memory_rule_write");
+    expect(scoutNames.every((n) => promptPolicyView.get(n)?.risk !== "write")).toBe(true);
+
+    const depth2Names = bindWorkerToolsForTopic(
+      promptTools,
+      "top_1",
+      registry,
+      {},
+      {
+        sessionKind: "subagent",
+        callerDepth: 2,
+      },
+    ).map((t) => t.name);
+    expect(depth2Names).not.toContain("spawn_subagent");
+    expect(depth2Names).not.toContain("ask");
+    expect(depth2Names).not.toContain("todo_write");
+  });
+
+  it("keeps Position-1 system prompt and Position-2 frozen rules/memory byte-identical across topic renames, turns, and stripped <think> blocks", () => {
+    const hardRules = {
+      global: [
+        {
+          id: "mem_g1",
+          scope: "global" as const,
+          topicId: null,
+          kind: "rule" as const,
+          summary: "Always run verification scripts",
+          detail: "Run tests before finishing.",
+          source: "owner" as const,
+          originMessageId: null,
+          status: "active" as const,
+          supersededBy: null,
+          updatedAt: "2026-12-16T00:00:00.000Z",
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+      topic: [],
+    };
+    const history: Message[] = [
+      {
+        id: "m1",
+        author: "user",
+        senderKind: "user",
+        text: "Inspect parser",
+        createdAt: "2026-12-16T00:01:00.000Z",
+      },
+      {
+        id: "m2",
+        author: "assistant",
+        senderKind: "coworker",
+        runId: "run_1",
+        text: "<think>long internal chain of thought that must occupy 0 history tokens</think>Parser inspected.",
+        thinkingText: "long internal chain of thought that must occupy 0 history tokens",
+        createdAt: "2026-12-16T00:02:00.000Z",
+      },
+    ];
+
+    const turnA = buildWorkerUserPrompt({
+      history,
+      hardRules,
+      currentTask: "First delegated step",
+      topicMeta: {
+        topicId: "top_1",
+        topicTitle: "Initial Title",
+        workerName: "Worker-A",
+        isHumanTurn: false,
+      },
+      systemPrompt: WORKER_SYSTEM_PROMPT,
+      tools: [],
+      contextWindow: 128_000,
+    });
+
+    const turnB = buildWorkerUserPrompt({
+      history,
+      hardRules,
+      currentTask: "Direct human follow-up after rename",
+      recentCheckpoints: [
+        {
+          id: "cp_1",
+          stage: "edit",
+          kind: "pre_write",
+          intentSummary: "Updated parser",
+          decisionNotes: "",
+          files: ["src/parser.ts"],
+          createdAt: "2026-12-16T00:03:00.000Z",
+        },
+      ],
+      topicMeta: {
+        topicId: "top_1",
+        topicTitle: "Renamed Topic Title",
+        workerName: "Worker-Renamed",
+        isHumanTurn: true,
+      },
+      systemPrompt: WORKER_SYSTEM_PROMPT,
+      tools: [],
+      contextWindow: 128_000,
+    });
+
+    expect(JSON.stringify(turnA.historyMessages.slice(0, 2))).toBe(
+      JSON.stringify(turnB.historyMessages.slice(0, 2)),
+    );
+    const serializedHistory = JSON.stringify(turnA.historyMessages);
+    expect(serializedHistory).not.toContain("long internal chain of thought");
+    expect(serializedHistory).toContain("Parser inspected.");
+  });
+
+  it("hydrates CAS image attachments, prioritizes active workflows when >16 topics exist, and computes additive context telemetry", () => {
+    const sha = "a".repeat(64);
+    const pngBytes = new Uint8Array([137, 80, 78, 71]);
+    const inMemoryCas = {
+      get: (id: string) =>
+        id === sha
+          ? {
+              mimeType: "image/png" as const,
+              bytes: pngBytes,
+            }
+          : null,
+    };
+
+    const hydratedVision = hydrateUserMessageContent(`Check screenshot [attachment: ${sha}]`, {
+      supportsVision: true,
+      attachmentCas: inMemoryCas,
+    });
+    expect(hydratedVision.length).toBe(2);
+    expect(hydratedVision[1]?.type).toBe("image");
+
+    const hydratedBlind = hydrateUserMessageContent(`Check screenshot [attachment: ${sha}]`, {
+      supportsVision: false,
+      attachmentCas: inMemoryCas,
+    });
+    expect(hydratedBlind.length).toBe(1);
+    expect(hydratedBlind[0]?.type === "text" && hydratedBlind[0].text).toContain(
+      "omitted (vision disabled or missing)",
+    );
+
+    const topics = Array.from({ length: 18 }, (_, idx) => ({
+      topicId: `top_${idx + 1}`,
+      title: `Topic ${idx + 1}`,
+      openAttentionCount: 0,
+      workers:
+        idx === 0
+          ? [
+              {
+                workerSessionId: "ws_1",
+                name: "General",
+                state: "done" as const,
+                verificationStatus: "passed" as const,
+                treeVerified: true,
+                latestReceiptOneLiner: null,
+              },
+            ]
+          : [],
+      workflows:
+        idx === 17
+          ? [
+              {
+                workflowRunId: "wf_18",
+                title: "Verify Pipeline",
+                presetId: "verify-fix-loop",
+                status: "running" as const,
+                stoppedByUser: false,
+              },
+            ]
+          : [],
+    }));
+    const situation: DeskSituationSnapshot = { openAttentionCount: 0, topics };
+    const rendered = PromptSegments.buildSituationXml(situation);
+    expect(rendered.xml).toContain('workflow id="wf_18"');
+    expect(rendered.xml).toContain("<topic-index>");
+
+    const secHistory: Message[] = [
+      {
+        id: "sec-m1",
+        author: "user",
+        senderKind: "user",
+        text: "你好",
+        createdAt: "2026-12-16T00:00:00.000Z",
+      },
+      {
+        id: "sec-m2",
+        author: "assistant",
+        senderKind: "secretary",
+        runId: "sec-r1",
+        thinkingText: null,
+        text: "收到，已记录。",
+        createdAt: "2026-12-16T00:00:01.000Z",
+      },
+    ];
+    const secPrompt = buildSecretaryUserPrompt({
+      history: secHistory,
+      situation,
+      currentText: "请汇总现状",
+      systemPrompt: SECRETARY_SYSTEM_PROMPT,
+      tools: [],
+      contextWindow: 128_000,
+    });
+    expect(secPrompt.historyMessages.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(secPrompt.historyMessages[0])).toContain("你好");
+    const sitIdx = secPrompt.promptMessage.indexOf("<desk-situation");
+    const reqIdx = secPrompt.promptMessage.indexOf("<request>");
+    expect(sitIdx).toBeGreaterThanOrEqual(0);
+    expect(reqIdx).toBeGreaterThan(sitIdx);
+    expect(
+      formatDeskDispatchEnvelope({
+        topicId: "top_1",
+        topicTitle: "Topic 1",
+        workerSessionId: "ws_1",
+        brief: "Run check",
+        prompt: "Check repo",
+      }),
+    ).toContain("ws_1");
+
+    const registry = createTopicCapabilityRegistry(() => ["project_fs"], promptPolicyView);
+    const telemetry = buildContextWindowTelemetry({
+      tools: promptTools,
+      env: { OPENAI_CONTEXT_WINDOW: "64000", OPENAI_MODEL: "gpt-unit" },
+      capabilityRegistry: registry,
+      collected: {
+        current: {
+          kind: "dispatcher",
+          threadId: "secretary",
+          name: "秘书",
+          sessionKind: "secretary",
+          topicId: null,
+          topicTitle: null,
+          situation,
+          hardRules: { global: [], topic: [] },
+          handoffSummary: null,
+          history: [],
+          hasActiveRun: false,
+          rollThresholdTokens: 48_000,
+        },
+        peers: [],
+      },
+    });
+    expect(telemetry.contextWindow).toBe(64_000);
+    const segmentSum = telemetry.segments.reduce((acc, s) => acc + s.tokens, 0);
+    expect(telemetry.usedTokens).toBe(segmentSum);
+    expect(telemetry.remainingTokens).toBe(64_000 - telemetry.usedTokens);
   });
 
   it("replays orphan receipts from a 429-interrupted run without fake assistant rows, cuts rewound dirty receipts, anchors #r_ in handoff summary for CAS inspect_receipt, and keeps 0% WORKER_SYSTEM_PROMPT drift", async () => {
@@ -256,15 +471,15 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     let engine!: ReturnType<typeof createSessionTurnEngine>;
-    const workspaceHooks = makeLocalWorkspaceHooks(env);
+    const workspaceHooks = createWorkspaceHooks(env);
     const capabilityRegistry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopicCapabilityPackIds(tid),
-      policyView,
+      replayPolicyView,
     );
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry,
-      tools,
+      tools: replayTools,
       workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({
@@ -474,7 +689,7 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
         autoDispatch: true,
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
       });
-      const w4Created = createCoworkerSessionOp(fx.ctx, {
+      const w4Created = fx.ctx.createCoworkerSession({
         topicId: topic4.id,
         name: "W4-专员",
       });
@@ -482,7 +697,6 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
       if (w4Created.status !== 201) return;
       const worker4Id = w4Created.data.id;
 
-      // 4a. 429 mid-turn failure + Secretary retryBudget="1" same-text continuation
       const start429 = await engine.sendMessage("secretary", {
         submissionId: randomUUID(),
         topicId: topic4.id,
@@ -511,7 +725,6 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
       expect(/\[receipt #r_[a-zA-Z0-9]+_3\b/.test(retryWireStr)).toBe(false);
       expect(retryWireStr).toContain("[本轮执行中断，以上为已落盘工具回执。]");
 
-      // 4b. Baseline checkpoint -> failed dirty Run 3 -> rewindCheckpoint(files_and_context)
       const cpsRes = listCheckpointsOp(fx.ctx, topic4.id);
       expect(cpsRes.status).toBe(200);
       if (cpsRes.status !== 200) return;
@@ -557,8 +770,7 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
       expect(afterRewindStr).toContain("partial-429.txt");
       expect(afterRewindStr).not.toContain("rewound-dirty.txt");
 
-      // 4c. Rolling handoff compaction -> summary anchors & post-boundary CAS inspect_receipt
-      const handoffRes = handoffSessionOp(fx.ctx, worker4Id, "验证失败回执锚点归档与边界剔除");
+      const handoffRes = fx.ctx.handoffSession(worker4Id, "验证失败回执锚点归档与边界剔除");
       expect(handoffRes.status).toBe(200);
       if (handoffRes.status !== 200) return;
       expect(handoffRes.data.rolled).toBe(true);
@@ -586,5 +798,97 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("rolls worker session in-place preserving workerSessionId and retains owner hard rules + cumulative archived counts across 3 consecutive threshold rolls", async () => {
+    const echoDriver: AgentTurnDriver = {
+      getPaidLlmCallCount: () => 0,
+      executeTurn: async (req) => {
+        const text = req.promptSpec.inputText;
+        return makeCompletedTurnResult(`已记录会话内容：${text.slice(0, 36)}`);
+      },
+    };
+
+    let drainFn: ((targetThreadId?: string) => void) | undefined;
+    const fx = createNarrowRuntimeContextFixture({
+      driver: echoDriver,
+      env: {
+        SESSION_ROLL_TOKENS: "120",
+      },
+      onDrainMailbox: (targetThreadId) => drainFn?.(targetThreadId),
+    });
+    fixtures.push(fx);
+    const engine = createSessionTurnEngine(fx.ctx);
+    drainFn = (targetThreadId) => engine.drainMailbox(targetThreadId);
+
+    const topic = fx.ctx.createTopic({
+      title: "Rolling Handoff Topic",
+      autoDispatch: false,
+    });
+
+    const createdA = fx.ctx.createCoworkerSession({
+      topicId: topic.id,
+      name: "原地交接同事",
+    });
+    expect(createdA.status).toBe(201);
+    if (createdA.status !== 201) return;
+    const workerAId = createdA.data.id;
+
+    const seedSend = await engine.sendMessage(workerAId, {
+      submissionId: randomUUID(),
+      text: "初始化任务上下文并落定阶段锚点",
+    });
+    expect(seedSend.status).toBe(200);
+    await waitForThreadIdle(fx, workerAId);
+
+    const handoffRes = fx.ctx.handoffSession(workerAId, "kernel continue-as-new verification");
+    expect(handoffRes.status).toBe(200);
+    if (handoffRes.status !== 200) return;
+    expect(handoffRes.data.rolled).toBe(true);
+    expect(handoffRes.data.previousSessionId).toBe(workerAId);
+    expect(handoffRes.data.activeSessionId).toBe(workerAId);
+    expect((handoffRes.data.handoffSummary ?? "").length).toBeGreaterThan(0);
+
+    const createdB = fx.ctx.createCoworkerSession({
+      topicId: topic.id,
+      name: "长会话滚动交接验证",
+    });
+    expect(createdB.status).toBe(201);
+    if (createdB.status !== 201) return;
+    expect(createdB.data.sessionKind).toBe("coworker");
+    const sessionId = createdB.data.id;
+    let prevSummary = createdB.data.handoffSummary ?? null;
+
+    const sendAndExpectRoll = async (text: string) => {
+      const res = await engine.sendMessage(sessionId, {
+        submissionId: randomUUID(),
+        topicId: topic.id,
+        text,
+      });
+      expect(res.status).toBe(200);
+      await waitForThreadIdle(fx, sessionId);
+      const updated = fx.store.transaction(() => fx.store.getWorkerSession(sessionId), "BEGIN");
+      expect(updated?.id).toBe(sessionId);
+      expect(updated?.handoffSummary).not.toBeNull();
+      expect(updated?.handoffSummary).not.toBe(prevSummary);
+      prevSummary = updated?.handoffSummary ?? null;
+      return updated?.handoffSummary ?? "";
+    };
+
+    const summary1 = await sendAndExpectRoll(
+      `硬性规则：严禁删除生产表，必须保留P99基线。${"初始背景材料。".repeat(20)}`,
+    );
+    expect(summary1).toContain("严禁删除生产表");
+
+    const summary2 = await sendAndExpectRoll(
+      `第二轮常规推进讨论：${"这是用于触发第二轮滚动交接的常规沟通记录。".repeat(16)}`,
+    );
+    expect(summary2).toContain("严禁删除生产表");
+
+    const summary3 = await sendAndExpectRoll(
+      `第三轮常规推进讨论：${"这是用于触发第三轮滚动交接的常规沟通记录。".repeat(16)}`,
+    );
+    expect(summary3).toContain("严禁删除生产表");
+    expect(/(?:滚动|历史|rolled|归档).*\d+|\d+\s*(?:条|messages?)/i.test(summary3)).toBe(true);
   });
 });

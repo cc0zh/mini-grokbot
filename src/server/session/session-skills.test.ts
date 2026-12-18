@@ -13,7 +13,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
-import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { dispatchWorkerTool } from "../tools/control-tools.js";
 import { runProjectScript } from "../tools/project-exec.js";
@@ -23,18 +22,8 @@ import {
   spawnSubagentTool,
   todoWriteTool,
 } from "../tools/worker-session-tools.js";
-import {
-  computeManifestTreeSha256,
-  editWorkspaceFile,
-  isBoundWorkspaceDir,
-  listWorkspaceTree,
-  readWorkspaceFileRange,
-  scanWorkspaceManifest,
-  writeWorkspaceFile,
-} from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
+import { createAgentTurnDriver, createWorkspaceHooks } from "./session-driver.js";
 import {
   type DiscoveredSkillMeta,
   expandLeadingSkillsForPrompt,
@@ -43,7 +32,6 @@ import {
   SkillSessionManager,
 } from "./session-skills.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import { settleSubagentTurnOp } from "./subagent-operations.js";
 
 const { tools, policyView } = defineToolSet([
   dispatchWorkerTool,
@@ -52,16 +40,15 @@ const { tools, policyView } = defineToolSet([
   todoWriteTool,
 ]);
 
-interface WireMsg {
-  readonly role?: string;
-  readonly content?: unknown;
-  readonly tool_calls?: readonly unknown[];
-}
-
-interface WireReq {
-  readonly tools?: ReadonlyArray<{ type?: string; name?: string; function?: { name?: string } }>;
-  readonly messages?: readonly WireMsg[];
-}
+import {
+  extractLastUserDecoded,
+  extractLastUserRaw,
+  getCurrentTurnToolMessages,
+  readWireMsgText as readMsgText,
+  sseText,
+  sseTools,
+  type WireReq,
+} from "./driver-test-fixture.js";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -73,100 +60,11 @@ function makeRng(seed: number): () => number {
   };
 }
 
-function readMsgText(msg: WireMsg | undefined): string {
-  if (!msg) return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .map((p) =>
-        typeof p === "object" && p && "text" in p
-          ? String((p as { text?: unknown }).text ?? "")
-          : "",
-      )
-      .join("");
-  }
-  return String(msg.content ?? "");
-}
-
-function extractLastUserRaw(messages: readonly WireMsg[]): string {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  return idx >= 0 ? readMsgText(messages[idx]) : "";
-}
-
-function extractLastUserDecoded(messages: readonly WireMsg[]): string {
-  const raw = extractLastUserRaw(messages);
-  const histIdx = raw.lastIndexOf("</history>");
-  const tail = histIdx >= 0 ? raw.slice(histIdx + "</history>".length) : raw;
-  return tail
-    .trim()
-    .replaceAll("&quot;", '"')
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
-}
-
-function getCurrentTurnToolMessages(messages: readonly WireMsg[]): WireMsg[] {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  return (idx >= 0 ? messages.slice(idx + 1) : messages).filter((m) => m.role === "tool");
-}
-
 function getToolNames(req: WireReq): string[] {
   return (req.tools ?? [])
     .map((t) => (t.type === "function" ? t.function?.name : t.name) ?? "")
     .filter(Boolean);
 }
-
-function sseResponse(
-  chunks: ReadonlyArray<{ delta: Record<string, unknown>; finishReason: string | null }>,
-): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const body = chunks
-    .map(
-      (c) =>
-        `data: ${JSON.stringify({
-          id,
-          object: "chat.completion.chunk",
-          created: 1,
-          model: "skill-sessions-model",
-          choices: [{ index: 0, delta: c.delta, finish_reason: c.finishReason }],
-        })}\n\n`,
-    )
-    .join("");
-  return new Response(`${body}data: [DONE]\n\n`, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-const sseText = (text: string) =>
-  sseResponse([
-    { delta: { role: "assistant" }, finishReason: null },
-    { delta: { content: text }, finishReason: null },
-    { delta: {}, finishReason: "stop" },
-  ]);
-
-const sseTools = (
-  calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>,
-) =>
-  sseResponse([
-    {
-      delta: {
-        role: "assistant",
-        tool_calls: calls.map((c, index) => ({
-          index,
-          id: `call_${index}_${randomUUID().slice(0, 6)}`,
-          type: "function",
-          function: { name: c.name, arguments: JSON.stringify(c.args) },
-        })),
-      },
-      finishReason: null,
-    },
-    { delta: {}, finishReason: "tool_calls" },
-  ]);
 
 function writeSkillFile(
   rootDir: string,
@@ -213,8 +111,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
   it("loads all built-in skills cleanly (<= 60 lines each), parses YAML frontmatter variants, and enforces leading /skill: & MAX_NODE_SKILLS", () => {
     const builtinMgr = new SkillSessionManager({ globalSkillsDir: null });
     const builtinLoaded =
-      builtinMgr.prepareControlTurn({ threadId: "builtin-check", workspaceRoots: [] })
-        .loadedSkills ?? [];
+      builtinMgr.prepareControlTurn({
+        threadId: "builtin-check",
+        workspaceRoots: [],
+      }).loadedSkills ?? [];
     expect(builtinLoaded.length).toBeGreaterThanOrEqual(6);
     for (const skill of builtinLoaded) {
       expect(readFileSync(skill.skillFilePath, "utf8").split(/\r?\n/).length).toBeLessThanOrEqual(
@@ -242,10 +142,22 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
 
     for (const bad of [
       { raw: "# Missing delimiter", code: "missing_frontmatter" },
-      { raw: "---\nname: unclosed\ndescription: oops", code: "malformed_frontmatter" },
-      { raw: '---\nname: "unclosed\ndescription: ok\n---', code: "malformed_frontmatter" },
-      { raw: "---\n  bad_indent: 1\ndescription: ok\n---", code: "malformed_frontmatter" },
-      { raw: "---\nname: Invalid Uppercase\ndescription: ok\n---", code: "invalid_name" },
+      {
+        raw: "---\nname: unclosed\ndescription: oops",
+        code: "malformed_frontmatter",
+      },
+      {
+        raw: '---\nname: "unclosed\ndescription: ok\n---',
+        code: "malformed_frontmatter",
+      },
+      {
+        raw: "---\n  bad_indent: 1\ndescription: ok\n---",
+        code: "malformed_frontmatter",
+      },
+      {
+        raw: "---\nname: Invalid Uppercase\ndescription: ok\n---",
+        code: "invalid_name",
+      },
       { raw: "---\nname: valid-name\n---", code: "missing_description" },
     ]) {
       const res = SkillPolicy.parseSkillFrontmatter(bad.raw, "fallback");
@@ -284,7 +196,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       const perm = [...sameName].sort(() => rng() - 0.5);
       const merged = SkillPolicy.buildSkillCatalog(perm);
       expect(merged.skills).toHaveLength(1);
-      expect(merged.skills[0]).toMatchObject({ origin: "repo", description: "repo version" });
+      expect(merged.skills[0]).toMatchObject({
+        origin: "repo",
+        description: "repo version",
+      });
     }
 
     const builtinDir = makeTempDir("mgb-skill-builtin-");
@@ -327,7 +242,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       globalSkillsDir: globalDir,
       builtinSkillsDir: builtinDir,
     });
-    const cp = mgr.prepareControlTurn({ threadId: "cp-1", workspaceRoots: [wsRoot] });
+    const cp = mgr.prepareControlTurn({
+      threadId: "cp-1",
+      workspaceRoots: [wsRoot],
+    });
     const cpSkills = cp.loadedSkills ?? [];
     expect(cpSkills.filter((s) => s.name === "collide-skill")).toMatchObject([
       { origin: "repo", description: "Repo collide desc" },
@@ -386,7 +304,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     const capped = new SkillSessionManager({
       globalSkillsDir: budgetGlobalDir,
       builtinSkillsDir: null,
-    }).prepareControlTurn({ threadId: "budget-cp", workspaceRoots: [budgetWsRoot] });
+    }).prepareControlTurn({
+      threadId: "budget-cp",
+      workspaceRoots: [budgetWsRoot],
+    });
     const cappedXml = capped.availableSkillsXml ?? "";
     expect(estimateTextTokens(cappedXml)).toBeLessThanOrEqual(
       SkillPolicy.DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
@@ -419,7 +340,9 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       "Global script runner pack",
       `Follow references/guide.md\n${"X".repeat(SkillPolicy.MAX_SKILL_BODY_CHARS + 600)}`,
     );
-    mkdirSync(path.join(skillDir, "references", "node_modules", "pkg"), { recursive: true });
+    mkdirSync(path.join(skillDir, "references", "node_modules", "pkg"), {
+      recursive: true,
+    });
     mkdirSync(path.join(skillDir, "scripts"), { recursive: true });
     writeFileSync(path.join(skillDir, "references", "guide.md"), "# Guide Content V1", "utf8");
     writeFileSync(path.join(skillDir, "references", ".hidden.md"), "hidden", "utf8");
@@ -445,7 +368,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       process.platform === "win32" ? "junction" : "dir",
     );
 
-    const mgr = new SkillSessionManager({ globalSkillsDir: globalDir, builtinSkillsDir: null });
+    const mgr = new SkillSessionManager({
+      globalSkillsDir: globalDir,
+      builtinSkillsDir: null,
+    });
     const turnState = mgr.prepareDataTurn({
       threadId: "runner-w",
       executionRootDir: wsRoot,
@@ -485,7 +411,11 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       resourcePath: "references/guide.md",
       activatedGlobalSkillDirs: activated,
     });
-    expect(resOk).toMatchObject({ ok: true, mode: "resource", content: "# Guide Content V1" });
+    expect(resOk).toMatchObject({
+      ok: true,
+      mode: "resource",
+      content: "# Guide Content V1",
+    });
 
     for (const [badPath, expectedCode] of [
       ["../outside/secret.txt", "invalid_resource_path"],
@@ -638,53 +568,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       DESK_LLM_RETRY_BASE_MS: "0",
     };
 
-    const workspaceHooks: WorkspaceToolHooks = {
-      listProjectFiles: (_tid, wp) =>
-        isBoundWorkspaceDir(wp)
-          ? { ok: true, entries: listWorkspaceTree(wp) }
-          : { ok: false, code: "workspace_not_bound" },
-      readProjectFile: (_tid, wp, relPath, options) =>
-        isBoundWorkspaceDir(wp)
-          ? readWorkspaceFileRange(wp, relPath, options)
-          : { ok: false, code: "workspace_not_bound" },
-      writeProjectFile: (_tid, wp, relPath, content) =>
-        isBoundWorkspaceDir(wp)
-          ? writeWorkspaceFile(wp, relPath, content)
-          : { ok: false, code: "workspace_not_bound" },
-      editProjectFile: (_tid, wp, input) =>
-        isBoundWorkspaceDir(wp)
-          ? editWorkspaceFile(wp, input.path, input)
-          : { ok: false, code: "workspace_not_bound" },
-      grepProjectFiles: (_tid, wp, input) =>
-        isBoundWorkspaceDir(wp)
-          ? grepWorkspaceFiles(wp, input)
-          : { ok: false, code: "workspace_not_bound" },
-      findProjectFiles: (_tid, wp, input) =>
-        isBoundWorkspaceDir(wp)
-          ? findWorkspaceFiles(wp, input)
-          : { ok: false, code: "workspace_not_bound" },
-      runProjectScript: async (wp, input) => {
-        const rootDir = input.executionRootDir ?? wp;
-        if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
-        const res = await runProjectScript({
-          rootDir,
-          command: input.command,
-          ...(input.args ? { args: input.args } : {}),
-          ...(input.cwd ? { cwd: input.cwd } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-          ...(input.signal ? { signal: input.signal } : {}),
-          ...(input.readonlyMounts ? { readonlyMounts: input.readonlyMounts } : {}),
-          ...(input.activatedGlobalSkillDirs
-            ? { activatedGlobalSkillDirs: input.activatedGlobalSkillDirs }
-            : {}),
-          env,
-        });
-        return {
-          ...res,
-          postExecTreeSha256: computeManifestTreeSha256(scanWorkspaceManifest(rootDir)),
-        };
-      },
-    };
+    const workspaceHooks = createWorkspaceHooks(env);
 
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     let engine!: ReturnType<typeof createSessionTurnEngine>;
@@ -875,7 +759,9 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
           return sseTools([
             {
               name: "todo_write",
-              args: { todos: [{ id: "t1", text: "旧任务残留进行中", status: "in_progress" }] },
+              args: {
+                todos: [{ id: "t1", text: "旧任务残留进行中", status: "in_progress" }],
+              },
             },
           ]);
         }
@@ -905,7 +791,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),
       onTurnSettled: async (threadId, status) => {
-        await settleSubagentTurnOp(fx.ctx, threadId, status);
+        await fx.ctx.settleSubagentTurn(threadId, status);
       },
     });
     fixtures.push(fx);
@@ -982,7 +868,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       name: "ChainWorker",
     });
     const rawChainInput = "/skill:skill-a /skill:skill-b 请完成双技能核查";
-    await engine.sendMessage(chainWorker.id, { submissionId: randomUUID(), text: rawChainInput });
+    await engine.sendMessage(chainWorker.id, {
+      submissionId: randomUUID(),
+      text: rawChainInput,
+    });
     await waitThreadIdle(chainWorker.id);
 
     expect(chainedTurnPos2).toContain("<available_skills>");

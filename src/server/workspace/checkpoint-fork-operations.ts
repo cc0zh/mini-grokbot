@@ -6,9 +6,13 @@ import type {
   DeskForkCheckpointResponse,
   DeskPromoteForkResponse,
 } from "../../shared/http.js";
+import type { RunOwnerKind } from "../../shared/session-protocol.js";
 import type { Checkpoint, ForkPromoteStrategy } from "../../shared/workspace-protocol.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
+import type { MemoryStore } from "../memory/memory.js";
+import type { SessionStore } from "../session/session-store.js";
+import type { SessionEnvironment } from "../session/session-types.js";
 import { teardownCoworkerLifecycleOp } from "../session/worker-lifecycle.js";
 import {
   commitPreparedCheckpoint,
@@ -25,6 +29,7 @@ import {
   teardownSandboxDirsSafe,
 } from "./snapshot-operations.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
+import type { SnapshotStore } from "./snapshot-store.js";
 import { scanWorkspaceManifest } from "./workspace-fs.js";
 import { materializeCowSandbox, persistSandboxBlobs } from "./workspace-stage.js";
 
@@ -55,7 +60,7 @@ function resolveForkAgentType(
 }
 
 export function settleForkedCoworkerTurnOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
+  ctx: { readonly store: SessionStore; readonly snapshots?: SnapshotStore | undefined },
   threadId: string,
 ): boolean {
   if (!ctx.snapshots) return false;
@@ -85,10 +90,18 @@ export function settleForkedCoworkerTurnOp(
 }
 
 export function forkCheckpointOp(
-  ctx: Pick<
-    DeskRuntimeContext,
-    "store" | "snapshots" | "env" | "emitUpdate" | "runGuarded" | "spawnDelegatedTurn"
-  >,
+  ctx: {
+    readonly store: SessionStore;
+    readonly snapshots?: SnapshotStore | undefined;
+    readonly env: SessionEnvironment;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+    runGuarded(label: string, fn: () => Promise<unknown>): void;
+    spawnDelegatedTurn(
+      workerSessionId: string,
+      task: string,
+      ownerKind?: RunOwnerKind,
+    ): Promise<void>;
+  },
   input: ForkCheckpointInput,
 ):
   | { status: 200; data: DeskForkCheckpointResponse }
@@ -254,7 +267,13 @@ export function forkCheckpointOp(
 }
 
 export function promoteForkOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "memory" | "snapshots" | "isClosed" | "emitUpdate">,
+  ctx: {
+    readonly store: SessionStore;
+    readonly memory?: MemoryStore | undefined;
+    readonly snapshots?: SnapshotStore | undefined;
+    isClosed(): boolean;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+  },
   input: PromoteForkInput,
 ):
   | { status: 200; data: DeskPromoteForkResponse }
