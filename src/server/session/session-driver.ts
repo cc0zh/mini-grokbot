@@ -21,6 +21,7 @@ import type { AttachmentCasStore } from "../infra/attachment-cas.js";
 import { isTreeHashExecTool } from "../infra/exec-argv.js";
 import {
   createTurnThinkSplitter,
+  isTransientLlmStreamError,
   type LlmStreamRetryPolicy,
   resolveLlmStreamRetryPolicyFromEnv,
   wrapStreamFnWithTransientRetry,
@@ -1337,7 +1338,9 @@ export function createAgentTurnDriver({
           const msg = loopResult.errorMessage ?? loopResult.status;
           return {
             ok: false,
-            errorKind: MemoryCompactionPrompt.isTransientError(msg) ? "transient_network" : "fatal",
+            errorKind: isTransientLlmStreamError(msg, loopResult.status)
+              ? "transient_network"
+              : "fatal",
             errorMessage: msg,
           };
         }
@@ -1361,7 +1364,7 @@ export function createAgentTurnDriver({
         const msg = error instanceof Error ? error.message : String(error);
         return {
           ok: false,
-          errorKind: MemoryCompactionPrompt.isTransientError(msg) ? "transient_network" : "fatal",
+          errorKind: isTransientLlmStreamError(msg) ? "transient_network" : "fatal",
           errorMessage: msg,
         };
       }

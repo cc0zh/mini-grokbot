@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { listTraceFilesInDir, replayTraceBundle } from "./verify/trace-replay-engine.mjs";
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -187,52 +188,43 @@ function cmdPromote(filePath, caseSlug) {
   );
 }
 
-function parseCliArgs(argv) {
-  const args = argv[0] === "--" ? argv.slice(1) : argv;
-  const sub = args[0];
-  const rest = args.slice(1);
-  const flags = {
-    dir: undefined,
-    name: undefined,
-    realTiming: false,
-    realExec: false,
-  };
-  const positional = [];
-  for (let i = 0; i < rest.length; i += 1) {
-    const tok = rest[i];
-    if (tok === "--dir") {
-      flags.dir = rest[++i];
-    } else if (tok === "--name") {
-      flags.name = rest[++i];
-    } else if (tok === "--real-timing") {
-      flags.realTiming = true;
-    } else if (tok === "--real-exec") {
-      flags.realExec = true;
-    } else {
-      positional.push(tok);
-    }
-  }
-  return { sub, positional, flags };
-}
-
 async function main() {
-  const { sub, positional, flags } = parseCliArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const [sub, ...args] = argv[0] === "--" ? argv.slice(1) : argv;
+  const options = {
+    dir: { type: "string" },
+    name: { type: "string" },
+    "real-timing": { type: "boolean" },
+    "real-exec": { type: "boolean" },
+  };
+  const { values, tokens } = parseArgs({ args, options, strict: false, tokens: true });
+  // Unrecognized options historically count as trace names, including names starting with "-".
+  const input = tokens.find(
+    (t) => t.kind === "positional" || (t.kind === "option" && !Object.hasOwn(options, t.name)),
+  );
+  const trace = input && args[input.index];
+  const flags = {
+    dir: typeof values.dir === "string" ? values.dir : undefined,
+    name: typeof values.name === "string" ? values.name : undefined,
+    realTiming: values["real-timing"] === true,
+    realExec: values["real-exec"] === true,
+  };
   const traceDir = resolveDefaultTraceDir(flags.dir);
 
   if (sub === "list") {
     cmdList(traceDir);
     return;
   }
-  if (sub === "inspect" && positional[0]) {
-    cmdInspect(resolveTraceInput(positional[0], traceDir));
+  if (sub === "inspect" && trace) {
+    cmdInspect(resolveTraceInput(trace, traceDir));
     return;
   }
-  if (sub === "replay" && positional[0]) {
-    await cmdReplay(resolveTraceInput(positional[0], traceDir), flags);
+  if (sub === "replay" && trace) {
+    await cmdReplay(resolveTraceInput(trace, traceDir), flags);
     return;
   }
-  if (sub === "promote" && positional[0]) {
-    cmdPromote(resolveTraceInput(positional[0], traceDir), flags.name);
+  if (sub === "promote" && trace) {
+    cmdPromote(resolveTraceInput(trace, traceDir), flags.name);
     return;
   }
 

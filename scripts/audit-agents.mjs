@@ -6,10 +6,11 @@ const claude = new URL("CLAUDE.md", root);
 
 function auditVersions() {
   const manifest = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+  const piVersion = "1.10.0";
   for (const name of ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai"]) {
-    if (manifest.dependencies?.[name] !== "1.7.0") {
+    if (manifest.dependencies?.[name] !== piVersion) {
       throw new Error(
-        `package.json: set dependencies[${JSON.stringify(name)}] to exactly "1.7.0" (got ${JSON.stringify(manifest.dependencies?.[name])})`,
+        `package.json: set dependencies[${JSON.stringify(name)}] to exactly "${piVersion}" (got ${JSON.stringify(manifest.dependencies?.[name])})`,
       );
     }
   }

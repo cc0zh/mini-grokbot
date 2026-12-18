@@ -29,6 +29,12 @@ export function stmt(db: DatabaseSync, sql: string): StatementSync {
   return prepared;
 }
 
+export function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName),
+  );
+}
+
 export function sqlEnumList(values: readonly string[]): string {
   if (values.length === 0) {
     throw new Error("sqlEnumList requires at least one enum value");

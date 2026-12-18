@@ -19,6 +19,38 @@ async function closeServer(srv: Server): Promise<void> {
 }
 
 describe("web-tools", () => {
+  it("reads the final multiline Exa event after comments and invalid data without a blank terminator", async () => {
+    const server = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": ping\r\ndata: not-json\r\n\r\ndata: null\r\r");
+      res.write('event: message\r\ndata: {"jsonrpc":"2.0", "id":1,\r\n');
+      const text = "Title: 检索结果\nURL: https://example.com/sse\nText: 第一段";
+      res.end(`data: "result":{"content":[${JSON.stringify({ text })}]}}`);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const { port } = server.address() as AddressInfo;
+      const provider = createWebCapabilityProvider(
+        {},
+        {
+          exaEndpoint: `http://127.0.0.1:${port}/exa`,
+          directSearchBaseUrl: `http://127.0.0.1:${port}/direct`,
+          githubSearchEndpoint: `http://127.0.0.1:${port}/github`,
+          allowLoopbackForTesting: true,
+          retryDelayMs: 0,
+        },
+      );
+      expect(await provider.webSearch("multiline")).toMatchObject({
+        ok: true,
+        source: "exa_mcp",
+        results: [{ title: "检索结果", url: "https://example.com/sse", snippet: "第一段" }],
+      });
+    } finally {
+      await closeServer(server);
+    }
+  });
+
   it("guards WEB_SEARCH_ENDPOINT, Exa MCP, and DuckDuckGo direct search against 302 redirects to private/unallowed addresses", async () => {
     let trapHits = 0;
     let gatewayPort = 0;

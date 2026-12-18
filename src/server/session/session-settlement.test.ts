@@ -117,6 +117,26 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
     }
   });
 
+  it("matches quoted shell-free commands to explicit argv and denies malformed evidence", () => {
+    const classify = SettlementPolicy.classifyVerificationCommand;
+    expect(classify('pnpm.cmd --filter "app one" run "verify:ci"')).toEqual(
+      classify("pnpm", ["--filter", "app one", "run", "verify:ci"]),
+    );
+    expect(classify('node "tests/two words.test.mjs"').satisfiesTests).toBe(true);
+    expect(classify('node -e "console.log(1 + 2)"').isSubstantive).toBe(false);
+    for (const command of [
+      'pnpm "test',
+      "pnpm test && echo passed",
+      "node .desk/x.test.mjs",
+      "sh -c test",
+    ]) {
+      expect(classify(command), command).toMatchObject({
+        isSubstantive: false,
+        satisfiesTests: false,
+      });
+    }
+  });
+
   it("classifies prose-only vs executable paths, rejects probes/unrelated single scripts, and requires both static check and tests on latest SHA-256", () => {
     for (const prose of [
       "README.md",
@@ -138,7 +158,9 @@ describe("session-settlement policy, treeVerified proof, empirical follow-up & a
       ["pwd", []],
       ["node", ["-e", "console.log(1+1)"]],
     ] as const) {
-      expect(SettlementPolicy.isSubstantiveVerificationCommand(probe[0], probe[1])).toBe(false);
+      expect(SettlementPolicy.classifyVerificationCommand(probe[0], probe[1]).isSubstantive).toBe(
+        false,
+      );
     }
 
     // Single unrelated script or build-only script cannot claim treeVerified: true

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -233,12 +234,17 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
 }
 
 export function parseCliArgs(rawArgv) {
-  const argv = rawArgv[0] === "--" ? rawArgv.slice(1) : rawArgv;
-  const dry = argv.includes("--dry");
-  const baseIdx = argv.indexOf("--base");
-  if (baseIdx < 0) return { ok: true, dry, baseRef: undefined };
-  const baseRef = argv[baseIdx + 1];
-  if (!baseRef || baseRef.startsWith("-")) {
+  const { values } = parseArgs({
+    args: rawArgv[0] === "--" ? rawArgv.slice(1) : rawArgv,
+    options: { dry: { type: "boolean" }, base: { type: "string", multiple: true } },
+    strict: false,
+  });
+  const dry = values.dry === true;
+  const baseRef = values.base?.[0];
+  if (
+    baseRef !== undefined &&
+    (typeof baseRef !== "string" || !baseRef || baseRef.startsWith("-"))
+  ) {
     return { ok: false, error: "[test:changed] Missing git ref after --base" };
   }
   return { ok: true, dry, baseRef };

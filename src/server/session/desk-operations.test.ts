@@ -245,9 +245,11 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     expect(loop3.data.items[0]?.reviewState).toBe("approved");
     expect(loop3.data.items[0]?.pendingReviewAttentionId).toBeNull();
 
-    const cps = [...(loop3.data.items[0]?.checkpoints ?? [])].sort((a, b) =>
-      a.createdAt.localeCompare(b.createdAt),
-    );
+    const cps = loop3.data.items[0]?.checkpoints ?? [];
+    expect(cps.map((cp) => cp.decisionNotes)).toEqual([
+      "已完成初版方案 doc.md。",
+      "已按打回意见补齐压测指标并产出 v2。",
+    ]);
     expect(cps.length).toBeGreaterThanOrEqual(2);
     const earlierCp = cps[0];
     if (!earlierCp) return;
@@ -301,6 +303,11 @@ describe("desk-operations stage review closure, workspace provisioning, escalati
     expect(globalView.status).toBe(200);
     if (globalView.status === 200) {
       expect(globalView.data.projectId).toBe("__all__");
+      const taskA = globalView.data.items.find((item) => item.topicId === "proj-a");
+      expect(taskA?.checkpoints.slice(0, 2)).toEqual(cps);
+      expect(globalView.data.items.find((item) => item.topicId === "proj-b")?.checkpoints).toEqual(
+        [],
+      );
       expect(
         globalView.data.items.some(
           (i) => i.topicId === "proj-a" && i.topicTitle === "核心方案项目",

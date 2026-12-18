@@ -158,9 +158,6 @@ const CREDENTIAL_LABEL_TOKENS = new Set([
   "备份",
 ]);
 
-const TRANSIENT_COMPACTION_ERROR_RE =
-  /(?:TRANSIENT_|\b(?:408|429|500|502|503|504|52[0-9])\b|rate[_\s-]*limit|too many requests|overloaded|service unavailable|bad gateway|gateway timeout|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error|timeout|timed out)/i;
-
 const idSchema = z.string().min(1);
 const timestampSchema = z.iso.datetime();
 const nonblankTextSchema = z.string().refine((text) => text.trim().length > 0);
@@ -930,7 +927,6 @@ export const MemoryCompactionPrompt = Object.freeze({
   SYSTEM_PROMPT: MEMORY_COMPACTION_SYSTEM_PROMPT,
   buildUserPrompt: buildMemoryCompactionUserPrompt,
   parseReply: parseCompactionModelOutput,
-  isTransientError: (message: string): boolean => TRANSIENT_COMPACTION_ERROR_RE.test(message),
 });
 
 function batchFromRow(row: Row): MemoryCompactionBatchRecord {

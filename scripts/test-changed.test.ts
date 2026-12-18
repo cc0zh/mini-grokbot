@@ -212,6 +212,7 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       encoding: "utf8",
     });
     expect(bad.status).toBe(1);
+    expect(bad.stderr.trim()).toBe("[test:changed] Missing git ref after --base");
 
     const dry = spawnSync(process.execPath, [TEST_CHANGED_SCRIPT, "--dry", "--base", "HEAD"], {
       cwd: REPO_ROOT,

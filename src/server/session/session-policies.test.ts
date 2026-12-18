@@ -243,6 +243,20 @@ describe("session-policies content, execution, liveness, todo & RunWatchdog inva
     expect(FailurePolicy.classify("HTTP 404 model endpoint missing").failReason).toBe(
       "model_config",
     );
+    expect(FailurePolicy.classify("model_error: 429 insufficient_quota")).toMatchObject({
+      isRetryable: false,
+      retryBudget: 0,
+      shouldTriggerCompaction: false,
+    });
+    expect(FailurePolicy.classify("model_error: Throttling error: too many tokens")).toMatchObject({
+      isRetryable: true,
+      retryBudget: 1,
+      shouldTriggerCompaction: false,
+    });
+    expect(FailurePolicy.classify("model_error: 413 Request entity too large")).toMatchObject({
+      failReason: "context_overflow",
+      shouldTriggerCompaction: true,
+    });
     expect(
       FailurePolicy.classify("maximum context length exceeded", null, null, 0, 1),
     ).toMatchObject({

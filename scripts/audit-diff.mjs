@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { auditGitSourceTestCoverage } from "./lib/source-test-coverage-guard.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -287,21 +288,20 @@ function runSelfTest() {
 }
 
 function runCli() {
-  if (process.argv.includes("--self-test")) {
+  const { values, positionals } = parseArgs({
+    options: {
+      "self-test": { type: "boolean" },
+      "pr-body-file": { type: "string" },
+    },
+    strict: false,
+    allowPositionals: true,
+  });
+  if (values["self-test"]) {
     runSelfTest();
     return;
   }
-  const args = process.argv.slice(2);
-  let base = "origin/main";
-  let prBodyFile = "";
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--pr-body-file" && args[i + 1]) {
-      prBodyFile = args[i + 1];
-      i += 1;
-    } else if (!args[i].startsWith("--")) {
-      base = args[i];
-    }
-  }
+  const base = positionals.at(-1) ?? "origin/main";
+  const prBodyFile = typeof values["pr-body-file"] === "string" ? values["pr-body-file"] : "";
   const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
   try {
     const currentRepo = detectCurrentRepo();

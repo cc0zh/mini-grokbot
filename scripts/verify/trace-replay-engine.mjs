@@ -28,7 +28,6 @@ async function resolveCreateService() {
   }
   return cachedCreateService;
 }
-void resolveCreateService();
 
 const REPLAY_TOKEN = "local-trace-replay-token";
 const REPLAY_API_KEY = "local-trace-replay-key";

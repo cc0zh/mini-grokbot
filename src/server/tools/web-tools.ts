@@ -1,3 +1,4 @@
+import { SseDecoder } from "@earendil-works/pi-ai/utils/sse";
 import { z } from "zod";
 import { startUnrefTimer } from "../infra/timers.js";
 import {
@@ -94,10 +95,10 @@ function isWebResponseOversize(err: unknown): err is WebResponseOversizeError {
   return err instanceof WebResponseOversizeError;
 }
 
-async function readBoundedResponseText(
+async function readBoundedResponseBytes(
   response: Response,
   maxBytes = MAX_WEB_RESPONSE_BYTES,
-): Promise<string> {
+): Promise<Buffer> {
   const rawCl = response.headers.get("content-length")?.trim();
   if (rawCl && /^\d+$/.test(rawCl)) {
     const declaredLen = Number.parseInt(rawCl, 10);
@@ -106,7 +107,7 @@ async function readBoundedResponseText(
       throw new WebResponseOversizeError(maxBytes);
     }
   }
-  if (!response.body) return "";
+  if (!response.body) return Buffer.alloc(0);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
@@ -128,7 +129,11 @@ async function readBoundedResponseText(
     }
     throw err;
   }
-  return Buffer.concat(chunks, totalBytes).toString("utf8");
+  return Buffer.concat(chunks, totalBytes);
+}
+
+async function readBoundedResponseText(response: Response, maxBytes = MAX_WEB_RESPONSE_BYTES) {
+  return (await readBoundedResponseBytes(response, maxBytes)).toString("utf8");
 }
 
 async function readBoundedResponseJson<T>(
@@ -580,19 +585,21 @@ function deepSeekRoot(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "");
 }
 
-function parseSseDataEvents(raw: string): Record<string, unknown>[] {
-  const events: Record<string, unknown>[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.startsWith("data:")) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") continue;
+function parseExaResponse(body: Buffer) {
+  const decoder = new SseDecoder();
+  const frames = decoder.push(body).concat(decoder.end());
+  // Exa can also return an unframed JSON-RPC response.
+  if (frames.length === 0) return JSON.parse(body.toString("utf8"));
+  for (const { data } of frames) {
+    if (!data || data === "[DONE]") continue;
     try {
-      events.push(JSON.parse(payload) as Record<string, unknown>);
+      const msg = JSON.parse(data);
+      if (msg && typeof msg === "object" && ("result" in msg || "error" in msg)) return msg;
     } catch {
-      // Ignore partial SSE frames.
+      // Ignore malformed frames and keep looking for the JSON-RPC response.
     }
   }
-  return events;
+  return null;
 }
 
 async function searchViaExaMcp(
@@ -622,13 +629,10 @@ async function searchViaExaMcp(
       await cancelResponseBodySafe(response);
       return null;
     }
-    const raw = await readBoundedResponseText(response, maxResponseBytes);
-    const frames = raw.trimStart().startsWith("{")
-      ? [JSON.parse(raw) as Record<string, unknown>]
-      : parseSseDataEvents(raw);
-    const msg = frames.find((f) => "result" in f || "error" in f) as
-      | { result?: { isError?: boolean; content?: Array<{ text?: string }> } }
-      | undefined;
+    const body = await readBoundedResponseBytes(response, maxResponseBytes);
+    const msg = parseExaResponse(body) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    } | null;
     if (!msg?.result || msg.result.isError) return null;
     const text = (msg.result.content ?? []).map((p) => p.text ?? "").join("\n");
     if (!text.trim()) return null;

@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { parseArgs, parseEnv } from "node:util";
 import { z } from "zod";
 import { ImagePolicy } from "./image-policy.js";
 
@@ -10,45 +11,32 @@ export const DEFAULT_CONTEXT_WINDOW = 273_000;
 interface CachedDotEnvState {
   mtimeMs: number;
   size: number;
-  parsed: Record<string, string>;
-  readonly baselineFileValues: Record<string, string>;
+  parsed: NodeJS.Dict<string>;
+  readonly baselineFileValues: NodeJS.Dict<string>;
 }
 
 const dotEnvCache = new Map<string, CachedDotEnvState>();
 
-export function parseDotEnvContent(rawText: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const rawLine of rawText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const body = line.startsWith("export ") ? line.slice(7).trim() : line;
-    const eqIdx = body.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const key = body.slice(0, eqIdx).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    let val = body.slice(eqIdx + 1).trim();
-    const quoted =
-      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
-      (val.startsWith("'") && val.endsWith("'") && val.length >= 2);
-    if (quoted) {
-      val = val.slice(1, -1);
-    }
-    out[key] = val;
+export function parseDotEnvContent(rawText: string) {
+  if (rawText.startsWith("\uFEFF")) {
+    throw new Error(
+      "环境配置包含 UTF-8 BOM（首个键名前有隐藏字符）；请用 UTF-8 无 BOM 保存 .env。",
+    );
   }
-  return out;
+  return parseEnv(rawText);
 }
 
 function findProcessExecEnvFilePath(): string | null {
-  for (let i = 0; i < process.execArgv.length; i += 1) {
-    const arg = process.execArgv[i] ?? "";
-    const eqMatch = /^--env-file(?:-if-exists)?=(.+)$/.exec(arg);
-    if (eqMatch?.[1]) return path.resolve(eqMatch[1]);
-    if (arg === "--env-file" || arg === "--env-file-if-exists") {
-      const next = process.execArgv[i + 1];
-      if (next) return path.resolve(next);
-    }
-  }
-  return null;
+  const { tokens } = parseArgs({
+    args: process.execArgv,
+    options: { "env-file": { type: "string" }, "env-file-if-exists": { type: "string" } },
+    strict: false,
+    tokens: true,
+  });
+  const first = tokens.find(
+    (t) => t.kind === "option" && (t.name === "env-file" || t.name === "env-file-if-exists"),
+  );
+  return first?.kind === "option" && first.value ? path.resolve(first.value) : null;
 }
 
 function resolveHotEnvFileSource(
