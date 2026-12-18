@@ -12,9 +12,9 @@ import type {
   MemoryStatus,
 } from "../../shared/memory-protocol.js";
 import type { SessionKind } from "../../shared/session-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { MemorySummaryItem } from "../infra/prompt-xml.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
 import type { MemoryStore } from "./memory.js";
@@ -30,12 +30,18 @@ import {
   toMemorySummaryItem,
 } from "./memory-types.js";
 
-type MemoryReader = Pick<DeskRuntimeContext, "store" | "memory">;
-type MemoryWriter = Pick<DeskRuntimeContext, "store" | "memory" | "globalMemoryDir" | "emitUpdate">;
+type MemoryReader = {
+  readonly store: SessionStore;
+  readonly memory?: MemoryStore | undefined;
+};
+type MemoryWriter = MemoryReader & {
+  readonly globalMemoryDir: string | null;
+  readonly emitUpdate: DeskEventBus["emitUpdate"];
+};
 
-function requireMemoryStore(ctx: Pick<DeskRuntimeContext, "memory">): MemoryStore {
+function requireMemoryStore(ctx: { readonly memory?: MemoryStore | undefined }): MemoryStore {
   if (!ctx.memory) {
-    throw new Error("MemoryStore is not mounted on DeskRuntimeContext");
+    throw new Error("MemoryStore is not mounted");
   }
   return ctx.memory;
 }
@@ -193,7 +199,11 @@ const activeMirrorSyncs = new Set<string>();
 const pendingMirrorResyncs = new Set<string>();
 
 export function syncMirrorsForScope(
-  ctx: Pick<DeskRuntimeContext, "memory" | "globalMemoryDir" | "store">,
+  ctx: {
+    readonly store: SessionStore;
+    readonly memory?: MemoryStore | undefined;
+    readonly globalMemoryDir: string | null;
+  },
   scope: MemoryScope,
   topicId: string | null | undefined,
 ): void {
@@ -492,7 +502,11 @@ export function deleteMemoryOp(
 }
 
 export function openMemoryMirrorOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "memory" | "globalMemoryDir">,
+  ctx: {
+    readonly store: SessionStore;
+    readonly memory?: MemoryStore | undefined;
+    readonly globalMemoryDir: string | null;
+  },
   body: DeskOpenMemoryMirrorBody,
 ):
   | { status: 200; absPath: string; content: string }

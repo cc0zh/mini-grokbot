@@ -12,7 +12,7 @@ import {
   type SnapshotVerifyReceiptExcerpt,
 } from "../../shared/workspace-protocol.js";
 import { decodeText, type Row, stmt } from "../infra/sql-primitives.js";
-import { getReceiptById } from "../session/receipt-store.js";
+import { getReceiptById } from "../session/session-receipts.js";
 import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-core.js";
 import { type SnapshotRecord, snapshotRecordSchema } from "./snapshot-types.js";
 import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";

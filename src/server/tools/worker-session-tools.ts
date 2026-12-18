@@ -5,14 +5,14 @@ import {
   type ExecArgvErrorCode,
   parseShellFreeArgv,
 } from "../infra/exec-argv.js";
-import type { SpawnSubagentInput, SpawnSubagentResult } from "../session/receipt-schemas.js";
-import { activateSkillInputSchema } from "../session/skill-policy.js";
-import {
-  TodoPolicy,
-  type TodoWriteInput,
-  type TodoWriteResult,
-  todoWriteInputSchema,
-} from "../session/todo-policy.js";
+import { TodoPolicy } from "../session/session-policies.js";
+import { activateSkillInputSchema } from "../session/session-skills.js";
+import type {
+  SpawnSubagentInput,
+  SpawnSubagentResult,
+  TodoWriteInput,
+  TodoWriteResult,
+} from "../session/session-types.js";
 import {
   type DefinedTool,
   defineHandlerTool,
@@ -357,7 +357,7 @@ export const todoWriteTool = defineTool({
   },
   description:
     "全量替换当前驻场同事的任务清单（最多 10 条、单条 <=120 字，支持传 [] 清空）。规则：(1) 1-2 步简单问答、单文件小改或纯只读检索禁止调用；(2) >=3 步复杂任务必须在首轮与第一个实质读/执行工具同批并行发出，不单独耗费规划轮次，推进中按实情更新进度，严禁将未完成项标为 done。",
-  schema: todoWriteInputSchema,
+  schema: TodoPolicy.inputSchema,
   prepareArguments: (args: unknown): TodoWriteInput => ({
     todos: TodoPolicy.normalizeTodoWriteInput(args),
   }),

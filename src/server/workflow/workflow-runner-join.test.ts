@@ -1,18 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
+import { createAgentTurnDriver, createWorkspaceHooks } from "../session/session-driver.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
-import { reconcileOrphansOnStartupOp } from "../session/startup-recovery.js";
-import { settleSubagentTurnOp } from "../session/subagent-operations.js";
+import { reconcileOrphansOnStartupOp } from "../session/worker-lifecycle.js";
 import { dispatchWorkflowTool, listTopicsTool } from "../tools/control-tools.js";
-import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import { runProjectScriptTool } from "../tools/project-exec.js";
 import {
   editProjectFileTool,
   grepProjectFilesTool,
@@ -25,16 +24,12 @@ import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operati
 import { getSnapshotStore } from "../workspace/snapshot-store.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
 import {
-  computeManifestTreeSha256,
   editWorkspaceFile,
-  isBoundWorkspaceDir,
   listWorkspaceTree,
   readWorkspaceFileRange,
   scanWorkspaceManifest,
   writeWorkspaceFile,
 } from "../workspace/workspace-fs.js";
-import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
-import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
 import {
   cancelWorkflowOp,
   dispatchWorkflowOp,
@@ -56,69 +51,18 @@ const { tools, policyView } = defineToolSet([
   runProjectScriptTool,
 ]);
 
-interface WireMsg {
-  readonly role?: string;
-  readonly content?: unknown;
-  readonly tool_calls?: readonly unknown[];
-}
+import {
+  extractLastUserDecoded,
+  extractLastUserRaw,
+  getCurrentTurnToolMessages,
+  makeCompletedTurnResult,
+  readWireMsgText as readMsgText,
+  sseText,
+  sseTools,
+  type WireReq,
+} from "../session/driver-test-fixture.js";
 
-interface WireReq {
-  readonly tools?: ReadonlyArray<{ type?: string; name?: string; function?: { name?: string } }>;
-  readonly messages?: readonly WireMsg[];
-}
-
-function _sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function readMsgText(msg: WireMsg | undefined): string {
-  if (!msg) return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .map((p) =>
-        typeof p === "object" && p && "text" in p
-          ? String((p as { text?: unknown }).text ?? "")
-          : "",
-      )
-      .join("");
-  }
-  return String(msg.content ?? "");
-}
-
-function decodePromptEntities(text: string): string {
-  return text
-    .replaceAll("&quot;", '"')
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
-}
-
-function extractLastUserDecoded(messages: readonly WireMsg[]): string {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  if (idx < 0) return "";
-  const raw = readMsgText(messages[idx]);
-  const histIdx = raw.lastIndexOf("</history>");
-  const tail = histIdx >= 0 ? raw.slice(histIdx + "</history>".length) : raw;
-  return decodePromptEntities(tail.trim());
-}
-
-function extractLastUserRaw(messages: readonly WireMsg[]): string {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  return idx >= 0 ? readMsgText(messages[idx]) : "";
-}
-
-function getCurrentTurnToolMessages(messages: readonly WireMsg[]): WireMsg[] {
-  const idx = messages.findLastIndex(
-    (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
-  );
-  const tail = idx >= 0 ? messages.slice(idx + 1) : messages;
-  return tail.filter((m) => m.role === "tool");
-}
+const buildWorkspaceHooks = createWorkspaceHooks;
 
 function getToolNameSet(req: WireReq): Set<string> {
   return new Set(
@@ -126,113 +70,6 @@ function getToolNameSet(req: WireReq): Set<string> {
       .map((t) => (t.type === "function" ? t.function?.name : t.name) ?? "")
       .filter(Boolean),
   );
-}
-
-function sseText(text: string): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const chunks = [
-    { delta: { role: "assistant" }, finishReason: null },
-    { delta: { content: text }, finishReason: null },
-    { delta: {}, finishReason: "stop" },
-  ];
-  const body = chunks
-    .map(
-      (c) =>
-        `data: ${JSON.stringify({
-          id,
-          object: "chat.completion.chunk",
-          created: 1,
-          model: "wf-runner-model",
-          choices: [{ index: 0, delta: c.delta, finish_reason: c.finishReason }],
-        })}\n\n`,
-    )
-    .join("");
-  return new Response(`${body}data: [DONE]\n\n`, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-function sseTools(
-  calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>,
-): Response {
-  const id = `chatcmpl-${randomUUID().slice(0, 8)}`;
-  const chunks = [
-    {
-      delta: {
-        role: "assistant",
-        tool_calls: calls.map((c, index) => ({
-          index,
-          id: `call_${index}_${randomUUID().slice(0, 6)}`,
-          type: "function",
-          function: { name: c.name, arguments: JSON.stringify(c.args) },
-        })),
-      },
-      finishReason: null,
-    },
-    { delta: {}, finishReason: "tool_calls" },
-  ];
-  const body = chunks
-    .map(
-      (c) =>
-        `data: ${JSON.stringify({
-          id,
-          object: "chat.completion.chunk",
-          created: 1,
-          model: "wf-runner-model",
-          choices: [{ index: 0, delta: c.delta, finish_reason: c.finishReason }],
-        })}\n\n`,
-    )
-    .join("");
-  return new Response(`${body}data: [DONE]\n\n`, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  });
-}
-
-function buildWorkspaceHooks(env: NodeJS.ProcessEnv): WorkspaceToolHooks {
-  return {
-    listProjectFiles: (_tid, wp) =>
-      isBoundWorkspaceDir(wp)
-        ? { ok: true, entries: listWorkspaceTree(wp) }
-        : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (_tid, wp, relPath, options) =>
-      isBoundWorkspaceDir(wp)
-        ? readWorkspaceFileRange(wp, relPath, options)
-        : { ok: false, code: "workspace_not_bound" },
-    writeProjectFile: (_tid, wp, relPath, content) =>
-      isBoundWorkspaceDir(wp)
-        ? writeWorkspaceFile(wp, relPath, content)
-        : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? editWorkspaceFile(wp, input.path, input)
-        : { ok: false, code: "workspace_not_bound" },
-    grepProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? grepWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    findProjectFiles: (_tid, wp, input) =>
-      isBoundWorkspaceDir(wp)
-        ? findWorkspaceFiles(wp, input)
-        : { ok: false, code: "workspace_not_bound" },
-    runProjectScript: async (wp, input) => {
-      const rootDir = input.executionRootDir ?? wp;
-      if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
-      const res = await runProjectScript({
-        rootDir,
-        command: input.command,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-        ...(input.readonlyMounts ? { readonlyMounts: input.readonlyMounts } : {}),
-        env,
-      });
-      const postExecTreeSha256 = computeManifestTreeSha256(scanWorkspaceManifest(rootDir));
-      return { ...res, postExecTreeSha256 };
-    },
-  };
 }
 
 type FetchHandler = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -729,7 +566,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),
       onTurnSettled: async (threadId, status) => {
-        const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
+        const handled = await fx.ctx.settleSubagentTurn(threadId, status);
         if (!handled) {
           settleForkedCoworkerTurnOp(fx.ctx, threadId);
           await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
@@ -1487,7 +1324,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
             onSpawnDelegatedTurn: (wid, task, owner, opts) =>
               crashEngine.spawnDelegatedTurn(wid, task, owner, opts),
             onTurnSettled: async (threadId, status) => {
-              const handled = await settleSubagentTurnOp(crashFx.ctx, threadId, status);
+              const handled = await crashFx.ctx.settleSubagentTurn(threadId, status);
               if (!handled) {
                 settleForkedCoworkerTurnOp(crashFx.ctx, threadId);
                 await handleWorkerTurnSettledOp(crashFx.ctx, threadId, status);
@@ -1584,14 +1421,12 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
   });
 });
 
-import { selectTopicWorkflowSummaries } from "../session/desk-actions.js";
-import { buildSituationXml } from "../session/desk-prompt-parts.js";
+import { PromptSegments } from "../session/session-prompts.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-} from "../session/driver-port.js";
-import { createCoworkerSessionOp } from "../session/project-operations.js";
+} from "../session/session-types.js";
 import type { ProjectToolRuntimeContext } from "../tools/tool-core.js";
 import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import {
@@ -1656,29 +1491,10 @@ function makeWorkspaceHooks() {
   };
 }
 
-function makeOkResult(
-  text: string,
-  extra?: Partial<AgentTurnExecutionResult["evidence"]>,
-): AgentTurnExecutionResult {
-  return {
-    status: "completed",
-    finalTurnText: text,
-    lastAnyTurnText: text,
-    stopReason: "stop",
-    errorMessage: null,
-    blockedToolAttempts: [],
-    llmTurnCount: 1,
-    toolCallCount: 1,
-    historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
-    evidence: {
-      dispatchedWorkers: [],
-      changedFiles: [],
-      verificationNotes: [],
-      askRequest: null,
-      ...extra,
-    },
-  };
-}
+const makeOkResult = (text: string, extra?: Partial<AgentTurnExecutionResult["evidence"]>) => ({
+  ...makeCompletedTurnResult(text, extra),
+  toolCallCount: 1,
+});
 
 function createBranchLifecycleHarness(
   db: ReturnType<typeof openDatabase>,
@@ -1703,7 +1519,7 @@ function createBranchLifecycleHarness(
     onSpawnDelegatedTurn: (wid, task, owner, opts) =>
       engine.spawnDelegatedTurn(wid, task, owner, opts),
     onTurnSettled: async (threadId, status) => {
-      const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
+      const handled = await fx.ctx.settleSubagentTurn(threadId, status);
       if (!handled) {
         settleForkedCoworkerTurnOp(fx.ctx, threadId);
         await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
@@ -1776,8 +1592,6 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
 
     const driver: AgentTurnDriver = {
       getPaidLlmCallCount: () => 0,
-      formatDeskUpdates: () => "<desk-updates></desk-updates>",
-      formatDeskDispatch: () => "",
       distillTopicMemory: async () => ({
         ok: true,
         rawText: '{"noop":true,"candidates":[]}',
@@ -1922,8 +1736,6 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
 
     const driver: AgentTurnDriver = {
       getPaidLlmCallCount: () => 0,
-      formatDeskUpdates: () => "<desk-updates></desk-updates>",
-      formatDeskDispatch: () => "",
       distillTopicMemory: async () => ({
         ok: true,
         rawText: '{"noop":true,"candidates":[]}',
@@ -2060,8 +1872,6 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
 
     const driver: AgentTurnDriver = {
       getPaidLlmCallCount: () => 0,
-      formatDeskUpdates: () => "<desk-updates></desk-updates>",
-      formatDeskDispatch: () => "",
       distillTopicMemory: async () => ({
         ok: true,
         rawText: '{"noop":true,"candidates":[]}',
@@ -2225,28 +2035,12 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       if (!branchB) throw new Error("missing branch_2");
 
       // Verify Position 3 <desk-situation> exposes candidate branch snapshotId & files to Secretary!
-      const workflowsForSituation = selectTopicWorkflowSummaries(
-        workflows.listSummariesByTopic(topic.id, 30),
-      );
-      const situationXml = buildSituationXml({
-        openAttentionCount: 1,
-        topics: [
-          {
-            topicId: topic.id,
-            title: topic.title,
-            openAttentionCount: 1,
-            activeCoworkerCount: 0,
-            maxActiveCoworkers: 4,
-            workers: [],
-            workflows: workflowsForSituation,
-          },
-        ],
-      });
+      const situationXml = PromptSegments.buildSituationXml(desk.ctx.buildSituationSnapshot());
       expect(situationXml.xml).toContain(`snapshotId="${branchB.snapshotId}"`);
       expect(situationXml.xml).toContain("b-only.md");
 
       // Cross-branch read from a main-workspace coworker ("B + D 融合")
-      const sessionCreated = createCoworkerSessionOp(desk.ctx, {
+      const sessionCreated = desk.ctx.createCoworkerSession({
         topicId: topic.id,
         name: "融合执行者",
       });

@@ -14,13 +14,14 @@ import type {
   ForkPromoteStrategy,
   SnapshotStatus,
 } from "../../shared/workspace-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import type {
   CowReadonlyMount,
   SnapshotReadSet,
   WorkspaceManifest,
 } from "../infra/workspace-manifest.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
+import type { SessionEnvironment } from "../session/session-types.js";
 import {
   commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
@@ -105,11 +106,16 @@ function toConflictFailure(evalRes: {
   };
 }
 
-type SnapshotContext = Pick<DeskRuntimeContext, "store" | "snapshots">;
+type SnapshotContext = {
+  readonly store: SessionStore;
+  readonly snapshots?: SnapshotStore | undefined;
+};
 
-export function requireSnapshots(ctx: Pick<DeskRuntimeContext, "snapshots">): SnapshotStore {
+export function requireSnapshots(ctx: {
+  readonly snapshots?: SnapshotStore | undefined;
+}): SnapshotStore {
   if (!ctx.snapshots) {
-    throw new Error("SnapshotStore is not mounted on DeskRuntimeContext");
+    throw new Error("SnapshotStore is not mounted");
   }
   return ctx.snapshots;
 }
@@ -193,7 +199,10 @@ function collectSnapshotThreadIds(store: SessionStore, snapshot: SnapshotRecord)
 }
 
 function commitWalPromotionAndNotify(params: {
-  ctx: Pick<DeskRuntimeContext, "snapshots" | "emitUpdate">;
+  ctx: {
+    readonly snapshots?: SnapshotStore | undefined;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+  };
   snapshotIds: readonly string[];
   topic: Topic;
   workspacePath: string;
@@ -271,7 +280,7 @@ function resolveForkBaseline(
 }
 
 function validateForkWorkerSetup(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   topic: Topic,
   parent: SnapshotRecord,
   input: ForkSnapshotInput,
@@ -331,7 +340,7 @@ function validateForkWorkerSetup(
 }
 
 export function forkSnapshotOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">,
+  ctx: SnapshotContext & { readonly env: SessionEnvironment },
   input: ForkSnapshotInput,
 ) {
   const topic = ctx.store.transaction(() => ctx.store.getTopic(input.topicId), "BEGIN");
@@ -501,7 +510,7 @@ function resolvePromotionLineageBaseline(
 }
 
 export function promoteSnapshotOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "emitUpdate">,
+  ctx: SnapshotContext & { readonly emitUpdate: DeskEventBus["emitUpdate"] },
   input: PromoteSnapshotInput,
 ) {
   const snapshots = requireSnapshots(ctx);
@@ -599,7 +608,7 @@ export function promoteSnapshotOp(
 }
 
 function materializeMergedSnapshot(params: {
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">;
+  ctx: SnapshotContext & { readonly env: SessionEnvironment };
   topic: Topic;
   workspacePath: string;
   baseManifest: WorkspaceManifest;
@@ -658,7 +667,10 @@ function materializeMergedSnapshot(params: {
 }
 
 export function mergeSnapshotsOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env" | "emitUpdate">,
+  ctx: SnapshotContext & {
+    readonly env: SessionEnvironment;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+  },
   input: MergeSnapshotsInput,
 ) {
   const uniqueIds = [...new Set(input.snapshotIds)];

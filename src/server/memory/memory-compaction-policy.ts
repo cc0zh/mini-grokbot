@@ -3,7 +3,7 @@ import { MAX_MEMORY_SUMMARY_CHARS } from "../../shared/memory-protocol.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { canonicalTombstoneSeed, tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
-import type { MemoryCompactionDistillRequest } from "../session/driver-port.js";
+import type { MemoryCompactionDistillRequest } from "../session/session-types.js";
 import {
   containsMemoryPromptInjection,
   isEphemeralProgressLog,

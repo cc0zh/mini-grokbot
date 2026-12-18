@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { MemoryScope } from "../../shared/memory-protocol.js";
 import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
 import { canonicalTombstoneSeed } from "../infra/text-tokenizer.js";
-import { parseTaskMetaFromThreadRow } from "../session/row-mappers.js";
 import {
   type MemoryCompactionBatchRecord,
   type MemoryCompactionDeadLetterRecord,
@@ -266,7 +265,7 @@ function collectSettledMainlineTurns(
 ): SettledMainlineTurnSlice[] {
   const threadRows = stmt(
     db,
-    `SELECT id, meta_json, last_heartbeat_at, undelivered_completion, updated_at, 0 AS active_exec_count
+    `SELECT id, meta_json
      FROM threads
      WHERE topic_id = ? AND session_kind = 'coworker' AND active_snapshot_id IS NULL`,
   ).all(topicId) as Row[];
@@ -274,10 +273,21 @@ function collectSettledMainlineTurns(
 
   const excludedByThread = new Map<string, ReadonlySet<string>>();
   for (const tr of threadRows) {
-    const meta = parseTaskMetaFromThreadRow(tr);
     const ids = new Set<string>();
-    for (const grp of meta?.rewoundMessageGroups ?? []) {
-      for (const mid of grp.excludedMessageIds) ids.add(mid);
+    try {
+      const parsed = JSON.parse(String(tr.meta_json ?? "{}")) as {
+        initialized?: boolean;
+        rewoundMessageGroups?: ReadonlyArray<{ excludedMessageIds?: readonly unknown[] }>;
+      };
+      if (parsed.initialized && Array.isArray(parsed.rewoundMessageGroups)) {
+        for (const grp of parsed.rewoundMessageGroups) {
+          for (const mid of grp.excludedMessageIds ?? []) {
+            if (typeof mid === "string") ids.add(mid);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed meta_json.
     }
     excludedByThread.set(String(tr.id), ids);
   }

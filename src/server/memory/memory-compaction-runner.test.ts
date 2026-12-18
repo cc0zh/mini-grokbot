@@ -6,17 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { startUnrefTimer } from "../infra/timers.js";
+import { createInertTurnDriver } from "../session/driver-test-fixture.js";
+import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionDistillResult,
-} from "../session/driver-port.js";
-import { createInertTurnDriver } from "../session/driver-test-fixture.js";
-import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { createCoworkerSessionOp } from "../session/project-operations.js";
-import {
-  commitPreparedTaskCompletionInTx,
-  prepareTaskCompletionCheckpoint,
-} from "../session/session-checkpoint.js";
+} from "../session/session-types.js";
 import { listProjectCheckpoints } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
@@ -211,25 +206,33 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
         const worker = fx.store.getWorkerSession(workerId);
         expect(worker).not.toBeNull();
         if (worker) {
-          const prepared = prepareTaskCompletionCheckpoint(fx.ctx, {
-            worker,
-            topic,
+          const wsEngine = getWorkspaceEngine(db);
+          const prepared = wsEngine.prepareCheckpointDiffAssets({
+            topicId: topic.id,
+            workspacePath: topic.workspacePath,
             baselineManifest,
-            receipt: {
-              status: "done",
-              summary: replyText.slice(0, 80),
-              changedFiles: [options.recordFileEdit.relPath],
+            currentManifest: topic.workspacePath ? scanWorkspaceManifest(topic.workspacePath) : {},
+            taskId: worker.id,
+            parentSessionId: worker.parentThreadId,
+            originMessageId: null,
+            stage: null,
+            kind: "task_complete",
+            intentSummary: replyText.slice(0, 80),
+            decisionNotes: replyText.slice(0, 600),
+            transcript: {
+              task: userText,
+              replyText,
+              messages: fx.store.listMessages(worker.id),
             },
-            task: userText,
-            replyText,
           });
-          fx.store.transaction(() =>
-            commitPreparedTaskCompletionInTx(fx.ctx, {
-              workerId,
-              topic,
-              prepared,
-            }),
-          );
+          fx.store.transaction(() => {
+            const cp = wsEngine.commitPreparedCheckpoint(prepared);
+            fx.store.tasks.update([], workerId, {
+              checkpointId: cp.id,
+              markDone: true,
+              note: replyText.slice(0, 80),
+            });
+          });
         }
       }
 
@@ -258,11 +261,11 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       workspacePath: wsCode,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const proseWorkerRes = createCoworkerSessionOp(fx.ctx, {
+    const proseWorkerRes = fx.ctx.createCoworkerSession({
       topicId: topicProse.id,
       name: "商务法务同事",
     });
-    const codeWorkerRes = createCoworkerSessionOp(fx.ctx, {
+    const codeWorkerRes = fx.ctx.createCoworkerSession({
       topicId: topicCode.id,
       name: "内核研发同事",
     });
@@ -844,7 +847,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       workspacePath: wsRaceA,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const workerRes = createCoworkerSessionOp(fx.ctx, {
+    const workerRes = fx.ctx.createCoworkerSession({
       topicId: topicRace.id,
       name: "并发竞态同事",
     });
@@ -885,25 +888,33 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
       if (editFileContent && topic) {
         const w = fx.store.getWorkerSession(raceWorker.id);
         if (w) {
-          const prepared = prepareTaskCompletionCheckpoint(fx.ctx, {
-            worker: w,
-            topic,
+          const wsEngine = getWorkspaceEngine(db);
+          const prepared = wsEngine.prepareCheckpointDiffAssets({
+            topicId: topic.id,
+            workspacePath: topic.workspacePath,
             baselineManifest: baseManifest,
-            receipt: {
-              status: "done",
-              summary: "落定锚点配置",
-              changedFiles: ["src/anchor.ts"],
+            currentManifest: topic.workspacePath ? scanWorkspaceManifest(topic.workspacePath) : {},
+            taskId: w.id,
+            parentSessionId: w.parentThreadId,
+            originMessageId: null,
+            stage: null,
+            kind: "task_complete",
+            intentSummary: "落定锚点配置",
+            decisionNotes: replyText.slice(0, 600),
+            transcript: {
+              task: userText,
+              replyText,
+              messages: fx.store.listMessages(w.id),
             },
-            task: userText,
-            replyText,
           });
-          fx.store.transaction(() =>
-            commitPreparedTaskCompletionInTx(fx.ctx, {
-              workerId: raceWorker.id,
-              topic,
-              prepared,
-            }),
-          );
+          fx.store.transaction(() => {
+            const cp = wsEngine.commitPreparedCheckpoint(prepared);
+            fx.store.tasks.update([], raceWorker.id, {
+              checkpointId: cp.id,
+              markDone: true,
+              note: "落定锚点配置",
+            });
+          });
         }
       }
       reconcileTopicMemoryWatermarkOp(fx.ctx, topicRace.id);
@@ -1101,7 +1112,7 @@ describe("memory-compaction-runner transient 429 backoff + 1+2=3 parse-failure d
       workspacePath: wsDir,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const wRes = createCoworkerSessionOp(fx.ctx, { topicId: topic.id, name: "mem-worker" });
+    const wRes = fx.ctx.createCoworkerSession({ topicId: topic.id, name: "mem-worker" });
     expect(wRes.status).toBe(201);
     if (wRes.status !== 201) return;
     const workerId = wRes.data.id;

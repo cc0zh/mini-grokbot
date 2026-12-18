@@ -5,9 +5,8 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createMemoryOp } from "../memory/memory-operations.js";
-import type { DeskCoordinator } from "../session/desk-coordinator.js";
-import { handoffSessionOp } from "../session/project-operations.js";
+import { sessionEnvironment } from "../session/session-policies.js";
+import type { SessionRuntime } from "../session/session-runtime.js";
 import {
   type RunningTransportServer,
   startTransportServer,
@@ -20,7 +19,7 @@ async function closeServer(srv: Server): Promise<void> {
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-async function waitForCondition(desk: DeskCoordinator, predicate: () => boolean): Promise<void> {
+async function waitForCondition(desk: SessionRuntime, predicate: () => boolean): Promise<void> {
   if (predicate()) return;
   const ac = new AbortController();
   const cursor = desk.events.cursor();
@@ -215,13 +214,22 @@ describe("transport createService end-to-end orchestration invariants", () => {
       });
       targetTopicId = topic.id;
 
-      createMemoryOp(svc.desk.ctx, {
-        scope: "topic",
-        topicId: topic.id,
-        kind: "rule",
-        summary: "Preserve audit trail in handoff",
-        detail: "Never lose active rules across handoff compaction.",
+      const ruleRes = await svc.app.request("/api/v1/desk/memory", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer unit-access-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "create",
+          scope: "topic",
+          topicId: topic.id,
+          kind: "rule",
+          summary: "Preserve audit trail in handoff",
+          detail: "Never lose active rules across handoff compaction.",
+        }),
       });
+      expect(ruleRes.status).toBe(201);
 
       const sendRes = await svc.desk.sendMessage("secretary", {
         submissionId: "sub_sec_start",
@@ -249,7 +257,10 @@ describe("transport createService end-to-end orchestration invariants", () => {
       expect(workerId.length).toBeGreaterThan(0);
 
       // Force session handoff compaction and verify active rule + modified file anchor survive in summary
-      const handoff = handoffSessionOp(svc.desk.ctx, workerId, "unit_compaction_check");
+      const handoff = svc.desk.handoffSession({
+        threadId: workerId,
+        reason: "unit_compaction_check",
+      });
       expect(handoff.status).toBe(200);
       if (handoff.status === 200) {
         expect(handoff.data.handoffSummary).toContain("Preserve audit trail in handoff");
@@ -404,7 +415,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
     }
   });
 
-  it("keeps secret environment entries, raw attachment writes and filesystem tools out of the desk", () => {
+  it("keeps secret environment entries, raw attachment writes and filesystem tools out of the desk", async () => {
     const env = {
       DESK_DISABLE_SCHEDULE_RUNNER: "1",
       DESK_DISABLE_MEMORY_COMPACTION: "1",
@@ -413,16 +424,30 @@ describe("transport createService end-to-end orchestration invariants", () => {
       OPENAI_API_KEY: "synthetic-test-key",
       UNRELATED_PRIVATE_VALUE: "private-sentinel",
     };
+    const clean = sessionEnvironment(env);
+    expect(clean).not.toHaveProperty("OPENAI_API_KEY");
+    expect(clean).not.toHaveProperty("UNRELATED_PRIVATE_VALUE");
+    expect(clean.OPENAI_MODEL).toBe("demo");
+
     const svc = createService({ dbPath: ":memory:", accessToken: "synthetic-test-auth", env });
     services.push(svc);
-    const { ctx } = svc.desk;
-    expect(ctx.env).not.toHaveProperty("OPENAI_API_KEY");
-    expect(ctx.env).not.toHaveProperty("UNRELATED_PRIVATE_VALUE");
-    expect(ctx.env.OPENAI_MODEL).toBe("demo");
+    expect(svc.desk).not.toHaveProperty("ctx");
     expect(svc.desk).not.toHaveProperty("env");
-    expect(ctx).not.toHaveProperty("attachments");
-    expect(ctx.hasAttachment?.("0".repeat(64))).toBe(false);
-    expect(Object.keys(ctx.workspaceHooks ?? {})).toEqual(["runProjectScript"]);
+    expect(svc.desk).not.toHaveProperty("memory");
+    expect(svc.desk).not.toHaveProperty("attachments");
+    expect(svc.desk).not.toHaveProperty("workspaceHooks");
+
+    const snap = svc.desk.getDeskSnapshot();
+    expect(snap.runtime.modelId).toBe("demo");
+    expect(JSON.stringify(snap)).not.toContain("synthetic-test-key");
+    expect(JSON.stringify(snap)).not.toContain("private-sentinel");
+
+    const missingAtt = await svc.desk.sendMessage("secretary", {
+      submissionId: "sub_missing_att",
+      text: "",
+      attachments: ["0".repeat(64)],
+    });
+    expect(missingAtt).toEqual({ status: 400, code: "attachment_not_found" });
   });
 
   it("rejects JSON payloads containing NUL (\\u0000) or lone UTF-16 surrogates (\\ud800) with HTTP 400 across mutation endpoints", async () => {

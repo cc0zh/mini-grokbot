@@ -1,22 +1,30 @@
 import assert from "node:assert/strict";
 import { afterAll, describe, expect, it } from "vitest";
-import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { isNoticeTargetClaimable } from "./control-role-spec.js";
-import { dispatchWorkerOp } from "./desk-actions.js";
-import { DeskCoordinator } from "./desk-coordinator.js";
+import { dispatchWorker } from "./desk-operations.js";
+import { createSessionRuntime, type SessionRuntime } from "./session-runtime.js";
+import type { SessionStore } from "./session-store.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
-} from "./driver-port.js";
-import { createCoworkerSessionOp } from "./project-operations.js";
-import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
-import {
-  applyWorkerLifecycleInTx,
-  reconcileStartupControlPlaneInTx,
-  stopWorkerOp,
-} from "./worker-lifecycle.js";
+  EmpiricalTurnEvidence,
+} from "./session-types.js";
+import { transitionWorkerLifecycle } from "./worker-lifecycle.js";
+
+function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean {
+  if (store.getActiveRunId(threadId)) return false;
+  if (threadId === "secretary") {
+    store.ensureSecretarySession();
+    return true;
+  }
+  const kind = store.getThreadKind(threadId);
+  if (!kind) return false;
+  if (kind === "secretary") return true;
+  const worker = store.getWorkerSession(threadId);
+  if (!worker || worker.workerState === "paused" || worker.dismissedAt !== null) return false;
+  return store.mailbox.listWorkerAskRelays(threadId, true).length === 0;
+}
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -492,9 +500,6 @@ async function runReplaySession(
 
   const driver: AgentTurnDriver = {
     getPaidLlmCallCount: () => paidCalls,
-    formatDeskUpdates: (updates: readonly DeskQueuedUpdate[]) =>
-      updates.map((u) => `[update:${u.kind}:${u.summary}]`).join("\n"),
-    formatDeskDispatch: (info) => `[dispatch:${info.workerSessionId}:${info.brief}]`,
     executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult> {
       paidCalls += 1;
       const sessionKind =
@@ -551,7 +556,7 @@ async function runReplaySession(
     DESK_MAX_CALLBACK_AUTO_RETRIES: "1",
   };
 
-  const desk = new DeskCoordinator(db, driver, env);
+  const desk = createSessionRuntime({ db, driver, env });
   const origPublish = desk.events.publish.bind(desk.events);
   desk.events.publish = ((event, data) => {
     const payload = data as { runId?: unknown };
@@ -571,19 +576,21 @@ async function runReplaySession(
     });
 
     if (cfg.mode === "stream_retry_preempt") {
-      const created = createCoworkerSessionOp(desk.ctx, {
+      const created = desk.createCoworkerSession({
         topicId: topic.id,
         name: "Worker 1",
       });
       if (created.status !== 201) throw new Error("Failed to seed Worker 1");
       ensureThreadAlias(created.data.id, "coworker");
     } else if (cfg.mode === "readonly_scout_wait") {
-      const disp = dispatchWorkerOp(desk.ctx, {
-        topicId: topic.id,
-        task: "Coordinate parent analysis with scout subagent",
-        requiresApproval: false,
-        requestedBy: "secretary",
-      });
+      const disp = desk.store.transaction(() =>
+        dispatchWorker(desk.store, {
+          topicId: topic.id,
+          task: "Coordinate parent analysis with scout subagent",
+          requiresApproval: false,
+          requestedBy: "secretary",
+        }),
+      );
       if (!disp.accepted) throw new Error("Failed to dispatch parent worker");
       const wAlias = ensureThreadAlias(disp.workerSessionId, "coworker");
       const wId = threadByAlias.get(wAlias) as string;
@@ -853,14 +860,14 @@ async function runReplaySession(
       harness.handlesByRunAlias.get(previous.runAlias)?.abortedSignalSeen === true;
     return { signature: finalSig, violation: finalViolation, actions, interruptedAfterDispatch };
   } finally {
-    desk.stop();
+    desk.shutdown();
     clock.uninstall();
   }
 }
 
 async function applyAction(
   act: EngineAction,
-  desk: DeskCoordinator,
+  desk: SessionRuntime,
   clock: ReturnType<typeof createEngineVirtualClock>,
   harness: ReplayHarness,
 ): Promise<void> {
@@ -880,7 +887,7 @@ async function applyAction(
       const wid = harness.threadByAlias.get(act.target);
       if (!wid) return;
       harness.stopsUsed += 1;
-      const res = stopWorkerOp(desk.ctx, wid, { allowPreemptHuman: true });
+      const res = desk.stopWorker({ workerId: wid, allowPreemptHuman: true });
       if (res.status === 200) {
         const remainingQueue = harness.countQueuedHumanTurns(wid);
         if (remainingQueue > 0) {
@@ -1009,9 +1016,12 @@ async function applyAction(
       h.staleEpochFencedInDb = true;
       desk.store.transaction(() => {
         if (h.threadAlias === "secretary") {
-          reconcileStartupControlPlaneInTx(desk.store);
+          for (const controlThreadId of desk.store.failOrphanControlRuns()) {
+            desk.store.mailbox.bumpThreadEpoch(controlThreadId);
+          }
+          desk.store.mailbox.clearHumanTurns();
         } else {
-          applyWorkerLifecycleInTx(desk.store, h.threadId, "workflow_startup_abort");
+          transitionWorkerLifecycle({ store: desk.store }, h.threadId, "workflow_startup_abort");
         }
       });
       return;
@@ -1051,7 +1061,7 @@ async function applyAction(
         prompt: "Read-only synchronous verification subagent",
         wait: true,
       });
-      Promise.resolve(maybePromise)
+      void Promise.resolve(maybePromise)
         .then((res) => {
           const rec = res as { status?: string } | undefined;
           h.awaitingScoutWait = false;
@@ -1132,7 +1142,7 @@ async function applyAction(
 }
 
 function buildCandidateActions(
-  _desk: DeskCoordinator,
+  _desk: SessionRuntime,
   clock: ReturnType<typeof createEngineVirtualClock>,
   harness: ReplayHarness,
   dbState: {

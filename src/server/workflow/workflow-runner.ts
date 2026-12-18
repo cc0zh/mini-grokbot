@@ -10,15 +10,12 @@ import type {
   WorkflowTriggerSource,
 } from "../../shared/workflow-protocol.js";
 import type { ForkPromoteStrategy } from "../../shared/workspace-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
+import type { ScopedLiveHandles } from "../infra/live-handles.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { type SkillAssignmentTracker, SkillPolicy } from "../session/session-skills.js";
 import type { SessionStore } from "../session/session-store.js";
-import { SkillPolicy } from "../session/skill-policy.js";
-import {
-  applyWorkerLifecycleInTx,
-  dismissWorkerAttentionTypesInTx,
-  flushWorkerLifecyclePostCommit,
-} from "../session/worker-lifecycle.js";
+import { transitionWorkerLifecycle } from "../session/worker-lifecycle.js";
 import { snapshotBaselineBlobs } from "../workspace/checkpoints.js";
 import {
   promoteSnapshotOp,
@@ -315,12 +312,9 @@ export async function handleWorkerTurnSettledOp(
     if (!runningState) return;
 
     const { receipt, reviewText } = ctx.store.transaction(() => {
-      dismissWorkerAttentionTypesInTx(
-        ctx.store,
-        threadId,
-        ["STALLED_OR_ERROR", "READY_FOR_REVIEW"],
-        "dismissed",
-      );
+      for (const attType of ["STALLED_OR_ERROR", "READY_FOR_REVIEW"] as const) {
+        ctx.store.resolveOpenAttentionForWorker(threadId, attType, "dismissed");
+      }
       const worker = ctx.store.getWorkerSession(threadId);
       const lastAssistant = ctx.store
         .listMessages(threadId)
@@ -394,10 +388,14 @@ export async function handleWorkerTurnSettledOp(
 }
 
 export function promoteWorkflowBranchOp(
-  ctx: Pick<
-    DeskRuntimeContext,
-    "store" | "workflows" | "snapshots" | "drainMailbox" | "isClosed" | "emitUpdate"
-  >,
+  ctx: {
+    readonly store: SessionStore;
+    readonly workflows?: WorkflowStore | undefined;
+    readonly snapshots?: SnapshotStore | undefined;
+    drainMailbox(targetThreadId?: string): void;
+    isClosed(): boolean;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+  },
   input: {
     workflowRunId: string;
     branchKey: string;
@@ -530,16 +528,14 @@ export function promoteWorkflowBranchOp(
 }
 
 export function cancelWorkflowOp(
-  ctx: Pick<
-    DeskRuntimeContext,
-    | "store"
-    | "workflows"
-    | "snapshots"
-    | "workspace"
-    | "skillSessions"
-    | "liveHandles"
-    | "emitUpdate"
-  >,
+  ctx: {
+    readonly store: SessionStore;
+    readonly workflows?: WorkflowStore | undefined;
+    readonly snapshots?: SnapshotStore | undefined;
+    readonly skillSessions?: SkillAssignmentTracker | undefined;
+    readonly liveHandles: ScopedLiveHandles;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+  },
   input: { workflowRunId: string },
 ):
   | {
@@ -569,20 +565,7 @@ export function cancelWorkflowOp(
 
   const summary = ctx.store.transaction(() => {
     for (const wid of workerIds) {
-      if (ctx.store.getWorkerSession(wid)) {
-        flushWorkerLifecyclePostCommit(
-          ctx,
-          applyWorkerLifecycleInTx(ctx.store, wid, "workflow_cancel", {
-            snapshots: ctx.snapshots,
-          }),
-        );
-      } else {
-        flushWorkerLifecyclePostCommit(ctx, {
-          abortTargets: [{ threadId: wid, reason: "workflow_cancelled" }],
-          sandboxDirsToCleanup: [],
-          skillThreadsToRelease: [],
-        });
-      }
+      transitionWorkerLifecycle(ctx, wid, "workflow_cancel");
     }
     const targetThread = run.originSessionId ?? "secretary";
     for (const b of ["waiting_human", "completed", "failed"]) {
@@ -694,7 +677,7 @@ export function resumeWorkflowOp(
 }
 
 export function listWorkflowsOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
+  ctx: { readonly store: SessionStore; readonly workflows?: WorkflowStore | undefined },
   topicId: string,
 ):
   | { status: 200; data: { workflowRuns: WorkflowRunSummary[] } }
@@ -774,7 +757,7 @@ export function reconcileRunningWorkflowsOnStartupInTx(
     for (const wid of collectRunWorkerIds(run)) {
       handledWorkerIds.add(wid);
       if (store.getWorkerSession(wid)) {
-        applyWorkerLifecycleInTx(store, wid, "workflow_startup_abort", { snapshots });
+        transitionWorkerLifecycle({ store, snapshots }, wid, "workflow_startup_abort");
       }
     }
     if (snapshots) {

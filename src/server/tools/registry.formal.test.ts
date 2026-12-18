@@ -8,7 +8,7 @@ import {
 } from "../../shared/agent-primitives.js";
 import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
-import { SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";
+import { SECRETARY_SYSTEM_PROMPT } from "../session/session-prompts.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
 import { createTopicCapabilityRegistry } from "./tool-core.js";
 import { createToolGate, RoleToolPolicy } from "./tool-gate.js";

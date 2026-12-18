@@ -1,6 +1,7 @@
+import type { RunOwnerKind } from "../../shared/session-protocol.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { createKeyedAsyncMutex } from "../infra/timers.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { SessionEnvironment } from "../session/session-types.js";
 
 // Owned by one mounted workflow store. A queued turn keeps the signal it
 // received at admission, even after cancellation removes the map entry.
@@ -35,7 +36,16 @@ export class WorkflowQueue {
   }
 
   enqueue(
-    ctx: Pick<DeskRuntimeContext, "env" | "isClosed" | "runGuarded" | "spawnDelegatedTurn">,
+    ctx: {
+      readonly env: SessionEnvironment;
+      isClosed(): boolean;
+      runGuarded(label: string, fn: () => Promise<unknown>): void;
+      spawnDelegatedTurn(
+        workerSessionId: string,
+        task: string,
+        ownerKind?: RunOwnerKind,
+      ): Promise<void>;
+    },
     runId: string,
     workerId: string,
     prompt: string,

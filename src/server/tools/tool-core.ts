@@ -16,7 +16,7 @@ import type {
   DataTurnRuntimeHooks,
   ToolHandlerInputMap,
   TypedToolHandlerMap,
-} from "../session/driver-port.js";
+} from "../session/session-types.js";
 import type { EditProjectFileInput } from "../workspace/workspace-edit-types.js";
 
 export const TOOL_OUTPUT_MAX_LINES = 2_000;

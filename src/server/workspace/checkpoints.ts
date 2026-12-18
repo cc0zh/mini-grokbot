@@ -25,8 +25,11 @@ import {
 import { decodeText, encodeText, stmt } from "../infra/sql-primitives.js";
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
-import { listWorkerThreadIdsByTopic } from "../session/mailbox-store.js";
-import { getTaskMeta, isMessageExcludedByRewind } from "../session/task-meta.js";
+import {
+  getTaskMeta,
+  isMessageExcludedByRewind,
+  listWorkerThreadIdsByTopic,
+} from "../session/session-store.js";
 import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";
 import { filterManifestByWorkspaceIgnore } from "./workspace-ignore.js";
 import {

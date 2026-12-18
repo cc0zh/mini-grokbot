@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { SessionStore } from "../session/session-store.js";
 import type {
+  AgentTurnDriver,
   MemoryCompactionDistillRequest,
   MemoryCompactionTurnDigest,
-} from "../session/driver-port.js";
-import type { SessionStore } from "../session/session-store.js";
+  SessionEnvironment,
+} from "../session/session-types.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
 import { getMemoryStore, type MemoryStore } from "./memory.js";
@@ -83,7 +85,7 @@ export function isTopicIdleInTx(
 }
 
 export function reconcileTopicMemoryWatermarkOp(
-  ctx: Pick<DeskRuntimeContext, "isClosed" | "store">,
+  ctx: { readonly store: SessionStore; isClosed(): boolean },
   topicId: string,
 ): MemoryCompactionWatermark | null {
   if (ctx.isClosed()) return null;
@@ -121,21 +123,19 @@ export interface MemoryCompactionWorkspaceHooks {
   ): unknown;
 }
 
-export type MemoryCompactionContext = Pick<
-  DeskRuntimeContext,
-  | "store"
-  | "memory"
-  | "events"
-  | "emitUpdate"
-  | "runGuarded"
-  | "isClosed"
-  | "env"
-  | "globalMemoryDir"
-> & {
+export interface MemoryCompactionContext {
+  readonly store: SessionStore;
+  readonly memory?: MemoryStore | undefined;
+  readonly events: DeskEventBus;
+  readonly emitUpdate: DeskEventBus["emitUpdate"];
+  readonly runGuarded: (label: string, fn: () => Promise<unknown>) => void;
+  readonly isClosed: () => boolean;
+  readonly env: SessionEnvironment;
+  readonly globalMemoryDir: string | null;
   readonly workflows?: Pick<WorkflowStore, "listSummariesByTopic"> | undefined;
-  readonly driver: Pick<DeskRuntimeContext["driver"], "distillTopicMemory">;
+  readonly driver: Pick<AgentTurnDriver, "distillTopicMemory">;
   readonly readProjectFile?: MemoryCompactionWorkspaceHooks["readProjectFile"] | undefined;
-};
+}
 
 function readDirtyFileExcerpts(
   ctx: Pick<MemoryCompactionContext, "readProjectFile">,
@@ -176,7 +176,12 @@ function readDirtyFileExcerpts(
 }
 
 export function rollbackMemoryCompactionBatchOp(
-  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate" | "memory" | "globalMemoryDir">,
+  ctx: {
+    readonly store: SessionStore;
+    readonly emitUpdate: DeskEventBus["emitUpdate"];
+    readonly memory?: MemoryStore | undefined;
+    readonly globalMemoryDir: string | null;
+  },
   batchId: string,
 ): RollbackCompactionBatchResult {
   const txRes = ctx.store.transaction<RollbackCompactionBatchResult>(() => {

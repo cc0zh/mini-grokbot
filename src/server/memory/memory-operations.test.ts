@@ -19,9 +19,8 @@ const MEMORY_POLICY_VIEW = createToolPolicyRegistryView([
 ]);
 
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../session/desk-context.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { createCoworkerSessionOp, handoffSessionOp } from "../session/project-operations.js";
+import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../session/session-prompts.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { getMemoryStore } from "./memory.js";
@@ -367,7 +366,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
       });
     });
 
-    const handoffRes = handoffSessionOp(fx.ctx, "secretary", "阈值触发交接");
+    const handoffRes = fx.ctx.handoffSession("secretary", "阈值触发交接");
     expect(handoffRes.status).toBe(200);
     if (handoffRes.status === 200) {
       expect(handoffRes.data.rolled).toBe(true);
@@ -393,7 +392,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     });
     getMemoryStore(fx.store).syncTopicMirrors(topicA.id, topicA.title, wsA);
 
-    const workerRes = createCoworkerSessionOp(fx.ctx, {
+    const workerRes = fx.ctx.createCoworkerSession({
       topicId: topicA.id,
       name: "面试复盘同事",
       agentType: "general",

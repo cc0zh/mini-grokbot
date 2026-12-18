@@ -4,7 +4,7 @@ import type { WorkflowVerifyGatePredicate } from "../../shared/workflow-protocol
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
+import type { SessionStore } from "../session/session-store.js";
 import { DEFAULT_TREE_HASH_EXEC_TOOL_ID, isTreeHashExecTool } from "../tools/tool-core.js";
 import type {
   WorkflowVerifyGateEvalInput,
@@ -13,6 +13,7 @@ import type {
 } from "../workflow/workflow-types.js";
 import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
+import type { SnapshotStore } from "./snapshot-store.js";
 import type { SnapshotRecord } from "./snapshot-types.js";
 import { resolveVerifiedCowSandboxMounts } from "./workspace-cow-sandbox.js";
 
@@ -148,7 +149,7 @@ function clampStreamLog(raw: string | undefined): string {
 }
 
 function extractStreamsFromReceiptOutput(
-  ctx: Pick<DeskRuntimeContext, "store">,
+  ctx: { readonly store: SessionStore },
   threadId: string,
   workspacePath: string,
   receiptId: string | null,
@@ -198,7 +199,11 @@ export interface VerifyGateWorkspaceHooks {
   ): Promise<unknown> | unknown;
 }
 
-type VerifyGateRuntimeContext = Pick<DeskRuntimeContext, "store" | "snapshots" | "workspaceHooks">;
+type VerifyGateRuntimeContext = {
+  readonly store: SessionStore;
+  readonly snapshots?: SnapshotStore | undefined;
+  readonly workspaceHooks?: VerifyGateWorkspaceHooks | undefined;
+};
 
 const cancelledGate: VerifyGateScriptOutcome = {
   passed: false,

@@ -1,19 +1,16 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
 import {
   type DeskActionName,
   type DeskActionOf,
   deskActions,
   deskMemoryActions,
-  deskProjectViews,
   httpEndpoints,
 } from "../../shared/http.js";
-import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-protocol.js";
 import { createAttachmentCasStore } from "../infra/attachment-cas.js";
-import { EventCursorResetError } from "../infra/desk-events.js";
+import { DeskEventBus } from "../infra/desk-events.js";
+import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import { type ExternalTapeResolver, resolveTraceDir, TraceStore } from "../infra/trace-store.js";
@@ -37,28 +34,17 @@ import {
   ScheduleRunner,
 } from "../schedule/schedule-runner.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
-import { resolveAttentionItemOp } from "../session/attention-resolution.js";
-import { collectSessionContextData } from "../session/context-snapshot.js";
-import { DeskCoordinator } from "../session/desk-coordinator.js";
-import {
-  createCoworkerSessionOp,
-  getDeskSnapshotOp,
-  getSessionSnapshotOp,
-  getStageLoopViewOp,
-  handoffSessionOp,
-  updateTaskMetaOp,
-  updateTopicOp,
-} from "../session/project-operations.js";
-import { createSkillRuntime } from "../session/skill-loader.js";
-import { SkillSessionManager } from "../session/skill-sessions.js";
-import { dismissCoworkerOp, stopWorkerOp } from "../session/worker-lifecycle.js";
+import { createAgentTurnDriver, createWorkspaceHooks } from "../session/session-driver.js";
+import { sessionEnvironment } from "../session/session-policies.js";
+import { createSessionRuntime } from "../session/session-runtime.js";
+import { SkillSessionManager } from "../session/session-skills.js";
+import { createSessionStore } from "../session/session-store.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
-import { createTopicCapabilityRegistry, type TopicCapabilityRegistry } from "../tools/tool-core.js";
+import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import type { WebCapabilityProviderOptions } from "../tools/web-tools.js";
 import {
   cancelWorkflowOp,
   dispatchWorkflowOp,
-  listWorkflowsOp,
   promoteWorkflowBranchOp,
   resumeWorkflowOp,
 } from "../workflow/workflow-runner.js";
@@ -68,30 +54,23 @@ import {
   forkCheckpointOp,
   promoteForkOp,
 } from "../workspace/checkpoint-fork-operations.js";
-import { getSnapshotFileDiffOp } from "../workspace/snapshot-operations.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-browse.js";
+import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
 import {
-  explainFileOp,
-  getWorkspaceEngine,
-  listCheckpointsOp,
-  rewindCheckpointOp,
-} from "../workspace/workspace-engine.js";
-import {
-  listWorkspaceTree,
-  previewWorkspaceFile,
-  readWorkspaceRawFile,
-  resolveSafeWorkspacePath,
-} from "../workspace/workspace-fs.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
-import { registerAttachmentRoutes } from "./attachment-routes.js";
+  openInOsApp,
+  openWorkspaceAction,
+  parseRoundTripJsonBody,
+  registerAttachmentRoutes,
+  registerDeskEventStreamRoute,
+  registerWorkspaceViewRoutes,
+} from "./attachment-routes.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
-import { createWorkspaceHooks, openInOsApp, parseRoundTripJsonBody } from "./service-helpers.js";
 
-export {
-  createHttpScheduleExternalProbe,
-  type HttpScheduleExternalProbeOptions,
-  type WebCapabilityProviderOptions,
-};
+const digest = (s: string) => createHash("sha256").update(s).digest();
+const errPayload = (code: string) => ({ error: { code } });
+const isValidWsPath = (p?: string | null) => !p?.trim() || isSafeWorkspaceRootPath(p);
+const pickAllowed = <T extends string>(v: string | undefined, list: readonly T[]): T | undefined =>
+  v !== undefined && (list as readonly string[]).includes(v) ? (v as T) : undefined;
 
 function resolveConfiguredExternalProbe(
   env: NodeJS.ProcessEnv,
@@ -101,61 +80,52 @@ function resolveConfiguredExternalProbe(
   if (externalProbe) return externalProbe;
   if (externalProbeOptions) return createHttpScheduleExternalProbe(externalProbeOptions);
   const rawUrls = env.DESK_SCHEDULE_PROBE_URLS?.trim() ?? "";
-  const enabledByEnv = env.DESK_ENABLE_HTTP_EXTERNAL_PROBE?.trim() === "1";
-  if (!rawUrls && !enabledByEnv) return undefined;
-  const urls = rawUrls
-    ? rawUrls
-        .split(/[\s,]+/)
-        .map((u) => u.trim())
-        .filter(Boolean)
-    : undefined;
-  const parsedTimeout = Number.parseInt(env.DESK_SCHEDULE_PROBE_TIMEOUT_MS?.trim() ?? "", 10);
+  if (!rawUrls && env.DESK_ENABLE_HTTP_EXTERNAL_PROBE?.trim() !== "1") return undefined;
+  const urls = rawUrls ? rawUrls.split(/[\s,]+/).filter(Boolean) : undefined;
+  const timeoutMs = parsePositiveIntEnv(env.DESK_SCHEDULE_PROBE_TIMEOUT_MS);
   return createHttpScheduleExternalProbe({
     ...(urls?.length ? { urls } : {}),
-    ...(Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? { timeoutMs: parsedTimeout } : {}),
+    ...(timeoutMs ? { timeoutMs } : {}),
   });
 }
 
-const digest = (token: string) => createHash("sha256").update(token).digest();
-
 type ActionReply =
   | { status: 200; body: unknown }
-  | { status: 400 | 403 | 404 | 409; body: { error: { code: string } } };
+  | { status: 400 | 403 | 404 | 409; body: { error: { code: string; errors?: unknown } } };
 
-const toReply = (
+function toReply(
   res:
-    | { readonly status: 200; readonly data: unknown }
-    | { readonly status: 400 | 403 | 404 | 409; readonly code: string },
+    | { status: 200; data: unknown }
+    | { status: 400 | 403 | 404 | 409; code: string; errors?: unknown },
+): ActionReply {
+  if (res.status === 200) return { status: 200, body: res.data };
+  const extra = "errors" in res && res.errors ? { errors: res.errors } : {};
+  return { status: res.status, body: { error: { code: res.code, ...extra } } };
+}
+
+const workerReply = (
+  res: { status: 200; workerSession: unknown } | { status: 404 | 409; code: string },
 ): ActionReply =>
   res.status === 200
-    ? { status: 200, body: res.data }
-    : { status: res.status, body: { error: { code: res.code } } };
+    ? { status: 200, body: { workerSession: res.workerSession } }
+    : { status: res.status, body: errPayload(res.code) };
 
-export function createService({
-  dbPath,
-  accessToken,
-  env = process.env,
-  externalTape,
-  traceDir,
-  globalSkillsDir,
-  builtinSkillsDir,
-  externalProbe,
-  externalProbeOptions,
-  webCapabilityOptions,
-  onSeedDatabase,
-}: {
+type CreateServiceOptions = {
   dbPath: string;
   accessToken: string;
   env?: NodeJS.ProcessEnv;
-  externalTape?: ExternalTapeResolver;
   traceDir?: string | null;
+  externalTape?: ExternalTapeResolver;
   globalSkillsDir?: string | null;
   builtinSkillsDir?: string | null;
   externalProbe?: ScheduleExternalProbePort;
   externalProbeOptions?: HttpScheduleExternalProbeOptions;
   webCapabilityOptions?: WebCapabilityProviderOptions;
   onSeedDatabase?: (db: SqliteDatabase) => void;
-}) {
+};
+
+export function createService(opts: CreateServiceOptions) {
+  const { dbPath, accessToken, env = process.env } = opts;
   const ep = httpEndpoints;
   if (
     !ep.deskSnapshot.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success
@@ -164,99 +134,113 @@ export function createService({
   }
   const key = digest(accessToken);
   const db = openDatabase(dbPath);
-  if (onSeedDatabase) {
-    try {
-      onSeedDatabase(db);
-    } catch (err) {
-      db.close();
-      throw err;
-    }
-  }
-  let desk: DeskCoordinator;
   const shutdown = new AbortController();
-  let schedules: ReturnType<typeof getScheduleStore>;
-  let scheduleRunner: ScheduleRunner;
-  let memoryCompactor: MemoryCompactionRunner;
-  let effectiveExternalProbe: ScheduleExternalProbePort | undefined;
-  let capabilityRegistry: TopicCapabilityRegistry;
-  let attachments: ReturnType<typeof createAttachmentCasStore>;
+
   try {
-    capabilityRegistry = createTopicCapabilityRegistry(
-      (topicId) => desk.store.getTopicCapabilityPackIds(topicId),
+    opts.onSeedDatabase?.(db);
+    const cleanEnv = sessionEnvironment(env);
+    const events = new DeskEventBus();
+    const { emitUpdate } = events;
+    const liveHandles = new LiveHandleRegistry();
+    const baseDir = dbPath === ":memory:" ? null : path.dirname(dbPath);
+    const globalMemoryDir =
+      env.DESK_GLOBAL_MEMORY_DIR?.trim() || (baseDir ? path.join(baseDir, "memory") : null);
+    const defaultWorkspacesDir =
+      env.DESK_WORKSPACES_DIR?.trim() || (baseDir ? path.join(baseDir, "workspaces") : null);
+    const effectiveTraceDir =
+      opts.traceDir !== undefined ? opts.traceDir : resolveTraceDir(dbPath, env);
+    const effectiveExternalProbe = resolveConfiguredExternalProbe(
+      env,
+      opts.externalProbe,
+      opts.externalProbeOptions,
+    );
+
+    const store = createSessionStore(db, effectiveTraceDir ?? null, env);
+    const workspace = getWorkspaceEngine(db, effectiveTraceDir ?? defaultWorkspacesDir);
+    const { snapshots } = workspace;
+    const workflows = getWorkflowStore(db);
+    const memory = getMemoryStore(db);
+    const schedules = getScheduleStore(db);
+    const skillSessions = new SkillSessionManager({
+      env,
+      ...(opts.globalSkillsDir !== undefined ? { globalSkillsDir: opts.globalSkillsDir } : {}),
+      ...(opts.builtinSkillsDir !== undefined ? { builtinSkillsDir: opts.builtinSkillsDir } : {}),
+    });
+    const capabilityRegistry = createTopicCapabilityRegistry(
+      store.getTopicCapabilityPackIds.bind(store),
       ALL_TOOL_POLICY_VIEW,
     );
-    const attachmentCas = createAttachmentCasStore({ dbPath, env });
-    attachments = attachmentCas;
-    const workspaceHooks = createWorkspaceHooks(env, attachmentCas);
-    const skillRuntime = createSkillRuntime({
-      env,
-      ...(globalSkillsDir !== undefined ? { globalSkillsDir } : {}),
-      ...(builtinSkillsDir !== undefined ? { builtinSkillsDir } : {}),
-    });
+    const attachments = createAttachmentCasStore({ dbPath, env });
+    const workspaceHooks = createWorkspaceHooks(env, attachments);
     const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
       tools: ALL_DEFINED_TOOLS,
       workspaceHooks,
-      attachmentCas,
-      ...(externalTape ? { externalTape } : {}),
-      ...(webCapabilityOptions ? { webCapabilityOptions } : {}),
+      attachmentCas: attachments,
+      ...(opts.externalTape ? { externalTape: opts.externalTape } : {}),
+      ...(opts.webCapabilityOptions ? { webCapabilityOptions: opts.webCapabilityOptions } : {}),
     });
-    const globalMemoryDir =
-      env.DESK_GLOBAL_MEMORY_DIR?.trim() ||
-      (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "memory"));
-    const defaultWorkspacesDir =
-      env.DESK_WORKSPACES_DIR?.trim() ||
-      (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
-    const effectiveTraceDir = traceDir !== undefined ? traceDir : resolveTraceDir(dbPath, env);
-    effectiveExternalProbe = resolveConfiguredExternalProbe(
+
+    const desk = createSessionRuntime({
+      store,
+      events,
+      liveHandles,
+      driver: turnDriver,
       env,
-      externalProbe,
-      externalProbeOptions,
-    );
-    const workspace = getWorkspaceEngine(db, effectiveTraceDir ?? defaultWorkspacesDir);
-    const workflows = getWorkflowStore(db);
-    const memory = getMemoryStore(db);
-    schedules = getScheduleStore(db);
-    desk = new DeskCoordinator(db, turnDriver, env, {
       globalMemoryDir,
       defaultWorkspacesDir,
+      ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
       workspace,
+      snapshots,
       workflows,
       memory,
       schedules,
-      ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
-      workspaceHooks: { runProjectScript: workspaceHooks.runProjectScript.bind(workspaceHooks) },
-      skillSessions: new SkillSessionManager(skillRuntime),
-      hasAttachment: attachmentCas.has.bind(attachmentCas),
+      skillSessions,
+      hasAttachment: attachments.has.bind(attachments),
+      workspaceHooks,
+      isClosed: () => shutdown.signal.aborted,
     });
-    scheduleRunner = new ScheduleRunner({
+
+    const { drainMailbox, runGuarded, spawnDelegatedTurn, isClosed } = desk;
+    const workflowExec = {
+      store,
+      workflows,
+      snapshots,
+      emitUpdate,
+      drainMailbox,
+      env: cleanEnv,
+      runGuarded,
+      spawnDelegatedTurn,
+      isClosed,
+      skillSessions,
+      workspaceHooks,
+    };
+    const scheduleExec = { ...workflowExec, schedules, memory };
+    const memWriter = { store, memory, globalMemoryDir, emitUpdate };
+    const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
+
+    const scheduleRunner = new ScheduleRunner({
       pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
       onTick: () =>
-        runDueSchedulesOp(desk.ctx, {
+        runDueSchedulesOp(scheduleExec, {
           externalProbe: effectiveExternalProbe,
           signal: shutdown.signal,
         }),
     });
-    memoryCompactor = new MemoryCompactionRunner(
+    const memoryCompactor = new MemoryCompactionRunner(
       {
-        store: desk.store,
-        events: desk.events,
+        store,
+        events,
         workflows: { listSummariesByTopic: workflows.listSummariesByTopic.bind(workflows) },
-        env: {
-          DESK_MEMORY_COMPACTION_TURNS: env.DESK_MEMORY_COMPACTION_TURNS,
-          DESK_DISABLE_MEMORY_COMPACTION: env.DESK_DISABLE_MEMORY_COMPACTION,
-          DESK_COMPACTION_TRANSIENT_BACKOFF_MS: env.DESK_COMPACTION_TRANSIENT_BACKOFF_MS,
-        },
+        env: cleanEnv,
         globalMemoryDir,
         memory,
         readProjectFile: workspaceHooks.readProjectFile.bind(workspaceHooks),
-        isClosed: desk.ctx.isClosed,
-        emitUpdate: desk.ctx.emitUpdate,
-        runGuarded: desk.ctx.runGuarded,
-        driver: turnDriver.distillTopicMemory
-          ? { distillTopicMemory: turnDriver.distillTopicMemory.bind(turnDriver) }
-          : {},
+        isClosed,
+        emitUpdate,
+        runGuarded,
+        driver: turnDriver,
       },
       {
         idleDebounceMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
@@ -265,489 +249,267 @@ export function createService({
     );
     if (env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") scheduleRunner.start();
     if (env.DESK_DISABLE_MEMORY_COMPACTION !== "1") memoryCompactor.start();
+
+    const actionHandlers: { [K in DeskActionName]: (act: DeskActionOf<K>) => ActionReply } = {
+      resolve_attention: ({ action: _, ...input }) => toReply(desk.resolveAttentionItem(input)),
+      stop_worker: (act) =>
+        workerReply(desk.stopWorker({ workerId: act.workerId, allowPreemptHuman: true })),
+      dismiss_coworker: ({ action: _, ...input }) => workerReply(desk.dismissCoworker(input)),
+      handoff_session: ({ action: _, ...input }) => toReply(desk.handoffSession(input)),
+      update_task_meta: ({ action: _, taskId, ...patch }) =>
+        toReply(desk.updateTaskMeta({ taskId, patch })),
+      rewind_checkpoint: ({ action: _, checkpointId, ...rewindOpts }) =>
+        toReply(
+          rewindCheckpointOp(
+            { ...lifecycleDeps, workflows, memory, globalMemoryDir, isClosed, drainMailbox },
+            checkpointId,
+            rewindOpts,
+          ),
+        ),
+      open_workspace: (act) => openWorkspaceAction(store, env, act),
+      browse_directories: ({ path: dirPath, showHidden }) => {
+        const res = browseLocalDirectories(
+          dirPath,
+          env,
+          showHidden !== undefined ? { showHidden } : undefined,
+        );
+        return res.ok
+          ? { status: 200, body: res.data }
+          : { status: 404, body: errPayload(res.code) };
+      },
+      open_memory_mirror: ({ action: _, ...input }) => {
+        const res = openMemoryMirrorOp({ store, memory, globalMemoryDir }, input);
+        if (res.status === 404) return { status: 404, body: errPayload(res.code) };
+        if (input.openExternal === true && env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
+        return { status: 200, body: { opened: true, path: res.absPath, content: res.content } };
+      },
+      dispatch_workflow: ({ action: _, ...input }) =>
+        toReply(dispatchWorkflowOp(workflowExec, input)),
+      promote_workflow_branch: ({ action: _, ...input }) =>
+        toReply(promoteWorkflowBranchOp(workflowExec, input)),
+      cancel_workflow: ({ action: _, ...input }) =>
+        toReply(cancelWorkflowOp({ ...lifecycleDeps, workflows }, input)),
+      resume_workflow: ({ action: _, ...input }) => toReply(resumeWorkflowOp(workflowExec, input)),
+      fork_checkpoint: ({ action: _, ...input }) =>
+        toReply(
+          forkCheckpointOp(
+            { store, snapshots, env: cleanEnv, emitUpdate, runGuarded, spawnDelegatedTurn },
+            input,
+          ),
+        ),
+      promote_fork: ({ action: _, ...input }) =>
+        toReply(promoteForkOp({ store, memory, snapshots, isClosed, emitUpdate }, input)),
+      discard_fork: ({ action: _, ...input }) => toReply(discardForkOp(lifecycleDeps, input)),
+    };
+
+    const app = new Hono();
+    app.onError((_error, c) =>
+      c.json(ep.deskSnapshot.json[500].parse(errPayload("internal_error")), 500),
+    );
+
+    app.use("/api/v1/*", async (c, next) => {
+      c.header("Cache-Control", "no-store");
+      const headers = ep.deskSnapshot.request.headers.safeParse(c.req.header());
+      if (!headers.success || !timingSafeEqual(key, digest(headers.data.authorization.slice(7)))) {
+        return c.json(ep.deskSnapshot.json[401].parse(errPayload("unauthorized")), 401);
+      }
+      await next();
+    });
+
+    app.get(ep.deskSnapshot.path, (c) =>
+      c.json(ep.deskSnapshot.json[200].parse(desk.getDeskSnapshot()), 200),
+    );
+
+    registerDeskEventStreamRoute(app, events, shutdown.signal);
+
+    app.post(ep.createTopic.path, async (c) => {
+      const body = await parseRoundTripJsonBody(c.req, ep.createTopic.request.body);
+      if (!body.ok || !isValidWsPath(body.data.workspacePath)) {
+        return c.json(ep.createTopic.json[400].parse(errPayload("invalid_request")), 400);
+      }
+      return c.json(ep.createTopic.json[201].parse(desk.createTopic(body.data)), 201);
+    });
+
+    app.patch(ep.updateTopic.path, async (c) => {
+      const params = ep.updateTopic.request.params.safeParse(c.req.param());
+      if (!params.success)
+        return c.json(ep.updateTopic.json[404].parse(errPayload("topic_not_found")), 404);
+      const body = await parseRoundTripJsonBody(c.req, ep.updateTopic.request.body);
+      if (!body.ok || !isValidWsPath(body.data.workspacePath)) {
+        return c.json(ep.updateTopic.json[400].parse(errPayload("invalid_request")), 400);
+      }
+      const res = desk.updateTopic({ topicId: params.data.topicId, patch: body.data });
+      return res.status === 200
+        ? c.json(ep.updateTopic.json[200].parse(res.data), 200)
+        : c.json(ep.updateTopic.json[404].parse(errPayload(res.code)), 404);
+    });
+
+    registerWorkspaceViewRoutes(app, {
+      store,
+      workflows,
+      snapshots,
+      getStageLoopView: desk.getStageLoopView,
+    });
+    registerAttachmentRoutes(app, attachments, parseRoundTripJsonBody);
+
+    app.post(ep.deskCreateSession.path, async (c) => {
+      const body = await parseRoundTripJsonBody(c.req, ep.deskCreateSession.request.body, {
+        fallbackOnMalformedJson: {},
+      });
+      if (!body.ok)
+        return c.json(ep.deskCreateSession.json[400].parse(errPayload("invalid_request")), 400);
+      const res = desk.createCoworkerSession(body.data);
+      return res.status === 201
+        ? c.json(ep.deskCreateSession.json[201].parse(res.data), 201)
+        : c.json(ep.deskCreateSession.json[res.status].parse(errPayload(res.code)), res.status);
+    });
+
+    app.get(ep.deskSession.path, (c) => {
+      const params = ep.deskSession.request.params.safeParse(c.req.param());
+      const snap = params.success ? desk.getSessionSnapshot(params.data.threadId) : null;
+      if (!snap || !params.success)
+        return c.json(ep.deskSession.json[404].parse(errPayload("thread_not_found")), 404);
+      const collected = desk.collectSessionContext({
+        threadId: params.data.threadId,
+        preferredTopicId: c.req.query("topicId")?.trim() || undefined,
+        includePeers: c.req.query("peers") !== "0",
+      });
+      const contextTelemetry = collected
+        ? buildContextWindowTelemetry({
+            collected,
+            env,
+            capabilityRegistry,
+            tools: ALL_DEFINED_TOOLS,
+          })
+        : undefined;
+      return c.json(
+        ep.deskSession.json[200].parse({
+          ...snap,
+          ...(contextTelemetry ? { contextTelemetry } : {}),
+        }),
+        200,
+      );
+    });
+
+    app.post(ep.deskSendMessage.path, async (c) => {
+      const params = ep.deskSendMessage.request.params.safeParse(c.req.param());
+      if (!params.success)
+        return c.json(ep.deskSendMessage.json[404].parse(errPayload("thread_not_found")), 404);
+      const body = await parseRoundTripJsonBody(c.req, ep.deskSendMessage.request.body);
+      if (!body.ok)
+        return c.json(ep.deskSendMessage.json[400].parse(errPayload("invalid_request")), 400);
+      const res = await desk.sendMessage(params.data.threadId, body.data);
+      return res.status === 200
+        ? c.json(ep.deskSendMessage.json[200].parse(res.data), 200)
+        : c.json(ep.deskSendMessage.json[res.status].parse(errPayload(res.code)), res.status);
+    });
+
+    app.post(ep.deskAction.path, async (c) => {
+      const body = await parseRoundTripJsonBody(c.req, ep.deskAction.request.body);
+      if (!body.ok)
+        return c.json(ep.deskAction.json[400].parse(errPayload("invalid_request")), 400);
+      const act = body.data;
+      const reply = (actionHandlers[act.action] as (input: typeof act) => ActionReply)(act);
+      return reply.status === 200
+        ? c.json(deskActions[act.action].responseSchema.parse(reply.body), 200)
+        : c.json(ep.deskAction.json[reply.status].parse(reply.body), reply.status);
+    });
+
+    app.get(ep.deskListMemory.path, (c) => {
+      const scope = pickAllowed(c.req.query("scope"), ["global", "topic", "all"] as const);
+      const kind = pickAllowed(c.req.query("kind"), ["rule", "experience", "all"] as const);
+      const status = pickAllowed(c.req.query("status"), ["active", "superseded", "all"] as const);
+      const topicId = c.req.query("topicId")?.trim() || undefined;
+      const q = c.req.query("q")?.trim() || undefined;
+      const limit = parsePositiveIntEnv(c.req.query("limit"));
+      const data = listMemoryOp(
+        { store, memory },
+        {
+          ...(scope ? { scope } : {}),
+          ...(topicId ? { topicId } : {}),
+          ...(kind ? { kind } : {}),
+          ...(status ? { status } : {}),
+          ...(q ? { q } : {}),
+          ...(limit !== undefined ? { limit: Math.min(200, limit) } : {}),
+        },
+      );
+      return c.json(ep.deskListMemory.json[200].parse(data), 200);
+    });
+
+    app.post(ep.deskMutateMemory.path, async (c) => {
+      const body = await parseRoundTripJsonBody(c.req, ep.deskMutateMemory.request.body);
+      if (!body.ok)
+        return c.json(ep.deskMutateMemory.json[400].parse(errPayload("invalid_request")), 400);
+      const act = body.data;
+      if (act.action === "create") {
+        const { action: _, ...rest } = act;
+        const res = createMemoryOp(memWriter, rest);
+        return res.status === 201
+          ? c.json(deskMemoryActions.create.responseSchema.parse(res.data), 201)
+          : c.json(ep.deskMutateMemory.json[404].parse(errPayload(res.code)), 404);
+      }
+      let res: ReturnType<typeof updateMemoryOp> | ReturnType<typeof deleteMemoryOp>;
+      if (act.action === "update") {
+        const { action: _, memoryId, ...patch } = act;
+        res = updateMemoryOp(memWriter, memoryId, patch);
+      } else {
+        res = deleteMemoryOp(memWriter, act.memoryId);
+      }
+      return res.status === 200
+        ? c.json(deskMemoryActions[act.action].responseSchema.parse(res.data), 200)
+        : c.json(ep.deskMutateMemory.json[404].parse(errPayload(res.code)), 404);
+    });
+
+    app.get(ep.deskListSchedules.path, (c) =>
+      c.json(
+        ep.deskListSchedules.json[200].parse({
+          schedules: schedules.list(c.req.query("topicId") || undefined),
+        }),
+        200,
+      ),
+    );
+
+    app.post(ep.deskMutateSchedule.path, async (c) => {
+      const body = await parseRoundTripJsonBody(c.req, ep.deskMutateSchedule.request.body);
+      if (!body.ok)
+        return c.json(ep.deskMutateSchedule.json[400].parse(errPayload("invalid_request")), 400);
+      const act = body.data;
+      if (act.action !== "run") {
+        const res = schedules.change({ store, emitUpdate }, act);
+        return "code" in res
+          ? c.json(ep.deskMutateSchedule.json[res.status].parse(errPayload(res.code)), res.status)
+          : c.json(
+              ep.deskMutateSchedule.actions[act.action].responseSchema.parse(res.data),
+              res.status,
+            );
+      }
+      const res = await runScheduleWithContextOp(scheduleExec, act.scheduleId, {
+        ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
+        externalProbe: effectiveExternalProbe,
+        signal: shutdown.signal,
+      });
+      return res.status === 200
+        ? c.json(ep.deskMutateSchedule.actions.run.responseSchema.parse(res.data), 200)
+        : c.json(ep.deskMutateSchedule.json[404].parse(errPayload(res.code)), 404);
+    });
+
+    return {
+      app,
+      desk,
+      close() {
+        if (shutdown.signal.aborted) return;
+        shutdown.abort();
+        try {
+          scheduleRunner.stop();
+          memoryCompactor.stop();
+          desk.shutdown();
+        } finally {
+          db.close();
+        }
+      },
+    };
   } catch (error) {
     db.close();
     throw error;
   }
-
-  const getTopic = (topicId: string) =>
-    desk.store.transaction(() => desk.store.getTopic(topicId), "BEGIN");
-
-  const actionHandlers: { [K in DeskActionName]: (act: DeskActionOf<K>) => ActionReply } = {
-    resolve_attention: (act) =>
-      toReply(resolveAttentionItemOp(desk.ctx, act.attentionId, act.decision, act.note)),
-    stop_worker: (act) => {
-      const res = stopWorkerOp(desk.ctx, act.workerId, { allowPreemptHuman: true });
-      return res.status === 200
-        ? { status: 200, body: { workerSession: res.workerSession } }
-        : { status: res.status, body: { error: { code: res.code } } };
-    },
-    dismiss_coworker: (act) => {
-      const res = dismissCoworkerOp(desk.ctx, act.workerId);
-      return res.status === 200
-        ? { status: 200, body: { workerSession: res.workerSession } }
-        : { status: res.status, body: { error: { code: res.code } } };
-    },
-    handoff_session: (act) => toReply(handoffSessionOp(desk.ctx, act.threadId, act.reason)),
-    update_task_meta: ({ action: _, taskId, ...patch }) =>
-      toReply(updateTaskMetaOp(desk.ctx, taskId, patch)),
-    rewind_checkpoint: ({ action: _, checkpointId, ...opts }) =>
-      toReply(rewindCheckpointOp(desk.ctx, checkpointId, opts)),
-    open_workspace: (act) => {
-      const topic = getTopic(act.topicId);
-      if (!topic) return { status: 404, body: { error: { code: "topic_not_found" } } };
-      const safe = resolveSafeWorkspacePath(topic.workspacePath, act.path);
-      if (!safe.ok) {
-        const status =
-          safe.code === "desk_meta_forbidden"
-            ? 403
-            : safe.code === "workspace_not_bound"
-              ? 404
-              : 400;
-        const code = safe.code === "path_outside_root" ? "invalid_request" : safe.code;
-        return { status, body: { error: { code } } };
-      }
-      if (!existsSync(safe.absPath)) {
-        return { status: 404, body: { error: { code: "file_not_found" } } };
-      }
-      if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(safe.absPath);
-      return { status: 200, body: { opened: true, path: safe.relPath } };
-    },
-    browse_directories: (act) => {
-      const res = browseLocalDirectories(
-        act.path,
-        env,
-        act.showHidden !== undefined ? { showHidden: act.showHidden } : undefined,
-      );
-      return res.ok
-        ? { status: 200, body: res.data }
-        : { status: 404, body: { error: { code: res.code } } };
-    },
-    open_memory_mirror: ({ action: _, ...input }) => {
-      const res = openMemoryMirrorOp(desk.ctx, input);
-      if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
-      if (input.openExternal === true && env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
-      return { status: 200, body: { opened: true, path: res.absPath, content: res.content } };
-    },
-    dispatch_workflow: ({ action: _, ...input }) => toReply(dispatchWorkflowOp(desk.ctx, input)),
-    promote_workflow_branch: ({ action: _, ...input }) =>
-      toReply(promoteWorkflowBranchOp(desk.ctx, input)),
-    cancel_workflow: (act) =>
-      toReply(cancelWorkflowOp(desk.ctx, { workflowRunId: act.workflowRunId })),
-    resume_workflow: (act) =>
-      toReply(resumeWorkflowOp(desk.ctx, { workflowRunId: act.workflowRunId })),
-    fork_checkpoint: ({ action: _, ...input }) => toReply(forkCheckpointOp(desk.ctx, input)),
-    promote_fork: ({ action: _, ...input }) => toReply(promoteForkOp(desk.ctx, input)),
-    discard_fork: (act) => toReply(discardForkOp(desk.ctx, { workerId: act.workerId })),
-  };
-
-  const app = new Hono();
-  app.onError((_error, c) =>
-    c.json(ep.deskSnapshot.json[500].parse({ error: { code: "internal_error" } }), 500),
-  );
-
-  app.use("/api/v1/*", async (c, next) => {
-    c.header("Cache-Control", "no-store");
-    const headers = ep.deskSnapshot.request.headers.safeParse(c.req.header());
-    if (!headers.success || !timingSafeEqual(key, digest(headers.data.authorization.slice(7)))) {
-      return c.json(ep.deskSnapshot.json[401].parse({ error: { code: "unauthorized" } }), 401);
-    }
-    await next();
-  });
-
-  app.get(ep.deskSnapshot.path, (c) =>
-    c.json(ep.deskSnapshot.json[200].parse(getDeskSnapshotOp(desk.ctx)), 200),
-  );
-
-  app.get(ep.deskEvents.path, (c) => {
-    const headers = ep.deskEvents.request.headers.safeParse(c.req.header());
-    if (!headers.success) {
-      return c.json(
-        ep.deskEvents.json[400].parse({ error: { code: "invalid_event_cursor" } }),
-        400,
-      );
-    }
-    const lastEventId = headers.data["last-event-id"];
-    const match = lastEventId?.match(/^(?:([^:]+):)?(\d+)$/);
-    if (lastEventId !== undefined && !match) {
-      return c.json(
-        ep.deskEvents.json[400].parse({ error: { code: "invalid_event_cursor" } }),
-        400,
-      );
-    }
-    const epoch = match?.[1];
-    const cursor = match ? Number(match[2]) : 0;
-    if (!Number.isSafeInteger(cursor) || !desk.events.accepts(epoch, cursor)) {
-      return c.json(ep.deskEvents.json[409].parse({ error: { code: "event_cursor_reset" } }), 409);
-    }
-    const response = streamSSE(c, async (stream) => {
-      const disconnected = new AbortController();
-      stream.onAbort(() => disconnected.abort());
-      const signal = AbortSignal.any([disconnected.signal, shutdown.signal]);
-      await stream.write(": connected\n\n");
-      try {
-        for await (const frame of desk.events.follow(cursor, signal, {
-          strictCursor: epoch !== undefined,
-        })) {
-          if (frame) {
-            await stream.writeSSE({
-              id: `${desk.events.eventEpoch}:${frame.id}`,
-              event: frame.event,
-              data: JSON.stringify(frame.data),
-            });
-          } else {
-            await stream.write(": keepalive\n\n");
-          }
-        }
-      } catch (err) {
-        if (err instanceof EventCursorResetError) {
-          await stream.write(": event_cursor_reset\n\n");
-          return;
-        }
-        throw err;
-      }
-    });
-    response.headers.set("Cache-Control", "no-store");
-    return response;
-  });
-
-  app.post(ep.createTopic.path, async (c) => {
-    const body = await parseRoundTripJsonBody(c.req, ep.createTopic.request.body);
-    if (
-      !body.ok ||
-      (body.data.workspacePath?.trim() && !isSafeWorkspaceRootPath(body.data.workspacePath))
-    ) {
-      return c.json(ep.createTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
-    }
-    return c.json(ep.createTopic.json[201].parse(desk.createTopic(body.data)), 201);
-  });
-
-  app.patch(ep.updateTopic.path, async (c) => {
-    const params = ep.updateTopic.request.params.safeParse(c.req.param());
-    if (!params.success) {
-      return c.json(ep.updateTopic.json[404].parse({ error: { code: "topic_not_found" } }), 404);
-    }
-    const body = await parseRoundTripJsonBody(c.req, ep.updateTopic.request.body);
-    if (
-      !body.ok ||
-      (typeof body.data.workspacePath === "string" &&
-        body.data.workspacePath.trim() &&
-        !isSafeWorkspaceRootPath(body.data.workspacePath))
-    ) {
-      return c.json(ep.updateTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
-    }
-    const res = updateTopicOp(desk.ctx, params.data.topicId, body.data);
-    return res.status === 200
-      ? c.json(ep.updateTopic.json[200].parse(res.data), 200)
-      : c.json(ep.updateTopic.json[404].parse({ error: { code: res.code } }), 404);
-  });
-
-  app.get(ep.deskProjectView.path, (c) => {
-    const params = ep.deskProjectView.request.params.safeParse(c.req.param());
-    if (!params.success) {
-      return c.json(
-        ep.deskProjectView.json[404].parse({ error: { code: "topic_not_found" } }),
-        404,
-      );
-    }
-    const topicId = params.data.topicId;
-    const view = c.req.query("view") ?? "tree";
-    if (view === "tree") {
-      const topic = getTopic(topicId);
-      if (!topic) {
-        return c.json(
-          ep.deskProjectView.json[404].parse({ error: { code: "topic_not_found" } }),
-          404,
-        );
-      }
-      const entries = topic.workspacePath ? listWorkspaceTree(topic.workspacePath) : [];
-      return c.json(
-        deskProjectViews.tree.parse({ workspacePath: topic.workspacePath, entries }),
-        200,
-      );
-    }
-    if (view === "checkpoints") {
-      const res = listCheckpointsOp(desk.ctx, topicId);
-      return res.status === 200
-        ? c.json(deskProjectViews.checkpoints.parse(res.data), 200)
-        : c.json(ep.deskProjectView.json[404].parse({ error: { code: res.code } }), 404);
-    }
-    if (view === "stage-loop") {
-      const res = getStageLoopViewOp(desk.ctx, topicId);
-      return res.status === 200
-        ? c.json(deskProjectViews["stage-loop"].parse(res.data), 200)
-        : c.json(ep.deskProjectView.json[404].parse({ error: { code: res.code } }), 404);
-    }
-    if (view === "explain") {
-      const res = explainFileOp(desk.ctx, topicId, c.req.query("path") ?? "");
-      return res.status === 200
-        ? c.json(deskProjectViews.explain.parse(res.data), 200)
-        : c.json(
-            ep.deskProjectView.json[res.status].parse({ error: { code: res.code } }),
-            res.status,
-          );
-    }
-    if (view === "workflows") {
-      const res = listWorkflowsOp(desk.ctx, topicId);
-      return res.status === 200
-        ? c.json(deskProjectViews.workflows.parse(res.data), 200)
-        : c.json(ep.deskProjectView.json[404].parse({ error: { code: res.code } }), 404);
-    }
-    if (view === "snapshot-diff") {
-      const snapshotId = (c.req.query("snapshotId") ?? "").trim();
-      const against = c.req.query("against");
-      if (!snapshotId || (against !== undefined && against !== "base" && against !== "live")) {
-        return c.json(
-          ep.deskProjectView.json[400].parse({ error: { code: "invalid_request" } }),
-          400,
-        );
-      }
-      const res = getSnapshotFileDiffOp(desk.ctx, {
-        topicId,
-        snapshotId,
-        path: c.req.query("path") ?? "",
-        ...(against ? { against } : {}),
-      });
-      return res.ok
-        ? c.json(deskProjectViews["snapshot-diff"].parse(res.diff), 200)
-        : c.json(
-            ep.deskProjectView.json[res.status].parse({ error: { code: res.code } }),
-            res.status,
-          );
-    }
-    return c.json(ep.deskProjectView.json[400].parse({ error: { code: "invalid_request" } }), 400);
-  });
-
-  app.get(ep.deskWorkspaceFile.path, (c) => {
-    const params = ep.deskWorkspaceFile.request.params.safeParse(c.req.param());
-    const topic = params.success ? getTopic(params.data.topicId) : null;
-    if (!topic) {
-      return c.json(
-        ep.deskWorkspaceFile.json[404].parse({ error: { code: "topic_not_found" } }),
-        404,
-      );
-    }
-    if (!topic.workspacePath) {
-      return c.json(
-        ep.deskWorkspaceFile.json[404].parse({ error: { code: "workspace_not_bound" } }),
-        404,
-      );
-    }
-    const relPath = c.req.query("path") ?? "";
-    if (c.req.query("raw") === "1") {
-      const raw = readWorkspaceRawFile(topic.workspacePath, relPath);
-      if (!raw.ok) {
-        const st =
-          raw.code === "desk_meta_forbidden" ? 403 : raw.code === "invalid_path" ? 400 : 404;
-        return c.json(ep.deskWorkspaceFile.json[st].parse({ error: { code: raw.code } }), st);
-      }
-      return new Response(new Uint8Array(raw.bytes), {
-        status: 200,
-        headers: { "Content-Type": raw.contentType, "Cache-Control": "no-store" },
-      });
-    }
-    const res = previewWorkspaceFile(topic.workspacePath, topic.id, relPath);
-    if (!res.ok) {
-      const st = res.code === "desk_meta_forbidden" ? 403 : res.code === "invalid_path" ? 400 : 404;
-      return c.json(ep.deskWorkspaceFile.json[st].parse({ error: { code: res.code } }), st);
-    }
-    return c.json(
-      ep.deskWorkspaceFile.json[200].parse({
-        workspacePath: topic.workspacePath,
-        preview: res.preview,
-      }),
-      200,
-    );
-  });
-
-  app.post(ep.deskCreateSession.path, async (c) => {
-    const body = await parseRoundTripJsonBody(c.req, ep.deskCreateSession.request.body, {
-      fallbackOnMalformedJson: {},
-    });
-    if (!body.ok) {
-      return c.json(
-        ep.deskCreateSession.json[400].parse({ error: { code: "invalid_request" } }),
-        400,
-      );
-    }
-    const res = createCoworkerSessionOp(desk.ctx, body.data);
-    if (res.status === 201) return c.json(ep.deskCreateSession.json[201].parse(res.data), 201);
-    return res.status === 409
-      ? c.json(ep.deskCreateSession.json[409].parse({ error: { code: res.code } }), 409)
-      : c.json(ep.deskCreateSession.json[404].parse({ error: { code: res.code } }), 404);
-  });
-
-  app.get(ep.deskSession.path, (c) => {
-    const params = ep.deskSession.request.params.safeParse(c.req.param());
-    const snap = params.success ? getSessionSnapshotOp(desk.ctx, params.data.threadId) : null;
-    if (!snap || !params.success) {
-      return c.json(ep.deskSession.json[404].parse({ error: { code: "thread_not_found" } }), 404);
-    }
-    const preferredTopicId = c.req.query("topicId")?.trim() || undefined;
-    const includePeers = c.req.query("peers") !== "0";
-    const collected = collectSessionContextData(
-      desk.store,
-      env,
-      params.data.threadId,
-      preferredTopicId,
-      { includePeers, memory: desk.ctx.memory, workspace: desk.ctx.workspace },
-    );
-    const contextTelemetry = collected
-      ? buildContextWindowTelemetry({
-          collected,
-          env,
-          capabilityRegistry,
-          tools: ALL_DEFINED_TOOLS,
-        })
-      : undefined;
-    return c.json(
-      ep.deskSession.json[200].parse({
-        ...snap,
-        ...(contextTelemetry ? { contextTelemetry } : {}),
-      }),
-      200,
-    );
-  });
-
-  registerAttachmentRoutes(app, attachments, parseRoundTripJsonBody);
-
-  app.post(ep.deskSendMessage.path, async (c) => {
-    const params = ep.deskSendMessage.request.params.safeParse(c.req.param());
-    if (!params.success) {
-      return c.json(
-        ep.deskSendMessage.json[404].parse({ error: { code: "thread_not_found" } }),
-        404,
-      );
-    }
-    const body = await parseRoundTripJsonBody(c.req, ep.deskSendMessage.request.body);
-    if (!body.ok) {
-      return c.json(
-        ep.deskSendMessage.json[400].parse({ error: { code: "invalid_request" } }),
-        400,
-      );
-    }
-    const res = await desk.sendMessage(params.data.threadId, body.data);
-    return res.status === 200
-      ? c.json(ep.deskSendMessage.json[200].parse(res.data), 200)
-      : c.json(
-          ep.deskSendMessage.json[res.status].parse({ error: { code: res.code } }),
-          res.status,
-        );
-  });
-
-  app.post(ep.deskAction.path, async (c) => {
-    const body = await parseRoundTripJsonBody(c.req, ep.deskAction.request.body);
-    if (!body.ok) {
-      return c.json(ep.deskAction.json[400].parse({ error: { code: "invalid_request" } }), 400);
-    }
-    const act = body.data;
-    const handler = actionHandlers[act.action] as (input: typeof act) => ActionReply;
-    const reply = handler(act);
-    return reply.status === 200
-      ? c.json(deskActions[act.action].responseSchema.parse(reply.body), 200)
-      : c.json(ep.deskAction.json[reply.status].parse(reply.body), reply.status);
-  });
-
-  app.get(ep.deskListMemory.path, (c) => {
-    const scope = c.req.query("scope") as MemoryScope | "all" | undefined;
-    const topicId = c.req.query("topicId")?.trim() || undefined;
-    const kind = c.req.query("kind") as MemoryKind | "all" | undefined;
-    const status = c.req.query("status") as MemoryStatus | "all" | undefined;
-    const q = c.req.query("q")?.trim() || undefined;
-    const rawLimit = Number.parseInt(c.req.query("limit") ?? "", 10);
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : undefined;
-    const data = listMemoryOp(desk.ctx, {
-      ...(scope === "global" || scope === "topic" || scope === "all" ? { scope } : {}),
-      ...(topicId ? { topicId } : {}),
-      ...(kind === "rule" || kind === "experience" || kind === "all" ? { kind } : {}),
-      ...(status === "active" || status === "superseded" || status === "all" ? { status } : {}),
-      ...(q ? { q } : {}),
-      ...(limit !== undefined ? { limit } : {}),
-    });
-    return c.json(ep.deskListMemory.json[200].parse(data), 200);
-  });
-
-  app.post(ep.deskMutateMemory.path, async (c) => {
-    const body = await parseRoundTripJsonBody(c.req, ep.deskMutateMemory.request.body);
-    if (!body.ok) {
-      return c.json(
-        ep.deskMutateMemory.json[400].parse({ error: { code: "invalid_request" } }),
-        400,
-      );
-    }
-    const act = body.data;
-    if (act.action === "create") {
-      const { action: _, ...rest } = act;
-      const res = createMemoryOp(desk.ctx, rest);
-      return res.status === 201
-        ? c.json(deskMemoryActions.create.responseSchema.parse(res.data), 201)
-        : c.json(ep.deskMutateMemory.json[404].parse({ error: { code: res.code } }), 404);
-    }
-    if (act.action === "update") {
-      const { action: _, memoryId, ...patch } = act;
-      const res = updateMemoryOp(desk.ctx, memoryId, patch);
-      return res.status === 200
-        ? c.json(deskMemoryActions.update.responseSchema.parse(res.data), 200)
-        : c.json(ep.deskMutateMemory.json[404].parse({ error: { code: res.code } }), 404);
-    }
-    const res = deleteMemoryOp(desk.ctx, act.memoryId);
-    return res.status === 200
-      ? c.json(deskMemoryActions.delete.responseSchema.parse(res.data), 200)
-      : c.json(ep.deskMutateMemory.json[404].parse({ error: { code: res.code } }), 404);
-  });
-
-  app.get(ep.deskListSchedules.path, (c) => {
-    const topicId = c.req.query("topicId") || undefined;
-    return c.json(
-      ep.deskListSchedules.json[200].parse({ schedules: schedules.list(topicId) }),
-      200,
-    );
-  });
-
-  app.post(ep.deskMutateSchedule.path, async (c) => {
-    const body = await parseRoundTripJsonBody(c.req, ep.deskMutateSchedule.request.body);
-    if (!body.ok) {
-      return c.json(
-        ep.deskMutateSchedule.json[400].parse({ error: { code: "invalid_request" } }),
-        400,
-      );
-    }
-    const act = body.data;
-    if (act.action !== "run") {
-      const res = schedules.change(desk.ctx, act);
-      return "code" in res
-        ? c.json(
-            ep.deskMutateSchedule.json[res.status].parse({ error: { code: res.code } }),
-            res.status,
-          )
-        : c.json(
-            ep.deskMutateSchedule.actions[act.action].responseSchema.parse(res.data),
-            res.status,
-          );
-    }
-    const res = await runScheduleWithContextOp(desk.ctx, act.scheduleId, {
-      ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
-      externalProbe: effectiveExternalProbe,
-      signal: shutdown.signal,
-    });
-    return res.status === 200
-      ? c.json(ep.deskMutateSchedule.actions.run.responseSchema.parse(res.data), 200)
-      : c.json(ep.deskMutateSchedule.json[404].parse({ error: { code: res.code } }), 404);
-  });
-
-  return {
-    app,
-    desk,
-    close() {
-      if (shutdown.signal.aborted) return;
-      shutdown.abort();
-      try {
-        scheduleRunner.stop();
-        memoryCompactor.stop();
-        desk.stop();
-      } finally {
-        db.close();
-      }
-    },
-  };
 }

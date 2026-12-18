@@ -51,14 +51,22 @@ describe("context-telemetry additive budget & role breakdown invariants", () => 
         workspacePath: null,
       });
       const ruleSummary = "所有接口必须严格保留 UTF-8 文本";
-      if (!svc.desk.ctx.memory) throw new Error("Memory store missing from HTTP service");
-      svc.desk.ctx.memory.createOwner({
-        scope: "topic",
-        topicId: topic.id,
-        kind: "rule",
-        summary: ruleSummary,
-        detail: `${ruleSummary}并验证往返一致`,
+      const ruleRes = await svc.app.request("/api/v1/desk/memory", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer telemetry",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "create",
+          scope: "topic",
+          topicId: topic.id,
+          kind: "rule",
+          summary: ruleSummary,
+          detail: `${ruleSummary}并验证往返一致`,
+        }),
       });
+      expect(ruleRes.status).toBe(201);
       const telWithTopic = await telemetry(`secretary?topicId=${topic.id}`);
       const rulesSeg = telWithTopic.segments.find((s) => s.id === "rules");
       expect(rulesSeg?.tokens).toBeGreaterThan(0);

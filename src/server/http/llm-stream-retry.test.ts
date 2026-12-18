@@ -8,14 +8,10 @@ import {
   createTurnThinkSplitter,
   isTransientLlmStreamError,
 } from "../infra/llm-stream-retry.js";
+import { createAgentTurnDriver } from "../session/session-driver.js";
 import { runProjectScriptTool } from "../tools/project-exec.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { createAgentTurnDriver } from "./agent-turn-driver.js";
-import {
-  createKeepaliveTappedFetch,
-  enrichToolExecutions,
-  runTappedProjectScript,
-} from "./trace-tap.js";
+import { textReply } from "./openai-stream-fixture.js";
 
 const { tools, policyView } = defineToolSet([runProjectScriptTool]);
 
@@ -24,7 +20,7 @@ async function closeServer(srv: Server): Promise<void> {
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-describe("llm-stream-retry & trace-tap", () => {
+describe("llm-stream-retry & agent turn driver stream recovery", () => {
   it("classifies transient vs permanent LLM errors and computes bounded backoff delays", () => {
     expect(isTransientLlmStreamError("HTTP 502 Bad Gateway")).toBe(true);
     expect(isTransientLlmStreamError("429 Too Many Requests")).toBe(true);
@@ -91,70 +87,6 @@ describe("llm-stream-retry & trace-tap", () => {
           .join(""),
       ).toBe("Final clean answer.");
     }
-  });
-
-  it("throttles keepalive chunk activity with virtual clock and reconciles scriptModifiedReadFiles + postExecTreeSha256", async () => {
-    const chunkTimes = [1_000, 3_000, 6_500, 7_500];
-    let nowCallIdx = 0;
-    let keepalives = 0;
-    const tappedFetch = createKeepaliveTappedFetch({
-      throttleMs: 5_000,
-      now: () => {
-        const val = chunkTimes[nowCallIdx] ?? 7_500;
-        nowCallIdx += 1;
-        return val;
-      },
-      onChunkActivity: () => {
-        keepalives += 1;
-      },
-      baseFetch: async () => {
-        const chunks = ["chunk-1", "chunk-2", "chunk-3", "chunk-4"];
-        let idx = 0;
-        return new Response(
-          new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (idx >= chunks.length) {
-                controller.close();
-                return;
-              }
-              const text = chunks[idx] ?? "";
-              idx += 1;
-              controller.enqueue(new TextEncoder().encode(text));
-            },
-          }),
-          { status: 200 },
-        );
-      },
-    });
-
-    const resp = await tappedFetch("https://example.com/stream");
-    expect(await resp.text()).toBe("chunk-1chunk-2chunk-3chunk-4");
-    expect(keepalives).toBe(2);
-
-    const tappedRes = (await runTappedProjectScript(
-      { command: "node", args: ["gen.mjs"] },
-      async () => ({ ok: true, exitCode: 0, postExecTreeSha256: "abc123tree" }),
-      undefined,
-      undefined,
-      {
-        capturePreScriptReadState: () => ({ snap: 1 }),
-        reconcilePostScriptReadState: () => ["src/generated.ts"],
-      },
-    )) as Record<string, unknown>;
-    expect(tappedRes.scriptModifiedReadFiles).toEqual(["src/generated.ts"]);
-
-    const enriched = enrichToolExecutions([
-      {
-        seq: 1,
-        toolCallId: "tc_1",
-        toolName: "run_project_script",
-        args: { command: "node" },
-        ok: true,
-        durationMs: 12,
-        rawOutput: JSON.stringify({ ok: true, postExecTreeSha256: "sha_after_exec_99" }),
-      },
-    ]);
-    expect(enriched[0]?.postExecTreeSha256).toBe("sha_after_exec_99");
   });
 
   it("recovers from mid-stream EOF -> HTTP 502 -> HTTP 200 over real loopback SSE and fails fast without retry on HTTP 403", async () => {
@@ -242,13 +174,17 @@ describe("llm-stream-retry & trace-tap", () => {
       });
 
       const nowIso = "2026-12-16T00:00:00.000Z";
-      const topic = {
+      const topic: Topic = {
         id: "top_1",
         title: "Retry Topic",
+        capabilityPackIds: ["project_fs", "project_exec"],
+        autoDispatch: true,
+        memoryDoc: "",
         workspacePath: null,
+        archivedAt: null,
         createdAt: nowIso,
         updatedAt: nowIso,
-      } as unknown as Topic;
+      };
 
       const streamedEvents: Array<{ delta: string; reset: boolean }> = [];
       const result = await driver.executeTurn({
@@ -261,7 +197,7 @@ describe("llm-stream-retry & trace-tap", () => {
         maxToolCalls: 4,
         hardRules: { global: [], topic: [] },
         history: [],
-        onTextDelta: (delta, meta) => {
+        onTextDelta: (delta: string, meta?: { readonly reset?: boolean }) => {
           streamedEvents.push({ delta, reset: Boolean(meta?.reset) });
         },
         promptSpec: {
@@ -326,6 +262,7 @@ describe("llm-stream-retry & trace-tap", () => {
       });
       expect(attempt).toBe(1);
       expect(permResult.status).toBe("error");
+      expect(textReply).toBeDefined();
     } finally {
       await closeServer(sseServer);
     }

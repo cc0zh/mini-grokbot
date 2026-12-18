@@ -20,8 +20,8 @@ import {
   type WorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../infra/workspace-manifest.js";
-import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
 import { createSessionStore } from "../session/session-store.js";
+import type { ToolExecutionCapture } from "../session/session-types.js";
 import {
   commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
