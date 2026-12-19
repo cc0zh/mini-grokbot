@@ -126,6 +126,7 @@ it("persists secretary usage in runs and traces, reloads the model by mtime and 
   await secretary.sendAndWait("secretary", "PING_HOT_2");
   expect(messageText(requests[1]?.messages ?? [])).toContain("PING_HOT_2");
   expect(requests[1]?.model).toBe("magpie-v2");
+  expect((await secretary.session("secretary")).contextTelemetry?.modelId).toBe("magpie-v2");
   expect(secretary.store.listMessages("secretary").at(-1)?.text).toBe("PONG_HOT_2");
 
   const explicit = createTurnService(llmFetch, {

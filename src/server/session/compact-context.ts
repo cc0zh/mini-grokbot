@@ -14,9 +14,17 @@ import {
   checkpointControl,
   parseSegmentCheckpoint,
   type SegmentCheckpoint,
+  SegmentCheckpointFormatError,
   unavailableCheckpoint,
 } from "./compaction-protocol.js";
 import { type CompactionBudget, estimateProjected } from "./context-footprint.js";
+import {
+  buildMiddleDeletionCandidate,
+  hasMedia,
+  minimalGenuineQuery,
+  stripMedia,
+  stripToolBodies,
+} from "./history-reduction.js";
 import type { WorkingStateEntry } from "./working-state.js";
 
 export type SharedFallback = "tool_call" | "empty_text" | "input_overflow";
@@ -123,11 +131,19 @@ function classifyResponse(message: AssistantMessage, covered: readonly DisplayMe
     .replace(/^(?:\s*<think>[\s\S]*?<\/think>\s*)+/iu, "")
     .trim();
   if (!text) return { kind: "empty_text" };
-  const checkpoint = parseSegmentCheckpoint(
-    text,
-    covered.map((m) => m.id),
-  );
-  return checkpoint ? { kind: "success", checkpoint } : { kind: "invalid" };
+  try {
+    return {
+      kind: "success",
+      checkpoint: parseSegmentCheckpoint(
+        text,
+        covered.map((m) => m.id),
+        covered,
+      ),
+    };
+  } catch (error) {
+    if (error instanceof SegmentCheckpointFormatError) return { kind: "invalid" };
+    throw error;
+  }
 }
 
 async function request(
@@ -172,164 +188,108 @@ async function request(
   return classifyResponse(answer, input.covered);
 }
 
-// No Agent loop here. Tool calls in checkpoint output are never executed.
-async function generate(input: GenerationInput, preview: number) {
-  const control = checkpointControl(
+type Stage = "h0" | "hall" | "hvideo" | "hmid" | "hmin";
+interface Candidate {
+  stage: Stage;
+  messages: readonly Message[];
+  preview: number;
+  keep: number;
+}
+
+function controlFor(input: GenerationInput, stage: Stage, preview: number) {
+  return `candidate=${stage}\n${checkpointControl(
     input.covered,
     input.ledger,
     Math.floor(input.budget.rebuildBudget * 0.4),
     preview,
-  );
-  const shape: CheckpointShape = canSharePrefix(input.route) ? "shared_prefix" : "isolated";
-  let result = await request(input, shape, control);
-  if (result.kind === "unavailable") result = await request(input, shape, control);
-  if (
-    shape === "shared_prefix" &&
-    (result.kind === "tool_call" ||
-      result.kind === "empty_text" ||
-      result.kind === "input_overflow")
-  ) {
-    input.onFallback(result.kind);
-    result = await request(input, "isolated", control);
-    // Only one shape fallback. A single failed transport here has not exhausted
-    // the provider retry budget, so continue the ladder without a local handoff.
-    if (result.kind === "unavailable") return { kind: "retry_candidate" } as const;
-  }
-  return result;
+    input.clock.nowMs(),
+  )}`;
 }
 
-export async function generateSegment(input: GenerationInput) {
-  const result = await generate(input, 64);
-  return result.kind === "success" ? result.checkpoint : null;
-}
-
-function stripToolBodies(messages: readonly Message[], max: number): Message[] {
-  return messages.map((m) => {
-    if (m.role !== "toolResult") return m;
-    return {
-      ...m,
-      content: m.content.map((p) =>
-        p.type !== "text" || p.text.length <= max + 12
-          ? p
-          : { ...p, text: `${p.text.slice(0, max)}…[工具输出已省略]` },
-      ),
-    };
-  });
-}
-
-function stripMedia(messages: readonly Message[]): Message[] {
-  return messages.map((m) => {
-    if ((m.role !== "toolResult" && m.role !== "user") || typeof m.content === "string") return m;
-    return {
-      ...m,
-      content: m.content.map((p) =>
-        p.type === "image" ? { type: "text" as const, text: "[附件已省略]" } : p,
-      ),
-    };
-  });
-}
-
-/** A running turn is never cut out of the transcript. If a completed tool round
- * alone fills the window, its model-visible copy can shrink after checkpointing.
- * Preserve every call ID, the matching result, and all user/steer text. */
-export function reduceRunningTail(tail: readonly Message[]) {
-  const reduced = stripMedia(stripToolBodies(tail, 512));
-  return estimateProjected(reduced) < estimateProjected(tail) ? reduced : null;
-}
-
-// Remove a whole call/result group together. Preserve the first system message and
-// the user's requests through the middle-deletion step, and the newest ask to the end.
-function middleDeletion(messages: readonly Message[]) {
-  return messages.filter(
-    (msg) =>
-      msg.role === "system" ||
-      msg.role === "user" ||
-      (msg.role === "assistant" && !msg.content.some((b) => b.type === "toolCall")),
-  );
-}
-
-// Only a checkpoint candidate is shortened here. The live ask, raw messages and
-// the ordinal table remain intact. Keep both ends of an oversized historical ask.
-function minimalQuery(message: Extract<Message, { role: "user" }>, budget: CompactionBudget) {
-  const text =
-    typeof message.content === "string"
-      ? message.content
-      : message.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-  const edge = Math.max(64, Math.min(1024, Math.floor(budget.providerInputLimit / 8)));
-  if (text.length <= 2 * edge + 32) return message;
-  const start = text.slice(0, edge).replace(/[\uD800-\uDBFF]$/u, "");
-  const end = text.slice(-edge).replace(/^[\uDC00-\uDFFF]/u, "");
-  return { ...message, content: `${start}\n…[中段已省略，可按消息引用读取原文]…\n${end}` };
-}
-
-function* candidates(input: GenerationInput, keep: number) {
-  const fixed = input.messages.slice(0, input.fixedLength);
-  let body = input.messages.slice(input.fixedLength);
-  yield { messages: input.messages, keep, preview: 64, mediaFree: false };
-  if (body.some((m) => m.role === "toolResult")) {
-    if (
-      body.some(
-        (m) =>
-          m.role === "toolResult" &&
-          m.content.some((p) => p.type === "text" && p.text.length > 524),
-      )
-    ) {
-      body = stripToolBodies(body, 512);
-      yield {
-        messages: [...fixed, ...body],
-        keep: Math.floor(keep / 2),
-        preview: 40,
-        mediaFree: false,
-      };
+// A transport retry is local to the candidate. Switching the request shape
+// does not replenish it and never executes tools from checkpoint output.
+async function generate(input: GenerationInput, stage: Stage, preview: number): Promise<Answer> {
+  const control = controlFor(input, stage, preview);
+  let shape: CheckpointShape = canSharePrefix(input.route) ? "shared_prefix" : "isolated";
+  let retried = false;
+  for (;;) {
+    const result = await request(input, shape, control);
+    if (result.kind === "unavailable" && !retried) {
+      retried = true;
+      continue;
     }
-    body = stripToolBodies(body, 0);
+    if (
+      shape === "shared_prefix" &&
+      (result.kind === "tool_call" ||
+        result.kind === "empty_text" ||
+        result.kind === "input_overflow")
+    ) {
+      input.onFallback(result.kind);
+      shape = "isolated";
+      continue;
+    }
+    return result;
+  }
+}
+
+export function generateSegment(input: GenerationInput) {
+  return generate(input, "h0", 64);
+}
+export type SegmentAnswer = Awaited<ReturnType<typeof generateSegment>>;
+
+function* candidates(input: GenerationInput, keep: number): Generator<Candidate> {
+  const fixed = input.messages.slice(0, input.fixedLength);
+  const body = input.messages.slice(input.fixedLength);
+  // h0 keeps the exact main request, including attachment/path descriptors.
+  yield { stage: "h0", messages: input.messages, keep, preview: 64 };
+  const hall = stripToolBodies(body);
+  if (body.some((m) => m.role === "toolResult"))
+    yield { stage: "hall", messages: [...fixed, ...hall], keep: Math.floor(keep / 2), preview: 40 };
+  const hvideo = stripMedia(hall);
+  if (hasMedia(hall))
     yield {
-      messages: [...fixed, ...body],
+      stage: "hvideo",
+      messages: [...fixed, ...hvideo],
       keep: Math.floor(keep / 4),
       preview: 24,
-      mediaFree: false,
     };
-  }
-  if (body.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "image"))) {
-    body = stripMedia(body);
-    yield {
-      messages: [...fixed, ...body],
-      keep: Math.floor(keep / 8),
-      preview: 16,
-      mediaFree: true,
-    };
-  }
-  const middle = middleDeletion(body);
-  if (middle.length !== body.length) {
-    yield { messages: [...fixed, ...middle], keep: 0, preview: 12, mediaFree: true };
-  }
-  const last = middle.findLast((m) => m.role === "user");
-  if (last) {
-    const minimal = minimalQuery(last, input.budget);
-    if (minimal !== last || middle.length > 1)
-      yield { messages: [...fixed, minimal], keep: 0, preview: 0, mediaFree: true };
-  }
+  const shape = canSharePrefix(input.route) ? "shared_prefix" : "isolated";
+  const control = controlFor(input, "hmid", 12);
+  const middle = buildMiddleDeletionCandidate(
+    hvideo,
+    (trial) =>
+      estimateProjected(buildRequest(shape, [...fixed, ...trial], control).messages) <=
+      input.budget.providerInputLimit,
+  );
+  if (middle) yield { stage: "hmid", messages: [...fixed, ...middle], keep: 0, preview: 12 };
+  const minimal = minimalGenuineQuery(input.covered, input.budget.providerInputLimit);
+  if (minimal) yield { stage: "hmin", messages: [...fixed, minimal], keep: 0, preview: 0 };
 }
 
 export async function compactContext(
   input: GenerationInput,
   keepRecentTokens: number,
   admit: (result: SegmentCheckpoint, keep: number) => "committed" | "rejected" | "conflict",
+  attempted?: SegmentAnswer,
 ) {
   let mediaRejected = false;
   for (const candidate of candidates(input, keepRecentTokens)) {
     input.signal.throwIfAborted();
-    if (mediaRejected && !candidate.mediaFree) continue;
-    const result = await generate({ ...input, messages: candidate.messages }, candidate.preview);
+    if (mediaRejected && candidate.stage === "hall") continue;
+    const result =
+      candidate.stage === "h0" && attempted
+        ? attempted
+        : await generate(
+            { ...input, messages: candidate.messages },
+            candidate.stage,
+            candidate.preview,
+          );
     input.signal.throwIfAborted();
     if (result.kind === "media_rejected") mediaRejected = true;
     if (result.kind === "unavailable") {
-      // Exhaustion of a transport, never size rejection or malformed output.
       return admit(unavailableCheckpoint(input.covered), 0);
     }
     if (result.kind !== "success") continue;
-    // Shrink retained history locally before paying for a new generation.
-    // Each rejected projection (including its ledger delta) is rolled back.
     for (const keep of new Set([candidate.keep, Math.floor(candidate.keep / 2), 0])) {
       const verdict = admit(result.checkpoint, keep);
       if (verdict !== "rejected") return verdict;

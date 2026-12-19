@@ -10,7 +10,6 @@ import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
 import { classifyLlmError } from "../infra/llm-stream-retry.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
-import { resolveCompactionBudget } from "./context-footprint.js";
 import {
   type ApprovalDispatchPayload,
   type AttentionPayloadMap,
@@ -110,10 +109,6 @@ export const RewindPolicy = Object.freeze({
 /* 2. CompactionPolicy                                                        */
 /* -------------------------------------------------------------------------- */
 
-const OUTPUT_RESERVE_TOKENS = resolveCompactionBudget().outputReserveTokens;
-const PROMPT_SAFETY_MARGIN_TOKENS = 128;
-const HISTORY_CHUNK_SIZE = 8;
-const DEFAULT_SESSION_ROLL_TOKENS = resolveCompactionBudget().softLine;
 const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
 const MESSAGE_FRAMING_OVERHEAD_TOKENS = 6;
 
@@ -123,67 +118,6 @@ function estimateMessageTokens(input: string | { text: string } | { content: str
   }
   const text = "text" in input ? input.text : input.content;
   return MESSAGE_FRAMING_OVERHEAD_TOKENS + estimateTextTokens(text);
-}
-
-function estimateMessagesTokens(
-  messages: readonly (string | { text: string } | { content: string })[],
-): number {
-  let total = 0;
-  for (const msg of messages) {
-    total += estimateMessageTokens(msg);
-  }
-  return total;
-}
-
-function computeHistoryBudgetTokens(input: {
-  contextWindow: number;
-  baseOverheadTokens: number;
-  outputReserveTokens?: number;
-  safetyMarginTokens?: number;
-  overrideTokens?: number;
-}): number {
-  if (input.overrideTokens !== undefined) {
-    return Math.max(0, input.overrideTokens);
-  }
-  const reserve =
-    input.outputReserveTokens ?? resolveCompactionBudget(input.contextWindow).outputReserveTokens;
-  const margin = input.safetyMarginTokens ?? PROMPT_SAFETY_MARGIN_TOKENS;
-  return Math.max(0, input.contextWindow - reserve - input.baseOverheadTokens - margin);
-}
-
-function selectChunkAlignedHistoryStart(
-  tokenCosts: readonly number[],
-  budgetTokens: number,
-  chunkSize = HISTORY_CHUNK_SIZE,
-): number {
-  const safeChunk = Math.max(1, chunkSize);
-  const totalMessages = tokenCosts.length;
-  if (budgetTokens <= 0) return totalMessages;
-
-  let totalTokens = 0;
-  for (const cost of tokenCosts) totalTokens += cost;
-  if (totalTokens <= budgetTokens) return 0;
-
-  let suffixTokens = 0;
-  let fitStart = totalMessages;
-  for (let i = totalMessages - 1; i >= 0; i -= 1) {
-    const cost = tokenCosts[i] ?? 0;
-    if (suffixTokens + cost > budgetTokens) break;
-    suffixTokens += cost;
-    fitStart = i;
-  }
-  const chunkAligned = Math.ceil(fitStart / safeChunk) * safeChunk;
-  return chunkAligned < totalMessages ? chunkAligned : fitStart;
-}
-
-function resolveEffectiveRollThreshold(input: {
-  readonly configuredThreshold?: number | undefined;
-  readonly contextWindow?: number | undefined;
-}): number {
-  if (input.configuredThreshold !== undefined && input.configuredThreshold > 0) {
-    return Math.trunc(input.configuredThreshold);
-  }
-  return resolveCompactionBudget(input.contextWindow).softLine;
 }
 
 function selectHandoffCutIndex(input: {
@@ -229,75 +163,10 @@ function selectHandoffCutIndex(input: {
   return cutIdx;
 }
 
-function selectNativeMessageTailStart(
-  messages: readonly { readonly role: string }[],
-  tokensPerMessage: readonly number[],
-  keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS,
-): number {
-  const total = messages.length;
-  if (total === 0) return 0;
-  const groupStarts: number[] = [];
-  for (let i = 0; i < total; i += 1) {
-    const role = messages[i]?.role;
-    if (i === 0 || role === "user" || (role === "assistant" && messages[i - 1]?.role !== "user")) {
-      groupStarts.push(i);
-    }
-  }
-  let keptTokens = 0;
-  let cutStart = groupStarts.at(-1) ?? 0;
-  for (let g = groupStarts.length - 1; g >= 0; g -= 1) {
-    const start = groupStarts[g] ?? 0;
-    const end = g + 1 < groupStarts.length ? (groupStarts[g + 1] ?? total) : total;
-    let groupTokens = 0;
-    for (let i = start; i < end; i += 1) {
-      groupTokens += Math.max(0, tokensPerMessage[i] ?? 0);
-    }
-    if (g < groupStarts.length - 1 && keptTokens + groupTokens > keepRecentTokens) {
-      break;
-    }
-    keptTokens += groupTokens;
-    cutStart = start;
-  }
-  return cutStart;
-}
-
-function shouldRollHandoff(input: {
-  estimatedTokens: number;
-  thresholdTokens?: number;
-  force?: boolean;
-  contextOverflow?: boolean;
-}): boolean {
-  if (input.force || input.contextOverflow) return true;
-  const threshold = input.thresholdTokens ?? DEFAULT_SESSION_ROLL_TOKENS;
-  return input.estimatedTokens > threshold;
-}
-
-function resolveSessionRollThreshold(
-  env: Readonly<Record<string, string | undefined>>,
-  contextWindow?: number,
-): number {
-  return resolveCompactionBudget(
-    contextWindow ?? parsePositiveIntEnv(env.OPENAI_CONTEXT_WINDOW),
-    parsePositiveIntEnv(env.OPENAI_MAX_TOKENS),
-    env,
-  ).softLine;
-}
-
 export const CompactionPolicy = Object.freeze({
-  OUTPUT_RESERVE_TOKENS,
-  PROMPT_SAFETY_MARGIN_TOKENS,
-  HISTORY_CHUNK_SIZE,
-  DEFAULT_SESSION_ROLL_TOKENS,
   DEFAULT_KEEP_RECENT_TOKENS,
   estimateMessageTokens,
-  estimateMessagesTokens,
-  computeHistoryBudgetTokens,
-  selectChunkAlignedHistoryStart,
-  resolveEffectiveRollThreshold,
-  resolveSessionRollThreshold,
   selectHandoffCutIndex,
-  selectNativeMessageTailStart,
-  shouldRollHandoff,
 });
 
 /* -------------------------------------------------------------------------- */

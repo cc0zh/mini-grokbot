@@ -522,6 +522,7 @@ async function runTappedProjectScript(
 type SessionLoopStatus = "completed" | "truncated" | "aborted" | "error";
 
 interface RunSessionLoopInput {
+  globalConstraints?: (() => string) | undefined;
   ptcEvents?: PtcEvents | undefined;
   thinkingLevel?: ThinkingLevel;
   prepareMessages?: ReturnType<SessionCompaction["beginTurn"]>["prepare"] | undefined;
@@ -711,7 +712,10 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     const steerWrapped = `${DESK_STEER_OPEN_TAG}${escapePromptData(steerText)}${DESK_STEER_CLOSE_TAG}`;
     agent.steer({
       role: "user",
-      content: hydrateUserMessageContent(steerWrapped, input.vision),
+      content: hydrateUserMessageContent(
+        [input.globalConstraints?.(), steerWrapped].filter(Boolean).join("\n"),
+        input.vision,
+      ),
       timestamp: input.clock.nowMs(),
     });
     return true;
@@ -1074,6 +1078,11 @@ function bindGatedTurnTools(params: {
       onDecisionLog: (line) => console.log(line),
     });
     const bound = bindSecretaryTools(definedTools, {
+      signal: request.signal,
+      ...(request.threadId === "secretary" && toolSpec.workingState
+        ? { workingState: toolSpec.workingState }
+        : {}),
+      ...(toolSpec.transcript ? { transcript: toolSpec.transcript } : {}),
       toolHandlers: toolSpec.toolHandlers,
     });
     return {
@@ -1187,6 +1196,7 @@ function bindGatedTurnTools(params: {
 }
 
 function assembleEnvelopeForSpec(params: {
+  stateReminder?: string | undefined;
   stablePrefix?: string | undefined;
   request: AgentTurnExecutionRequest;
   promptSpec: TurnPromptContextSpec;
@@ -1199,6 +1209,7 @@ function assembleEnvelopeForSpec(params: {
   if (promptSpec.plane === "control") {
     const systemPrompt = SECRETARY_SYSTEM_PROMPT;
     const assembled = buildSecretaryUserPrompt({
+      stateReminder: params.stateReminder,
       stablePrefix: params.stablePrefix,
       history: request.history,
       situation: promptSpec.situation,
@@ -1227,6 +1238,7 @@ function assembleEnvelopeForSpec(params: {
 
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const assembled = buildWorkerUserPrompt({
+    stateReminder: params.stateReminder,
     ptcReminder: ptcStoreKeysBlock(
       request.toolSpec.plane === "data" ? (request.toolSpec.ptcStore?.index() ?? []) : [],
     ),
@@ -1400,6 +1412,13 @@ export function createAgentTurnDriver({
     close() {
       compaction?.close();
     },
+    resetSessionContext(threadId) {
+      if (!compaction) throw new Error("Session compaction unavailable");
+      return compaction.resetSessionContext(threadId);
+    },
+    discardPending(threadId) {
+      compaction?.discardPending(threadId);
+    },
     async handoff(data, epoch, reason) {
       if (!compaction) throw new Error("Session compaction unavailable");
       const sessionId =
@@ -1546,7 +1565,9 @@ export function createAgentTurnDriver({
         externalTape,
         supportsVision,
       });
+      const reminders = compaction?.reminders(request.threadId, request.handoffSummary);
       const assembled = assembleEnvelopeForSpec({
+        stateReminder: reminders?.text,
         stablePrefix: compaction?.frozenPrefix(request.threadId),
         request,
         promptSpec: request.promptSpec,
@@ -1569,6 +1590,7 @@ export function createAgentTurnDriver({
         request.inputMessageId ?? null,
         [frame.system, ...assembled.historyMessages],
         request.signal,
+        reminders?.through,
       );
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
       const usageAcc = createUsageAccumulator();
@@ -1608,6 +1630,10 @@ export function createAgentTurnDriver({
         maxToolCalls: request.maxToolCalls,
         livenessCheck: request.livenessCheck,
         setSteerHandler: request.setSteerHandler,
+        globalConstraints:
+          request.toolSpec.plane === "data" && compaction
+            ? () => compaction.globalConstraints()
+            : undefined,
         onActivity: request.onActivity,
         onTextDelta: request.onTextDelta,
         onThinkingDelta: request.onThinkingDelta,

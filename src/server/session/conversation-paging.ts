@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { decodeText, encodeText, type Row, stmt } from "../infra/sql-primitives.js";
 import type { SqliteExecutor } from "../infra/sqlite-executor.js";
 import {
@@ -9,24 +10,19 @@ import {
   type MessagePage,
   type TranscriptPagingPort,
 } from "../tools/transcript-paging.js";
+import { type SearchColumn, searchTokens } from "./conversation-index.js";
 
-const PAGE_CHARS = 4096;
-const NEIGHBOR_CHARS = 512;
-const SNIPPET_CHARS = 240;
+const SEARCH_PAGE_SIZE = 8;
+const OUTPUT_TOKEN_BUDGET = 3000;
+const HALF_LIFE_MS = 30 * 86_400_000;
+const MAX_MONTHS = 24;
+const READ_TOKEN_BUDGET = 4000;
+const READ_OVERHEAD_TOKENS = 300;
+const MAX_AROUND = 3;
 
-// Only the host emits MATCH operators. A quoted phrase is a single term even on relaxation.
-function queryGroups(query: string) {
-  const groups: string[][] = [[]];
-  for (const token of query.matchAll(/"([^"]*)"|[^\s"]+/gu)) {
-    const current = groups.at(-1);
-    const word = (token[1] ?? token[0]).trim();
-    if (token[1] === undefined && word === "OR") {
-      if (current?.length) groups.push([]);
-    } else if ((token[1] !== undefined || word !== "AND") && /[\p{L}\p{N}]/u.test(word)) {
-      current?.push(word);
-    }
-  }
-  return groups.filter((group) => group.length);
+const tokens = (value: unknown) => estimateTextTokens(JSON.stringify(value));
+export function rankScore(bm25: number, ageMs: number) {
+  return -bm25 * 0.5 ** (Math.max(0, ageMs) / HALF_LIFE_MS);
 }
 
 function location(row: Row) {
@@ -38,127 +34,222 @@ function location(row: Row) {
   };
 }
 
-function readPage(row: Row, offset: number, size: number): MessagePage {
-  const original = decodeText(row.text);
-  // Offsets count code points. Avoid allocating one array element per character
-  // for an entire archived transcript just to read a small page.
-  let start = 0;
-  let end = 0;
-  let index = 0;
-  for (const char of original) {
-    if (index >= offset + size) break;
-    end += char.length;
-    if (index < offset) start = end;
-    index++;
+function queryTerms(query: string, column: SearchColumn) {
+  const terms: { words: string[]; operator: "AND" | "OR" }[] = [];
+  let operator: "AND" | "OR" = "AND";
+  for (const part of query.matchAll(/"([^"]*)"?|([^\s"]+)/gu)) {
+    if (part[2] === "OR" || part[2] === "AND") {
+      operator = part[2];
+      continue;
+    }
+    const words = Array.from(searchTokens(part[1] ?? part[0], column), (t) => t.token);
+    if (!words.length) continue;
+    terms.push({ words, operator });
+    operator = "AND";
   }
-  return {
-    ...location(row),
-    text: original.slice(start, end),
-    offset,
-    nextOffset: end < original.length ? index : null,
-  };
+  return { column, terms };
 }
 
-function excerpt(text: string, terms: readonly string[]) {
-  let marked = text;
-  if (!text.includes("<b>")) {
-    const lowered = text.toLowerCase();
-    const term = terms.find((word) => lowered.includes(word.toLowerCase()));
-    if (term) {
-      const at = lowered.indexOf(term.toLowerCase());
-      marked =
-        text.slice(0, at) +
-        "<b>" +
-        text.slice(at, at + term.length) +
-        "</b>" +
-        text.slice(at + term.length);
+type Query = ReturnType<typeof queryTerms>;
+
+function expression({ column, terms }: Query, relaxed: boolean) {
+  // Only letter/number tokens emitted by searchTokens can enter an FTS phrase.
+  const fragments = terms.map(
+    ({ words, operator }, i) => `${i ? `${relaxed ? "OR" : operator} ` : ""}"${words.join(" ")}"*`,
+  );
+  return `${column} : (${fragments.join(" ")})`;
+}
+
+function hitSpan(body: string, { column, terms }: Query) {
+  const stream = Array.from(searchTokens(body, column));
+  for (const [i, first] of stream.entries()) {
+    for (const { words } of terms) {
+      if (
+        words.every((word, j) =>
+          j === words.length - 1
+            ? stream[i + j]?.token.startsWith(word)
+            : stream[i + j]?.token === word,
+        )
+      ) {
+        return [first.start, stream[i + words.length - 1]?.end ?? first.end] as const;
+      }
     }
   }
-  const start = Math.max(0, marked.indexOf("<b>") - 64);
-  const end = start + SNIPPET_CHARS;
-  return (start ? "…" : "") + marked.slice(start, end) + (marked.length > end ? "…" : "");
+  return [0, 0] as const;
+}
+
+function safeOffset(text: string, at: number) {
+  const index = Math.min(text.length, Math.max(0, at));
+  const unit = text.charCodeAt(index);
+  return index > 0 &&
+    unit >= 0xdc00 &&
+    unit <= 0xdfff &&
+    /[\uD800-\uDBFF]/u.test(text.charAt(index - 1))
+    ? index - 1
+    : index;
+}
+
+function excerpt(body: string, [at, end]: readonly [number, number], limit: number) {
+  const room = limit - 9;
+  const start = safeOffset(
+    body,
+    Math.max(0, Math.min(at - Math.floor(room / 3), body.length - room)),
+  );
+  const stop = safeOffset(body, start + room);
+  const hitEnd = Math.min(stop, end);
+  const marked =
+    body.slice(start, at) +
+    (at < hitEnd ? `<b>${body.slice(at, hitEnd)}</b>` : "") +
+    body.slice(hitEnd, stop);
+  return (start ? "…" : "") + marked.replace(/\s+/gu, " ").trim() + (stop < body.length ? "…" : "");
+}
+
+function decodeCursor(cursor: string, key: string) {
+  try {
+    const raw = Buffer.from(cursor, "base64url");
+    if (raw.toString("base64url") !== cursor) return;
+    const tuple: unknown = JSON.parse(raw.toString("utf8"));
+    if (!Array.isArray(tuple) || tuple.length !== 3 || tuple[2] !== key) return;
+    const [offset, nowMs] = tuple;
+    if (Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(nowMs) && nowMs >= 0) {
+      return { offset: Number(offset), nowMs: Number(nowMs) };
+    }
+  } catch {
+    return;
+  }
+}
+
+function byMonth(rows: readonly Row[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const month = String(row.created_at).slice(0, 7);
+    counts.set(month, (counts.get(month) ?? 0) + 1);
+  }
+  const months = [...counts].sort(([a], [b]) => b.localeCompare(a));
+  const earlier = months.slice(MAX_MONTHS).reduce((n, [, count]) => n + count, 0);
+  return { ...Object.fromEntries(months.slice(0, MAX_MONTHS)), ...(earlier ? { earlier } : {}) };
 }
 
 function search(
   executor: SqliteExecutor,
   threadId: string,
   input: ConversationSearch,
+  now: () => number,
 ): ReturnType<TranscriptPagingPort["search"]> {
-  const { query, role, since, until, limit = 8, cursor } = conversationSearchSchema.parse(input);
-  const groups = queryGroups(query);
-  const terms = groups.flat();
-  if (!terms.length) return { ok: false, code: "invalid_query" };
+  const {
+    query,
+    role,
+    since,
+    until,
+    limit = SEARCH_PAGE_SIZE,
+    cursor,
+  } = conversationSearchSchema.parse(input);
   const start = since ? Date.parse(since) : null;
   const end = until ? Date.parse(until.length === 10 ? `${until}T23:59:59.999Z` : until) : null;
   if (start !== null && end !== null && start > end) return { ok: false, code: "invalid_query" };
-
   const key = createHash("sha256")
-    .update(JSON.stringify([threadId, groups, role, start, end]))
-    .digest("hex")
-    .slice(0, 24);
-  let before = Number.MAX_SAFE_INTEGER;
-  if (cursor) {
-    const parts = cursor.split(".");
-    before = Number(parts[1]);
-    if (parts.length !== 2 || parts[0] !== key || !Number.isSafeInteger(before) || before <= 0) {
-      return { ok: false, code: "invalid_cursor" };
+    .update(JSON.stringify([threadId, query, role, start, end]))
+    .digest("base64url")
+    .slice(0, 16);
+  const page = cursor ? decodeCursor(cursor, key) : { offset: 0, nowMs: now() };
+  if (!page) return { ok: false, code: "invalid_cursor" };
+  const { offset, nowMs } = page;
+  const queries = [queryTerms(query, "words"), queryTerms(query, "chars")].filter(
+    (q) => q.terms.length,
+  );
+  if (!queries.length) return { ok: false, code: "invalid_query" };
+  const { db } = executor;
+  const lookup = stmt(
+    db,
+    `SELECT m.id, m.role, m.position, m.created_at, bm25(messages_fts) AS bm
+    FROM messages_fts JOIN session_live_messages m ON messages_fts.rowid = m.message_rowid
+    WHERE messages_fts MATCH json_extract(?, '$') AND m.thread_id = ? AND (? IS NULL OR m.role = ?)
+    AND (? IS NULL OR julianday(m.created_at) >= julianday(? / 1000.0, 'unixepoch'))
+    AND (? IS NULL OR julianday(m.created_at) <= julianday(? / 1000.0, 'unixepoch'))`,
+  );
+  // A strict char phrase is stronger evidence than any relaxed word hit.
+  for (const relaxed of [false, true]) {
+    for (const stage of queries) {
+      if (relaxed && !stage.terms.slice(1).some((t) => t.operator === "AND")) continue;
+      const rows = lookup.all(
+        encodeText(expression(stage, relaxed)),
+        threadId,
+        role ?? null,
+        role ?? null,
+        start,
+        start,
+        end,
+        end,
+      );
+      if (!rows.length) continue;
+      const ranked = rows
+        .map((row) => {
+          const time = Date.parse(String(row.created_at));
+          const bm = Number(row.bm);
+          return { row, time, score: relaxed ? -bm : rankScore(bm, nowMs - time) };
+        })
+        .sort(
+          (a, b) =>
+            b.score - a.score || b.time - a.time || Number(b.row.position) - Number(a.row.position),
+        );
+      const by_month = byMonth(rows);
+      const get = stmt(
+        db,
+        "SELECT d.body AS text FROM session_live_messages m JOIN session_search_documents d ON d.docid=m.message_rowid WHERE m.thread_id=? AND m.id=?",
+      );
+      const hits = ranked.slice(offset, offset + limit).map(({ row }) => {
+        const body = decodeText(get.get(threadId, String(row.id))?.text);
+        return { info: location(row), body, span: hitSpan(body, stage) };
+      });
+      for (const size of [200, 160, 120, 80, 40]) {
+        const items = hits.map(({ info, body, span }) => ({
+          ...info,
+          snippet: excerpt(body, span, size),
+        }));
+        for (;;) {
+          const next = offset + items.length;
+          const nextCursor =
+            next < rows.length
+              ? Buffer.from(JSON.stringify([next, nowMs, key])).toString("base64url")
+              : null;
+          const result = {
+            ok: true as const,
+            relaxed,
+            total: rows.length,
+            by_month,
+            items,
+            nextCursor,
+          };
+          if (tokens(result) <= OUTPUT_TOKEN_BUDGET || items.length <= 1) return result;
+          if (size !== 40) break;
+          items.pop();
+        }
+      }
     }
   }
-  const filters = `m.thread_id = ? AND (? IS NULL OR m.role = ?)
-    AND (? IS NULL OR julianday(m.created_at) >= julianday(? / 1000.0, 'unixepoch'))
-    AND (? IS NULL OR julianday(m.created_at) <= julianday(? / 1000.0, 'unixepoch'))`;
-  const { db } = executor;
-  const lookup = (alternatives: string[][], literal: boolean) => {
-    const expression = alternatives
-      .map((group) => group.map((word) => `"${word.replaceAll('"', '""')}"`).join(" AND "))
-      .join(" OR ");
-    const match = literal
-      ? `(${alternatives.map((group) => `(${group.map(() => "instr(lower(json_extract(m.text, '$')), lower(json_extract(?, '$'))) > 0").join(" AND ")})`).join(" OR ")})`
-      : "messages_fts MATCH json_extract(?, '$')";
-    const join = literal ? "" : "JOIN messages_fts ON messages_fts.rowid = m.message_rowid";
-    const source = `FROM session_live_messages m ${join} WHERE ${filters} AND ${match}`;
-    const args = [
-      threadId,
-      role ?? null,
-      role ?? null,
-      start,
-      start,
-      end,
-      end,
-      ...(literal ? alternatives.flat().map(encodeText) : [encodeText(expression)]),
-    ];
-    const total = Number(db.prepare(`SELECT count(*) AS n ${source}`).get(...args)?.n);
-    const snippet = literal ? "m.text" : "snippet(messages_fts, 0, '<b>', '</b>', '…', 24)";
-    const rows = total
-      ? db
-          .prepare(
-            `SELECT m.id, m.role, m.position, m.created_at, ${snippet} AS excerpt
-       ${source} AND m.position < ? ORDER BY m.position DESC LIMIT ?`,
-          )
-          .all(...args, before, limit + 1)
-      : [];
-    const items = rows.slice(0, limit).map((row) => ({
-      ...location(row),
-      snippet: excerpt(literal ? decodeText(row.excerpt) : String(row.excerpt), terms),
-    }));
-    return {
-      total,
-      items,
-      nextCursor: rows.length > limit ? `${key}.${items.at(-1)?.position}` : null,
-    };
-  };
-  let page = lookup(groups, false);
-  const relaxed = page.total === 0;
-  if (relaxed) {
-    // unicode61 treats uninterrupted CJK text as one token. Preserve AND groups
-    // for literal CJK matches before relaxing a multi-term query into alternatives.
-    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(query))
-      page = lookup(groups, true);
-    const anyTerm = terms.map((term) => [term]);
-    if (!page.total && groups.some((group) => group.length > 1)) page = lookup(anyTerm, false);
-    if (!page.total) page = lookup(anyTerm, true);
+  return { ok: true, total: 0, relaxed: false, by_month: {}, items: [], nextCursor: null };
+}
+
+function readPage(row: Row, offset: number, media: NonNullable<MessagePage["media"]>): MessagePage {
+  const text = decodeText(row.text);
+  const start = safeOffset(text, offset);
+  const page = (end: number) => ({
+    ...(media.length ? { media } : {}),
+    ...location(row),
+    text: text.slice(start, end),
+    offset: start,
+    nextOffset: end < text.length ? end : null,
+  });
+  // Account for JSON escaping as well as the UTF-16 cursor. A bounded binary
+  // search avoids scanning a multi-megabyte message on every continuation.
+  let low = start;
+  let high = Math.min(text.length, start + READ_TOKEN_BUDGET * 4);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (tokens(page(safeOffset(text, mid))) <= READ_TOKEN_BUDGET - READ_OVERHEAD_TOKENS) low = mid;
+    else high = mid - 1;
   }
-  return { ok: true, relaxed: relaxed && page.total > 0, ...page };
+  return page(safeOffset(text, low));
 }
 
 function read(
@@ -166,32 +257,78 @@ function read(
   threadId: string,
   input: ConversationRead,
 ): ReturnType<TranscriptPagingPort["read"]> {
-  const { message_id, around = 0, offset = 0 } = conversationReadSchema.parse(input);
+  const { message_id, around = MAX_AROUND, offset = 0 } = conversationReadSchema.parse(input);
+  const count = Math.min(MAX_AROUND, Math.max(0, around));
   const select =
     "SELECT id, position, role, created_at, text FROM session_live_messages WHERE thread_id = ?";
   const row = stmt(executor.db, `${select} AND id = ?`).get(threadId, message_id);
   if (!row) return { ok: false, code: "message_not_found" };
-  const neighbors = (prior: boolean) => {
-    if (!around) return [];
-    const order = prior ? "< ? ORDER BY position DESC" : "> ? ORDER BY position ASC";
-    const rows = stmt(executor.db, `${select} AND position ${order} LIMIT ?`).all(
+  const media = stmt(
+    executor.db,
+    "SELECT asset,description,seen FROM session_message_media WHERE thread_id=? AND message_id=? ORDER BY asset",
+  )
+    .all(threadId, message_id)
+    .map((item) => ({
+      asset: String(item.asset),
+      description: decodeText(item.description),
+      seen: Boolean(item.seen),
+    }));
+  // Always leave space for the original message, even for verbose descriptions.
+  for (const item of media) {
+    while (item.description.length > 0 && tokens(item) > Math.floor(1200 / media.length)) {
+      item.description = item.description.slice(
+        0,
+        safeOffset(item.description, Math.floor(item.description.length / 2)),
+      );
+    }
+  }
+  const target = readPage(row, offset, media);
+  const before: MessagePage[] = [];
+  const after: MessagePage[] = [];
+  const result = { ok: true as const, ...target, before, after, omitted: 0 };
+  if (offset > 0 || target.nextOffset !== null || !count) return result;
+  const side = (order: string, kept: MessagePage[]) => ({
+    rows: stmt(executor.db, `${select} AND position ${order} LIMIT ?`).all(
       threadId,
-      Number(row.position),
-      around,
-    );
-    return (prior ? rows.reverse() : rows).map((item) => readPage(item, 0, NEIGHBOR_CHARS));
-  };
-  return {
-    ok: true,
-    ...readPage(row, offset, PAGE_CHARS),
-    before: neighbors(true),
-    after: neighbors(false),
-  };
+      target.position,
+      count,
+    ),
+    kept,
+    open: true,
+  });
+  const sides = [side("< ? ORDER BY position DESC", before), side("> ? ORDER BY position", after)];
+  let used = tokens(target) + READ_OVERHEAD_TOKENS;
+  for (let i = 0; i < count; i++) {
+    for (const current of sides) {
+      const item = current.rows[i];
+      if (!item) continue;
+      const neighbor = {
+        ...location(item),
+        text: decodeText(item.text),
+        offset: 0,
+        nextOffset: null,
+      };
+      const cost = tokens(neighbor);
+      if (!current.open || used + cost > READ_TOKEN_BUDGET) {
+        current.open = false;
+        result.omitted++;
+      } else {
+        used += cost;
+        current.kept.push(neighbor);
+      }
+    }
+  }
+  before.reverse();
+  return result;
 }
 
-export function bindTranscript(executor: SqliteExecutor, threadId: string): TranscriptPagingPort {
+export function bindTranscript(
+  executor: SqliteExecutor,
+  threadId: string,
+  now: () => number = Date.now,
+): TranscriptPagingPort {
   return {
-    search: (input) => executor.transaction(() => search(executor, threadId, input), "BEGIN"),
+    search: (input) => executor.transaction(() => search(executor, threadId, input, now), "BEGIN"),
     read: (input) => executor.transaction(() => read(executor, threadId, input), "BEGIN"),
   };
 }

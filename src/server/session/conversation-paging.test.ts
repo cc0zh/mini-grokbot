@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
 import {
   modelTransport,
   readWireMsgText,
@@ -10,9 +11,11 @@ import { createTurnProject, createTurnTempDir } from "../http/turn-service-fixtu
 import { encodeText } from "../infra/sql-primitives.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { conversationReadSchema, conversationSearchSchema } from "../tools/transcript-paging.js";
+import { rankScore } from "./conversation-paging.js";
+import { sessionReadOp } from "./session-settlement.js";
 import { createSessionStore } from "./session-store.js";
 
-it("searches exact words and phrases with role, inclusive UTC dates, relaxation and stable keyset paging", () => {
+it("searches prefixes and phrases with role, inclusive UTC dates, relaxation and ranked paging", () => {
   const db = openDatabase(":memory:");
   try {
     const store = createSessionStore(db);
@@ -53,24 +56,28 @@ it("searches exact words and phrases with role, inclusive UTC dates, relaxation 
     expect(port.search({ query: "迁移 SQLite" })).toMatchObject({
       items: [{ messageId: chinese }],
       total: 1,
-      relaxed: true,
+      relaxed: false,
     });
     const exact = store.appendUserMessage(threadId, "迁移 SQLite");
     expect(port.search({ query: "迁移 SQLite" })).toMatchObject({
-      items: [{ messageId: exact }],
-      total: 1,
+      items: [{ messageId: exact }, { messageId: chinese }],
+      total: 2,
       relaxed: false,
     });
-    expect(port.search({ query: "prio" })).toMatchObject({ total: 1, relaxed: true });
+    expect(port.search({ query: "prio" })).toMatchObject({ total: 1, relaxed: false });
     expect(port.search({ query: '") * (' })).toMatchObject({ ok: false, code: "invalid_query" });
     const first = port.search({ query: "alpha", limit: 1 });
     if (!first.ok || !first.nextCursor) throw new Error("missing cursor");
     expect(first).toMatchObject({ total: 3, items: [{ messageId: id }] });
-    store.appendUserMessage(threadId, "alpha added later");
+    expect(JSON.parse(Buffer.from(first.nextCursor, "base64url").toString())).toEqual([
+      1,
+      expect.any(Number),
+      expect.stringMatching(/^[\w-]{16}$/u),
+    ]);
     const cursor = first.nextCursor;
     const next = port.search({ query: "alpha", cursor, limit: 2 });
     expect(next).toMatchObject({
-      total: 4,
+      total: 3,
       items: [{ position: 2 }, { position: 1 }],
       nextCursor: null,
     });
@@ -80,7 +87,7 @@ it("searches exact words and phrases with role, inclusive UTC dates, relaxation 
       code: "invalid_cursor",
     });
     for (let i = 0; i < 25; i++) store.appendUserMessage(threadId, "alphabet");
-    expect(port.search({ query: "alpha" })).toMatchObject({ total: 4 });
+    expect(port.search({ query: "alpha" })).toMatchObject({ total: 28 });
     for (const limit of [undefined, 20]) {
       const page = port.search({ query: "alphabet", limit });
       expect(page.ok && page.items.length).toBe(limit ?? 8);
@@ -141,17 +148,33 @@ it("excludes all rewound groups from direct reads, neighboring pages, cursor con
     const page = pages.read({ message_id: center, around: 1 });
     expect(page).toMatchObject({
       ok: true,
-      nextOffset: 4096,
-      before: [{ messageId: one }],
-      after: [{ messageId: last }],
+      nextOffset: expect.any(Number),
+      before: [],
+      after: [],
     });
     if (!page.ok) throw new Error("unreadable live message");
+    expect(page.nextOffset).toBe(page.text.length);
+    expect(page.text.endsWith("🤖")).toBe(true);
+    expect(pages.read({ message_id: center, offset: 1 })).toMatchObject({
+      offset: 0,
+      before: [],
+      after: [],
+    });
+    expect(sessionReadOp(store, { threadId, messageId: hidden })).toEqual({
+      ok: false,
+      code: "message_not_found",
+    });
+    expect(sessionReadOp(store, { threadId })).toMatchObject({
+      messages: [{ id: one }, { id: center }, { id: last }],
+    });
     let joined = page.text;
     let offset = page.nextOffset;
     while (offset !== null) {
       const next = pages.read({ message_id: center, offset });
       if (!next.ok) throw new Error("failed to read continuation");
       expect(next.offset).toBe(offset);
+      expect([next.before, next.after]).toEqual([[], []]);
+      expect(estimateTextTokens(JSON.stringify(next))).toBeLessThanOrEqual(4000);
       joined += next.text;
       offset = next.nextOffset;
     }
@@ -175,7 +198,10 @@ it("backfills an existing database exactly once and follows insert, update and d
     db.exec(
       "DROP TRIGGER messages_fts_insert; DROP TRIGGER messages_fts_update; DROP TRIGGER messages_fts_delete; DROP TABLE messages_fts",
     );
-    messageId = store.appendUserMessage(id, "beforeupgrade");
+    messageId = store.appendUserMessage(id, "beforeupgrade 南京市工作");
+    db.exec(
+      "CREATE VIRTUAL TABLE messages_fts USING fts5(text); INSERT INTO messages_fts(rowid,text) SELECT rowid,text FROM messages; CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid,text) VALUES(new.rowid,new.text); END;",
+    );
   } finally {
     db.close();
   }
@@ -185,6 +211,11 @@ it("backfills an existing database exactly once and follows insert, update and d
       const live = createSessionStore(next);
       const pages = live.sessions.transcript(id);
       expect(pages.search({ query: "beforeupgrade" })).toMatchObject({ total: 1, relaxed: false });
+      expect(next.prepare("SELECT words,chars FROM messages_fts").get()).toMatchObject({
+        words: expect.stringContaining("beforeupgrade"),
+        chars: "beforeupgrade 南 京 市 工 作",
+      });
+      expect(pages.search({ query: "京市工" })).toMatchObject({ total: 1, relaxed: false });
       expect(next.prepare("SELECT count(*) n FROM messages_fts").get()?.n).toBe(1);
       if (i === 0) continue;
       next
@@ -203,7 +234,7 @@ it("backfills an existing database exactly once and follows insert, update and d
   }
 });
 
-it("binds only the worker's own archived transcript under the actual sorted read-only tools", async () => {
+it("binds each role's own archived transcript under the actual sorted read-only tools", async () => {
   const captures: unknown[] = [];
   let persisted = "";
   const fx = await createTurnProject(
@@ -211,7 +242,10 @@ it("binds only the worker's own archived transcript under the actual sorted read
       const tools = body.tools?.map((t) => t.function?.name);
       expect(tools).toEqual([...(tools ?? [])].sort());
       if (secretary) {
-        expect(tools).not.toContain("conversation_read");
+        expect(tools).toContain("conversation_read");
+        expect(tools).toContain("conversation_search");
+        if (!results.length) return sseToolCall("conversation_search", { query: "findarchived" });
+        captures.push(JSON.parse(readWireMsgText(results.at(-1))));
         return sseText("收悉");
       }
       expect(tools).toContain("conversation_search");
@@ -237,6 +271,7 @@ it("binds only the worker's own archived transcript under the actual sorted read
     { messageId: persisted, text: "findarchived original" },
   ]);
   await fx.sendAndWait("secretary", "看看");
+  expect(captures.at(-1)).toMatchObject({ ok: true, total: 0 });
   for (const args of [
     { query: "" },
     { query: "a".repeat(201) },
@@ -245,8 +280,75 @@ it("binds only the worker's own archived transcript under the actual sorted read
     { query: "q", threadId: "other" },
   ])
     expect(conversationSearchSchema.safeParse(args).success).toBe(false);
-  for (const args of [{ around: 4 }, { offset: -1 }, { threadId: "other" }])
+  for (const args of [{ around: 1.2 }, { offset: -1 }, { threadId: "other" }])
     expect(conversationReadSchema.safeParse({ message_id: persisted, ...args }).success).toBe(
       false,
     );
+});
+
+it("decays strict BM25 over 30 days, ranks relaxed without age, and caps facets and snippets", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const store = createSessionStore(db);
+    const thread = store.ensureSecretarySession().id;
+    const pages = store.sessions.transcript(thread);
+    const at = db.prepare("UPDATE messages SET created_at=? WHERE id=?");
+    const add = (text: string, when: number) => {
+      const id = store.appendUserMessage(thread, text);
+      at.run(new Date(when).toISOString(), id);
+      return id;
+    };
+    const month = 30 * 86400000;
+    expect(rankScore(-2, month)).toBe(1);
+    expect(rankScore(-2, -1)).toBe(2);
+    const now = Date.now();
+    const old = add("amber amber amber", now - 8 * month);
+    const recent = add("amber fast response", now);
+    for (let i = 0; i < 26; i++) add(`查询 ${"界".repeat(300)}`, Date.UTC(2020, i, 2));
+    expect(pages.search({ query: "amber" })).toMatchObject({
+      relaxed: false,
+      items: [{ messageId: recent }, { messageId: old }],
+    });
+    expect(pages.search({ query: "amber missing" })).toMatchObject({
+      relaxed: true,
+      items: [{ messageId: old }, { messageId: recent }],
+    });
+    const result = pages.search({ query: "查询", limit: 20 });
+    if (!result.ok) throw new Error(result.code);
+    expect(result.by_month.earlier).toBe(2);
+    expect(Object.keys(result.by_month)).toHaveLength(25);
+    expect(result.items).toHaveLength(20);
+    expect(result.items[0]?.snippet.length).toBeLessThan(200);
+    expect(estimateTextTokens(JSON.stringify(result))).toBeLessThanOrEqual(3000);
+  } finally {
+    db.close();
+  }
+});
+
+it("alternates nearest neighbours and stops a side at its first oversized message", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const store = createSessionStore(db);
+    const thread = store.ensureSecretarySession().id;
+    const add = (text: string) => store.appendUserMessage(thread, text);
+    add("far");
+    add("甲".repeat(3500));
+    const near = add("near");
+    const message_id = add("target");
+    const after = [add("right"), add("farther"), add("third")];
+    add("fourth");
+    for (const around of [undefined, 9])
+      expect(store.sessions.transcript(thread).read({ message_id, around })).toMatchObject({
+        before: [{ messageId: near }],
+        after: after.map((messageId) => ({ messageId })),
+        omitted: 2,
+      });
+    expect(store.sessions.transcript(thread).read({ message_id, around: -5 })).toMatchObject({
+      before: [],
+      after: [],
+      omitted: 0,
+    });
+  } finally {
+    db.close();
+  }
 });

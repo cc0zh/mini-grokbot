@@ -4,7 +4,7 @@ import { deskContextTelemetrySchema } from "../../shared/http.js";
 import { createService } from "./service.js";
 
 describe("context-telemetry additive budget & role breakdown invariants", () => {
-  it("enforces 128k token conservation, peers=0 toggle, secretary 15+2 toolset, scoped topic rules, worker cachedPrefixTokens, subagents XML breakdown, and peerSessions", async () => {
+  it("enforces 128k token conservation, peers=0 toggle, secretary 16+4 toolset, scoped topic rules, worker cachedPrefixTokens, subagents XML breakdown, and peerSessions", async () => {
     const svc = createService({
       dbPath: ":memory:",
       accessToken: "telemetry",
@@ -37,8 +37,8 @@ describe("context-telemetry additive budget & role breakdown invariants", () => 
 
       const sysTools0 = tel0.segments.find((s) => s.id === "system_tools");
       const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
-      expect(sysTools0?.details).toHaveLength(15);
-      expect(capTools0?.details).toHaveLength(2);
+      expect(sysTools0?.details).toHaveLength(16);
+      expect(capTools0?.details).toHaveLength(4);
       expect(capTools0?.details.some((d) => d.label.includes("memory_read"))).toBe(false);
       expect(capTools0?.details.some((d) => d.label.includes("memory_upsert"))).toBe(false);
 

@@ -42,32 +42,8 @@ describe("session policy invariants", () => {
     }
   });
 
-  it("enforces the soft threshold with a capped output reserve, 20K tail cut on user boundaries, and native toolResult pairing", () => {
-    expect(CompactionPolicy.DEFAULT_SESSION_ROLL_TOKENS).toBe(153_969);
+  it("selects a complete user turn at every retention boundary", () => {
     expect(CompactionPolicy.DEFAULT_KEEP_RECENT_TOKENS).toBe(20_000);
-
-    expect(CompactionPolicy.resolveEffectiveRollThreshold({ contextWindow: 64_000 })).toBe(28_800);
-    expect(
-      CompactionPolicy.resolveEffectiveRollThreshold({
-        contextWindow: 200_000,
-      }),
-    ).toBe(110_169);
-    expect(
-      CompactionPolicy.resolveEffectiveRollThreshold({
-        configuredThreshold: 80_000,
-        contextWindow: 200_000,
-      }),
-    ).toBe(80_000);
-
-    expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 153_969 })).toBe(false);
-    expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 153_970 })).toBe(true);
-    expect(
-      CompactionPolicy.shouldRollHandoff({
-        estimatedTokens: 100,
-        contextOverflow: true,
-      }),
-    ).toBe(true);
-
     const rng = makeRng(0xc09ac701);
     for (let trial = 0; trial < 32; trial += 1) {
       const turnCount = 3 + Math.floor(rng() * 8);
@@ -88,29 +64,6 @@ describe("session policy invariants", () => {
       expect(cut).toBeLessThan(messages.length);
       expect(messages[cut]?.author).toBe("user");
     }
-
-    const nativeMsgs = [
-      { role: "user" },
-      { role: "assistant" },
-      { role: "toolResult" },
-      { role: "toolResult" },
-      { role: "user" },
-      { role: "assistant" },
-      { role: "toolResult" },
-    ];
-    const nativeCosts = [8000, 8000, 8000, 8000, 4000, 4000, 4000];
-    const tailStart = CompactionPolicy.selectNativeMessageTailStart(
-      nativeMsgs,
-      nativeCosts,
-      15_000,
-    );
-    expect(tailStart).toBe(4);
-    expect(nativeMsgs[tailStart]?.role).not.toBe("toolResult");
-
-    const chunkCosts = Array.from({ length: 24 }, () => 1000);
-    const aligned = CompactionPolicy.selectChunkAlignedHistoryStart(chunkCosts, 10_000, 8);
-    expect(aligned % 8).toBe(0);
-    expect(aligned).toBe(16);
   });
 
   it("sanitizes plain text, strips HTML/code fences, clamps briefs, and synthesizes receipts", () => {

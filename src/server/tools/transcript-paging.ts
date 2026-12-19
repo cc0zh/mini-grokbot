@@ -18,7 +18,7 @@ export const conversationSearchSchema = z.strictObject({
 
 export const conversationReadSchema = z.strictObject({
   message_id: z.string().trim().min(1).max(256),
-  around: z.int().min(0).max(3).optional(),
+  around: z.int().optional(),
   offset: z.int().nonnegative().optional(),
 });
 
@@ -35,12 +35,14 @@ interface MessageLocation {
 export type SearchPage = {
   readonly ok: true;
   readonly total: number;
+  readonly by_month: Readonly<Record<string, number>>;
   readonly relaxed: boolean;
   readonly items: readonly (MessageLocation & { readonly snippet: string })[];
   readonly nextCursor: string | null;
 };
 
 export type MessagePage = MessageLocation & {
+  readonly media?: readonly { asset: string; description: string; seen: boolean }[];
   readonly text: string;
   readonly offset: number;
   readonly nextOffset: number | null;
@@ -54,6 +56,7 @@ export interface TranscriptPagingPort {
   read(input: ConversationRead):
     | (MessagePage & {
         readonly ok: true;
+        readonly omitted: number;
         readonly before: readonly MessagePage[];
         readonly after: readonly MessagePage[];
       })

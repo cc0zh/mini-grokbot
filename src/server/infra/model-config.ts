@@ -107,6 +107,19 @@ function resolveEffectiveEnvView(
   return merged;
 }
 
+/** The same hot configuration as the transport, without provider credentials. */
+export function modelContextSettings(rawEnv: NodeJS.ProcessEnv) {
+  const env = resolveEffectiveEnvView(rawEnv);
+  return {
+    OPENAI_MODEL: env.OPENAI_MODEL,
+    OPENAI_SUPPORTS_VISION: env.OPENAI_SUPPORTS_VISION,
+    OPENAI_CONTEXT_WINDOW: env.OPENAI_CONTEXT_WINDOW,
+    OPENAI_MAX_TOKENS: env.OPENAI_MAX_TOKENS,
+    OPENAI_INPUT_LIMIT: env.OPENAI_INPUT_LIMIT,
+    SESSION_ROLL_TOKENS: env.SESSION_ROLL_TOKENS,
+  };
+}
+
 export async function resolveModelConfig(
   rawEnv: NodeJS.ProcessEnv,
   options?: { readonly envFilePath?: string | undefined },

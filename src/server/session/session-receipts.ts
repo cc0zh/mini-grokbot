@@ -1277,7 +1277,8 @@ export function createReceiptStore(
         `SELECT tr.*, r.input_message_id
        FROM tool_receipts tr
        LEFT JOIN runs r ON r.thread_id = tr.thread_id AND r.id = tr.run_id
-       WHERE tr.thread_id = ? AND tr.folded = 0
+       WHERE tr.thread_id = ? AND tr.folded = 0 AND (r.id IS NULL OR EXISTS(
+         SELECT 1 FROM session_live_messages m WHERE m.thread_id=tr.thread_id AND m.id=r.input_message_id))
        ORDER BY tr.rowid ASC`,
       ).all(threadId);
       return rows.map((row) => mapReceiptRow(row as Record<string, unknown>));
@@ -1635,7 +1636,9 @@ export function createReceiptStore(
       const rows = stmt(
         db,
         `SELECT * FROM tool_receipts
-       WHERE thread_id = ?
+       WHERE thread_id = ? AND NOT EXISTS (SELECT 1 FROM runs r
+         WHERE r.thread_id=tool_receipts.thread_id AND r.id=tool_receipts.run_id
+         AND NOT EXISTS(SELECT 1 FROM session_live_messages m WHERE m.thread_id=r.thread_id AND m.id=r.input_message_id))
        ORDER BY rowid DESC LIMIT ?`,
       ).all(input.threadId, capped);
       return rows.reverse().map((rawRow) => {

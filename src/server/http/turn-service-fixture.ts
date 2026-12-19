@@ -45,9 +45,7 @@ export async function waitForDesk(events: DeskEventBus, ready: () => boolean): P
   throw new Error("Desk did not reach the expected state");
 }
 
-type Options = Partial<
-  Omit<Parameters<typeof createService>[0], "llmFetch" | "accessToken" | "dbPath">
->;
+type Options = Partial<Omit<Parameters<typeof createService>[0], "llmFetch" | "accessToken">>;
 
 export function createTurnTempDir() {
   const root = mkdtempSync(join(tmpdir(), "mgb-turn-"));

@@ -20,6 +20,7 @@ import {
 } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
+import { checkpointText } from "./checkpoint-fixture.js";
 
 function gate() {
   let release!: () => void;
@@ -136,8 +137,7 @@ it.each(["budget", "overflow", "twice"])(
     const rejected: unknown[] = [];
     const fx = await createTurnProject(
       modelTransport(({ secretary, user, results, messages }) => {
-        if (user.includes("<context-compaction>"))
-          return sseText(JSON.stringify({ summary: "继续 #1", ledger_delta: [] }));
+        if (user.includes("<context-compaction>")) return sseText(checkpointText("继续 #1"));
         if (secretary) {
           const callback = user.includes("<desk-updates");
           if (results.length) {
@@ -243,6 +243,9 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
   let manualTopicId = "";
   let targetWorkerId = "";
   let steerSeenInWorkerRun = false;
+  let initialPrefix = "";
+  let steeredPrefix = "";
+  let steeredReminder = "";
   let softSteerSeenInRun = false;
   let softSteerAborted = false;
   let scenarioADeskUpdates = "";
@@ -430,6 +433,7 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
 
       if (currentTurnText.includes("WORKER_PHASE_STEER_TARGET")) {
         if (toolResultCount === 0) {
+          initialPrefix = JSON.stringify([body.tools, msgs.slice(0, 3)]);
           workerEntered.release();
           await workerRelease.ready;
           return sseTools([
@@ -444,6 +448,10 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
         }
         if (currentTurnText.includes("STEER_NOTE: 请补充 SLA 指标")) {
           steerSeenInWorkerRun = true;
+          steeredPrefix = JSON.stringify([body.tools, msgs.slice(0, 3)]);
+          steeredReminder = wireText(
+            msgs.find((m) => m.role === "user" && wireText(m).includes("<steer>")),
+          );
         }
         return sseText("已吸收中场纠偏指令并完成输出。");
       }
@@ -538,6 +546,22 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
   await workerEntered.ready;
   await fx.wait(() => desk.store.getActiveRunId("secretary") === null);
 
+  const source = desk.store.appendUserMessage("secretary", "SLA 使用毫秒计时");
+  desk.store.workingState.applyDelta({
+    threadId: "secretary",
+    batchId: "steer-rule",
+    coveredMessageIds: [source],
+    operations: [
+      { op: "add", kind: "constraint", text: "SLA 使用毫秒计时", sourceMessageId: source },
+      {
+        op: "add",
+        kind: "context_gap",
+        scope: `topic:${topicId}`,
+        text: "不要传给运行中的同事",
+        sourceMessageId: source,
+      },
+    ],
+  });
   await fx.send("secretary", {
     text: "CASE_STEER_RUNNING",
   });
@@ -558,6 +582,14 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
       desk.store.getActiveRunId("secretary") === null,
   );
   expect(steerSeenInWorkerRun).toBe(true);
+  expect(steeredPrefix).toBe(initialPrefix);
+  expect(steeredReminder).toContain(
+    "<global-constraints>\n- SLA 使用毫秒计时\n</global-constraints>",
+  );
+  expect(steeredReminder).not.toContain("不要传给运行中的同事");
+  expect(
+    desk.store.listMessages(targetWorkerId).some((m) => m.text.includes("<global-constraints>")),
+  ).toBe(false);
 
   // a2) Secretary steer_worker rejects idle/done Worker with worker_not_running
   await fx.send("secretary", {

@@ -10,7 +10,9 @@ import type {
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
+  SecretaryRewindResult,
   SessionHandoffResult,
+  SessionResetResult,
   StageLoopView,
   UpdateTopicBody,
 } from "../../shared/http.js";
@@ -43,7 +45,11 @@ import { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { isScriptExecTool } from "../infra/exec-argv.js";
 import { ImagePolicy } from "../infra/image-policy.js";
-import { LiveHandleRegistry, type ScopedLiveHandles } from "../infra/live-handles.js";
+import {
+  abortLiveHandleFromLifecycle,
+  LiveHandleRegistry,
+  type ScopedLiveHandles,
+} from "../infra/live-handles.js";
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
@@ -1538,6 +1544,8 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               plane: "control",
               sessionKind,
               actorTopicId: loaded.actorTopicId,
+              transcript: store.sessions.transcript(turn.threadId),
+              workingState: store.workingState.forRun(turn.threadId, turn.runId, turn.epoch),
               toolHandlers: controlTools,
             },
             prepareFailureEvidence: ({ evidence }) => evidence,
@@ -2245,6 +2253,21 @@ export interface SessionRuntime {
   dismissCoworker(input: {
     readonly workerId: string;
   }): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" };
+  resetSessionContext(input: {
+    threadId: string;
+  }):
+    | { status: 200; data: SessionResetResult }
+    | { status: 404; code: "thread_not_found" }
+    | { status: 409; code: "handoff_not_supported" };
+  rewindSession(input: {
+    threadId: string;
+    fromMessageId: string;
+    dryRun?: boolean | undefined;
+    planId?: string | undefined;
+  }):
+    | { status: 200; data: SecretaryRewindResult }
+    | { status: 400; code: "invalid_request" }
+    | { status: 409; code: "rewind_conflict" };
   handoffSession(input: {
     readonly threadId: string;
     readonly reason?: string | undefined;
@@ -2389,6 +2412,36 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
           : undefined,
       ),
     dismissCoworker: (input) => dismissCoworkerOp(lifecycleDeps, input.workerId),
+    resetSessionContext({ threadId }) {
+      if (threadId === "secretary") store.ensureSecretarySession();
+      if (!store.getThreadKind(threadId)) return { status: 404, code: "thread_not_found" };
+      const reset = options.driver.resetSessionContext;
+      if (!reset) return { status: 409, code: "handoff_not_supported" };
+      return store.transaction(() => {
+        if (store.getActiveRunId(threadId)) {
+          if (threadId === "secretary")
+            store.afterCommit(() =>
+              abortLiveHandleFromLifecycle(liveHandles, threadId, new Error("user_reset")),
+            );
+          else stopWorkerOp(lifecycleDeps, threadId, { allowPreemptHuman: true });
+        }
+        return { status: 200 as const, data: reset(threadId) };
+      });
+    },
+    rewindSession({ threadId, fromMessageId, dryRun, planId }) {
+      const plan = store.rewind.planInclusive(threadId, fromMessageId);
+      if (!plan) return { status: 400, code: "invalid_request" };
+      if (planId && planId !== plan.planId) return { status: 409, code: "rewind_conflict" };
+      if (dryRun) return { status: 200, data: plan };
+      const data = store.rewind.commit(plan);
+      if (!data) return { status: 409, code: "rewind_conflict" };
+      store.afterCommit(() => {
+        options.driver.discardPending?.(threadId);
+        abortLiveHandleFromLifecycle(liveHandles, threadId, new Error("session_rewound"));
+        emitUpdate("session_handoff", { threadId });
+      });
+      return { status: 200, data };
+    },
     async handoffSession({ threadId, reason }) {
       const data = deskOps.collectSessionContext({ threadId, includePeers: false })?.current;
       if (!data) return { status: 404, code: "thread_not_found" };

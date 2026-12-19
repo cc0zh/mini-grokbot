@@ -3,6 +3,7 @@ import path from "node:path";
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { checkpointText } from "../session/checkpoint-fixture.js";
 import { sessionEnvironment } from "../session/session-policies.js";
 import { readWireMsgText, sseText, sseToolCall, type WireReq } from "./openai-stream-fixture.js";
 import { resolveServerConfig } from "./server-config.js";
@@ -46,7 +47,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
       const request = new Request(input, init);
       const bodyRaw = await request.text();
       if (bodyRaw.includes("<context-compaction>")) {
-        return sseText(JSON.stringify({ summary: "已完成 #1。", ledger_delta: [] }));
+        return sseText(checkpointText("已完成 #1。"));
       }
       const sessionHdr = request.headers.get("x-magpie-session");
       if (sessionHdr === "desk:secretary") {

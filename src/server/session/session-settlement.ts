@@ -1679,7 +1679,7 @@ export function sessionReadOp(
       .filter(
         (item) => item.workerSessionId === input.threadId && AttentionPolicy.isBlocking(item),
       ).length;
-    const allMsgs = store.listMessages(input.threadId);
+    const allMsgs = store.sessions.listLiveMessages(input.threadId);
 
     let items: Array<{
       readonly id: string;

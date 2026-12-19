@@ -234,7 +234,7 @@ describe("Worker progress and controls", () => {
 });
 
 describe("Context window", () => {
-  it("renders real prefix cache metrics, truncated history and rule details", async () => {
+  it("renders real prefix cache metrics, full over-budget history and rule details", async () => {
     const fx = createDeskFixture({ contextWindow: 16384 });
     fx.store.ensureSecretarySession();
     const api = createDeskApi(fx.request, fx.token);
@@ -250,7 +250,9 @@ describe("Context window", () => {
     if (!metrics) throw new Error("missing session telemetry");
     expect(metrics.cachedPrefixTokens).toBeGreaterThan(0);
     expect(metrics.newInputTokens).toBeGreaterThan(0);
-    expect(metrics.historyOmitted).toBeGreaterThan(0);
+    expect(metrics.historyOmitted).toBe(0);
+    expect(metrics.historyIncluded).toBe(24);
+    expect(metrics.usedTokens).toBeGreaterThan(metrics.contextWindow);
     expect(metrics.segments.filter((s) => s.tokens > 0).map((s) => s.id)).toEqual(
       expect.arrayContaining(["rules", "messages", "system_prompt", "system_tools"]),
     );
@@ -266,16 +268,15 @@ describe("Context window", () => {
         value < 1000 ? String(value) : `${(value / 1000).toFixed(1)}k`,
       );
     }
-    expect(dom.getByTestId("context-history-omitted-row").textContent).toContain(
-      String(metrics.historyOmitted),
-    );
+    expect(dom.queryByTestId("context-history-omitted-row")).toBeNull();
     await dom.click("context-segment-rules");
     expect(dom.getByTestId("context-segment-details-rules").textContent).toContain("单向分层铁律");
   });
 
   it("requests handoff for the active secretary session", async () => {
     const fx = createDeskFixture({
-      reply: JSON.stringify({ summary: "已检查 #1", ledger_delta: [] }),
+      reply:
+        "## 目标与当前话题\n已检查 #1\n## 进行中的事与下一步\n无\n## 刚完成的事\n无\n## 等待中的事\n无\n## 检索线索\n#1\n<ledger></ledger>\n<media></media>",
     });
     fx.store.ensureSecretarySession();
     fx.seedTurn("secretary", "查看模块", "已检查分层。");

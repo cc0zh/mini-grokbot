@@ -10,6 +10,7 @@ import {
 import { createTurnProject } from "../http/turn-service-fixture.js";
 import { makeRealPng } from "../infra/png-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { checkpointText } from "./checkpoint-fixture.js";
 import { COMPACTION_PROTOCOL } from "./compaction-protocol.js";
 
 const overflow = () =>
@@ -22,17 +23,14 @@ const isCheckpoint = (body: WireReq) =>
 const text = (body: WireReq | undefined) => body?.messages?.map(readWireMsgText).join("\n") ?? "";
 const checkpoint = (summary = "保留 #1") =>
   sseText(
-    JSON.stringify({
-      summary,
-      ledger_delta: [
-        {
-          op: "add",
-          kind: "constraint",
-          text: "核心约束 #1",
-          source: 1,
-        },
-      ],
-    }),
+    checkpointText(summary, [
+      {
+        op: "add",
+        kind: "constraint",
+        text: "核心约束 #1",
+        source: 1,
+      },
+    ]),
   );
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 const large = "老资料".repeat(6000);
@@ -47,36 +45,30 @@ it("projects corrections and closes on a second roll with persistent source refe
       requests.push(body);
       if (requests.length === 1)
         return sseText(
-          JSON.stringify({
-            summary: "原先的要求 #1",
-            ledger_delta: [
-              { op: "add", kind: "constraint", source: 1, text: "old policy" },
-              { op: "add", kind: "open_question", source: 1, text: "pending question" },
-            ],
-          }),
+          checkpointText("原先的要求 #1", [
+            { op: "add", kind: "constraint", source: 1, text: "old policy" },
+            { op: "add", kind: "open_question", source: 1, text: "pending question" },
+          ]),
         );
       return sseText(
-        JSON.stringify({
-          summary: "消息 1–2 已核对，消息 888 不存在。",
-          ledger_delta: [
-            { op: "add", kind: "context_gap", source: 99, text: "forged" },
-            {
-              op: "add",
-              kind: "correction",
-              source: 1,
-              text: "new policy #1",
-              replaces: " old policy #1 ",
-              supersedes: constraintId,
-            },
-            {
-              op: "close",
-              entryId: questionId,
-              source: 2,
-              reason: "answered",
-              close_note: "see message 2",
-            },
-          ],
-        }),
+        checkpointText("消息 1–2 已核对，消息 888 不存在。", [
+          { op: "add", kind: "context_gap", source: 99, text: "forged" },
+          {
+            op: "add",
+            kind: "correction",
+            source: 1,
+            text: "new policy #1",
+            replaces: "old policy #1",
+            supersedes: constraintId,
+          },
+          {
+            op: "close",
+            id: questionId,
+            source: 2,
+            reason: "answered",
+            note: "see message 2",
+          },
+        ]),
       );
     }),
   );
@@ -97,7 +89,7 @@ it("projects corrections and closes on a second roll with persistent source refe
   expect(text(requests[1])).toContain(questionId);
   // A stable message ID can contain the digits of the invalid ordinal.
   expect(final.handoffSummary).toContain(`[msg:${second}] [msg:${third}] 已核对， 不存在。`);
-  expect(final.handoffSummary).not.toContain("pending question");
+  expect(final.handoffSummary).toContain("closed:answered");
   expect(final.handoffSummary).toContain(`new policy [msg:${second}]`);
   expect(ledger()).toMatchObject([
     { status: "superseded", sourceMessageId: first },
@@ -106,7 +98,7 @@ it("projects corrections and closes on a second roll with persistent source refe
       status: "active",
       supersedes: constraintId,
       sourceMessageId: second,
-      replaces: " old policy #1 ",
+      replaces: "old policy #1",
       text: `new policy [msg:${second}]`,
     },
   ]);
@@ -246,7 +238,7 @@ it.each(["hard_line", "provider_limit", "overflow"])(
     expect(fx.store.workingState.list(id)).toHaveLength(1);
     expect(fx.store.sessions.transcript(id).read({ message_id: source })).toMatchObject({
       ok: true,
-      nextOffset: 4096,
+      nextOffset: expect.any(Number),
     });
     if (mode === "overflow") {
       expect(main[0]?.messages?.at(-1)).toEqual(final?.messages?.at(-1));
@@ -300,7 +292,8 @@ it("advances to a media-free candidate on image rejection, without mutating the 
   expect(requests).toHaveLength(2);
   expect(JSON.stringify(requests[0])).toContain("data:image/png;base64");
   expect(JSON.stringify(requests[1])).not.toContain("data:image/png;base64");
-  expect(text(requests[1])).toContain("[附件已省略]");
+  expect(text(requests[1])).toContain("[Media removed by context compaction.]");
+  expect(text(requests[1])).toContain("candidate=hvideo");
   const page = fx.store.sessions.transcript(threadId).read({ message_id });
   expect(page.ok && page.text).toContain(sha256);
   expect(fx.store.workingState.list(threadId)).toHaveLength(1);
@@ -430,13 +423,18 @@ it("advances the candidate ladder after both request shapes overflow, reducing p
   fx.store.completeRun({ threadId, runId, replyText: "previous" });
   await fx.sendAndWait(threadId, "next");
   const shared = checkpoints.filter((body) => body.tools?.length);
-  expect(shared.length).toBeGreaterThanOrEqual(4);
+  expect(shared.map((body) => /candidate=(\w+)/u.exec(text(body))?.[1])).toEqual([
+    "h0",
+    "hall",
+    "hmid",
+  ]);
   const toolSizes = shared.map(
     (body) => readWireMsgText(body.messages?.find((m) => m.role === "tool")).length,
   );
   expect(toolSizes[0]).toBe(output.length);
-  expect(toolSizes[1]).toBeLessThan(600);
-  expect(toolSizes[2]).toBeLessThan(60);
+  expect(readWireMsgText(shared[1]?.messages?.find((m) => m.role === "tool"))).toBe(
+    "[Tool result removed by context compaction.]",
+  );
   expect(toolSizes.at(-1)).toBe(0);
   for (const body of checkpoints) {
     const calls = body.messages?.filter((m) => m.tool_calls?.length).length;

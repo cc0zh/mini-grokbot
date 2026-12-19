@@ -25,6 +25,7 @@ import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import type { PtcHostPort } from "./ptc/contracts.js";
 import { ptcCatalog } from "./ptc/tool-sdk.js";
 import type { TranscriptPagingPort } from "./transcript-paging.js";
+import type { WorkingStatePort } from "./working-state-port.js";
 
 export interface TodoWriteInput {
   todos: Array<{
@@ -600,6 +601,7 @@ export interface ToolContext {
   ptc?: PtcHostPort;
   program?: { parentToolCallId: string; catalog: ReturnType<typeof ptcCatalog> };
   transcript?: TranscriptPagingPort;
+  workingState?: WorkingStatePort;
   topicId?: string | null;
   workspacePath?: string | null;
   executionRootDir?: string | null;
