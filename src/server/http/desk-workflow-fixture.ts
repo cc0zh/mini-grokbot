@@ -80,9 +80,9 @@ const blueprint: WorkflowBlueprint = {
 };
 
 export function seedArena(fx: DeskFixture, topicId: string) {
-  const { store, db } = fx;
-  const snapshots = getSnapshotStore(db);
-  const workflows = getWorkflowStore(db);
+  const { store } = fx;
+  const snapshots = getSnapshotStore(store);
+  const workflows = getWorkflowStore(store);
   const ctx = { store, snapshots, env: { DESK_SANDBOX_ROOT: join(fx.root, "sandboxes") } };
   const fork = (workflowRunId: string, branchKey: string, parentSnapshotId?: string) => {
     const result = forkSnapshotOp(ctx, {
@@ -175,33 +175,36 @@ export function seedArena(fx: DeskFixture, topicId: string) {
   return { arena, decision, candidateId: candidates[0], workflows };
 }
 
-export function seedInterruptibleWorkflows(fx: DeskFixture, topicId: string) {
-  const workflows = getWorkflowStore(fx.db);
-  const snapshots = getSnapshotStore(fx.db);
-  for (const status of ["running", "failed"] as const) {
-    const failed = status === "failed";
-    const id = failed ? "wf-fail" : "wf-run";
-    const title = failed ? "失败待续跑流水线" : "运行中流水线";
-    const snap = forkSnapshotOp(
-      { store: fx.store, snapshots, env: { DESK_SANDBOX_ROOT: join(fx.root, "sandboxes") } },
-      { topicId, branchKey: "main", workflowRunId: id },
-    );
-    if (!snap.ok) throw new Error("could not create workflow root");
-    workflows.createRun({
-      id,
-      topicId,
-      title,
-      blueprint: { ...blueprint, title },
-      rootSnapshotId: snap.snapshot.id,
-      status,
-      nodeStates: {
-        prepare: workflowNodeRuntimeStateSchema.parse({
-          nodeId: "prepare",
-          status,
-          snapshotId: snap.snapshot.id,
-          updatedAt: new Date().toISOString(),
-        }),
-      },
-    });
-  }
+export function seedInterruptibleWorkflow(
+  fx: DeskFixture,
+  topicId: string,
+  status: "running" | "failed",
+) {
+  const workflows = getWorkflowStore(fx.store);
+  const snapshots = getSnapshotStore(fx.store);
+  const failed = status === "failed";
+  const id = failed ? "wf-fail" : "wf-run";
+  const title = failed ? "失败待续跑流水线" : "运行中流水线";
+  const snap = forkSnapshotOp(
+    { store: fx.store, snapshots, env: { DESK_SANDBOX_ROOT: join(fx.root, "sandboxes") } },
+    { topicId, branchKey: "main", workflowRunId: id },
+  );
+  if (!snap.ok) throw new Error("could not create workflow root");
+  workflows.createRun({
+    id,
+    topicId,
+    title,
+    blueprint: { ...blueprint, title },
+    rootSnapshotId: snap.snapshot.id,
+    status,
+    nodeStates: {
+      prepare: workflowNodeRuntimeStateSchema.parse({
+        nodeId: "prepare",
+        status,
+        snapshotId: snap.snapshot.id,
+        updatedAt: new Date().toISOString(),
+      }),
+    },
+  });
+  return workflows;
 }

@@ -1,22 +1,11 @@
 {
-  "vcs": {
-    "enabled": true,
-    "clientKind": "git",
-    "useIgnoreFile": true
-  },
-  "formatter": {
-    "indentStyle": "space",
-    "lineWidth": 100
-  },
-  "files": {
-    "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"]
-  },
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "formatter": { "indentStyle": "space", "lineWidth": 100 },
+  "files": { "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"] },
   "linter": {
     "enabled": true,
     "rules": {
-      "performance": {
-        "noBarrelFile": "error"
-      },
+      "performance": { "noBarrelFile": "error" },
       "suspicious": {
         "noImportCycles": "error",
         "noFocusedTests": "error",
@@ -24,7 +13,68 @@
         "noTsIgnore": "error"
       },
       "nursery": {
-        "noFloatingPromises": "error"
+        "noFloatingPromises": "error",
+        "noJsRestrictedProperties": {
+          "level": "error",
+          "options": {
+            "entries": [
+              {
+                "object": "vi",
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              },
+              {
+                "property": "vitest",
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              },
+              {
+                "property": "vi",
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              },
+              { "property": "toHaveBeenCalled", "message": "NO_PROCESS_ASSERTION" },
+              { "property": "toHaveBeenCalledTimes", "message": "NO_PROCESS_ASSERTION" },
+              { "property": "toHaveBeenCalledWith", "message": "NO_PROCESS_ASSERTION" },
+              { "property": "skipIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" },
+              { "property": "runIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" }
+            ]
+          }
+        }
+      },
+      "style": {
+        "noRestrictedGlobals": {
+          "level": "error",
+          "options": {
+            "deniedGlobals": {
+              "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+            }
+          }
+        },
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "paths": {
+              "vitest": {
+                "importNames": ["vi"],
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              },
+              "@vitest/*": {
+                "importNames": ["vi"],
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              }
+            },
+            "patterns": [
+              {
+                "group": ["@vitest/**", "vitest/**"],
+                "importNamePattern": "vi(test)?",
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              },
+              {
+                "group": ["vitest"],
+                "importNamePattern": "vitest",
+                "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              }
+            ]
+          }
+        }
       }
     }
   },
@@ -42,12 +92,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -68,14 +139,13 @@
                 "deniedGlobals": {
                   "Buffer": "Use Uint8Array in src/shared/ and src/web/.",
                   "process": "Keep Node environment access in src/server/.",
-                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
                 }
               }
             }
           },
-          "correctness": {
-            "noNodejsModules": "error"
-          }
+          "correctness": { "noNodejsModules": "error" }
         }
       }
     },
@@ -93,7 +163,8 @@
               "level": "error",
               "options": {
                 "deniedGlobals": {
-                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
                 }
               }
             }
@@ -119,7 +190,27 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": ["**"],
                     "message": "SERVER_LAYOUT — Keep code inside an assigned src/server/ domain. Put runtime wiring in src/server/http/ and shared contracts in src/shared/."
@@ -136,7 +227,8 @@
         "src/server/infra/**",
         "!src/server/infra/**/*.test.*",
         "!src/server/infra/**/*.spec.*",
-        "!src/server/infra/**/*fixture*"
+        "!src/server/infra/**/*fixture*",
+        "!src/server/infra/vitest-setup.ts"
       ],
       "linter": {
         "rules": {
@@ -144,12 +236,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -193,12 +306,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -241,12 +375,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -288,12 +443,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -335,12 +511,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -376,12 +573,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -417,12 +635,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -458,12 +697,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -484,13 +744,7 @@
     },
     {
       "includes": ["src/web/**"],
-      "linter": {
-        "rules": {
-          "a11y": {
-            "noSvgWithoutTitle": "off"
-          }
-        }
-      }
+      "linter": { "rules": { "a11y": { "noSvgWithoutTitle": "off" } } }
     },
     {
       "includes": ["src/web/dom-test-fixture.ts"],
@@ -500,7 +754,27 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": ["node:*", "node:*/**", "**/server/**"],
                     "message": "WEB_ISOLATION — Browser code cannot load Node or server modules. Use src/shared/ contracts and call HTTP through src/web/stores/."
@@ -514,14 +788,13 @@
                 "deniedGlobals": {
                   "Buffer": "Use Uint8Array in src/shared/ and src/web/.",
                   "process": "Keep Node environment access in src/server/.",
-                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
                 }
               }
             }
           },
-          "correctness": {
-            "noNodejsModules": "error"
-          }
+          "correctness": { "noNodejsModules": "error" }
         }
       }
     },
@@ -538,12 +811,33 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": [
                       "vitest",
                       "vitest/**",
                       "@vitest/**",
+                      "**/vitest-setup.*",
                       "**/*.test.*",
                       "**/*.spec.*",
                       "**/*fixture*",
@@ -564,75 +858,13 @@
                 "deniedGlobals": {
                   "Buffer": "Use Uint8Array in src/shared/ and src/web/.",
                   "process": "Keep Node environment access in src/server/.",
-                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
                 }
               }
             }
           },
-          "correctness": {
-            "noNodejsModules": "error"
-          }
-        }
-      }
-    },
-    {
-      "includes": ["src/**", "scripts/**/*.test.*"],
-      "linter": {
-        "rules": {
-          "nursery": {
-            "noJsRestrictedProperties": {
-              "level": "error",
-              "options": {
-                "entries": [
-                  {
-                    "object": "vi",
-                    "property": "mock",
-                    "message": "NO_MODULE_MOCKING"
-                  },
-                  {
-                    "object": "vi",
-                    "property": "doMock",
-                    "message": "NO_MODULE_MOCKING"
-                  },
-                  {
-                    "object": "vi",
-                    "property": "spyOn",
-                    "message": "NO_MODULE_MOCKING"
-                  },
-                  {
-                    "object": "vi",
-                    "property": "fn",
-                    "message": "NO_MODULE_MOCKING"
-                  },
-                  {
-                    "object": "vi",
-                    "property": "resetModules",
-                    "message": "NO_MODULE_MOCKING"
-                  },
-                  {
-                    "property": "toHaveBeenCalled",
-                    "message": "NO_PROCESS_ASSERTION"
-                  },
-                  {
-                    "property": "toHaveBeenCalledTimes",
-                    "message": "NO_PROCESS_ASSERTION"
-                  },
-                  {
-                    "property": "toHaveBeenCalledWith",
-                    "message": "NO_PROCESS_ASSERTION"
-                  },
-                  {
-                    "property": "skipIf",
-                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
-                  },
-                  {
-                    "property": "runIf",
-                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
-                  }
-                ]
-              }
-            }
-          }
+          "correctness": { "noNodejsModules": "error" }
         }
       }
     },
@@ -644,10 +876,78 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
                 "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
                   {
                     "group": ["../src/**", "../../src/**", "../../../src/**", "**/src/**"],
                     "message": "OUTER_VERIFY_BOUNDARY"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/web/**/*.test.*",
+        "src/server/workflow/**/*.test.*",
+        "src/server/http/**/*.test.*",
+        "src/web/**/*.spec.*",
+        "src/server/workflow/**/*.spec.*",
+        "src/server/http/**/*.spec.*",
+        "!src/server/http/db-evolution.test.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/sqlite-executor*"],
+                    "message": "TEST_PUBLIC_SEAM_ONLY — 上层与前端测试禁止直接导入 sqlite-executor 裸写数据库表；请通过 createTurnService / createDeskFixture / deskActions 公开协议构造测试状态。"
                   }
                 ]
               }

@@ -1,16 +1,6 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { describe, expect, it } from "vitest";
 import {
   extractLastUserDecoded,
   modelTransport,
@@ -19,7 +9,11 @@ import {
   sseToolCall,
   sseTools,
 } from "../http/openai-stream-fixture.js";
-import { captureDatabase, createTurnService } from "../http/turn-service-fixture.js";
+import {
+  captureDatabase,
+  createTurnProject,
+  createTurnService,
+} from "../http/turn-service-fixture.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
 import { listWorkspaceTree } from "../workspace/workspace-fs.js";
 
@@ -27,28 +21,18 @@ const write = (path: string, content: string) => ({
   name: "write_project_file",
   args: { path, content },
 });
-function project(fx: ReturnType<typeof createTurnService>, workspacePath: string) {
-  const { id: topicId } = fx.desk.createTopic({
-    title: "检查点与分叉",
-    workspacePath,
-    capabilityPackIds: [...CAPABILITY_PACK_IDS],
-  });
-  const worker = fx.desk.createCoworkerSession({ topicId, name: "主线工程师" });
-  if (worker.status !== 201) throw new Error("Missing mainline worker");
-  const workerId = worker.data.id;
-  const checkpoints = () => {
-    const res = fx.desk.listCheckpoints(topicId);
-    if (res.status !== 200) throw new Error("Missing checkpoint history");
-    return res.data.checkpoints;
-  };
+async function mainline(fx: Awaited<ReturnType<typeof createTurnProject>>) {
+  const { topicId } = fx;
+  const workerId = await fx.coworker("主线工程师");
+  const checkpoints = async () => (await fx.projectView(topicId, "checkpoints")).checkpoints;
   const send = async (text: string) => {
     const run = await fx.sendAndWait(workerId, text);
     expect(run?.status).toBe("completed");
   };
   const commit = async (text: string) => {
-    const before = checkpoints().length;
+    const before = (await checkpoints()).length;
     await send(text);
-    const after = checkpoints();
+    const after = await checkpoints();
     expect(after).toHaveLength(before + 1);
     const checkpoint = after[0];
     if (!checkpoint) throw new Error("Missing checkpoint");
@@ -58,28 +42,9 @@ function project(fx: ReturnType<typeof createTurnService>, workspacePath: string
 }
 
 describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard & coworker checkpoint fork/promote/discard", () => {
-  const tempDirs: string[] = [];
-  const cleanups: Array<() => void> = [];
-
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
-  afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()?.();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("rolls forward a committed rewind journal on startup after the filesystem step fails", async () => {
-    const ws = makeTempDir("mgb-rewind-crash-");
-    writeFileSync(join(ws, "doc.md"), "# Crash Test v0\n");
     const recovery = captureDatabase();
-    const fx = createTurnService(
+    const fx = await createTurnProject(
       modelTransport(({ results, user, secretary }) => {
         if (secretary || results.length) return sseText("已保存。");
         return sseTools(
@@ -88,10 +53,14 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
             : [write("doc.md", "# Crash Test v1\n")],
         );
       }),
-      { onSeedDatabase: recovery.record },
+      {
+        topicTitle: "检查点与分叉",
+        files: { "doc.md": "# Crash Test v0\n" },
+        onSeedDatabase: recovery.record,
+      },
     );
-    cleanups.push(fx.close);
-    const { topicId, workerId, commit } = project(fx, ws);
+    const ws = fx.workspace;
+    const { topicId, workerId, commit } = await mainline(fx);
     const first = await commit("save v1");
     await commit("save v2");
     expect(readFileSync(join(ws, "doc.md"), "utf8")).toBe("# Crash Test v2\n");
@@ -115,7 +84,6 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
       modelTransport(() => sseText("收到。")),
       { onSeedDatabase: restore },
     );
-    cleanups.push(restarted.close);
     expect(readFileSync(join(ws, "doc.md"), "utf8")).toBe("# Crash Test v1\n");
     expect(existsSync(join(ws, "extra.txt"))).toBe(false);
     const list = restarted.desk.listCheckpoints(topicId);
@@ -143,14 +111,11 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
   });
 
   it("preserves messages on file rewind and rejects stale writes until a reread or context rewind", async () => {
-    const ws = makeTempDir("mgb-aba-guard-");
-    const file = join(ws, "aba.txt");
-    writeFileSync(file, "version=0\n");
     let stale = "",
       cleared = "",
       blocked: unknown,
       updated: unknown;
-    const fx = createTurnService(
+    const fx = await createTurnProject(
       modelTransport(({ secretary, messages, results }) => {
         if (secretary) return sseText("ok");
         const user = extractLastUserDecoded(messages);
@@ -179,9 +144,10 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
           ]);
         return sseText("完成。");
       }),
+      { files: { "aba.txt": "version=0\n" } },
     );
-    cleanups.push(fx.close);
-    const { workerId, send, commit } = project(fx, ws);
+    const file = join(fx.workspace, "aba.txt");
+    const { workerId, send, commit } = await mainline(fx);
     const { id: checkpointId } = await commit("ABA_STEP_1");
     await commit("ABA_STEP_2");
     expect(readFileSync(file, "utf8")).toBe("version=2\n");
@@ -203,23 +169,15 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
   });
 
   it("forks at a historical turn, protects ignored files and restores drift from the promotion backup", async () => {
-    const root = makeTempDir("mgb-fork-cp-");
-    const ws = join(root, "real-repo");
-    const sandboxRoot = join(root, "sandboxes");
-    mkdirSync(join(ws, "src"), { recursive: true });
-    mkdirSync(join(ws, "generated"), { recursive: true });
-    writeFileSync(
-      join(ws, ".gitignore"),
-      ["# repo ignore", ".env", "generated/", "*.log", "!important.log"].join("\n"),
-      "utf8",
-    );
-    writeFileSync(join(ws, ".env"), "OPENAI_API_KEY=local-secret-do-not-touch\n", "utf8");
-    writeFileSync(join(ws, "generated", "bundle.js"), "console.log('compiled-v0');\n", "utf8");
-    writeFileSync(join(ws, "noise.log"), "ephemeral debug noise\n", "utf8");
-    writeFileSync(join(ws, "important.log"), "tracked audit log\n", "utf8");
-    writeFileSync(join(ws, "src", "calc.js"), "export const calc = (n) => n;\n", "utf8");
-
-    const fx = createTurnService(
+    const files = {
+      ".gitignore": ["# repo ignore", ".env", "generated/", "*.log", "!important.log"].join("\n"),
+      ".env": "OPENAI_API_KEY=local-secret-do-not-touch\n",
+      "generated/bundle.js": "console.log('compiled-v0');\n",
+      "noise.log": "ephemeral debug noise\n",
+      "important.log": "tracked audit log\n",
+      "src/calc.js": "export const calc = (n) => n;\n",
+    };
+    const fx = await createTurnProject(
       modelTransport(({ secretary, messages, results }) => {
         if (secretary || results.length) return sseText("已完成本轮代码更新。");
         const input = extractLastUserDecoded(messages);
@@ -231,11 +189,11 @@ describe("session-checkpoints A06-03 rewind crash recovery, ABA stale-read guard
             : "n + 1; // v1 baseline";
         return sseTools([write("src/calc.js", `export const calc = (n) => ${impl}\n`)]);
       }),
-      { env: { DESK_SANDBOX_ROOT: sandboxRoot } },
+      { files },
     );
-    cleanups.push(fx.close);
-    const snapshots = getSnapshotStore(fx.store.executor.db);
-    const { topicId, workerId, commit } = project(fx, ws);
+    const ws = fx.workspace;
+    const snapshots = getSnapshotStore(fx.store);
+    const { topicId, workerId, commit } = await mainline(fx);
     const treePaths = listWorkspaceTree(ws).map((e) => e.path);
     expect(treePaths).toContain("src/calc.js");
     expect(treePaths).toContain("important.log");

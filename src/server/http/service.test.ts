@@ -1,34 +1,39 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { EventSourceParserStream } from "eventsource-parser/stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
+import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { sessionEnvironment } from "../session/session-policies.js";
 import { readWireMsgText, sseText, sseToolCall, type WireReq } from "./openai-stream-fixture.js";
 import { resolveServerConfig } from "./server-config.js";
 import { createService } from "./service.js";
-import { waitForDesk } from "./turn-service-fixture.js";
+import { createTurnTempDir, waitForDesk } from "./turn-service-fixture.js";
 
 describe("transport createService end-to-end orchestration invariants", () => {
-  const tempDirs: string[] = [];
-  const services: Array<{ close(): void }> = [];
-
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
-  afterEach(() => {
-    while (services.length > 0) services.pop()?.close();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
+  it("starts the watchdog, schedule runner and compactor together and clears every poll on close", async () => {
+    const clock = createDeterministicVirtualClock();
+    const service = createService({
+      dbPath: ":memory:",
+      accessToken: "test-polling",
+      clock,
+      // Distinct intervals identify each runner without a global timer probe.
+      env: {
+        AI_MODE: "disabled",
+        DESK_WATCHDOG_POLL_MS: "1000",
+        DESK_SCHEDULE_POLL_MS: "2000",
+        DESK_MEMORY_COMPACTION_POLL_MS: "3000",
+      },
+    });
+    onTestFinished(service.close);
+    clock.advanceByMs(3_000);
+    await Promise.resolve();
+    expect(clock.pendingDelays().sort((a, b) => a - b)).toEqual([1_000, 2_000, 3_000]);
+    service.close();
+    expect(clock.pendingDelays()).toEqual([]);
   });
 
   it("replays orphan tool receipts from a progress-bearing failed run, allows 1 retryBudget auto-resume, and preserves rules on handoffSession", async () => {
-    const ws = makeTempDir("mgb-svc-ws-");
+    const ws = createTurnTempDir();
     writeFileSync(path.join(ws, "note.txt"), "initial\n", "utf8");
 
     let targetTopicId = "";
@@ -109,7 +114,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(svc);
+    onTestFinished(svc.close);
 
     const topic = svc.desk.createTopic({
       title: "Resilience Service Topic",
@@ -173,7 +178,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
   });
 
   it("wires webCapabilityOptions into worker turns cleanly offline while preserving SSRF blocked_ip enforcement", async () => {
-    const ws = makeTempDir("mgb-svc-web-");
+    const ws = createTurnTempDir();
     const observedToolPayloads: Array<Record<string, unknown>> = [];
     let workerTurnPhase = 0;
 
@@ -240,7 +245,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(svc);
+    onTestFinished(svc.close);
 
     const topic = svc.desk.createTopic({
       title: "Hermetic Web Capability Topic",
@@ -304,7 +309,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
     expect(clean.OPENAI_MODEL).toBe("demo");
 
     const svc = createService({ dbPath: ":memory:", accessToken: "synthetic-test-auth", env });
-    services.push(svc);
+    onTestFinished(svc.close);
     expect(svc.desk).not.toHaveProperty("ctx");
     expect(svc.desk).not.toHaveProperty("env");
     expect(svc.desk).not.toHaveProperty("memory");
@@ -336,7 +341,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(svc);
+    onTestFinished(svc.close);
 
     const headers = {
       Authorization: `Bearer ${token}`,
@@ -418,7 +423,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(liveSvc);
+    onTestFinished(liveSvc.close);
 
     const snap0 = await liveSvc.app.request("/api/v1/desk", { headers });
     expect(snap0.status).toBe(200);
@@ -522,7 +527,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(svc);
+    onTestFinished(svc.close);
 
     const authHeaders = {
       Authorization: `Bearer ${token}`,
@@ -597,7 +602,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         seededTables = Number(row.cnt);
       },
     });
-    services.push(seededSvc);
+    onTestFinished(seededSvc.close);
     expect(seededTables).toBeGreaterThan(0);
   });
   it("dispatches /api/v1/desk/actions directly to domain operations and enforces 1:1 action-to-response schemas", async () => {
@@ -613,7 +618,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(svc);
+    onTestFinished(svc.close);
 
     const authHeaders = {
       Authorization: `Bearer ${token}`,
@@ -671,7 +676,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
     });
-    services.push(service);
+    onTestFinished(service.close);
     const bus = service.desk.events;
     const url = "/api/v1/desk/events";
     const headers = { Authorization: `Bearer ${token}` };

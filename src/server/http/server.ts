@@ -18,14 +18,24 @@ async function startTransportServer() {
       `Mini-Grokbot ready at http://127.0.0.1:${info.port} mode=live model=${modelId} host=${modelHost}`,
     );
   });
-  const stop = () => {
+  function stop() {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
+    process.off("disconnect", stop);
+    process.off("message", onParentMessage);
     server.close();
     service.close();
-  };
+    if (process.connected) process.disconnect();
+  }
+  function onParentMessage(message: unknown) {
+    if (message === "shutdown") stop();
+  }
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  if (process.connected) {
+    process.once("disconnect", stop);
+    process.on("message", onParentMessage);
+  }
 }
 
 await startTransportServer();

@@ -59,9 +59,11 @@ export function Dialog({
     if (!open) return;
     const el = panelRef.current;
     if (!el) return;
-    const first = el.querySelector<HTMLElement>(
-      "input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])",
-    );
+    const first =
+      el.querySelector<HTMLElement>("[data-initial-focus]:not([disabled])") ??
+      el.querySelector<HTMLElement>(
+        "input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])",
+      );
     (first ?? el).focus({ preventScroll: true });
   }, [open]);
 

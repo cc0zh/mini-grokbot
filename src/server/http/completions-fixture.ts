@@ -1,4 +1,5 @@
-import { expect, onTestFinished } from "vitest";
+import { expect } from "vitest";
+import { onTestFinished } from "../infra/test-scope-fixture.js";
 import type { WireMessage } from "./openai-stream-fixture.js";
 
 interface ChatRequest {

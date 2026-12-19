@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { onTestFinished } from "vitest";
 import { type DeskSendMessageBody, httpEndpoints as ep } from "../../shared/http.js";
+import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { serveCompletions } from "./completions-fixture.js";
 import { sseText } from "./openai-stream-fixture.js";
 import { createService } from "./service.js";
+import { createTurnTempDir } from "./turn-service-fixture.js";
 
 export function createDeskFixture(
   options: {
@@ -18,7 +18,7 @@ export function createDeskFixture(
     skills?: Record<string, string>;
   } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "mgb-desk-dom-"));
+  const root = createTurnTempDir();
   const workspace = join(root, "project");
   const skills = join(root, "skills");
   const globalMemoryDir = join(root, "global-memory");
@@ -56,11 +56,7 @@ export function createDeskFixture(
   });
   const { desk, app } = svc;
   const { store, events } = desk;
-  const db = store.executor.db;
-  onTestFinished(() => {
-    svc.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  });
+  onTestFinished(svc.close);
 
   const requests: { url: URL; method: string; body: unknown; status: number }[] = [];
   const sentMessages: (DeskSendMessageBody & { threadId: string })[] = [];
@@ -86,7 +82,6 @@ export function createDeskFixture(
     workspace,
     globalMemoryDir,
     store,
-    db,
     desk,
     events,
     request,
@@ -126,7 +121,7 @@ export function createDeskFixture(
 export type DeskFixture = ReturnType<typeof createDeskFixture>;
 
 export function seedFileTurn(fx: DeskFixture, topicId: string) {
-  const { workspace, store, db } = fx;
+  const { workspace, store } = fx;
   const { id: threadId } = store.createWorkerSession({
     id: "w-1",
     name: "重构同事",
@@ -142,7 +137,7 @@ export function seedFileTurn(fx: DeskFixture, topicId: string) {
     "检查 src/app.ts",
   );
   const checkpoint = insertCheckpoint(
-    db,
+    store.executor.db,
     prepareCheckpointDiffAssets({
       topicId,
       taskId: threadId,

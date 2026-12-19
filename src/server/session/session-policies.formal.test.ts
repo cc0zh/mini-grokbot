@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TodoPolicy } from "../../shared/session-protocol.js";
+import { makeRng } from "../infra/pbt-test-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import {
   AttentionPolicy,
@@ -12,14 +13,6 @@ import {
   TextSanitizationPolicy,
 } from "./session-policies.js";
 import { ReceiptSynthesisPolicy } from "./session-settlement.js";
-
-function makeRng(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
 
 describe("session policy invariants", () => {
   it("resolves exact RewindPolicy matrix across files_only, files_and_context, and full modes", () => {

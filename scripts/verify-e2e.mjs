@@ -18,6 +18,7 @@ import {
 import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
+const DESKTOP = { width: 1440, height: 900 };
 const TOPIC_TITLE = "主链路连通性项目";
 const USER_PROMPT = "请核对 README.md 并写入 notes/smoke-check.md 主链路回执";
 const GENERATED_REL_PATH = "notes/smoke-check.md";
@@ -138,43 +139,100 @@ async function verifyBuiltApp(origin, token) {
   console.log("PASS built UI assets, authentication and no-store");
 }
 
-async function runBrowserSmoke({ screenshotDir }) {
-  const tempDir = await mkdtemp(path.join(tmpdir(), "mini-grokbot-e2e-smoke-"));
-  const dbPath = path.join(tempDir, "desk-smoke.sqlite");
-  const workspaceDir = path.join(tempDir, "workspace");
-  const sandboxRoot = path.join(tempDir, "sandboxes");
-  const token = `e2e-smoke-${randomUUID().slice(0, 8)}`;
+function assertInViewport(rect, name) {
+  const { width, height, top, bottom, left, right } = rect;
+  assert(width > 0 && height > 0, `${name} has no area: ${JSON.stringify(rect)}`);
+  assert(
+    left >= 0 && top >= 0 && right <= DESKTOP.width && bottom <= DESKTOP.height,
+    `${name} extends outside the viewport: ${JSON.stringify(rect)}`,
+  );
+}
 
-  await mkdir(workspaceDir, { recursive: true });
-  await mkdir(sandboxRoot, { recursive: true });
-  await writeFile(path.join(workspaceDir, "README.md"), "# Smoke Workspace\nBaseline.\n", "utf8");
-  if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
+async function verifyDesktopColumns(page) {
+  await page.getByTestId("workspace-sidebar").waitFor({ state: "visible", timeout: 10_000 });
+  const { viewport, scrollWidth, sidebar, timeline, workspace } = await page.evaluate(() => {
+    const rect = (id) => {
+      const element = document.querySelector(`[data-testid="${id}"]`);
+      if (!element) throw new Error(`Missing column: ${id}`);
+      return element.getBoundingClientRect().toJSON();
+    };
+    return {
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      scrollWidth: document.documentElement.scrollWidth,
+      sidebar: rect("desk-left-sidebar"),
+      timeline: rect("stream-timeline"),
+      workspace: rect("workspace-sidebar"),
+    };
+  });
+  assert.deepEqual(viewport, DESKTOP);
+  assert(
+    scrollWidth <= viewport.width,
+    `Horizontal overflow: ${scrollWidth}px > ${viewport.width}px`,
+  );
+  assertInViewport(sidebar, "sidebar");
+  assertInViewport(timeline, "timeline");
+  assertInViewport(workspace, "workspace");
+  assert(
+    sidebar.right <= timeline.left,
+    `Sidebar overlaps timeline: ${sidebar.right} > ${timeline.left}`,
+  );
+  assert(
+    timeline.right <= workspace.left,
+    `Timeline overlaps workspace: ${timeline.right} > ${workspace.left}`,
+  );
+  return [sidebar, timeline, workspace].map((rect) => `${rect.width}×${rect.height}`).join(", ");
+}
 
-  let fixture;
-  let running;
-  let browser;
+// A visible bounding box alone can be clipped by a scroller or covered by an overlay.
+async function verifyVisibleCenter(locator, name, timeout = 10_000) {
+  await locator.waitFor({ state: "visible", timeout });
+  const { rect, visible, hit, target } = await locator.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const x = box.left + box.width / 2;
+    const y = box.top + box.height / 2;
+    const top = document.elementFromPoint(x, y);
+    return {
+      rect: box.toJSON(),
+      visible: element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
+      hit: element.contains(top),
+      target: top?.getAttribute("data-testid") ?? top?.tagName ?? "outside the viewport",
+    };
+  });
+  assertInViewport(rect, name);
+  assert(visible, `${name} is hidden`);
+  assert(hit, `${name} center hit ${target} instead`);
+}
 
+async function createTopic(page, workspaceDir) {
+  await page.getByTestId("new-topic-btn").click();
+  const dialog = page.getByTestId("create-topic-dialog");
+  await dialog.waitFor({ state: "visible" });
+  const title = dialog.getByTestId("create-topic-title-input");
+  // Check focus before fill() can move it.
+  await page.waitForFunction(
+    () => document.activeElement?.matches('input[data-testid="create-topic-title-input"]'),
+    undefined,
+    { timeout: 3_000 },
+  );
+  await title.fill(TOPIC_TITLE);
+  await dialog.getByTestId("create-topic-workspace-input").fill(workspaceDir);
+  const submit = dialog.getByTestId("create-topic-submit-btn");
+  await verifyVisibleCenter(submit, "create topic submit button");
+  await submit.click();
+  await dialog.waitFor({ state: "hidden" });
+  await page
+    .locator('[data-testid^="sidebar-topic-"]', { hasText: TOPIC_TITLE })
+    .first()
+    .waitFor({ state: "visible" });
+}
+
+async function verifyDeskInChromium({ running, token, fixture, workspaceDir, screenshotDir }) {
+  const executablePath = resolveChromiumExecutable();
+  const browser = await chromium.launch({ executablePath, headless: true });
+  const runtimeErrors = [];
   try {
-    fixture = await startOpenAiFixture(handleSmokeCompletion);
-    running = await startChild(dbPath, token, {
-      ...fixture.env,
-      DESK_SANDBOX_ROOT: sandboxRoot,
-      DESK_BROWSE_ROOTS: workspaceDir,
-      DESK_OPEN_DRY_RUN: "1",
-      DESK_DISABLE_SCHEDULE_RUNNER: "1",
-      DESK_DISABLE_WATCHDOG: "1",
-    });
-
-    const startup = running.stdout() + running.stderr();
-    assert(!startup.includes(token) && !startup.includes(fixture.apiKey));
-    await verifyBuiltApp(running.origin, token);
-    const executablePath = resolveChromiumExecutable();
-    browser = await chromium.launch({ executablePath, headless: true });
-    const page = await (
-      await browser.newContext({ viewport: { width: 1440, height: 900 } })
-    ).newPage();
-
-    const runtimeErrors = [];
+    const context = await browser.newContext({ viewport: DESKTOP });
+    const page = await context.newPage();
     let sawSseStream = false;
     let rejectFatal;
     const fatalFailure = new Promise((_, reject) => {
@@ -185,6 +243,9 @@ async function runBrowserSmoke({ screenshotDir }) {
       rejectFatal(new Error(`Fatal browser/network failure: ${detail}`));
     };
 
+    page.on("console", (message) => {
+      if (message.type() === "error") recordFatal(`console.error: ${message.text()}`);
+    });
     page.on("pageerror", (err) =>
       recordFatal(`pageerror: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`),
     );
@@ -222,39 +283,29 @@ async function runBrowserSmoke({ screenshotDir }) {
         const badgeText = (await modelBadge.textContent()) ?? "";
         assert(/live/i.test(badgeText) && badgeText.includes(fixture.model));
         assert(!badgeText.includes(token) && !badgeText.includes(fixture.apiKey));
-
-        await page.getByTestId("new-topic-btn").click();
-        await page.getByTestId("create-topic-dialog").waitFor({ state: "visible" });
-        await page.getByTestId("create-topic-title-input").fill(TOPIC_TITLE);
-        await page.getByTestId("create-topic-workspace-input").fill(workspaceDir);
-        await page.getByTestId("create-topic-submit-btn").click();
-        await page.getByTestId("create-topic-dialog").waitFor({ state: "hidden" });
-        await page
-          .locator('[data-testid^="sidebar-topic-"]', { hasText: TOPIC_TITLE })
-          .first()
-          .waitFor({ state: "visible" });
+        await createTopic(page, workspaceDir);
 
         await page.getByTestId("toggle-workspace-btn").click();
-        await page.getByTestId("workspace-sidebar").waitFor({ state: "visible", timeout: 10_000 });
         await page.getByTestId("workspace-file-README.md").waitFor({ state: "visible" });
+        await verifyDesktopColumns(page);
 
         await page.getByTestId("chat-composer-input").fill(USER_PROMPT);
-        const postPromise = page.waitForResponse(
-          (res) =>
-            res.url().includes("/api/v1/desk/sessions/secretary/messages") &&
-            res.request().method() === "POST",
-        );
-        await page.getByTestId("chat-send-btn").click();
-        assert.equal((await postPromise).status(), 200);
+        const [post] = await Promise.all([
+          page.waitForResponse(
+            (res) =>
+              res.url().includes("/api/v1/desk/sessions/secretary/messages") &&
+              res.request().method() === "POST",
+          ),
+          page.getByTestId("chat-send-btn").click(),
+        ]);
+        assert.equal(post.status(), 200);
 
         await page
           .locator('[data-testid^="nav-worker-"][data-worker-state="done"]')
           .first()
           .waitFor({ state: "visible", timeout: 15_000 });
-        await page
-          .getByTestId("stream-timeline")
-          .getByText(RECEIPT_SUMMARY)
-          .waitFor({ state: "visible", timeout: 15_000 });
+        const summary = page.getByTestId("stream-timeline").getByText(RECEIPT_SUMMARY);
+        await verifyVisibleCenter(summary, "live receipt", 15_000);
         assert(sawSseStream, "Browser must establish live /api/v1/desk/events SSE stream");
 
         const writtenPath = path.join(workspaceDir, "notes", "smoke-check.md");
@@ -264,29 +315,81 @@ async function runBrowserSmoke({ screenshotDir }) {
         const generatedNode = page.getByTestId(`workspace-file-${GENERATED_REL_PATH}`);
         await generatedNode.waitFor({ state: "visible", timeout: 10_000 });
         await generatedNode.click();
-        await page
-          .getByTestId("workspace-file-preview")
-          .getByText(GENERATED_MARKER)
-          .waitFor({ state: "visible", timeout: 10_000 });
+        const preview = page.getByTestId("workspace-file-preview");
+        await verifyVisibleCenter(preview.getByText(GENERATED_MARKER), "file contents");
+        await verifyVisibleCenter(preview, "file preview");
+        const columns = await verifyDesktopColumns(page);
+        console.log(
+          `PASS 1440×900 columns (${columns}), dialog focus and hit-test, live receipt and preview`,
+        );
 
         await page.reload({ waitUntil: "domcontentloaded" });
-        await page
-          .getByTestId("stream-timeline")
-          .getByText(RECEIPT_SUMMARY)
-          .waitFor({ state: "visible", timeout: 10_000 });
+        await verifyVisibleCenter(summary, "reloaded receipt");
+        await verifyDesktopColumns(page);
 
         if (screenshotDir) {
           await page.screenshot({ path: path.join(screenshotDir, "01-desk-e2e-smoke.png") });
         }
-        assert.equal(runtimeErrors.length, 0);
       })(),
     ]);
   } finally {
-    await browser?.close();
-    if (running) await stopChild(running.child);
-    await fixture?.close();
-    await rm(tempDir, { recursive: true, force: true });
+    await browser.close();
   }
+  assert.deepEqual(runtimeErrors, []);
+  console.log("PASS reloaded receipt, no console.error or pageerror");
+}
+
+async function runBrowserSmoke({ screenshotDir }) {
+  const tempDir = await mkdtemp(path.join(tmpdir(), "mini-grokbot-e2e-smoke-"));
+  const dbPath = path.join(tempDir, "desk-smoke.sqlite");
+  const workspaceDir = path.join(tempDir, "workspace");
+  const sandboxRoot = path.join(tempDir, "sandboxes");
+  const token = `e2e-smoke-${randomUUID().slice(0, 8)}`;
+
+  await mkdir(workspaceDir, { recursive: true });
+  await mkdir(sandboxRoot, { recursive: true });
+  await writeFile(path.join(workspaceDir, "README.md"), "# Smoke Workspace\nBaseline.\n", "utf8");
+  if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
+
+  let fixture;
+  let running;
+
+  try {
+    fixture = await startOpenAiFixture(handleSmokeCompletion);
+    running = await startChild(dbPath, token, {
+      ...fixture.env,
+      DESK_SANDBOX_ROOT: sandboxRoot,
+      DESK_BROWSE_ROOTS: workspaceDir,
+      DESK_OPEN_DRY_RUN: "1",
+    });
+
+    const startup = running.stdout() + running.stderr();
+    assert(!startup.includes(token) && !startup.includes(fixture.apiKey));
+    await verifyBuiltApp(running.origin, token);
+    await verifyDeskInChromium({ running, token, fixture, workspaceDir, screenshotDir });
+    assert.equal(running.child.exitCode, null, "backend exited before shutdown");
+    assert.equal(running.child.signalCode, null, "backend was killed before shutdown");
+    assert(existsSync(`${dbPath}-wal`), "live service should have an open SQLite WAL");
+  } finally {
+    try {
+      if (running) {
+        const exit = await stopChild(running.child);
+        assert.deepEqual(
+          exit,
+          { code: 0, signal: null },
+          "backend must exit cleanly after shutdown",
+        );
+        assert(!existsSync(`${dbPath}-wal`), "backend left the SQLite WAL open");
+        assert(!existsSync(`${dbPath}-shm`), "backend left SQLite shared memory open");
+      }
+    } finally {
+      await fixture?.close();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+  console.log(
+    "PASS backend shutdown with default watchdog and schedule runner (exit 0, no signal)",
+  );
 }
 
 try {

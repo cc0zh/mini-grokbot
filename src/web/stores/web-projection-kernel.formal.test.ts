@@ -22,6 +22,8 @@ type CardId = "c1" | "c2";
 
 interface InFlightSessionReq {
   readonly req: SessionSyncRequestMeta;
+  readonly epoch: string;
+  readonly cursor: number;
   readonly msgCount: number;
   readonly latestRunId: RunKey | null;
   readonly latestRunStatus: "running" | "completed";
@@ -53,16 +55,11 @@ interface WebWorld {
   serverWfVersion: number;
   serverOpenCards: CardId[];
   committedMaxMsgsSeen: Record<ThreadKey, number>;
-  committedMaxWfSeen: number;
   inFlightSession: InFlightSessionReq[];
   inFlightDesk: InFlightDeskReq[];
   inFlightSse: InFlightSseFrame[];
   needsResync: boolean;
   stepBudget: number;
-  maxStepBudget: number;
-  draft: string;
-  quotes: number;
-  submitting: boolean;
   violated: string | null;
 }
 
@@ -277,7 +274,7 @@ function makeSessionSnapshot(params: {
   };
 }
 
-function createInitWorld(cfg: ExploreConfig): WebWorld {
+function createInitWorld(): WebWorld {
   let proj = createInitialDeskProjectionState({
     activeThreadId: "A",
     selectedTopicId: "t-1",
@@ -318,16 +315,11 @@ function createInitWorld(cfg: ExploreConfig): WebWorld {
     serverWfVersion: 1,
     serverOpenCards: ["c1", "c2"],
     committedMaxMsgsSeen: { A: 1, B: 0 },
-    committedMaxWfSeen: 1,
     inFlightSession: [],
     inFlightDesk: [],
     inFlightSse: [],
     needsResync: false,
     stepBudget: 0,
-    maxStepBudget: cfg.maxSteps,
-    draft: "draft-1",
-    quotes: 1,
-    submitting: false,
     violated: null,
   };
 }
@@ -358,16 +350,20 @@ function keyOf(w: WebWorld): string {
     w.serverCursor,
     w.serverMsgs.A,
     w.serverMsgs.B,
+    w.serverLatestRun.A?.id,
+    w.serverLatestRun.B?.id,
     w.serverWfVersion,
     w.serverOpenCards.join(","),
-    w.inFlightSession.map((r) => `${r.req.threadId}#${r.req.gen}:${r.msgCount}`).join(";"),
+    w.inFlightSession
+      .map(
+        (r) =>
+          `${r.req.threadId}#${r.req.gen}:${r.msgCount}:${r.latestRunId}:${r.epoch}:${r.cursor}`,
+      )
+      .join(";"),
     w.inFlightDesk.map((r) => `d#${r.gen}:${r.epoch}:${r.cursor}`).join(";"),
     w.inFlightSse.map((f) => `${f.frameId}:${f.kind}:${f.threadId}:${f.runId}`).join(";"),
     w.needsResync ? 1 : 0,
     w.stepBudget,
-    w.draft,
-    w.quotes,
-    w.submitting ? 1 : 0,
     w.violated ?? "",
   ].join("|");
 }
@@ -406,6 +402,8 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     next.proj = reduceDeskProjection(next.proj, { type: "begin_session_sync", req });
     next.inFlightSession.push({
       req,
+      epoch: next.serverEpoch,
+      cursor: next.serverCursor,
       msgCount: next.serverMsgs[t],
       latestRunId: next.serverLatestRun[t]?.id ?? null,
       latestRunStatus: next.serverLatestRun[t]?.status ?? "completed",
@@ -425,8 +423,8 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       msgCount: item.msgCount,
       latestRunId: item.latestRunId,
       latestRunStatus: item.latestRunStatus,
-      epoch: next.serverEpoch,
-      cursor: next.serverCursor,
+      epoch: item.epoch,
+      cursor: item.cursor,
     });
     const activeRunSettledInResponse =
       activeRunBefore !== null &&
@@ -595,7 +593,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     const next = cloneWorld(w);
     next.inFlightSse.splice(i, 1);
     const activeRunBefore = next.proj.liveStreams[f.threadId]?.runId ?? null;
-    const textBefore = next.proj.liveStreams[f.threadId]?.text ?? "";
     const cursorCheck = evaluateSseCursorFrame(next.proj.appliedCursor, f.frameId);
     if (cursorCheck.accept) {
       next.proj = reduceDeskProjection(next.proj, {
@@ -641,30 +638,17 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     ) {
       next.violated = "Old run r1 overwrote active run r2";
     }
-    if (!cursorCheck.accept && (next.proj.liveStreams[f.threadId]?.text ?? "") !== textBefore) {
-      next.violated = "Duplicate SSE frame mutated stream text";
+    if (evaluateSseCursorFrame(next.proj.appliedCursor, f.frameId).accept) {
+      next.violated = `Duplicate or stale SSE frame ${f.frameId} was accepted`;
     }
     out.push([`deliver_sse(${f.frameId}:${f.kind}:${f.runId})`, next]);
-
-    // 5b. Duplicate replay probe of already-applied frame ID
-    if (
-      w.proj.appliedCursor &&
-      f.frameId === `${w.proj.appliedCursor.eventEpoch}:${w.proj.appliedCursor.eventCursor}`
-    ) {
-      const dupCheck = evaluateSseCursorFrame(w.proj.appliedCursor, f.frameId);
-      if (dupCheck.accept) {
-        const bad = cloneWorld(w);
-        bad.violated = `Duplicate SSE frame ${f.frameId} was accepted`;
-        out.push([`dup_probe(${f.frameId})`, bad]);
-      }
-    }
   }
 
-  // 6. Single-keystroke choice card shortcut + rejection draft preservation (0/1/2 cards)
-  if (!w.submitting && w.serverOpenCards.length > 0 && w.stepBudget < cfg.maxSteps) {
-    const items = makeAttentionItems(w.serverOpenCards);
-    const act = resolveChoiceShortcutAction({
-      items,
+  // Resolve only the shortcut selected from the projected cards. HTTP 409 draft
+  // and quote preservation is exercised by DeskComposer.test.tsx.
+  if (w.stepBudget < cfg.maxSteps && w.proj.desk) {
+    const shortcut = {
+      items: w.proj.desk.attentionItems,
       focusedItemId: null,
       composerDraftEmpty: true,
       busyActionId: null,
@@ -673,43 +657,42 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       key: "1",
       targetTagName: "DIV",
       recommendedIndexResolver: () => -1,
-    });
-    if (act) {
-      const nextSub = cloneWorld(w);
-      nextSub.stepBudget += 1;
-      nextSub.submitting = true;
-      out.push([`shortcut_submit(${act.item.id})`, nextSub]);
-    }
-  }
-  if (w.submitting) {
-    const okNext = cloneWorld(w);
-    okNext.submitting = false;
-    okNext.serverOpenCards = okNext.serverOpenCards.slice(1);
-    okNext.serverCursor += 1;
-    if (okNext.proj.desk) {
-      okNext.proj = reduceDeskProjection(okNext.proj, {
-        type: "begin_desk_sync",
-        gen: okNext.proj.deskReqGen + 1,
-      });
-      okNext.proj = reduceDeskProjection(okNext.proj, {
+    };
+    const action = resolveChoiceShortcutAction(shortcut);
+    if (action) {
+      const next = cloneWorld(w);
+      next.stepBudget += 1;
+      if (
+        action.item.id !== shortcut.items[0]?.id ||
+        action.note !== "Opt1" ||
+        resolveChoiceShortcutAction({ ...shortcut, composerDraftEmpty: false }) ||
+        resolveChoiceShortcutAction({ ...shortcut, busyActionId: action.item.id })
+      ) {
+        next.violated = "Choice shortcut ignored draft, focus or busy state";
+      }
+      next.serverOpenCards = next.serverOpenCards.filter((id) => id !== action.item.id);
+      next.serverCursor += 1;
+      const gen = next.proj.deskReqGen + 1;
+      next.proj = reduceDeskProjection(next.proj, { type: "begin_desk_sync", gen });
+      next.proj = reduceDeskProjection(next.proj, {
         type: "receive_desk_response",
-        gen: okNext.proj.deskReqGen,
+        gen,
         desk: makeDeskSnapshot({
-          epoch: okNext.serverEpoch,
-          cursor: okNext.serverCursor,
-          wfVersion: okNext.serverWfVersion,
-          openCards: okNext.serverOpenCards,
+          epoch: next.serverEpoch,
+          cursor: next.serverCursor,
+          wfVersion: next.serverWfVersion,
+          openCards: next.serverOpenCards,
         }),
       });
+      if (next.proj.desk?.attentionItems.some((item) => item.id === action.item.id)) {
+        next.violated = "Resolved choice still present after sync";
+      }
+      out.push([`resolve_shortcut(${action.item.id})`, next]);
+    } else if (shortcut.items.length) {
+      const bad = cloneWorld(w);
+      bad.violated = "Shortcut failed to resolve an open choice";
+      out.push(["shortcut_ignored", bad]);
     }
-    out.push(["submit_accept_one_card", okNext]);
-
-    const rejNext = cloneWorld(w);
-    rejNext.submitting = false;
-    if (rejNext.draft !== w.draft || rejNext.quotes !== w.quotes) {
-      rejNext.violated = "Rejection dropped composer draft or quotes";
-    }
-    out.push(["submit_reject_preserve_draft", rejNext]);
   }
 
   // 7. SSE epoch reset / disconnect + 409 full resync (Workflow + Session + Desk)
@@ -784,7 +767,7 @@ function violation(w: WebWorld): string | null {
 }
 
 function explore(cfg: ExploreConfig): { states: number; counterexample?: string } {
-  const init = createInitWorld(cfg);
+  const init = createInitWorld();
   const parent = new Map<string, [string, string] | null>([[keyOf(init), null]]);
   let frontier: WebWorld[] = [init];
   while (frontier.length > 0) {

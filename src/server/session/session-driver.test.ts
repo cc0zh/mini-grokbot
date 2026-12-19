@@ -1,16 +1,6 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it } from "vitest";
 import { httpEndpoints } from "../../shared/http.js";
 import { serveCompletions } from "../http/completions-fixture.js";
 import {
@@ -21,36 +11,14 @@ import {
   streamDeltas,
   type WireMessage,
 } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import {
+  createTurnProject,
+  createTurnService,
+  createTurnTempDir,
+} from "../http/turn-service-fixture.js";
 import { makeRealPng } from "../infra/png-fixture.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { createAgentTurnDriver } from "./session-driver.js";
-
-function createDriverTempDir() {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "mgb-driver-"));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-function createRuntime(llmFetch: typeof fetch, env: NodeJS.ProcessEnv) {
-  const fx = createTurnService(llmFetch, {
-    env: { ...env, OPENAI_MODEL: env.OPENAI_MODEL },
-    traceDir: env.DESK_TRACE_DIR ?? null,
-  });
-  onTestFinished(fx.close);
-  const send = async (threadId: string, text: string, attachments?: string[]) => {
-    const res = await fx.send(threadId, { text, ...(attachments ? { attachments } : {}) });
-    expect(res.status).toBe(200);
-    await fx.wait(() => fx.store.getActiveRunId(threadId) === null);
-    return fx.store.getLatestRun(threadId);
-  };
-  return {
-    ...fx,
-    send,
-    steer: (threadId: string, text: string, attachments: string[]) =>
-      fx.send(threadId, { text, attachments, mode: "steer" }),
-  };
-}
 
 it("reassembles split UTF-8 tool calls and keeps both kinds of reasoning out of the next turn", async () => {
   const query = "限流 已确认 🚀";
@@ -85,17 +53,17 @@ it("reassembles split UTF-8 tool calls and keeps both kinds of reasoning out of 
     streamDeltas([{ content: "历史上下文干净。" }], { chunkBytes: 11 }),
   );
   const model = "fixture-chat-model";
-  const fx = createRuntime(llmFetch, { ...env, OPENAI_MODEL: model });
+  const fx = createTurnService(llmFetch, { env: { ...env, OPENAI_MODEL: model } });
   const topic = fx.desk.createTopic({ title: "面试要点", capabilityPackIds: ["topic_memory"] });
   const { id } = fx.store.createWorkerSession({ topicId: topic.id, name: "记录同事" });
-  expect((await fx.send(id, "帮我整理面试要点并记录"))?.status).toBe("completed");
+  expect((await fx.sendAndWait(id, "帮我整理面试要点并记录"))?.status).toBe("completed");
   expect(requests[1]?.messages.at(-1)?.role).toBe("tool");
   expect(JSON.parse(String(requests[1]?.messages.at(-1)?.content))).toMatchObject({ ok: true });
   const callPayload = requests[1]?.messages.find((m) => m.tool_calls?.length)?.tool_calls;
   expect(callPayload).toMatchObject([{ function: { name: "memory_search", arguments: args } }]);
   const saved = fx.store.listMessages(id).find((m) => m.author === "assistant");
   expect(saved?.text).toBe(answer);
-  expect((await fx.send(id, "第二轮追问验证思考零泄漏"))?.status).toBe("completed");
+  expect((await fx.sendAndWait(id, "第二轮追问验证思考零泄漏"))?.status).toBe("completed");
   const history = JSON.stringify(requests[2]?.messages);
   expect(history).toContain("第二轮追问验证思考零泄漏");
   expect(history).toContain(answer);
@@ -127,13 +95,16 @@ it("persists secretary usage in runs and traces, reloads the model by mtime and 
     (model) => sseText("PONG_HOT_2", model),
     (model) => sseText("EXPLICIT_OVERRIDE", model),
   );
-  const dir = createDriverTempDir();
+  const dir = createTurnTempDir();
   const file = path.join(dir, ".env.hot");
   const traceDir = path.join(dir, "traces");
   const config = { ...env, DESK_ENV_FILE: file, DESK_TRACE_DIR: traceDir };
   writeFileSync(file, "OPENAI_MODEL=magpie-v1");
-  const secretary = createRuntime(llmFetch, config);
-  const first = await secretary.send("secretary", "PING_HOT_1");
+  const secretary = createTurnService(llmFetch, {
+    env: { ...config, OPENAI_MODEL: undefined },
+    traceDir,
+  });
+  const first = await secretary.sendAndWait("secretary", "PING_HOT_1");
   expect(messageText(requests[0]?.messages ?? [])).toContain("PING_HOT_1");
   expect(requests[0]?.headers.get("x-magpie-session")).toBe("desk:secretary");
   expect(requests[0]?.headers.get("x-magpie-subagent")).toBeNull();
@@ -152,17 +123,19 @@ it("persists secretary usage in runs and traces, reloads the model by mtime and 
   writeFileSync(file, "OPENAI_MODEL=magpie-v2");
   const future = new Date(Date.now() + 5000);
   utimesSync(file, future, future);
-  await secretary.send("secretary", "PING_HOT_2");
+  await secretary.sendAndWait("secretary", "PING_HOT_2");
   expect(messageText(requests[1]?.messages ?? [])).toContain("PING_HOT_2");
   expect(requests[1]?.model).toBe("magpie-v2");
   expect(secretary.store.listMessages("secretary").at(-1)?.text).toBe("PONG_HOT_2");
 
-  const explicit = createRuntime(llmFetch, {
-    ...env,
-    DESK_ENV_FILE: file,
-    OPENAI_MODEL: "override",
+  const explicit = createTurnService(llmFetch, {
+    env: {
+      ...env,
+      DESK_ENV_FILE: file,
+      OPENAI_MODEL: "override",
+    },
   });
-  await explicit.send("secretary", "EXPLICIT_OVERRIDE_PING");
+  await explicit.sendAndWait("secretary", "EXPLICIT_OVERRIDE_PING");
   expect(messageText(requests[2]?.messages ?? [])).toContain("EXPLICIT_OVERRIDE_PING");
   expect(requests[2]?.model).toBe("override");
   expect(explicit.store.listMessages("secretary").at(-1)?.text).toBe("EXPLICIT_OVERRIDE");
@@ -183,13 +156,13 @@ it("counts parallel read errors once per turn, warns before turn four and separa
     (model) => sseToolCall("read_project_file", { path: "missing-e.txt" }, model),
     (model) => sseText("SUBAGENT_OK", model),
   );
-  const { desk, store, send } = createRuntime(llmFetch, {
-    ...env,
-    OPENAI_MODEL: "magpie",
-  });
-  const topic = desk.createTopic({
-    title: "Magpie",
-    workspacePath: createDriverTempDir(),
+  const {
+    topic,
+    store,
+    sendAndWait: send,
+  } = await createTurnProject(llmFetch, {
+    env: { ...env, OPENAI_MODEL: "magpie" },
+    topicTitle: "Magpie",
     capabilityPackIds: ["project_fs"],
   });
   const worker = store.createWorkerSession({
@@ -234,7 +207,7 @@ it("uses background compaction headers on each attempt and classifies exhausted 
   const { env, requests, llmFetch } = serveCompletions(rateLimit, rateLimit, (model) =>
     sseText('{"noop":true,"candidates":[]}', model),
   );
-  const file = path.join(createDriverTempDir(), ".env.hot");
+  const file = path.join(createTurnTempDir(), ".env.hot");
   writeFileSync(file, "OPENAI_MODEL=magpie-v2\nOPENAI_BACKGROUND_MODEL=magpie-bg-v1");
   const driver = createAgentTurnDriver({
     llmFetch,
@@ -285,7 +258,11 @@ function imageUrls(messages: WireMessage[]) {
 
 const pngUrl = (png: Buffer) => `data:image/png;base64,${png.toString("base64")}`;
 
-async function attachPng(fx: ReturnType<typeof createRuntime>, width: number, height: number) {
+async function attachPng(
+  fx: Pick<ReturnType<typeof createTurnService>, "post">,
+  width: number,
+  height: number,
+) {
   const bytes = makeRealPng(width, height);
   const ep = httpEndpoints.deskUploadAttachment;
   const response = await fx.post(ep.path, {
@@ -303,23 +280,19 @@ it("hydrates a secretary attachment on the control plane", async () => {
     OPENAI_MODEL: "vision",
     OPENAI_SUPPORTS_VISION: "true",
   };
-  const fx = createRuntime(wire.llmFetch, env);
+  const fx = createTurnService(wire.llmFetch, { env });
   const { sha256, url } = await attachPng(fx, 20, 15);
-  expect((await fx.send("secretary", "请查看贴图", [sha256]))?.status).toBe("completed");
+  expect((await fx.sendAndWait("secretary", "请查看贴图", [sha256]))?.status).toBe("completed");
   expect(wire.requests[0]?.tools?.map((t) => t.function.name)).toContain("dispatch_worker");
   expect(imageUrls(wire.requests[0]?.messages ?? [])).toContain(url);
 });
 
 it("replays workspace and live steering images with byte-stable history and text-only fallback", async () => {
-  const dir = createDriverTempDir();
-  const workspacePath = path.join(dir, "workspace");
-  mkdirSync(workspacePath);
+  const dir = createTurnTempDir();
   const screenshot = makeRealPng(32, 24);
   const oversized = makeRealPng(2048, 32);
   const svg = '<svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg>\n';
-  writeFileSync(path.join(workspacePath, "ui.png"), screenshot);
-  writeFileSync(path.join(workspacePath, "wide.png"), oversized);
-  writeFileSync(path.join(workspacePath, "icon.svg"), svg);
+  const files = { "ui.png": screenshot, "wide.png": oversized, "icon.svg": svg };
   const { env, requests, llmFetch } = serveCompletions(
     (model) =>
       sseTools(
@@ -341,25 +314,30 @@ it("replays workspace and live steering images with byte-stable history and text
   const file = path.join(dir, "model.env");
   writeFileSync(file, "OPENAI_MODEL=vision\nOPENAI_SUPPORTS_VISION=true");
   let steerStatus = 0;
-  const fx = createRuntime(
+  const fx = await createTurnProject(
     async (input, init) => {
       if (requests.length === 2) {
-        const response = await fx.steer(threadId, "检查深色模式", [steer.sha256]);
+        const response = await fx.send(threadId, {
+          text: "检查深色模式",
+          attachments: [steer.sha256],
+          mode: "steer",
+        });
         steerStatus = response.status;
       }
       return llmFetch(input, init);
     },
-    { ...env, DESK_ENV_FILE: file },
+    {
+      files,
+      env: { ...env, OPENAI_MODEL: undefined, DESK_ENV_FILE: file },
+      topicTitle: "截图核对",
+      capabilityPackIds: ["project_fs"],
+    },
   );
-  const topic = fx.desk.createTopic({
-    title: "截图核对",
-    workspacePath,
-    capabilityPackIds: ["project_fs"],
-  });
-  const { id: threadId } = fx.store.createWorkerSession({ topicId: topic.id, name: "截图同事" });
+  const workspacePath = fx.workspace;
+  const threadId = await fx.coworker("截图同事");
   const user = await attachPng(fx, 20, 15);
   const steer = await attachPng(fx, 18, 18);
-  expect((await fx.send(threadId, "核查按钮对齐", [user.sha256]))?.status).toBe("completed");
+  expect((await fx.sendAndWait(threadId, "核查按钮对齐", [user.sha256]))?.status).toBe("completed");
   expect(requests).toHaveLength(2);
   const beforeRead = messages(0);
   const afterRead = messages(1);
@@ -400,11 +378,11 @@ it("replays workspace and live steering images with byte-stable history and text
     }
   }
 
-  expect((await fx.send(threadId, "检查项目文件"))?.status).toBe("completed");
+  expect((await fx.sendAndWait(threadId, "检查项目文件"))?.status).toBe("completed");
   expect(steerStatus).toBe(200);
   expect(messageText(messages(2))).toContain("检查项目文件");
   expect(imageUrls(messages(3))).toContain(steer.url);
-  expect((await fx.send(threadId, "继续核查"))?.status).toBe("completed");
+  expect((await fx.sendAndWait(threadId, "继续核查"))?.status).toBe("completed");
   const history = messages(2).slice(0, -1);
   expect(history.length).toBeGreaterThan(0);
   expect(JSON.stringify(messages(4).slice(0, history.length))).toBe(JSON.stringify(history));
@@ -415,7 +393,7 @@ it("replays workspace and live steering images with byte-stable history and text
   writeFileSync(file, "OPENAI_MODEL=text-only\nOPENAI_SUPPORTS_VISION=false");
   const future = new Date(Date.now() + 5000);
   utimesSync(file, future, future);
-  expect((await fx.send(threadId, "纯文本降级读取图片"))?.status).toBe("completed");
+  expect((await fx.sendAndWait(threadId, "纯文本降级读取图片"))?.status).toBe("completed");
   expect(messageText(messages(5))).toContain("纯文本降级读取图片");
   expect(imageUrls([...messages(5), ...messages(6)])).toEqual([]);
   const last = messageText(messages(6));
@@ -426,30 +404,28 @@ it("replays workspace and live steering images with byte-stable history and text
 });
 
 it("records the actual post-script tree and returns changes to previously read files to the model", async () => {
-  const workspacePath = createDriverTempDir();
-  writeFileSync(path.join(workspacePath, "note.txt"), "before\n");
-  writeFileSync(
-    path.join(workspacePath, "modify.mjs"),
-    'import {writeFileSync} from "node:fs";writeFileSync("note.txt","after\\n");',
-  );
+  const files = {
+    "note.txt": "before\n",
+    "modify.mjs": 'import {writeFileSync} from "node:fs";writeFileSync("note.txt","after\\n");',
+  };
   const { env, requests, llmFetch } = serveCompletions(
     (model) => sseToolCall("read_project_file", { path: "note.txt" }, model),
     (model) => sseToolCall("run_project_script", { command: "node modify.mjs" }, model),
     (model) => sseText("脚本已运行。", model),
   );
-  const fx = createRuntime(llmFetch, { ...env, OPENAI_MODEL: "script" });
-  const topic = fx.desk.createTopic({
-    title: "执行脚本",
-    workspacePath,
+  const fx = await createTurnProject(llmFetch, {
+    files,
+    env: { ...env, OPENAI_MODEL: "script" },
+    topicTitle: "执行脚本",
     capabilityPackIds: ["project_fs", "project_exec"],
   });
-  const { id } = fx.store.createWorkerSession({ topicId: topic.id, name: "脚本同事" });
-  expect((await fx.send(id, "执行修改脚本"))?.status).toBe("completed");
+  const id = await fx.coworker("脚本同事");
+  expect((await fx.sendAndWait(id, "执行修改脚本"))?.status).toBe("completed");
   const result = JSON.parse(String(requests[2]?.messages.at(-1)?.content));
   expect(result).toMatchObject({
     ok: true,
     scriptModifiedReadFiles: ["note.txt"],
     postExecTreeSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
-  expect(readFileSync(path.join(workspacePath, "note.txt"), "utf8")).toBe("after\n");
+  expect(readFileSync(path.join(fx.workspace, "note.txt"), "utf8")).toBe("after\n");
 });

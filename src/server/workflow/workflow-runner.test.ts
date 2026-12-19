@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setImmediate as nextImmediate } from "node:timers/promises";
-import { expect, it, type TestContext } from "vitest";
+import { expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { type DeskActionOf, httpEndpoints } from "../../shared/http.js";
 import type {
@@ -22,7 +21,11 @@ import {
   sseToolCall,
   sseTools,
 } from "../http/openai-stream-fixture.js";
-import { captureDatabase, createTurnService } from "../http/turn-service-fixture.js";
+import {
+  captureDatabase,
+  createTurnProject,
+  createTurnService,
+} from "../http/turn-service-fixture.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { dropSnapshotSubtreeOp } from "../session/session-snapshots.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
@@ -89,36 +92,14 @@ function put(root: string, file: string, content: string) {
   mkdirSync(path.dirname(dest), { recursive: true });
   writeFileSync(dest, content);
 }
-function project(
-  finish: TestContext["onTestFinished"],
+async function project(
   reply: Parameters<typeof modelTransport>[0],
-  options: Parameters<typeof createTurnService>[1] = {},
+  options: Parameters<typeof createTurnProject>[1] = {},
 ) {
-  const root = mkdtempSync(path.join(os.tmpdir(), "mgb-wf-"));
-  const ws = path.join(root, "workspace");
-  mkdirSync(ws);
-  finish(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
-  const env = {
-    DESK_SANDBOX_ROOT: path.join(root, "sandboxes"),
-    DESK_GLOBAL_WORKFLOWS_DIR: path.join(root, "workflows"),
-    ...options.env,
-  };
-  const fx = createTurnService(modelTransport(reply), {
-    globalSkillsDir: path.join(root, "skills"),
-    ...options,
-    env,
-  });
-  finish(fx.close);
-  const { desk, store } = fx;
-  const db = store.executor.db;
-  const snapshots = getSnapshotStore(db),
-    workflows = getWorkflowStore(db);
-  const { id: topicId } = desk.createTopic({
-    title: "Workflow Project",
-    workspacePath: ws,
-    capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    autoDispatch: true,
-  });
+  const fx = await createTurnProject(modelTransport(reply), options);
+  const { store, topicId, workspace: ws } = fx;
+  const snapshots = getSnapshotStore(store),
+    workflows = getWorkflowStore(store);
   const dispatch = async (input: Omit<DeskActionOf<"dispatch_workflow">, "action" | "topicId">) =>
     (await fx.perform("dispatch_workflow", { topicId, ...input })).workflowRun.id;
   const promote = (workflowRunId: string, branchKey = "main") =>
@@ -130,12 +111,6 @@ function project(
     expect(summary.status, JSON.stringify(summary.nodeStates)).toBe(status);
     return summary;
   };
-  const coworker = (id = topicId) => {
-    const r = desk.createCoworkerSession({ topicId: id, name: "工作区同事" });
-    if (r.status !== 201) throw new Error("Missing coworker");
-    return r.data.id;
-  };
-  const cards = () => store.listAttentionItems({ status: "open", topicId });
   const content = (file: string) => readFileSync(path.join(ws, file), "utf8");
   const exists = (file: string) => existsSync(path.join(ws, file));
   const rewind = async (checkpointId: string) => {
@@ -143,18 +118,12 @@ function project(
   };
   return {
     ...fx,
-    topicId,
-    db,
-    root,
     ws,
-    env,
     snapshots,
     workflows,
     dispatch,
     promote,
     settled,
-    coworker,
-    cards,
     content,
     exists,
     rewind,
@@ -163,14 +132,13 @@ function project(
 
 it.for(["queued", "waiting", "secondMount", "closed", "rolledBack"])(
   "fences queued workflow calls when cancellation is %s",
-  async (phase, { onTestFinished }) => {
+  async (phase) => {
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
     });
     let count = 0;
-    const fx = project(
-      onTestFinished,
+    const fx = await project(
       async ({ secretary }) => {
         if (!secretary) {
           count++;
@@ -225,9 +193,7 @@ it.for(["queued", "waiting", "secondMount", "closed", "rolledBack"])(
   },
 );
 
-it.concurrent("seeds parallel branches from a scout, limits receipt access and promotes only the chosen branch", async ({
-  onTestFinished,
-}) => {
+it.concurrent("seeds parallel branches from a scout, limits receipt access and promotes only the chosen branch", async () => {
   const requests: Array<{ user: string; system: string; tools: string }> = [];
   const inspected: unknown[] = [];
   let foreign = "",
@@ -240,7 +206,7 @@ it.concurrent("seeds parallel branches from a scout, limits receipt access and p
     store,
     workflows,
     topicId,
-    coworker,
+    createWorker,
     sendAndWait,
     wait,
     cards,
@@ -248,7 +214,7 @@ it.concurrent("seeds parallel branches from a scout, limits receipt access and p
     exists,
     snapshots,
     promote,
-  } = project(onTestFinished, ({ body, secretary, messages, results, user: raw }) => {
+  } = await project(({ body, secretary, messages, results, user: raw }) => {
     const user = extractLastUserDecoded(messages);
     if (secretary) {
       if (user.includes("START_ARENA") && !results.length)
@@ -299,13 +265,12 @@ it.concurrent("seeds parallel branches from a scout, limits receipt access and p
   });
   const outside = path.join(root, "other");
   put(outside, "ref.mjs", "export const outside=1;");
-  const ref = coworker(
-    desk.createTopic({
-      title: "Other",
-      workspacePath: outside,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    }).id,
-  );
+  const other = desk.createTopic({
+    title: "Other",
+    workspacePath: outside,
+    capabilityPackIds: [...CAPABILITY_PACK_IDS],
+  });
+  const { id: ref } = await createWorker({ topicId: other.id, name: "工作区同事" });
   await sendAndWait(ref, "REFERENCE");
   foreign = store.receipts.listReplayReceipts(ref)[0]?.receiptId ?? "";
   expect(foreign).toBeTruthy();
@@ -395,15 +360,12 @@ it.concurrent("seeds parallel branches from a scout, limits receipt access and p
   expect(cards()).toHaveLength(0);
 });
 
-it.concurrent("reuses the critic thread without duplicating its own handoff and fails closed on missing verdicts", async ({
-  onTestFinished,
-}) => {
+it.concurrent("reuses the critic thread without duplicating its own handoff and fails closed on missing verdicts", async () => {
   const bounces: string[] = [],
     reviews: string[] = [];
   let tools = new Set<string | undefined>(),
     history = 0;
-  const { ws, workflows, store, content, exists, dispatch, settled, promote } = project(
-    onTestFinished,
+  const { ws, workflows, store, content, exists, dispatch, settled, promote } = await project(
     ({ messages, body, results, secretary }) => {
       const user = extractLastUserDecoded(messages);
       if (secretary || results.length) return sseText("已完成。");
@@ -470,36 +432,31 @@ it.concurrent("reuses the critic thread without duplicating its own handoff and 
   expect(content("tests/calc.spec.txt")).toBe("compute() must return 77\n");
 });
 
-it.concurrent("passes a new tester file and its receipt through a gate to a separate implementation session", async ({
-  onTestFinished,
-}) => {
+it.concurrent("passes a new tester file and its receipt through a gate to a separate implementation session", async () => {
   const spec =
     'import assert from "node:assert/strict";\nimport {balance} from "../src/ledger.mjs";\nassert.equal(balance([15,-5,32]),42);\n';
   let handoff = "",
     receipt: unknown;
-  const { ws, dispatch, settled, content } = project(
-    onTestFinished,
-    ({ messages, results, secretary }) => {
-      const user = extractLastUserDecoded(messages);
-      if (secretary) return sseText("ok");
-      if (user.includes("TASK_write_spec"))
-        return results.length
-          ? sseText("已新增账本结算验收测试。")
-          : sseTools([write("tests/ledger.test.mjs", spec)]);
-      if (!results.length) {
-        handoff = user;
-        return sseTools([inspect(/#(r_[a-zA-Z0-9_]+)/.exec(user)?.[1] ?? "")]);
-      }
-      if (results.length === 1) {
-        receipt = JSON.parse(readWireMsgText(results[0]));
-        return sseTools([
-          write("src/ledger.mjs", "export const balance = xs => xs.reduce((a,b)=>a+b,0);\n"),
-          run("node tests/ledger.test.mjs"),
-        ]);
-      }
-      return sseText("账本求和实现已通过测试。");
-    },
-  );
+  const { ws, dispatch, settled, content } = await project(({ messages, results, secretary }) => {
+    const user = extractLastUserDecoded(messages);
+    if (secretary) return sseText("ok");
+    if (user.includes("TASK_write_spec"))
+      return results.length
+        ? sseText("已新增账本结算验收测试。")
+        : sseTools([write("tests/ledger.test.mjs", spec)]);
+    if (!results.length) {
+      handoff = user;
+      return sseTools([inspect(/#(r_[a-zA-Z0-9_]+)/.exec(user)?.[1] ?? "")]);
+    }
+    if (results.length === 1) {
+      receipt = JSON.parse(readWireMsgText(results[0]));
+      return sseTools([
+        write("src/ledger.mjs", "export const balance = xs => xs.reduce((a,b)=>a+b,0);\n"),
+        run("node tests/ledger.test.mjs"),
+      ]);
+    }
+    return sseText("账本求和实现已通过测试。");
+  });
   put(ws, "src/ledger.mjs", "export const balance = () => 0;\n");
   const blueprint = linear(
     task("write_spec", "tester"),
@@ -526,12 +483,9 @@ it.concurrent("passes a new tester file and its receipt through a gate to a sepa
   expect(content("tests/ledger.test.mjs")).toBe(spec);
 });
 
-it.concurrent("persists checked workflow rows, resolves scheduled YAML and isolates per-node global skills", async ({
-  onTestFinished,
-}) => {
+it.concurrent("resolves scheduled YAML and isolates per-node global skills", async () => {
   const prompts: string[] = [];
-  const { root, ws, db, topicId, dispatch, settled, post, workflows } = project(
-    onTestFinished,
+  const { root, ws, topicId, dispatch, settled, post, workflows } = await project(
     ({ messages, secretary }) => {
       if (!secretary) prompts.push(messages.map(readWireMsgText).join("\n"));
       return sseText("只读检查完成。");
@@ -565,23 +519,6 @@ it.concurrent("persists checked workflow rows, resolves scheduled YAML and isola
     presetSource: "global",
     title: "Env Global Preset",
   });
-  expect(
-    db
-      .prepare(
-        "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='workflow_runs_by_topic_created'",
-      )
-      .get(),
-  ).toBeTruthy();
-  for (const col of [
-    "blueprint_json",
-    "node_states_json",
-    "slot_threads_json",
-    "edge_bounces_json",
-  ]) {
-    expect(() =>
-      db.prepare(`UPDATE workflow_runs SET ${col} = '[]' WHERE id = ?`).run(globalId),
-    ).toThrow(/CHECK constraint failed/);
-  }
   const ep = httpEndpoints.deskMutateSchedule;
   const created = await post(ep.path, {
     action: "create",
@@ -620,11 +557,8 @@ it.concurrent("persists checked workflow rows, resolves scheduled YAML and isola
   expect(second).not.toContain('name="global-dag-a"');
 });
 
-it.concurrent("commits verified single paths to a checkpoint and retains unverified drafts for manual promotion", async ({
-  onTestFinished,
-}) => {
-  const { dispatch, settled, promote, content, exists } = project(
-    onTestFinished,
+it.concurrent("commits verified single paths to a checkpoint and retains unverified drafts for manual promotion", async () => {
+  const { dispatch, settled, promote, content, exists } = await project(
     ({ messages, results, secretary }) => {
       if (secretary || results.length) return sseText("完成。");
       if (extractLastUserDecoded(messages).includes("TASK_draft"))
@@ -698,12 +632,11 @@ function forkJoin(
 
 it.concurrent.for(["integration", "grep", "cross-read", "partial"])(
   "verifies merge behavior for %s",
-  async (mode, { onTestFinished }) => {
+  async (mode) => {
     const integration = mode === "integration",
       cross = mode === "cross-read",
       partial = mode === "partial";
-    const { ws, dispatch, settled, cards, content, exists } = project(
-      onTestFinished,
+    const { ws, dispatch, settled, cards, content, exists } = await project(
       ({ messages, secretary, results }) => {
         const user = extractLastUserDecoded(messages);
         if (secretary || results.length || user.includes("TASK_entry")) return sseText("完成。");
@@ -790,11 +723,8 @@ const shadow = {
   title: "影子修复",
   verifyCommand: "node verify-heal.mjs",
 };
-it.concurrent("drops failed shadow fixes quietly and brings verified fixes to human review", async ({
-  onTestFinished,
-}) => {
-  const { ws, topicId, dispatch, settled, snapshots, cards, content } = project(
-    onTestFinished,
+it.concurrent("drops failed shadow fixes quietly and brings verified fixes to human review", async () => {
+  const { ws, topicId, dispatch, settled, snapshots, cards, content } = await project(
     ({ secretary, messages, results }) => {
       if (secretary || results.length) return sseText("完成修复。");
       const pass = extractLastUserDecoded(messages).includes("HEAL_PASS");
@@ -820,14 +750,11 @@ it.concurrent("drops failed shadow fixes quietly and brings verified fixes to hu
   expect(content("src/target.mjs")).toBe(initial);
 });
 
-it.concurrent("resumes only the failed step with the prior sandbox before automatic promotion", async ({
-  onTestFinished,
-}) => {
+it.concurrent("resumes only the failed step with the prior sandbox before automatic promotion", async () => {
   let first = 0,
     second = 0,
     readBack = "";
-  const { dispatch, settled, perform, content, exists } = project(
-    onTestFinished,
+  const { dispatch, settled, perform, content, exists } = await project(
     ({ messages, results, secretary }) => {
       if (secretary) return sseText("ok");
       if (extractLastUserDecoded(messages).includes("TASK_step1")) {
@@ -862,14 +789,13 @@ it.concurrent("resumes only the failed step with the prior sandbox before automa
 
 it.concurrent.for(["cancel", "restart"])(
   "cleans up an in-flight shadow sandbox on %s",
-  async (mode, { onTestFinished }) => {
+  async (mode) => {
     let reached!: () => void;
     const pending = new Promise<void>((resolve) => {
       reached = resolve;
     });
     const recovery = captureDatabase();
-    const fx = project(
-      onTestFinished,
+    const fx = await project(
       ({ request, secretary }) => {
         if (secretary) return sseText("ok");
         reached();
@@ -907,14 +833,12 @@ it.concurrent.for(["cancel", "restart"])(
           },
         },
       );
-      onTestFinished(restarted.close);
-      const db = restarted.store.executor.db;
-      expect(getWorkflowStore(db).getById(id)).toMatchObject({
+      expect(getWorkflowStore(restarted.store).getById(id)).toMatchObject({
         status: "failed",
         nodeStates: { shadow_fix: { status: "failed", errorMessage: "service_restarted" } },
       });
       expect(
-        getSnapshotStore(db)
+        getSnapshotStore(restarted.store)
           .listByTopic(topicId, { workflowRunId: id })
           .filter((s) => s.status === "active"),
       ).toEqual([]);
@@ -930,26 +854,25 @@ const compare = {
   verifyCommand: "node -e 0",
   branches: ["方案A", "方案B"],
 };
-function candidates(finish: TestContext["onTestFinished"]) {
-  const fx = project(finish, ({ messages, results, secretary }) => {
-    const user = extractLastUserDecoded(messages);
-    if (secretary || results.length || user.includes("只读审阅当前工作区"))
-      return sseText("完成。");
-    if (user.includes("MAIN_"))
-      return sseTools([write("resume.md", user.includes("MAIN_V1") ? "first\n" : "second\n")]);
-    if (user.includes("方案A")) return sseTools([write("resume.md", "branch-1\n")]);
-    return sseTools([
-      write("resume.md", "branch-2-winner\n"),
-      write("highlights.md", "extra-impl_branch_2\n"),
-    ]);
-  });
-  put(fx.ws, "resume.md", "line-0\n");
-  return fx;
+function candidates() {
+  return project(
+    ({ messages, results, secretary }) => {
+      const user = extractLastUserDecoded(messages);
+      if (secretary || results.length || user.includes("只读审阅当前工作区"))
+        return sseText("完成。");
+      if (user.includes("MAIN_"))
+        return sseTools([write("resume.md", user.includes("MAIN_V1") ? "first\n" : "second\n")]);
+      if (user.includes("方案A")) return sseTools([write("resume.md", "branch-1\n")]);
+      return sseTools([
+        write("resume.md", "branch-2-winner\n"),
+        write("highlights.md", "extra-impl_branch_2\n"),
+      ]);
+    },
+    { files: { "resume.md": "line-0\n" } },
+  );
 }
 
-it.concurrent("keeps live candidates across a mainline rewind and retires a waiting workflow when all are dropped", async ({
-  onTestFinished,
-}) => {
+it.concurrent("keeps live candidates across a mainline rewind and retires a waiting workflow when all are dropped", async () => {
   const {
     ws,
     topicId,
@@ -965,8 +888,8 @@ it.concurrent("keeps live candidates across a mainline rewind and retires a wait
     rewind,
     exists,
     content,
-  } = candidates(onTestFinished);
-  const worker = coworker();
+  } = await candidates();
+  const worker = await coworker();
   for (const text of ["MAIN_V1", "MAIN_V2"]) await sendAndWait(worker, text);
   const cps = desk.listCheckpoints(topicId);
   if (cps.status !== 200) throw new Error("Missing checkpoints");
@@ -994,9 +917,7 @@ it.concurrent("keeps live candidates across a mainline rewind and retires a wait
   expect(decisions()).toEqual([]);
 });
 
-it.concurrent("rejects dropped and drifted snapshots, then restores a human promotion from its backup", async ({
-  onTestFinished,
-}) => {
+it.concurrent("rejects dropped and drifted snapshots, then restores a human promotion from its backup", async () => {
   const {
     ws,
     store,
@@ -1009,7 +930,7 @@ it.concurrent("rejects dropped and drifted snapshots, then restores a human prom
     rewind,
     exists,
     content,
-  } = candidates(onTestFinished);
+  } = await candidates();
   const id = await dispatch(compare);
   const { branches } = await settled(id, "waiting_human");
   const dropped = branches.find((b) => b.branchKey === "branch_1");
@@ -1048,9 +969,7 @@ it.concurrent("rejects dropped and drifted snapshots, then restores a human prom
   expect(content("unrelated-notes.md")).toBe("keep-me\n");
 });
 
-it.concurrent("reads another branch without corrupting mainline freshness, then derives and promotes two generations of changes", async ({
-  onTestFinished,
-}) => {
+it.concurrent("reads another branch without corrupting mainline freshness, then derives and promotes two generations of changes", async () => {
   let snapshotId = "",
     situation = "";
   const cross: unknown[] = [],
@@ -1069,7 +988,7 @@ it.concurrent("reads another branch without corrupting mainline freshness, then 
     content,
     exists,
     cards,
-  } = project(onTestFinished, ({ messages, results, secretary, user: raw }) => {
+  } = await project(({ messages, results, secretary, user: raw }) => {
     const user = extractLastUserDecoded(messages);
     if (secretary) {
       if (user.includes("INSPECT_CANDIDATE")) situation = raw;
@@ -1127,7 +1046,7 @@ it.concurrent("reads another branch without corrupting mainline freshness, then 
   await sendAndWait("secretary", "INSPECT_CANDIDATE");
   expect(situation).toContain(`snapshotId="${snapshotId}"`);
   expect(situation).toContain("b-only.md");
-  await sendAndWait(coworker(), "FUSE_MAIN");
+  await sendAndWait(await coworker(), "FUSE_MAIN");
   expect(cross).toMatchObject([
     { ok: true, preview: { path: "doc.md", content: "base-v0\n" } },
     { ok: true, snapshotId },

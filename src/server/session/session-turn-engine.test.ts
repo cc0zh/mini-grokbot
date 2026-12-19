@@ -1,17 +1,8 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { httpEndpoints } from "../../shared/http.js";
 import {
@@ -22,15 +13,13 @@ import {
   type WireMessage as WireMsg,
   readWireMsgText as wireText,
 } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import {
+  createTurnProject,
+  createTurnService,
+  createTurnTempDir,
+} from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
-
-function workspace(prefix = "turn-") {
-  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
-  return dir;
-}
 
 function gate() {
   let release!: () => void;
@@ -54,7 +43,7 @@ it("starts committed dispatch before the secretary finishes and scopes polling r
     })),
     { name: "get_worker_receipt", args: { workerSessionId: threadId } },
   ];
-  const fx = createTurnService(
+  const fx = await createTurnProject(
     modelTransport(async ({ secretary, user, results }) => {
       if (!secretary) {
         entered.release();
@@ -83,13 +72,9 @@ it("starts committed dispatch before the secretary finishes and scopes polling r
       observed.push(results.map((m) => JSON.parse(wireText(m))));
       return sseText("checked");
     }),
+    { topicTitle: "Dispatch" },
   );
-  onTestFinished(fx.close);
-  topicId = fx.desk.createTopic({
-    title: "Dispatch",
-    workspacePath: workspace(),
-    autoDispatch: true,
-  }).id;
+  topicId = fx.topicId;
   for (const id of [target, previous]) fx.store.createWorkerSession({ id, name: id, topicId });
   await fx.send("secretary", { text: "Delegate" });
   await fx.wait(() => !fx.store.getActiveRunId("secretary"));
@@ -118,7 +103,6 @@ it("starts committed dispatch before the secretary finishes and scopes polling r
 it.each(["budget", "overflow", "twice"])(
   "carries only valid receipts across %s continuation",
   async (scenario) => {
-    const ws = workspace();
     const edit = (file: string, oldText: string, newText: string) =>
       sseToolCall("edit_project_file", { path: file, oldText, newText });
     const script = () =>
@@ -138,20 +122,19 @@ it.each(["budget", "overflow", "twice"])(
         path: `step${n}.txt`,
         content: `checkpoint-step-${n}\n`,
       });
+    const files: Record<string, string> = {};
     if (scenario === "budget") {
-      writeFileSync(path.join(ws, "add.mjs"), "export const add=(a,b)=>a - b;\n");
-      writeFileSync(path.join(ws, "mul.mjs"), "export const mul=(a,b)=>a + b;\n");
-      writeFileSync(
-        path.join(ws, "math.test.mjs"),
-        'import { add } from "./add.mjs"; import { mul } from "./mul.mjs"; if (add(2,3)!==5 || mul(2,3)!==6) process.exit(1);',
-      );
+      files["add.mjs"] = "export const add=(a,b)=>a - b;\n";
+      files["mul.mjs"] = "export const mul=(a,b)=>a + b;\n";
+      files["math.test.mjs"] =
+        'import { add } from "./add.mjs"; import { mul } from "./mul.mjs"; if (add(2,3)!==5 || mul(2,3)!==6) process.exit(1);';
     }
     let topicId = "";
     const updates: string[] = [];
     const starts: Array<readonly WireMsg[]> = [];
     const hashes = new Set<string>();
     const rejected: unknown[] = [];
-    const fx = createTurnService(
+    const fx = await createTurnProject(
       modelTransport(({ secretary, user, results, messages }) => {
         if (secretary) {
           const callback = user.includes("<desk-updates");
@@ -188,15 +171,10 @@ it.each(["budget", "overflow", "twice"])(
         if (!results.length) return edit("mul.mjs", "a + b", "a * b");
         return results.length === 1 ? script() : sseText("修复完成");
       }),
-      { env: { DESK_MAX_LLM_TURNS: "3" } },
+      { files, topicTitle: scenario, env: { DESK_MAX_LLM_TURNS: "3" } },
     );
-    onTestFinished(fx.close);
-    topicId = fx.desk.createTopic({
-      title: scenario,
-      autoDispatch: true,
-      workspacePath: ws,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    }).id;
+    const ws = fx.workspace;
+    topicId = fx.topicId;
     expect((await fx.send("secretary", { topicId, text: "Start" })).status).toBe(200);
     await fx.wait(() => updates.length >= 2 && !fx.store.getActiveRunId("secretary"));
     const { attentionItems, topics } = fx.desk.getDeskSnapshot();
@@ -242,14 +220,16 @@ it.each(["budget", "overflow", "twice"])(
 );
 
 it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkpoint, sibling dispatch, approval note passthrough, hot capability toggles, mid-turn stop_worker zombie fence, and capability isolation", async () => {
-  const ws = workspace("mgb-kernel-steer-ws-");
-  mkdirSync(path.join(ws, "docs"), { recursive: true });
   const designLines = Array.from({ length: 20 }, (_, idx) => {
     const n = String(idx + 1).padStart(3, "0");
     return idx === 9 ? "TARGET_RATE_LIMIT = 100" : `LINE_${n}: architecture note ${idx + 1}`;
   });
-  writeFileSync(path.join(ws, "docs", "design.md"), `${designLines.join("\r\n")}\r\n`, "utf8");
-  writeFileSync(path.join(ws, "verify-doc.mjs"), 'console.log("DOC_VERIFY_OK");\n', "utf8");
+  const files = {
+    "docs/design.md": `${designLines.join("\r\n")}\r\n`,
+    "verify-doc.mjs": 'console.log("DOC_VERIFY_OK");\n',
+    "wait.mjs":
+      'import {writeFileSync} from "node:fs";writeFileSync("fence-started.txt","1");setTimeout(()=>{},10000);',
+  };
 
   const workerEntered = gate(),
     workerRelease = gate(),
@@ -469,12 +449,10 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
       return sseText("Worker OK");
     },
   );
-  writeFileSync(
-    path.join(ws, "wait.mjs"),
-    'import {writeFileSync} from "node:fs";writeFileSync("fence-started.txt","1");setTimeout(()=>{},10000);',
-  );
   const stopped = gate();
-  const fx = createTurnService(llmFetch, {
+  const fx = await createTurnProject(llmFetch, {
+    files,
+    topicTitle: "Kernel Steer & Handoff",
     onTrace: ({ meta, recordedOutcome }) => {
       if (
         meta.threadId === targetWorkerId &&
@@ -484,14 +462,7 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
         stopped.release();
     },
   });
-  onTestFinished(fx.close);
-  const { desk } = fx;
-  // Default autoDispatch=true
-  const createdTopic = desk.createTopic({
-    title: "Kernel Steer & Handoff",
-    workspacePath: ws,
-    capabilityPackIds: [...CAPABILITY_PACK_IDS],
-  });
+  const { desk, topic: createdTopic, workspace: ws } = fx;
   expect(createdTopic.autoDispatch).toBe(true);
   topicId = createdTopic.id;
 
@@ -794,7 +765,6 @@ it("rejects an invalid cadence, rolls back schedule events and fences a late del
       });
     }),
   );
-  onTestFinished(fx.close);
   topicId = fx.desk.createTopic({ title: "schedule" }).id;
   const schedules = getScheduleStore(fx.store);
   fx.events.subscribe(({ event, data }) => {
@@ -850,7 +820,6 @@ it("the periodic watchdog recovers orphaned work and undelivered notices exactly
       },
     },
   );
-  onTestFinished(fx.close);
   const { store } = fx;
   const topicId = fx.desk.createTopic({ title: "Watchdog" }).id;
   const worker = (name: string, workerState: "running" | "done" = "running") => {
@@ -888,27 +857,25 @@ it("the periodic watchdog recovers orphaned work and undelivered notices exactly
 });
 
 it("records a real file edit and redacts credentials before writing trace JSON", async () => {
-  const ws = workspace(),
-    traceDir = workspace("trace-");
+  const traceDir = createTurnTempDir();
   const key = "secret-model-credential",
     token = "turn-test";
-  const fx = createTurnService(
+  const fx = await createTurnProject(
     modelTransport(({ results }) =>
       results.length
         ? sseText(`Updated. ${key} ${token} Bearer tok_secret_12345678 sk-liveSecretKey123456`)
         : sseToolCall("write_project_file", { path: "hello.txt", content: "updated\n" }),
     ),
-    { traceDir, env: { OPENAI_API_KEY: key } },
+    {
+      topicTitle: "Trace",
+      capabilityPackIds: ["project_fs"],
+      traceDir,
+      env: { OPENAI_API_KEY: key },
+    },
   );
-  onTestFinished(fx.close);
-  const { id: topicId } = fx.desk.createTopic({
-    title: "Trace",
-    workspacePath: ws,
-    capabilityPackIds: ["project_fs"],
-  });
-  const worker = fx.store.createWorkerSession({ topicId, name: "TraceWorker" });
-  await fx.send(worker.id, { text: "Update hello.txt" });
-  await fx.wait(() => !fx.store.getActiveRunId(worker.id));
+  const { workspace: ws } = fx;
+  const worker = await fx.createWorker({ topicId: fx.topicId, name: "TraceWorker" });
+  await fx.sendAndWait(worker.id, "Update hello.txt");
   const recent = path.join(traceDir, "recent");
   const files = readdirSync(recent).filter((name) => name.endsWith(".trace.json"));
   expect(files).toHaveLength(1);

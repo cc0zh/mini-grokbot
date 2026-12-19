@@ -1,11 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { describe, expect, it } from "vitest";
 import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import { createTurnProject } from "../http/turn-service-fixture.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
@@ -47,41 +45,26 @@ const { policyView: snapshotOpsPolicyView } = defineToolSet(
 );
 
 describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort safety & A06-02 permutation invariance", () => {
-  const tempDirs: string[] = [];
-  const fixtures: Array<{ close(): void }> = [];
-  function project(sandboxRoot?: string) {
-    const env = sandboxRoot ? { DESK_SANDBOX_ROOT: sandboxRoot } : {};
-    const fx = createTurnService(
-      modelTransport(() => sseText("ok")),
-      { env },
-    );
-    fixtures.push(fx);
-    const snapshots = getSnapshotStore(fx.store.executor.db);
+  async function project(options: Parameters<typeof createTurnProject>[1]) {
+    const llmFetch = modelTransport(() => sseText("ok"));
+    const fx = await createTurnProject(llmFetch, options);
+    const snapshots = getSnapshotStore(fx.store);
     const ctx = {
       store: fx.store,
       snapshots,
-      env: sessionEnvironment(env),
+      env: sessionEnvironment(fx.env),
       emitUpdate: fx.events.emitUpdate,
     };
     return { ...fx, snapshots, ctx };
   }
 
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
-  afterEach(() => {
-    while (fixtures.length > 0) fixtures.pop()?.close();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("discards a late host VerifyGate result without touching closed SQLite or the dropped workspace", async () => {
-    const root = makeTempDir("mgb-verify-close-");
+    const fx = await project({
+      topicTitle: "late verify",
+      capabilityPackIds: ["project_fs"],
+      autoDispatch: false,
+    });
+    const { workspace: root, topic, snapshots } = fx;
     const startedFlag = path.join(root, ".mgb-tmp", "gate-started.flag");
     const releaseFlag = path.join(root, ".mgb-tmp", "gate-release.flag");
     mkdirSync(path.dirname(startedFlag), { recursive: true });
@@ -100,64 +83,46 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
       "utf8",
     );
 
-    const fx = project();
-    let closed = false;
-    try {
-      const topic = fx.desk.createTopic({
-        title: "late verify",
-        workspacePath: root,
-        autoDispatch: false,
-        capabilityPackIds: ["project_fs"],
-      });
-      const { snapshots } = fx;
-      const snapshot = snapshots.ensureRootSnapshot({ topicId: topic.id, baseManifest: {} });
-      const controller = new AbortController();
-      const gate = evaluateAndRunVerifyGate({
-        ctx: { store: fx.store, snapshots },
-        workspacePath: root,
-        threadId: "secretary",
-        runId: "already-finished",
-        workerReceipt: null,
-        gate: { kind: "script_exit_zero", command: "node", args: ["hold-gate.mjs"] },
-        snapshot,
-        signal: controller.signal,
-      });
+    const snapshot = snapshots.ensureRootSnapshot({ topicId: topic.id, baseManifest: {} });
+    const controller = new AbortController();
+    const gate = evaluateAndRunVerifyGate({
+      ctx: { store: fx.store, snapshots },
+      workspacePath: root,
+      threadId: "secretary",
+      runId: "already-finished",
+      workerReceipt: null,
+      gate: { kind: "script_exit_zero", command: "node", args: ["hold-gate.mjs"] },
+      snapshot,
+      signal: controller.signal,
+    });
 
-      const deadline = Date.now() + 4_000;
-      while (!existsSync(startedFlag) && Date.now() < deadline) {
-        await new Promise<void>((r) => setTimeout(r, 15));
-      }
-      expect(existsSync(startedFlag)).toBe(true);
-
-      controller.abort();
-      fx.close();
-      closed = true;
-      writeFileSync(releaseFlag, "1", "utf8");
-
-      expect(await gate).toMatchObject({
-        status: "failed",
-        receiptId: null,
-        spawnedReceiptId: null,
-        stdout: "",
-      });
-    } finally {
-      if (!closed) fx.close();
+    const deadline = Date.now() + 4_000;
+    while (!existsSync(startedFlag) && Date.now() < deadline) {
+      await new Promise<void>((r) => setTimeout(r, 15));
     }
+    expect(existsSync(startedFlag)).toBe(true);
+
+    controller.abort();
+    fx.close();
+    writeFileSync(releaseFlag, "1", "utf8");
+
+    expect(await gate).toMatchObject({
+      status: "failed",
+      receiptId: null,
+      spawnedReceiptId: null,
+      stdout: "",
+    });
   });
 
   it.each([1, 2])(
     "promotes %i isolated branches with concurrent parent files and restores the entire checkpoint",
-    (count) => {
-      const root = makeTempDir("promotion-");
-      const ws = path.join(root, "ws");
-      mkdirSync(ws, { recursive: true });
-      const fx = project(path.join(root, "sandboxes"));
-      const topic = fx.desk.createTopic({
-        title: "Concurrent promotion",
-        workspacePath: ws,
+    async (count) => {
+      const fx = await project({
+        topicTitle: "Concurrent promotion",
+        files: { "modified.txt": "original" },
         capabilityPackIds: ["project_fs"],
       });
-      writeFileSync(path.join(ws, "modified.txt"), "original");
+      const { workspace: ws, topic } = fx;
       const expected = new Map([
         ["modified.txt", "parent edit"],
         ["new.txt", "parent addition"],
@@ -210,35 +175,20 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
   );
 
   it("enforces non-Git dual cow_isolated zero leak, postExecTreeSha256 receipt, depth=2 readonly stripping, 3 conflict gates, WAL promote preserving .venv/node_modules, discovery readSet exclusion & A06-02 permutation invariance", async () => {
-    const root = makeTempDir("mgb-snapshot-iso-");
-    const workspaceDir = path.join(root, "plain-project");
-    const sandboxRoot = path.join(root, "sandboxes");
-    mkdirSync(path.join(workspaceDir, "src"), { recursive: true });
-    mkdirSync(path.join(workspaceDir, ".venv", "lib"), { recursive: true });
-    mkdirSync(path.join(workspaceDir, "node_modules", "pkg"), { recursive: true });
-
     const initialAppText = "v0-app-content\nTOKEN_SHARED_A\n";
     const initialConfigText = "v0-config\nTOKEN_CFG\n";
     const venvSentinelText = "venv-sentinel-must-survive\n";
     const nmSentinelText = "nm-sentinel-must-survive\n";
 
-    writeFileSync(path.join(workspaceDir, "src", "app.txt"), initialAppText, "utf8");
-    writeFileSync(path.join(workspaceDir, "src", "config.txt"), initialConfigText, "utf8");
-    writeFileSync(
-      path.join(workspaceDir, ".venv", "lib", "sentinel.txt"),
-      venvSentinelText,
-      "utf8",
-    );
-    writeFileSync(
-      path.join(workspaceDir, "node_modules", "pkg", "sentinel.txt"),
-      nmSentinelText,
-      "utf8",
-    );
-
+    const files = {
+      "src/app.txt": initialAppText,
+      "src/config.txt": initialConfigText,
+      ".venv/lib/sentinel.txt": venvSentinelText,
+      "node_modules/pkg/sentinel.txt": nmSentinelText,
+    };
+    const fx = await project({ topicTitle: "Non-Git Snapshot Project", files });
+    const { workspace: workspaceDir, topic, snapshots } = fx;
     expect(existsSync(path.join(workspaceDir, ".git"))).toBe(false);
-
-    const fx = project(sandboxRoot);
-    const { snapshots } = fx;
     const recordWorkerTurnTools = (
       threadId: string,
       executionRootDir: string,
@@ -281,13 +231,6 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
         });
         return recorded;
       });
-
-    const topic = fx.desk.createTopic({
-      title: "Non-Git Snapshot Project",
-      workspacePath: workspaceDir,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-      autoDispatch: true,
-    });
 
     const branchA = forkSnapshotOp(fx.ctx, {
       topicId: topic.id,

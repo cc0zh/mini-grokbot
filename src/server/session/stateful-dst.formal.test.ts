@@ -4,19 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
 import { attentionItemSchema } from "../../shared/attention-protocol.js";
-import {
-  type RunOwnerKind,
-  type SessionKind,
-  workerReceiptSchema,
-} from "../../shared/session-protocol.js";
+import type { RunOwnerKind } from "../../shared/session-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
+import { modelTransport, sseText, sseToolCall } from "../http/openai-stream-fixture.js";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import type { TypedToolHandlerMap } from "../tools/tool-core.js";
+import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
+import { createTopicCapabilityRegistry, type TypedToolHandlerMap } from "../tools/tool-core.js";
 import {
   deleteRewindJournal,
   insertCheckpoint,
@@ -32,20 +30,12 @@ import {
 } from "../workspace/snapshots.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { dispatchWorker } from "./desk-operations.js";
-import { DispatchPolicy, sealRoleKind, unsealRoleKind } from "./session-policies.js";
+import { createAgentTurnDriver } from "./session-driver.js";
 import { createSessionRuntime } from "./session-runtime.js";
-import { TurnKernel } from "./session-settlement.js";
 import { SkillSessionManager } from "./session-skills.js";
 import { createSessionStore, type SessionStore } from "./session-store.js";
 import type { AgentTurnExecutionRequest } from "./session-types.js";
-import {
-  admitHumanMessage,
-  enqueueParentNotice,
-  reconcileOrphansOnStartupOp,
-  recordWorkerReceipt,
-  steerWorkerOp,
-  stopWorkerOp,
-} from "./worker-lifecycle.js";
+import { steerWorkerOp } from "./worker-lifecycle.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
@@ -94,55 +84,101 @@ function* shrinkCommandSequence(sample: DstSample): Iterable<DstSample> {
   }
 }
 
-interface TurnAdmittedInfo {
+interface PendingTurn {
   readonly threadId: string;
-  readonly sessionKind: SessionKind;
+  readonly sessionKind: "secretary" | "coworker";
   readonly runId: string;
   readonly epoch: number;
   readonly ownerKind: RunOwnerKind;
-  readonly inputText: string;
-  readonly inputMessageId: string;
-}
-
-interface SimulatedFiber extends TurnAdmittedInfo {
+  readonly started: Promise<void>;
+  finish(outcome: DstOutcomeKind): Promise<void>;
   readonly fence: EpochFenceToken;
   readonly toolHandlers: TypedToolHandlerMap;
   readonly onExecStart?: (() => void) | undefined;
   readonly onExecEnd?: (() => void) | undefined;
   readonly signal: AbortSignal;
-  readonly steeredTexts: string[];
   execDepth: number;
 }
 
-function createDstContext(
-  db: SqliteDatabase,
+function holdModelTurn(
+  request: AgentTurnExecutionRequest,
   store: SessionStore,
-  dir: string,
-  liveHandles: LiveHandleRegistry,
-  events: DeskEventBus,
+  clock: ReturnType<typeof createDeterministicVirtualClock>,
+  steerable: boolean,
 ) {
-  let focusLeaseUntilMs = 0;
-  return {
-    store,
-    events,
-    env: {},
-    globalMemoryDir: null,
-    defaultWorkspacesDir: dir,
-    liveHandles,
-    snapshots: getSnapshotStore(db),
-    isClosed: () => false,
-    touchTopicFocusLease: (_tid: string, nowMs = Date.now()) => {
-      focusLeaseUntilMs = Math.max(focusLeaseUntilMs, nowMs + 60_000);
-      return focusLeaseUntilMs;
+  const { runId, threadId, toolSpec, signal, setSteerHandler, ...rest } = request;
+  const active = store.getActiveRunInfo(threadId);
+  assert(active && active.id === runId);
+  const epoch = store.mailbox.getThreadEpoch(threadId);
+  let ready!: () => void;
+  const started = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  let release!: (kind: DstOutcomeKind) => void;
+  const held = new Promise<DstOutcomeKind>((resolve) => {
+    release = resolve;
+  });
+  const driver = createAgentTurnDriver({
+    clock,
+    env: {
+      OPENAI_MODEL: "dst",
+      OPENAI_BASE_URL: "https://model.invalid/v1",
+      OPENAI_API_KEY: "offline",
+      DESK_LLM_STREAM_MAX_RETRIES: "0",
     },
-    emitUpdate: events.emitUpdate,
-    emitStreamEvent: () => {},
-    drainMailbox: () => {},
-    runGuarded: (_label: string, fn: () => Promise<unknown>) => {
-      void fn().catch(() => {});
+    tools: ALL_DEFINED_TOOLS,
+    capabilityRegistry: createTopicCapabilityRegistry(
+      store.getTopicCapabilityPackIds.bind(store),
+      ALL_TOOL_POLICY_VIEW,
+    ),
+    llmFetch: modelTransport(async ({ secretary, results }) => {
+      ready();
+      const outcome = await held;
+      if (!secretary && outcome === "error") {
+        return Response.json({ error: { message: "invalid input" } }, { status: 400 });
+      }
+      if (!secretary && outcome === "waiting_user" && !results.length) {
+        return sseToolCall("ask", {
+          question: "请选择方案 A 或 B",
+          options: ["A", "B"],
+          must_ask_human: true,
+        });
+      }
+      return sseText(`reply-${runId}`);
+    }),
+  });
+  const result = driver.executeTurn({
+    ...rest,
+    runId,
+    threadId,
+    toolSpec,
+    signal,
+    ...(steerable && setSteerHandler ? { setSteerHandler } : {}),
+  });
+  const turn: PendingTurn = {
+    threadId,
+    runId,
+    epoch,
+    signal,
+    ownerKind: active.ownerKind,
+    sessionKind: toolSpec.plane === "control" ? "secretary" : "coworker",
+    fence: mintEpochFenceToken(threadId, epoch),
+    toolHandlers: toolSpec.toolHandlers,
+    onExecStart: toolSpec.plane === "data" ? toolSpec.onExecStart : undefined,
+    onExecEnd: toolSpec.plane === "data" ? toolSpec.onExecEnd : undefined,
+    execDepth: 0,
+    started: Promise.race([
+      started,
+      result.then(() => {
+        throw new Error("Driver never requested a model response");
+      }),
+    ]),
+    async finish(kind) {
+      release(kind);
+      await result;
     },
-    spawnDelegatedTurn: async () => {},
   };
+  return { turn, result };
 }
 
 function assertStepSafetyInvariants(params: {
@@ -151,7 +187,7 @@ function assertStepSafetyInvariants(params: {
   wsDir: string;
   trackedThreads: Set<string>;
   maxEpochSeen: Map<string, number>;
-  zombieFibers: SimulatedFiber[];
+  zombieFibers: PendingTurn[];
   pendingCrashRewind: { active: boolean; targetFiles: Map<string, string> | null };
   expectedWorkspaceFiles: Map<string, string>;
   stepLabel: string;
@@ -311,16 +347,16 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
       },
       async (sample) => {
         const dir = mkdtempSync(join(tmpdir(), `mgb-dst-${sample.trial}-`));
+        const db = openDatabase(IS_FORMAL_FULL ? join(dir, "dst.sqlite") : ":memory:");
         try {
           const wsDir = join(dir, "ws");
           mkdirSync(wsDir, { recursive: true });
-          const db = openDatabase(IS_FORMAL_FULL ? join(dir, "dst.sqlite") : ":memory:");
           const store = createSessionStore(db);
           store.ensureSecretarySession();
 
           const liveHandles = new LiveHandleRegistry();
           const events = new DeskEventBus();
-          const ctx = createDstContext(db, store, dir, liveHandles, events);
+          const ctx = { store, liveHandles, emitUpdate: events.emitUpdate };
 
           const topicAuto = store.createTopic({
             title: "DST-Auto",
@@ -333,633 +369,504 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
           });
 
           const clock = createDeterministicVirtualClock(0, Date.now() + 60_000);
-          // The explorer owns settlement order. Hold the model boundary until all fibers are retired.
-          const requests = new Map<string, AgentTurnExecutionRequest>();
-          let finish!: () => void;
-          const done = new Promise<void>((resolve) => {
-            finish = resolve;
-          });
-          const running: Promise<void>[] = [];
-          const runtime = createSessionRuntime({
-            store,
-            events,
-            liveHandles,
-            skillSessions: new SkillSessionManager({
-              globalSkillsDir: null,
-              builtinSkillsDir: null,
-            }),
-            driver: {
-              async executeTurn(request) {
-                requests.set(request.runId, request);
-                await done;
-                throw new Error("exploration finished");
-              },
-            },
-            clock,
-            snapshots: ctx.snapshots,
-            defaultWorkspacesDir: dir,
-            env: {
-              DESK_TASK_STALL_MS: "30000",
-              DESK_WATCHDOG_POLL_MS: "5000",
-              DESK_WORKER_IDLE_MS: "3600000",
-              DESK_WORKER_HARD_TIMEOUT_MS: "3600000",
-            },
-          });
           let virtualNowMs = clock.nowMs();
           const trackedThreads = new Set<string>(["secretary"]);
           const maxEpochSeen = new Map<string, number>([
             ["secretary", store.mailbox.getThreadEpoch("secretary")],
           ]);
-          const inFlightFibers: SimulatedFiber[] = [];
-          const zombieFibers: SimulatedFiber[] = [];
-          const recordedSubmissions: Array<{
-            threadId: string;
-            submissionId: string;
-            text: string;
-          }> = [];
-          const checkpoints: Array<{ cp: Checkpoint; snapshot: Map<string, string> }> = [];
-          const expectedWorkspaceFiles = new Map<string, string>();
-          const pendingCrashRewind: { active: boolean; targetFiles: Map<string, string> | null } = {
-            active: false,
-            targetFiles: null,
-          };
-
-          writeFileSync(join(wsDir, "seed.txt"), "baseline-v0", "utf8");
-          expectedWorkspaceFiles.set("seed.txt", "baseline-v0");
-          const initCp = insertCheckpoint(
-            db,
-            prepareCheckpointDiffAssets({
-              topicId: topicAuto.id,
-              workspacePath: wsDir,
-              baselineManifest: {},
-              currentManifest: scanWorkspaceManifest(wsDir),
-              kind: "manual",
-              intentSummary: "baseline-seed",
-            }),
-          );
-          checkpoints.push({ cp: initCp, snapshot: new Map(expectedWorkspaceFiles) });
-
-          const registerFiber = (turn: TurnAdmittedInfo, steerable: boolean): SimulatedFiber => {
-            trackedThreads.add(turn.threadId);
-            const fence = mintEpochFenceToken(turn.threadId, turn.epoch);
-            running.push(
-              runtime.executeTurn({ ...turn, fence, roleKind: sealRoleKind(turn.sessionKind) }),
-            );
-            const request = requests.get(turn.runId);
-            assert(request, "the engine must deliver every admitted turn to the model");
-            const { toolSpec, signal } = request;
-            const steeredTexts: string[] = [];
-            if (steerable) {
-              request.setSteerHandler?.((txt) => {
-                steeredTexts.push(txt);
-                return true;
-              });
-            }
-            const fiber: SimulatedFiber = {
-              ...turn,
-              fence,
-              toolHandlers: toolSpec.toolHandlers,
-              onExecStart: toolSpec.plane === "data" ? toolSpec.onExecStart : undefined,
-              onExecEnd: toolSpec.plane === "data" ? toolSpec.onExecEnd : undefined,
-              signal,
-              steeredTexts,
-              execDepth: 0,
-            };
-            inFlightFibers.push(fiber);
-            return fiber;
-          };
-
-          const retireExistingFibersToZombie = (threadId: string): void => {
-            for (let i = inFlightFibers.length - 1; i >= 0; i -= 1) {
-              const cur = inFlightFibers[i];
-              if (cur && cur.threadId === threadId) {
-                inFlightFibers.splice(i, 1);
-                liveHandles.release(cur.threadId, cur.runId);
-                zombieFibers.push(cur);
-              }
-            }
-          };
-
-          const settleFiber = (
-            fiber: SimulatedFiber,
-            outcomeKind: DstOutcomeKind,
-            nonce: string,
-          ): void => {
-            if (fiber.execDepth > 0) {
-              while (fiber.execDepth > 0) {
-                fiber.onExecEnd?.();
-                fiber.execDepth -= 1;
-              }
-            }
-            liveHandles.release(fiber.threadId, fiber.runId);
-
-            if (fiber.sessionKind !== "coworker") {
-              const committed = store.fencedTransaction(fiber.fence, () => {
-                store.mailbox.bumpThreadEpoch(fiber.threadId);
-                return store.completeRun({
-                  threadId: fiber.threadId,
-                  runId: fiber.runId,
-                  replyText: `sec-reply-${nonce}`,
-                });
-              });
-              if (!committed.committed) {
-                zombieFibers.push(fiber);
-              }
-              return;
-            }
-
-            const workerRow = store.getWorkerSession(fiber.threadId);
-            const topicRow = workerRow ? store.getTopic(workerRow.topicId) : null;
-            const caps = DispatchPolicy.resolveCapabilities("coworker");
-            const receipt = workerReceiptSchema.parse(
-              outcomeKind === "waiting_user"
-                ? {
-                    status: "waiting_user",
-                    summary: `need-decision-${nonce}`,
-                    needs_user_input: "请选择方案 A 或 B",
-                  }
-                : outcomeKind === "error"
-                  ? {
-                      status: "error",
-                      summary: `err-${nonce}`,
-                      blocker: "simulated_worker_error",
-                    }
-                  : {
-                      status: "done",
-                      summary: `done-${nonce}`,
-                      changedFiles: ["seed.txt"],
-                    },
-            );
-
-            const reduced = TurnKernel.reduceTurnCompletion(
-              {
-                threadId: fiber.threadId,
-                sessionKind: "coworker",
-                runId: fiber.runId,
-                currentEpoch: fiber.epoch,
-                ownerKind: fiber.ownerKind,
-                capabilities: caps,
-                topicId: workerRow?.topicId ?? topicAuto.id,
-                topicTitle: topicRow?.title ?? topicAuto.title,
-                workerName: workerRow?.name ?? "Worker",
-                parentThreadId: workerRow?.parentThreadId ?? "secretary",
-                originalTask: fiber.inputText,
-                receipt,
-                checkpointId: null,
-                needsMirrorSync: false,
-                escalated: false,
-                blockedToolAttempts: [],
-                childDispatches: [],
-                createdAttentionId: null,
+          const inFlightFibers: PendingTurn[] = [];
+          const zombieFibers: PendingTurn[] = [];
+          const tasks: Array<() => void> = [];
+          const delegated: Promise<void>[] = [];
+          let steerable = true;
+          const boot = () =>
+            createSessionRuntime({
+              store,
+              events,
+              liveHandles,
+              clock,
+              snapshots: getSnapshotStore(db),
+              skillSessions: new SkillSessionManager({
+                globalSkillsDir: null,
+                builtinSkillsDir: null,
+              }),
+              defaultWorkspacesDir: dir,
+              defer: (task) => tasks.push(task),
+              driver: {
+                executeTurn(request) {
+                  const { turn, result } = holdModelTurn(request, store, clock, steerable);
+                  trackedThreads.add(turn.threadId);
+                  inFlightFibers.push(turn);
+                  return result;
+                },
               },
-              new Date(virtualNowMs).toISOString(),
-            );
-
-            const tx = store.fencedTransaction(fiber.fence, () => {
-              store.mailbox.bumpThreadEpoch(fiber.threadId);
-              if (outcomeKind === "error") {
-                store.failRun(fiber.threadId, fiber.runId, "model_error");
-              } else {
-                store.completeRun({
-                  threadId: fiber.threadId,
-                  runId: fiber.runId,
-                  replyText: receipt.summary,
-                });
-              }
-              recordWorkerReceipt(store, fiber.threadId, receipt, {
-                emitAttention: Boolean(reduced.attentionPlan?.create),
-                ...(outcomeKind === "waiting_user"
-                  ? { extraPayload: { options: ["方案 A", "方案 B"] } }
-                  : {}),
-              });
-              if (
-                reduced.resetAutoRetryCount &&
-                caps.emitParentNoticeOnDelegatedEnd &&
-                fiber.ownerKind !== "human" &&
-                receipt.status === "done"
-              ) {
-                store.tasks.setUndeliveredCompletion(fiber.threadId, true);
-              }
-              return true;
+              env: {
+                DESK_TASK_STALL_MS: "30000",
+                DESK_WATCHDOG_POLL_MS: "5000",
+                DESK_WORKER_IDLE_MS: "3600000",
+                DESK_WORKER_HARD_TIMEOUT_MS: "3600000",
+              },
             });
-
-            if (!tx.committed) {
-              zombieFibers.push(fiber);
-              return;
-            }
-            if (reduced.parentNotice) {
-              enqueueParentNotice(ctx, `worker:${fiber.threadId}`, reduced.parentNotice.update);
-              store.transaction(() => store.tasks.setUndeliveredCompletion(fiber.threadId, false));
-            }
-          };
-
-          const drainQueuedHumanTurnIfIdle = (threadId: string, steerable: boolean): void => {
-            const claimed = store.transaction((): TurnAdmittedInfo | null => {
-              if (store.getActiveRunId(threadId)) return null;
-              const next = store.mailbox.shiftHumanTurn(threadId);
-              const sessionKind = next ? store.getThreadKind(threadId) : null;
-              if (!next || !sessionKind) return null;
-              if (DispatchPolicy.resolveCapabilities(sessionKind).recordStructuredReceipt) {
-                store.updateWorkerState(threadId, "running");
-                store.tasks.touchHeartbeat(threadId);
-              }
-              const fence = store.mailbox.bumpAndMintFence(threadId);
-              const started = store.startRun({
-                threadId,
-                submissionId: next.submissionId,
-                userText: next.text,
-                ownerKind: "human",
-              });
-              return {
-                threadId,
-                sessionKind,
-                runId: started.runId,
-                epoch: fence.expectedEpoch,
-                ownerKind: "human",
-                inputText: next.text,
-                inputMessageId: started.inputMessage.id,
+          let runtime = boot();
+          try {
+            const recordedSubmissions: Array<{
+              threadId: string;
+              submissionId: string;
+              messageId: string;
+              text: string;
+            }> = [];
+            const checkpoints: Array<{ cp: Checkpoint; snapshot: Map<string, string> }> = [];
+            const expectedWorkspaceFiles = new Map<string, string>();
+            const pendingCrashRewind: { active: boolean; targetFiles: Map<string, string> | null } =
+              {
+                active: false,
+                targetFiles: null,
               };
-            });
-            if (!claimed) return;
-            retireExistingFibersToZombie(claimed.threadId);
-            registerFiber(claimed, steerable);
-          };
 
-          for (let stepIdx = 0; stepIdx < sample.steps.length; stepIdx += 1) {
-            const step = sample.steps[stepIdx];
-            if (!step) continue;
-            virtualNowMs += 1_000;
-            const stepLabel = `step#${stepIdx}(${step.kind})`;
+            writeFileSync(join(wsDir, "seed.txt"), "baseline-v0", "utf8");
+            expectedWorkspaceFiles.set("seed.txt", "baseline-v0");
+            const initCp = insertCheckpoint(
+              db,
+              prepareCheckpointDiffAssets({
+                topicId: topicAuto.id,
+                workspacePath: wsDir,
+                baselineManifest: {},
+                currentManifest: scanWorkspaceManifest(wsDir),
+                kind: "manual",
+                intentSummary: "baseline-seed",
+              }),
+            );
+            checkpoints.push({ cp: initCp, snapshot: new Map(expectedWorkspaceFiles) });
 
-            switch (step.kind) {
-              case "dispatch_worker": {
-                const targetTopic = step.alt ? topicAuto : topicGated;
-                const dispatched = dispatchWorker(store, {
-                  topicId: targetTopic.id,
-                  task: `task-${step.nonce}`,
-                  requestedBy: "secretary",
-                });
-                if (!targetTopic.autoDispatch) {
-                  assert.equal(dispatched.accepted, false);
-                  if (!dispatched.accepted) {
-                    assert.equal(dispatched.code, "approval_required");
-                  }
-                } else if (dispatched.accepted) {
-                  const wid = dispatched.workerSessionId;
-                  trackedThreads.add(wid);
-                  const started = store.transaction(() => {
-                    const fence = store.mailbox.bumpAndMintFence(wid);
-                    const run = store.startRun({
-                      threadId: wid,
-                      submissionId: `disp-${step.nonce}`,
-                      userText: `task-${step.nonce}`,
-                      ownerKind: "secretary",
-                    });
-                    return { fence, run };
-                  });
-                  registerFiber(
-                    {
-                      threadId: wid,
-                      sessionKind: "coworker",
-                      runId: started.run.runId,
-                      epoch: started.fence.expectedEpoch,
-                      ownerKind: "secretary",
-                      inputText: started.run.inputMessage.text,
-                      inputMessageId: started.run.inputMessage.id,
-                    },
-                    step.steerable,
+            // Drive only the engine's deferred tasks and the model transport. Admission,
+            // settlement, epoch changes and mailbox claims all belong to the runtime.
+            async function flush() {
+              for (let pass = 0; pass < 50; pass++) {
+                for (const task of tasks.splice(0)) task();
+                await Promise.all(inFlightFibers.map((turn) => turn.started));
+                for (const turn of [...inFlightFibers]) {
+                  if (store.mailbox.isFenceCurrent(turn.fence)) continue;
+                  inFlightFibers.splice(inFlightFibers.indexOf(turn), 1);
+                  zombieFibers.push(turn);
+                  await turn.finish("done");
+                  assert(
+                    !store
+                      .listMessages(turn.threadId)
+                      .some((m) => m.text === `reply-${turn.runId}`),
+                    "late model reply escaped the epoch fence",
                   );
                 }
-                break;
+                if (tasks.length === 0) return;
               }
+              throw new Error("Deferred turns did not converge");
+            }
 
-              case "human_signal": {
-                if (recordedSubmissions.length > 0 && step.slot === 0) {
-                  const prev = recordedSubmissions[recordedSubmissions.length - 1];
-                  if (!prev) break;
-                  const replayRes = admitHumanMessage(ctx, prev.threadId, {
-                    text: prev.text,
-                    submissionId: prev.submissionId,
+            async function finish(turn: PendingTurn, outcome: DstOutcomeKind) {
+              while (turn.execDepth > 0) {
+                turn.onExecEnd?.();
+                turn.execDepth--;
+              }
+              inFlightFibers.splice(inFlightFibers.indexOf(turn), 1);
+              await turn.finish(outcome);
+              const row = store.listRuns(turn.threadId, 100).find((r) => r.id === turn.runId);
+              assert.equal(
+                row?.status,
+                turn.sessionKind === "coworker" && outcome === "error" ? "failed" : "completed",
+              );
+              assert.notEqual(liveHandles.get(turn.threadId)?.runId, turn.runId);
+            }
+
+            function restart() {
+              runtime.shutdown();
+              runtime = boot();
+              if (pendingCrashRewind.targetFiles) {
+                expectedWorkspaceFiles.clear();
+                for (const [k, v] of pendingCrashRewind.targetFiles)
+                  expectedWorkspaceFiles.set(k, v);
+                pendingCrashRewind.active = false;
+                pendingCrashRewind.targetFiles = null;
+              }
+            }
+
+            for (let stepIdx = 0; stepIdx < sample.steps.length; stepIdx += 1) {
+              const step = sample.steps[stepIdx];
+              if (!step) continue;
+              steerable = step.steerable;
+              virtualNowMs += 1_000;
+              const stepLabel = `step#${stepIdx}(${step.kind})`;
+
+              switch (step.kind) {
+                case "dispatch_worker": {
+                  const targetTopic = step.alt ? topicAuto : topicGated;
+                  const dispatched = dispatchWorker(store, {
+                    topicId: targetTopic.id,
+                    task: `task-${step.nonce}`,
+                    requestedBy: "secretary",
                   });
-                  assert.equal(replayRes.ok, true, `replay failed: ${JSON.stringify(replayRes)}`);
-                  if (replayRes.ok) {
-                    assert.equal(replayRes.delivered, "replay");
-                  }
-
-                  const conflictRes = admitHumanMessage(ctx, prev.threadId, {
-                    text: `mutated-${prev.text}`,
-                    submissionId: prev.submissionId,
-                  });
-                  assert.equal(conflictRes.ok, false);
-                  if (!conflictRes.ok) {
-                    assert.equal(conflictRes.status, 409);
-                    assert.equal(conflictRes.code, "submission_conflict");
-                  }
-                  break;
-                }
-
-                const workers = store.listWorkerSessions(topicAuto.id);
-                const chosenWorker = workers[step.slot % Math.max(1, workers.length)];
-                const targetThread = step.alt && chosenWorker ? chosenWorker.id : "secretary";
-                const submissionId = `human-sub-${step.nonce}`;
-                const text = `human-msg-${step.nonce}`;
-                const res = admitHumanMessage(ctx, targetThread, { text, submissionId });
-                if (res.ok && res.delivered === "started") {
-                  const admitted = res.admitted;
-                  retireExistingFibersToZombie(admitted.threadId);
-                  registerFiber(
-                    {
-                      threadId: admitted.threadId,
-                      sessionKind: unsealRoleKind(admitted.roleKind),
-                      runId: admitted.runId,
-                      epoch: admitted.epoch,
-                      ownerKind: "human",
-                      inputText: admitted.inputMessage.text,
-                      inputMessageId: admitted.inputMessage.id,
-                    },
-                    step.steerable,
-                  );
-                }
-                assert.equal(res.ok, true, `human_signal failed: ${JSON.stringify(res)}`);
-                recordedSubmissions.push({ threadId: targetThread, submissionId, text });
-                break;
-              }
-
-              case "steer_worker": {
-                const workers = store.listWorkerSessions(topicAuto.id);
-                const target = workers[step.slot % Math.max(1, workers.length)];
-                if (!target) break;
-                const activeRun = store.getActiveRunInfo(target.id);
-                const steerRes = steerWorkerOp(ctx, target.id, `steer-${step.nonce}`);
-                if (activeRun?.ownerKind === "human") {
-                  assert.equal(steerRes.ok, false);
-                  if (!steerRes.ok) assert.equal(steerRes.code, "worker_human_busy");
-                } else if (!activeRun || target.workerState !== "running") {
-                  assert.equal(steerRes.ok, false);
-                  if (!steerRes.ok) assert.equal(steerRes.code, "worker_not_running");
-                }
-                break;
-              }
-
-              case "mid_turn_tool": {
-                const fiber = inFlightFibers[step.slot % Math.max(1, inFlightFibers.length)];
-                if (!fiber) break;
-                if (fiber.sessionKind === "coworker") {
-                  if (step.alt) {
-                    fiber.onExecStart?.();
-                    fiber.execDepth += 1;
-                    const runExec = store.getActiveRunInfo(fiber.threadId)?.activeExecCount ?? 0;
-                    const metaExec = store.tasks.get(fiber.threadId)?.activeExecCount ?? 0;
-                    assert.equal(runExec, fiber.execDepth);
-                    assert.equal(metaExec, fiber.execDepth);
-                  } else {
-                    const updatedTodo = (await Promise.resolve(
-                      fiber.toolHandlers.todo_write?.({
-                        todos: [
-                          {
-                            id: "dst-step",
-                            text: `progress-${step.nonce}`,
-                            status: "in_progress",
-                          },
-                        ],
-                      }),
-                    )) as { ok?: boolean } | undefined;
-                    assert.equal(
-                      updatedTodo?.ok,
-                      true,
-                      `todo_write failed: ${JSON.stringify(updatedTodo)}`,
+                  if (!targetTopic.autoDispatch) {
+                    assert.equal(dispatched.accepted, false);
+                    if (!dispatched.accepted) {
+                      assert.equal(dispatched.code, "approval_required");
+                    }
+                  } else if (dispatched.accepted) {
+                    const wid = dispatched.workerSessionId;
+                    trackedThreads.add(wid);
+                    delegated.push(
+                      runtime.spawnDelegatedTurn(wid, `task-${step.nonce}`, "secretary"),
                     );
                   }
-                } else {
-                  const listed = await Promise.resolve(fiber.toolHandlers.list_topics?.({}));
-                  assert(Array.isArray(listed));
-                }
-                break;
-              }
-
-              case "stale_zombie_attack": {
-                const z = zombieFibers[step.slot % Math.max(1, zombieFibers.length)];
-                if (!z) break;
-                if (z.sessionKind === "coworker") {
-                  assert.deepEqual(
-                    await Promise.resolve(
-                      z.toolHandlers.spawn_subagent?.({
-                        brief: "zombie",
-                        prompt: "must block stale epoch",
-                      }),
-                    ),
-                    {
-                      accepted: false,
-                      code: "unavailable",
-                      reason: "stale_epoch",
-                    },
-                  );
-                  assert.equal("memory_upsert" in z.toolHandlers, false);
-                  const zombieTodo = (await Promise.resolve(
-                    z.toolHandlers.todo_write?.({
-                      todos: [{ id: "z", text: `ZOMBIE_TODO_${step.nonce}`, status: "pending" }],
-                    }),
-                  )) as { ok?: boolean; code?: string } | undefined;
-                  assert.equal(zombieTodo?.ok, false);
-                  assert.equal(zombieTodo?.code, "stale_epoch");
-                  assert.deepEqual(
-                    await Promise.resolve(
-                      z.toolHandlers.ask?.({
-                        question: `ZOMBIE_ASK_${step.nonce}`,
-                        mustAskHuman: true,
-                      }),
-                    ),
-                    { accepted: false, route: "human_attention", code: "stale_epoch" },
-                  );
-                  const execBefore = store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0;
-                  z.onExecStart?.();
-                  assert.equal(
-                    store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0,
-                    execBefore,
-                  );
-                } else {
-                  assert.deepEqual(
-                    await Promise.resolve(
-                      z.toolHandlers.create_topic?.({ title: `ZOMBIE_TOPIC_${step.nonce}` }),
-                    ),
-                    {
-                      ok: false,
-                      code: "stale_epoch",
-                    },
-                  );
-                  assert.deepEqual(
-                    await Promise.resolve(
-                      z.toolHandlers.dispatch_worker?.({
-                        topicId: topicAuto.id,
-                        brief: "zombie",
-                        prompt: `ZOMBIE_TASK_${step.nonce}`,
-                        task: `ZOMBIE_TASK_${step.nonce}`,
-                      }),
-                    ),
-                    { accepted: false, code: "stale_epoch" },
-                  );
-                }
-                const zombieTx = store.fencedTransaction(z.fence, () => {
-                  store.appendUserMessage(z.threadId, `ZOMBIE_MSG_${step.nonce}`);
-                  return true;
-                });
-                assert.equal(zombieTx.committed, false);
-                break;
-              }
-
-              case "stop_worker": {
-                const workerFibers = inFlightFibers.filter((f) => f.sessionKind === "coworker");
-                const targetFiber = workerFibers[step.slot % Math.max(1, workerFibers.length)];
-                if (!targetFiber) break;
-                const stopped = stopWorkerOp(ctx, targetFiber.threadId);
-                if (targetFiber.ownerKind === "human") {
-                  assert.equal(stopped.status, 409);
-                  if ("code" in stopped) {
-                    assert.equal(stopped.code, "worker_human_busy");
-                  }
-                  assert.equal(targetFiber.signal.aborted, false);
-                } else {
-                  assert.equal(stopped.status, 200);
-                  assert.equal(targetFiber.signal.aborted, true);
-                  retireExistingFibersToZombie(targetFiber.threadId);
-                }
-                break;
-              }
-
-              case "complete_fiber": {
-                if (inFlightFibers.length === 0) break;
-                const idx = step.slot % inFlightFibers.length;
-                const [fiber] = inFlightFibers.splice(idx, 1);
-                if (!fiber) break;
-                settleFiber(fiber, step.outcome, step.nonce);
-                drainQueuedHumanTurnIfIdle(fiber.threadId, step.steerable);
-                break;
-              }
-
-              case "checkpoint_and_rewind": {
-                if (pendingCrashRewind.active && pendingCrashRewind.targetFiles) {
-                  const rolled = reconcileWorkspaceJournalsAndStages(db, [wsDir]);
-                  assert(rolled >= 1);
-                  expectedWorkspaceFiles.clear();
-                  for (const [k, v] of pendingCrashRewind.targetFiles.entries()) {
-                    expectedWorkspaceFiles.set(k, v);
-                  }
-                  pendingCrashRewind.active = false;
-                  pendingCrashRewind.targetFiles = null;
                   break;
                 }
-                const baseline = scanWorkspaceManifest(wsDir);
-                const fileRel = `artifact-${step.slot}.txt`;
-                const content = `content-${step.nonce}`;
-                writeFileSync(join(wsDir, fileRel), content, "utf8");
-                expectedWorkspaceFiles.set(fileRel, content);
-                const current = scanWorkspaceManifest(wsDir);
-                const preparedCp = prepareCheckpointDiffAssets({
-                  topicId: topicAuto.id,
-                  workspacePath: wsDir,
-                  baselineManifest: baseline,
-                  currentManifest: current,
-                  kind: "manual",
-                  intentSummary: `cp-${step.nonce}`,
-                });
-                const cp = insertCheckpoint(db, preparedCp);
-                checkpoints.push({ cp, snapshot: new Map(expectedWorkspaceFiles) });
 
-                if (checkpoints.length >= 2 && step.alt) {
-                  const targetEntry = checkpoints[checkpoints.length - 2];
-                  if (!targetEntry) break;
-                  const beforeRewindManifest = scanWorkspaceManifest(wsDir);
-                  const treeRes = readCheckpointTreeManifest(targetEntry.cp, wsDir);
-                  const prep = treeRes.ok
-                    ? prepareManifestTreeStage({
-                        workspacePath: wsDir,
-                        targetTree: treeRes.treeManifest,
-                        currentManifest: beforeRewindManifest,
-                      })
-                    : treeRes;
-                  assert.equal(
-                    prep.ok,
-                    true,
-                    `prepareCheckpointRewind failed: ${JSON.stringify(prep)}`,
-                  );
-                  if (!prep.ok) break;
-                  const journalId = `rj-${step.nonce}`;
-                  recordRewindJournal(db, {
-                    id: journalId,
-                    topicId: topicAuto.id,
-                    checkpointId: targetEntry.cp.id,
-                    stageDir: prep.plan.stageDir,
-                    payload: {
-                      stagedWrites: prep.plan.stagedWrites.map((w) => ({
-                        relPath: w.relPath,
-                        stageAbs: w.stageAbs,
-                        targetAbs: w.targetAbs,
-                      })),
-                      toDelete: prep.plan.toDelete.map((d) => ({
-                        relPath: d.relPath,
-                        absPath: d.absPath,
-                        rootRealPath: d.rootRealPath,
-                      })),
-                    },
+                case "human_signal": {
+                  if (recordedSubmissions.length > 0 && step.slot === 0) {
+                    const prev = recordedSubmissions[recordedSubmissions.length - 1];
+                    if (!prev) break;
+                    const replay = await runtime.sendMessage(prev.threadId, {
+                      text: prev.text,
+                      submissionId: prev.submissionId,
+                    });
+                    assert.equal(replay.status, 200);
+                    assert.equal(replay.data.userMessage.id, prev.messageId);
+                    const conflict = await runtime.sendMessage(prev.threadId, {
+                      text: `mutated-${prev.text}`,
+                      submissionId: prev.submissionId,
+                    });
+                    assert.deepEqual(conflict, { status: 409, code: "submission_conflict" });
+                    break;
+                  }
+
+                  const workers = store.listWorkerSessions(topicAuto.id);
+                  const chosenWorker = workers[step.slot % Math.max(1, workers.length)];
+                  const targetThread = step.alt && chosenWorker ? chosenWorker.id : "secretary";
+                  const submissionId = `human-sub-${step.nonce}`;
+                  const text = `human-msg-${step.nonce}`;
+                  const res = await runtime.sendMessage(targetThread, { text, submissionId });
+                  assert.equal(res.status, 200, `human_signal failed: ${JSON.stringify(res)}`);
+                  recordedSubmissions.push({
+                    threadId: targetThread,
+                    submissionId,
+                    text,
+                    messageId: res.data.userMessage.id,
                   });
-                  if (step.crashMidRewind) {
-                    pendingCrashRewind.active = true;
-                    pendingCrashRewind.targetFiles = new Map(targetEntry.snapshot);
+                  break;
+                }
+
+                case "steer_worker": {
+                  const workers = store.listWorkerSessions(topicAuto.id);
+                  const target = workers[step.slot % Math.max(1, workers.length)];
+                  if (!target) break;
+                  const activeRun = store.getActiveRunInfo(target.id);
+                  const steerRes = steerWorkerOp(ctx, target.id, `steer-${step.nonce}`);
+                  if (activeRun?.ownerKind === "human") {
+                    assert.equal(steerRes.ok, false);
+                    if (!steerRes.ok) assert.equal(steerRes.code, "worker_human_busy");
+                  } else if (!activeRun || target.workerState !== "running") {
+                    assert.equal(steerRes.ok, false);
+                    if (!steerRes.ok) assert.equal(steerRes.code, "worker_not_running");
+                  }
+                  break;
+                }
+
+                case "mid_turn_tool": {
+                  const fiber = inFlightFibers[step.slot % Math.max(1, inFlightFibers.length)];
+                  if (!fiber) break;
+                  if (fiber.sessionKind === "coworker") {
+                    if (step.alt) {
+                      fiber.onExecStart?.();
+                      fiber.execDepth += 1;
+                      const runExec = store.getActiveRunInfo(fiber.threadId)?.activeExecCount ?? 0;
+                      const metaExec = store.tasks.get(fiber.threadId)?.activeExecCount ?? 0;
+                      assert.equal(runExec, fiber.execDepth);
+                      assert.equal(metaExec, fiber.execDepth);
+                    } else {
+                      const updatedTodo = (await Promise.resolve(
+                        fiber.toolHandlers.todo_write?.({
+                          todos: [
+                            {
+                              id: "dst-step",
+                              text: `progress-${step.nonce}`,
+                              status: "in_progress",
+                            },
+                          ],
+                        }),
+                      )) as { ok?: boolean } | undefined;
+                      assert.equal(
+                        updatedTodo?.ok,
+                        true,
+                        `todo_write failed: ${JSON.stringify(updatedTodo)}`,
+                      );
+                    }
                   } else {
-                    applyStagedTreeFs(prep.plan);
-                    deleteRewindJournal(db, journalId);
+                    const listed = await Promise.resolve(fiber.toolHandlers.list_topics?.({}));
+                    assert(Array.isArray(listed));
+                  }
+                  break;
+                }
+
+                case "stale_zombie_attack": {
+                  const z = zombieFibers[step.slot % Math.max(1, zombieFibers.length)];
+                  if (!z) break;
+                  if (z.sessionKind === "coworker") {
+                    assert.deepEqual(
+                      await Promise.resolve(
+                        z.toolHandlers.spawn_subagent?.({
+                          brief: "zombie",
+                          prompt: "must block stale epoch",
+                        }),
+                      ),
+                      {
+                        accepted: false,
+                        code: "unavailable",
+                        reason: "stale_epoch",
+                      },
+                    );
+                    assert.equal("memory_upsert" in z.toolHandlers, false);
+                    const zombieTodo = (await Promise.resolve(
+                      z.toolHandlers.todo_write?.({
+                        todos: [{ id: "z", text: `ZOMBIE_TODO_${step.nonce}`, status: "pending" }],
+                      }),
+                    )) as { ok?: boolean; code?: string } | undefined;
+                    assert.equal(zombieTodo?.ok, false);
+                    assert.equal(zombieTodo?.code, "stale_epoch");
+                    assert.deepEqual(
+                      await Promise.resolve(
+                        z.toolHandlers.ask?.({
+                          question: `ZOMBIE_ASK_${step.nonce}`,
+                          mustAskHuman: true,
+                        }),
+                      ),
+                      { accepted: false, route: "human_attention", code: "stale_epoch" },
+                    );
+                    const execBefore = store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0;
+                    z.onExecStart?.();
+                    assert.equal(
+                      store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0,
+                      execBefore,
+                    );
+                  } else {
+                    assert.deepEqual(
+                      await Promise.resolve(
+                        z.toolHandlers.create_topic?.({ title: `ZOMBIE_TOPIC_${step.nonce}` }),
+                      ),
+                      {
+                        ok: false,
+                        code: "stale_epoch",
+                      },
+                    );
+                    const workers = store.listWorkerSessions(topicAuto.id);
+                    const dispatch = await z.toolHandlers.dispatch_worker?.({
+                      topicId: topicAuto.id,
+                      brief: "zombie",
+                      prompt: `ZOMBIE_TASK_${step.nonce}`,
+                      task: `ZOMBIE_TASK_${step.nonce}`,
+                    });
+                    // A system callback without a dispatch allowance is rejected before the fence.
+                    assert(dispatch && typeof dispatch === "object" && "code" in dispatch);
+                    if (z.ownerKind === "system" && dispatch.code === "worker_running") {
+                      assert.deepEqual(dispatch, { accepted: false, code: "worker_running" });
+                    } else {
+                      assert.deepEqual(dispatch, { accepted: false, code: "stale_epoch" });
+                    }
+                    assert.deepEqual(
+                      await z.toolHandlers.stop_worker?.({
+                        workerSessionId: workers[0]?.id ?? "absent",
+                      }),
+                      { accepted: false, code: "stale_epoch" },
+                    );
+                    assert.deepEqual(store.listWorkerSessions(topicAuto.id), workers);
+                  }
+                  const zombieTx = store.fencedTransaction(z.fence, () => {
+                    store.appendUserMessage(z.threadId, `ZOMBIE_MSG_${step.nonce}`);
+                    return true;
+                  });
+                  assert.equal(zombieTx.committed, false);
+                  break;
+                }
+
+                case "stop_worker": {
+                  const workerFibers = inFlightFibers.filter((f) => f.sessionKind === "coworker");
+                  const targetFiber = workerFibers[step.slot % Math.max(1, workerFibers.length)];
+                  if (!targetFiber) break;
+                  const stopped = runtime.stopWorker({ workerId: targetFiber.threadId });
+                  if (targetFiber.ownerKind === "human") {
+                    assert.equal(stopped.status, 409);
+                    if ("code" in stopped) {
+                      assert.equal(stopped.code, "worker_human_busy");
+                    }
+                    assert.equal(targetFiber.signal.aborted, false);
+                  } else {
+                    assert.equal(stopped.status, 200);
+                    assert.equal(targetFiber.signal.aborted, true);
+                  }
+                  break;
+                }
+
+                case "complete_fiber": {
+                  if (inFlightFibers.length === 0) break;
+                  const idx = step.slot % inFlightFibers.length;
+                  const fiber = inFlightFibers[idx];
+                  if (fiber) await finish(fiber, step.outcome);
+                  break;
+                }
+
+                case "checkpoint_and_rewind": {
+                  if (pendingCrashRewind.active && pendingCrashRewind.targetFiles) {
+                    const rolled = reconcileWorkspaceJournalsAndStages(db, [wsDir]);
+                    assert(rolled >= 1);
                     expectedWorkspaceFiles.clear();
-                    for (const [k, v] of targetEntry.snapshot.entries()) {
+                    for (const [k, v] of pendingCrashRewind.targetFiles.entries()) {
                       expectedWorkspaceFiles.set(k, v);
                     }
+                    pendingCrashRewind.active = false;
+                    pendingCrashRewind.targetFiles = null;
+                    break;
                   }
-                }
-                break;
-              }
+                  const baseline = scanWorkspaceManifest(wsDir);
+                  const fileRel = `artifact-${step.slot}.txt`;
+                  const content = `content-${step.nonce}`;
+                  writeFileSync(join(wsDir, fileRel), content, "utf8");
+                  expectedWorkspaceFiles.set(fileRel, content);
+                  const current = scanWorkspaceManifest(wsDir);
+                  const preparedCp = prepareCheckpointDiffAssets({
+                    topicId: topicAuto.id,
+                    workspacePath: wsDir,
+                    baselineManifest: baseline,
+                    currentManifest: current,
+                    kind: "manual",
+                    intentSummary: `cp-${step.nonce}`,
+                  });
+                  const cp = insertCheckpoint(db, preparedCp);
+                  checkpoints.push({ cp, snapshot: new Map(expectedWorkspaceFiles) });
 
-              case "watchdog_tick": {
-                virtualNowMs += step.clockDeltaMs;
-                const bgWorkerFibers = inFlightFibers.filter(
-                  (f) =>
-                    f.sessionKind === "coworker" && f.ownerKind !== "human" && f.execDepth === 0,
+                  if (checkpoints.length >= 2 && step.alt) {
+                    const targetEntry = checkpoints[checkpoints.length - 2];
+                    if (!targetEntry) break;
+                    const beforeRewindManifest = scanWorkspaceManifest(wsDir);
+                    const treeRes = readCheckpointTreeManifest(targetEntry.cp, wsDir);
+                    const prep = treeRes.ok
+                      ? prepareManifestTreeStage({
+                          workspacePath: wsDir,
+                          targetTree: treeRes.treeManifest,
+                          currentManifest: beforeRewindManifest,
+                        })
+                      : treeRes;
+                    assert.equal(
+                      prep.ok,
+                      true,
+                      `prepareCheckpointRewind failed: ${JSON.stringify(prep)}`,
+                    );
+                    if (!prep.ok) break;
+                    const journalId = `rj-${step.nonce}`;
+                    recordRewindJournal(db, {
+                      id: journalId,
+                      topicId: topicAuto.id,
+                      checkpointId: targetEntry.cp.id,
+                      stageDir: prep.plan.stageDir,
+                      payload: {
+                        stagedWrites: prep.plan.stagedWrites.map((w) => ({
+                          relPath: w.relPath,
+                          stageAbs: w.stageAbs,
+                          targetAbs: w.targetAbs,
+                        })),
+                        toDelete: prep.plan.toDelete.map((d) => ({
+                          relPath: d.relPath,
+                          absPath: d.absPath,
+                          rootRealPath: d.rootRealPath,
+                        })),
+                      },
+                    });
+                    if (step.crashMidRewind) {
+                      pendingCrashRewind.active = true;
+                      pendingCrashRewind.targetFiles = new Map(targetEntry.snapshot);
+                    } else {
+                      applyStagedTreeFs(prep.plan);
+                      deleteRewindJournal(db, journalId);
+                      expectedWorkspaceFiles.clear();
+                      for (const [k, v] of targetEntry.snapshot.entries()) {
+                        expectedWorkspaceFiles.set(k, v);
+                      }
+                    }
+                  }
+                  break;
+                }
+
+                case "watchdog_tick": {
+                  virtualNowMs += step.clockDeltaMs;
+                  const bgWorkerFibers = inFlightFibers.filter(
+                    (f) =>
+                      f.sessionKind === "coworker" && f.ownerKind !== "human" && f.execDepth === 0,
+                  );
+                  const victim = bgWorkerFibers[0];
+                  if (step.alt && victim) {
+                    liveHandles.release(victim.threadId, victim.runId);
+                    virtualNowMs += 35_000;
+                  }
+                  clock.advanceByMs(virtualNowMs - clock.nowMs());
+                  break;
+                }
+
+                case "crash_recover": {
+                  restart();
+                  break;
+                }
+              }
+              await flush();
+
+              assertStepSafetyInvariants({
+                db,
+                store,
+                wsDir,
+                trackedThreads,
+                maxEpochSeen,
+                zombieFibers,
+                pendingCrashRewind,
+                expectedWorkspaceFiles,
+                stepLabel,
+              });
+            }
+
+            if (pendingCrashRewind.active) restart();
+            await flush();
+            for (let i = 0; i < 100 && inFlightFibers.length; i++) {
+              const next = inFlightFibers[0];
+              if (next) await finish(next, "done");
+              await flush();
+            }
+            assert.equal(inFlightFibers.length, 0, "mailbox did not drain");
+            virtualNowMs += 60_000;
+            clock.advanceByMs(virtualNowMs - clock.nowMs());
+            await flush();
+
+            assert.equal(
+              store.listActiveRunThreadIds().size,
+              0,
+              "[L1] all runs must converge to terminal states at quiescence",
+            );
+            for (const topic of store.listTopics()) {
+              for (const w of store.listWorkerSessions(topic.id)) {
+                assert.notEqual(
+                  w.workerState,
+                  "running",
+                  `[L1] worker ${w.id} remained stuck in running state at quiescence`,
                 );
-                const victim = bgWorkerFibers[0];
-                if (step.alt && victim) {
-                  liveHandles.release(victim.threadId, victim.runId);
-                  virtualNowMs += 35_000;
-                }
-                clock.advanceByMs(virtualNowMs - clock.nowMs());
-                for (let i = inFlightFibers.length - 1; i >= 0; i -= 1) {
-                  const cur = inFlightFibers[i];
-                  if (cur && !store.mailbox.isFenceCurrent(cur.fence)) {
-                    inFlightFibers.splice(i, 1);
-                    liveHandles.release(cur.threadId, cur.runId);
-                    zombieFibers.push(cur);
-                  }
-                }
-                break;
-              }
-
-              case "crash_recover": {
-                while (inFlightFibers.length > 0) {
-                  const f = inFlightFibers.pop();
-                  if (f) {
-                    liveHandles.release(f.threadId, f.runId);
-                    zombieFibers.push(f);
-                  }
-                }
-                reconcileOrphansOnStartupOp(ctx);
-                if (pendingCrashRewind.active && pendingCrashRewind.targetFiles) {
-                  expectedWorkspaceFiles.clear();
-                  for (const [k, v] of pendingCrashRewind.targetFiles.entries()) {
-                    expectedWorkspaceFiles.set(k, v);
-                  }
-                  pendingCrashRewind.active = false;
-                  pendingCrashRewind.targetFiles = null;
-                }
-                break;
+                assert.equal(
+                  store.tasks.get(w.id)?.activeExecCount ?? 0,
+                  0,
+                  `[L1] worker ${w.id} activeExecCount must converge to 0 at quiescence`,
+                );
               }
             }
+            assert.equal(
+              reconcileWorkspaceJournalsAndStages(db, [wsDir]),
+              0,
+              "[L1] zero uncommitted rewind journals may remain at quiescence",
+            );
+            assert.equal(
+              store.tasks.listUndeliveredCompleted().length,
+              0,
+              "[L1] zero undelivered completed tasks may remain at quiescence",
+            );
 
             assertStepSafetyInvariants({
               db,
@@ -970,86 +877,16 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
               zombieFibers,
               pendingCrashRewind,
               expectedWorkspaceFiles,
-              stepLabel,
+              stepLabel: "quiescence",
             });
+          } finally {
+            runtime.shutdown();
+            await Promise.all(inFlightFibers.map((turn) => turn.finish("done")));
+            await Promise.all(delegated);
           }
-
-          if (pendingCrashRewind.active && pendingCrashRewind.targetFiles) {
-            reconcileOrphansOnStartupOp(ctx);
-            expectedWorkspaceFiles.clear();
-            for (const [k, v] of pendingCrashRewind.targetFiles.entries()) {
-              expectedWorkspaceFiles.set(k, v);
-            }
-            pendingCrashRewind.active = false;
-            pendingCrashRewind.targetFiles = null;
-          }
-          while (inFlightFibers.length > 0) {
-            const fiber = inFlightFibers.shift();
-            if (fiber) settleFiber(fiber, "done", `drain-${fiber.runId}`);
-          }
-          for (const tid of [...trackedThreads]) {
-            while (true) {
-              drainQueuedHumanTurnIfIdle(tid, true);
-              if (inFlightFibers.length === 0) break;
-              while (inFlightFibers.length > 0) {
-                const f = inFlightFibers.shift();
-                if (f) settleFiber(f, "done", `queued-drain-${f.runId}`);
-              }
-            }
-          }
-          virtualNowMs += 60_000;
-          clock.advanceByMs(virtualNowMs - clock.nowMs());
-
-          assert.equal(
-            store.listActiveRunThreadIds().size,
-            0,
-            "[L1] all runs must converge to terminal states at quiescence",
-          );
-          for (const topic of store.listTopics()) {
-            for (const w of store.listWorkerSessions(topic.id)) {
-              assert.notEqual(
-                w.workerState,
-                "running",
-                `[L1] worker ${w.id} remained stuck in running state at quiescence`,
-              );
-              assert.equal(
-                store.tasks.get(w.id)?.activeExecCount ?? 0,
-                0,
-                `[L1] worker ${w.id} activeExecCount must converge to 0 at quiescence`,
-              );
-            }
-          }
-          assert.equal(
-            reconcileWorkspaceJournalsAndStages(db, [wsDir]),
-            0,
-            "[L1] zero uncommitted rewind journals may remain at quiescence",
-          );
-          assert.equal(
-            store.tasks.listUndeliveredCompleted().length,
-            0,
-            "[L1] zero undelivered completed tasks may remain at quiescence",
-          );
-
-          assertStepSafetyInvariants({
-            db,
-            store,
-            wsDir,
-            trackedThreads,
-            maxEpochSeen,
-            zombieFibers,
-            pendingCrashRewind,
-            expectedWorkspaceFiles,
-            stepLabel: "quiescence",
-          });
-
-          runtime.shutdown();
-          finish();
-          await Promise.all(running);
-          db.close();
         } finally {
-          try {
-            rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-          } catch {}
+          db.close();
+          rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         }
       },
       shrinkCommandSequence,

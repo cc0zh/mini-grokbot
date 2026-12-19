@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { LiveHandleRegistry } from "./live-handles.js";
 import { makeRng } from "./pbt-test-fixture.js";
+import { createDeterministicVirtualClock } from "./virtual-clock.js";
 
 // One thread, monotonically numbered runs. An abort listener may synchronously
 // publish one more run. Old finally blocks and watchdog ticks can arrive late.
@@ -10,72 +11,64 @@ type Event = (typeof events)[number];
 
 function replay(trace: Event[]) {
   const handles = new LiveHandleRegistry();
-  const timers = new Map<number, number>();
-  const restarted = new Set<number>();
+  const clock = createDeterministicVirtualClock();
+  const restartOnAbort = new Set<number>();
   const aborted: number[] = [];
-  const cancellations: number[] = [];
-  let now = 0;
   let serial = 0;
-  let expected = 0;
-  let deadline = 0;
   function launch(restart: boolean) {
     const id = ++serial;
+    if (restart) restartOnAbort.add(id);
     const controller = new AbortController();
     controller.signal.addEventListener("abort", () => {
       aborted.push(id);
       if (restart) launch(false);
     });
-    timers.set(id, now + 2);
+    const watchdog = clock.timer(() => handles.abort("t"), 2);
     handles.register({
       threadId: "t",
       runId: String(id),
       epoch: id,
       controller,
       steerFn: (text) => text === String(id),
-      disposeTimer: () => {
-        timers.delete(id);
-      },
+      disposeTimer: watchdog.clear,
     });
   }
-  let nextId = 0;
-  function transition(start: boolean, restart = false) {
-    const old = expected;
-    expected = start ? ++nextId : 0;
-    if (restart) restarted.add(expected);
-    if (old) {
-      cancellations.push(old);
-      if (restarted.has(old)) transition(true);
-    }
-    deadline = now + 2;
-  }
   function step(event: Event) {
-    if (event === "start" || event === "startWithRestart") {
-      transition(true, event === "startWithRestart");
-      launch(event === "startWithRestart");
-    } else if (event === "stop") {
-      transition(false);
-      handles.abort("t");
-    } else if (event === "tick") {
-      now++;
-      if (expected && now === deadline) transition(false);
-      for (const [id, due] of [...timers]) {
-        if (now === due && handles.get("t")?.epoch === id) handles.abort("t");
-      }
-    } else {
-      const id = event === "finish" ? expected : nextId - 1;
-      if (id === expected) expected = 0;
-      handles.release("t", String(id));
-    }
-    assert.equal(handles.get("t")?.epoch ?? 0, expected);
-    const active = String(expected);
-    assert.equal(handles.trySteer("t", String(expected - 1), active), false);
-    assert.equal(handles.trySteer("t", active, active), Boolean(expected));
-    assert.deepEqual([...timers.keys()], expected ? [expected] : []);
-    assert.deepEqual(aborted, cancellations);
+    const previous = handles.get("t");
+    const old = previous?.epoch;
+    const last = serial;
+    const starting = event === "start" || event === "startWithRestart";
+    const finishing = event === "finish" || event === "lateFinish";
+    const released = event === "finish" ? old : last - 1;
+    const due = event === "tick" && clock.nextDelayMs() === 1;
+    if (starting) launch(event === "startWithRestart");
+    else if (event === "stop") handles.abort("t");
+    else if (finishing) handles.release("t", String(released));
+    else clock.advanceByMs(1);
+
+    const current = handles.get("t");
+    const cancelled = old !== undefined && (starting || event === "stop" || due);
+    const restarted = cancelled && restartOnAbort.has(old);
+    // A synchronous restart cancels the just-published run. It too may restart once.
+    const extra = restarted ? (event === "startWithRestart" ? 2 : 1) : 0;
+    assert.equal(serial - last, Number(starting) + extra);
+    const expectedAborts = cancelled ? [old] : [];
+    if (starting && restarted) expectedAborts.push(last + 1);
+    if (extra === 2) expectedAborts.push(last + 2);
+    assert.deepEqual(aborted.splice(0), expectedAborts);
+    if (previous) assert.equal(previous.signal.aborted, cancelled);
+    if (starting || restarted) assert.equal(current?.epoch, serial);
+    else if (cancelled || (finishing && old === released)) assert.equal(current, undefined);
+    else assert.equal(current?.epoch, old);
+
+    const active = String(current?.epoch);
+    assert.equal(handles.trySteer("t", String(serial - 1), active), false);
+    assert.equal(handles.trySteer("t", active, active), Boolean(current));
+    assert.deepEqual(clock.pendingDelays(), current ? [2] : []);
   }
   try {
     for (const event of trace) step(event);
-    return timers.size;
+    return clock.pendingDelays().length;
   } catch (cause) {
     throw new Error(trace.join(" → "), { cause });
   }

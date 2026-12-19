@@ -1,16 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import {
@@ -21,7 +12,7 @@ import {
   sseTools,
   type WireReq,
 } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import { createTurnProject, createTurnTempDir } from "../http/turn-service-fixture.js";
 import { isPathInsideActivatedSkillScripts } from "../infra/exec-argv.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { runProjectScript } from "../tools/project-exec.js";
@@ -71,23 +62,6 @@ function writeSkillFile(
 }
 
 describe("session-skills subsystem (frontmatter, catalog budget, path isolation & session lifecycle)", () => {
-  const tempDirs: string[] = [];
-  const fixtures: Array<ReturnType<typeof createTurnService>> = [];
-
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
-  afterEach(() => {
-    while (fixtures.length > 0) fixtures.pop()?.close();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("loads all built-in skills cleanly (<= 60 lines each), parses YAML frontmatter variants, and enforces leading /skill: & MAX_NODE_SKILLS", () => {
     const builtinMgr = new SkillSessionManager({ globalSkillsDir: null });
     const builtinLoaded =
@@ -209,10 +183,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       });
     }
 
-    const builtinDir = makeTempDir("mgb-skill-builtin-");
-    const globalDir = makeTempDir("mgb-skill-global-");
-    const wsRoot = makeTempDir("mgb-skill-ws-");
-    const externalLinkedRoot = makeTempDir("mgb-skill-linked-");
+    const builtinDir = createTurnTempDir();
+    const globalDir = createTurnTempDir();
+    const wsRoot = createTurnTempDir();
+    const externalLinkedRoot = createTurnTempDir();
     const repoSkillsRoot = path.join(wsRoot, ".agents", "skills");
 
     writeSkillFile(builtinDir, "collide-skill", "Builtin collide desc");
@@ -289,8 +263,8 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     expect(isPathInsideActivatedSkillScripts(globalScript, [...activated])).toBe(true);
 
     // 1500-token budget cap prioritizes repo-00..repo-09 ahead of global-00..global-29
-    const budgetGlobalDir = makeTempDir("mgb-budget-global-");
-    const budgetWsRoot = makeTempDir("mgb-budget-ws-");
+    const budgetGlobalDir = createTurnTempDir();
+    const budgetWsRoot = createTurnTempDir();
     const budgetRepoSkills = path.join(budgetWsRoot, ".agents", "skills");
     for (let i = 0; i < 10; i += 1) {
       const id = `repo-${String(i).padStart(2, "0")}`;
@@ -333,9 +307,9 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
   });
 
   it("strips frontmatter, truncates oversized bodies, blocks path/symlink escapes, and gates global scripts/ in runProjectScript", async () => {
-    const globalDir = makeTempDir("mgb-skill-act-");
-    const wsRoot = makeTempDir("mgb-skill-exec-ws-");
-    const outsideDir = makeTempDir("mgb-skill-out-");
+    const globalDir = createTurnTempDir();
+    const wsRoot = createTurnTempDir();
+    const outsideDir = createTurnTempDir();
     const secretToken = "ULTRA_SECRET_OUTSIDE_TOKEN_99";
     const outsideSecret = path.join(outsideDir, "secret.txt");
     writeFileSync(outsideSecret, secretToken, "utf8");
@@ -464,37 +438,6 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
   });
 
   it("enforces Secretary/Coworker/Subagent skill exposure, Position-2 freeze with hot slash & incremental tail mounting, subagent anti-escalation, and todo_write lifecycle", async () => {
-    const root = makeTempDir("mgb-skill-sessions-");
-    const globalSkillsDir = path.join(root, "global-skills");
-    const wsMain = path.join(root, "ws-main");
-    const repoSkillsDir = path.join(wsMain, ".agents", "skills");
-    mkdirSync(globalSkillsDir, { recursive: true });
-    mkdirSync(repoSkillsDir, { recursive: true });
-
-    writeSkillFile(
-      globalSkillsDir,
-      "global-only",
-      "Global orchestration skill",
-      "GLOBAL_ONLY_BODY",
-    );
-    writeSkillFile(
-      globalSkillsDir,
-      "global-extra",
-      "Global extra review skill",
-      "GLOBAL_EXTRA_BODY",
-    );
-    writeSkillFile(globalSkillsDir, "global-dag-a", "Global DAG node A skill", "GLOBAL_DAG_A_BODY");
-    writeSkillFile(
-      globalSkillsDir,
-      "global-noise",
-      "Unassigned noisy global skill",
-      "GLOBAL_NOISE_BODY",
-    );
-
-    writeSkillFile(repoSkillsDir, "repo-only", "Repo baseline skill v1", "REPO_ONLY_BODY_V1");
-    writeSkillFile(repoSkillsDir, "skill-a", "First chained repo skill", "SKILL_A_SECRET_BODY");
-    writeSkillFile(repoSkillsDir, "skill-b", "Second chained repo skill", "SKILL_B_SECRET_BODY");
-
     let secretaryWireTools: string[] = [];
     let secretarySlashTail = "";
     let coworkerWireTools: string[] = [];
@@ -707,20 +650,37 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
         return sseText("ok");
       },
     );
-    const fx = createTurnService(llmFetch, {
-      globalSkillsDir,
+    const fx = await createTurnProject(llmFetch, {
+      topicTitle: "Skills & Todo Topic",
       builtinSkillsDir: path.resolve("skills"),
-      env: { DESK_SANDBOX_ROOT: path.join(root, "sandboxes") },
     });
-    fixtures.push(fx);
-    const waitThreadIdle = (threadId: string) => fx.wait(() => !fx.store.getActiveRunId(threadId));
+    const { workspace: wsMain, skills: globalSkillsDir, topic: mainTopic } = fx;
+    const repoSkillsDir = path.join(wsMain, ".agents", "skills");
+    writeSkillFile(
+      globalSkillsDir,
+      "global-only",
+      "Global orchestration skill",
+      "GLOBAL_ONLY_BODY",
+    );
+    writeSkillFile(
+      globalSkillsDir,
+      "global-extra",
+      "Global extra review skill",
+      "GLOBAL_EXTRA_BODY",
+    );
+    writeSkillFile(globalSkillsDir, "global-dag-a", "Global DAG node A skill", "GLOBAL_DAG_A_BODY");
+    writeSkillFile(
+      globalSkillsDir,
+      "global-noise",
+      "Unassigned noisy global skill",
+      "GLOBAL_NOISE_BODY",
+    );
 
-    const mainTopic = fx.desk.createTopic({
-      title: "Skills & Todo Topic",
-      workspacePath: wsMain,
-      autoDispatch: true,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    });
+    writeSkillFile(repoSkillsDir, "repo-only", "Repo baseline skill v1", "REPO_ONLY_BODY_V1");
+    writeSkillFile(repoSkillsDir, "skill-a", "First chained repo skill", "SKILL_A_SECRET_BODY");
+    writeSkillFile(repoSkillsDir, "skill-b", "Second chained repo skill", "SKILL_B_SECRET_BODY");
+
+    const waitThreadIdle = (threadId: string) => fx.wait(() => !fx.store.getActiveRunId(threadId));
     mainTopicId = mainTopic.id;
 
     // Position-2 freeze vs hot disk addition

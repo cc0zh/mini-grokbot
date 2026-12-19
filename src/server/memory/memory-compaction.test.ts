@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, onTestFinished } from "vitest";
@@ -12,7 +11,7 @@ import {
   sseText,
   sseToolCall,
 } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import { createTurnProject } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
@@ -24,11 +23,7 @@ const noop = () => sseText('{"noop":true,"candidates":[]}');
 const candidates = (items: unknown[]) =>
   sseText(JSON.stringify({ noop: false, candidates: items }));
 
-function setup(automatic = false) {
-  const root = mkdtempSync(path.join(tmpdir(), "mgb-memory-"));
-  const ws = path.join(root, "project");
-  mkdirSync(ws);
-  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+async function setup(automatic = false) {
   const clock = createDeterministicVirtualClock(0);
   const prompts: string[] = [];
   const replies: Array<Response | Promise<Response>> = [];
@@ -53,23 +48,17 @@ function setup(automatic = false) {
     DESK_COMPACTION_TRANSIENT_BACKOFF_MS: "50",
     DESK_DISABLE_MEMORY_COMPACTION: automatic ? "0" : "1",
   };
-  const fx = createTurnService(llmFetch, { clock, env });
-  onTestFinished(fx.close);
-  const { store, desk, events } = fx;
-  const memory = getMemoryStore(store);
-  const { id: topicId } = desk.createTopic({
-    title: "长期项目约定",
-    workspacePath: ws,
+  const fx = await createTurnProject(llmFetch, {
+    clock,
+    env,
+    topicTitle: "长期项目约定",
     capabilityPackIds: ["project_fs", "topic_memory"],
   });
-  const coworker = desk.createCoworkerSession({ topicId, name: "worker" });
-  if (coworker.status !== 201) throw new Error("Missing coworker");
-  const workerId = coworker.data.id;
+  const { root, workspace: ws, store, desk, events, topicId } = fx;
+  const workerId = await fx.coworker("worker");
+  const memory = getMemoryStore(store);
   const send = async (text: string) => {
-    const response = await fx.send(workerId, { text });
-    expect(response.status).toBe(200);
-    await fx.wait(() => !store.getActiveRunId(workerId));
-    expect(store.getLatestRun(workerId)?.status).toBe("completed");
+    expect((await fx.sendAndWait(workerId, text))?.status).toBe("completed");
   };
   const mirror = () => readFileSync(path.join(ws, ".desk", "memory", "MEMORY.md"), "utf8");
   const items = () =>
@@ -98,8 +87,8 @@ function setup(automatic = false) {
 }
 
 // Explicit maintenance uses the same persisted topic and model transport as the Desk.
-function manual() {
-  const scenario = setup();
+async function manual() {
+  const scenario = await setup();
   const { store, events, desk, env, clock, llmFetch, topicId } = scenario;
   const driver = createAgentTurnDriver({
     env,
@@ -148,7 +137,7 @@ const terms = [
 ];
 
 it("debounces idle turns, ignores chit-chat and strips echoed rules and skills before persisting experiences", async () => {
-  const { fx, store, clock, replies, prompts, send, watermark, items, mirror } = setup(true);
+  const { fx, store, clock, replies, prompts, send, watermark, items, mirror } = await setup(true);
   await send("你好");
   expect(watermark()).toMatchObject({ settledSeq: 0, unmergedTurns: 0 });
   replies.push(candidates(terms));
@@ -184,7 +173,7 @@ it("debounces idle turns, ignores chit-chat and strips echoed rules and skills b
 });
 
 it("rejects unsafe or duplicate proposals before storage, caps new items and atomically rolls back supersession", async () => {
-  const { fx, replies, memory, topicId, compactor, compact, send, mirror, items } = manual();
+  const { fx, replies, memory, topicId, compactor, compact, send, mirror, items } = await manual();
   const rule = await fx.post(httpEndpoints.deskMutateMemory.path, {
     action: "create",
     scope: "global",
@@ -379,7 +368,7 @@ it("rejects unsafe or duplicate proposals before storage, caps new items and ato
 });
 
 it("refreshes dirty files and archives missing ones while tracking memory exposure and adoption", async () => {
-  const { ws, store, topicId, memory, send, replies, compact, items, compactor } = manual();
+  const { ws, store, topicId, memory, send, replies, compact, items, compactor } = await manual();
   const cache = "cache.ts",
     legacy = "deprecated-v1.ts";
   writeFileSync(path.join(ws, cache), "export const DEFAULT_ROUTE_TTL_MS = 1500;");
@@ -462,7 +451,7 @@ it.each(["success", "noop", "dlq"])(
       prompts,
       items,
       watermark,
-    } = manual();
+    } = await manual();
     await send("WRITE_ANCHOR 落定锚点配置并生成检查点。");
     const checkpoints = fx.desk.listCheckpoints(topicId);
     const anchor = checkpoints.status === 200 && checkpoints.data.checkpoints[0]?.id;
@@ -515,33 +504,176 @@ it.each(["success", "noop", "dlq"])(
   },
 );
 
-it("separates transient retries from parse retries and commits dead letter and watermark together", async () => {
-  const { fx, workerId, topicId, send, clock, compact, compactor, prompts, replies, watermark } =
-    manual();
+function transient(status: 429 | 503) {
+  return Response.json(
+    { error: { message: status === 429 ? "429 Too Many Requests" : "503 Service Unavailable" } },
+    { status, headers: { "x-should-retry": "false" } },
+  );
+}
+
+it("defers the whole batch on transient exhaustion, then retries it with a fresh parse budget", async () => {
+  const { topicId, send, clock, compact, compactor, prompts, replies, watermark, items, memory } =
+    await manual();
+  await send("核实本年度订阅报价审批边界 RETRY_SAME_BATCH，供后续项目使用。");
+  const before = memory.reconcileTopicWatermark(topicId).watermark;
+  expect(before).toMatchObject({ compactedSeq: 0, unmergedTurns: 1 });
+  replies.push(sseText("{invalid"), transient(429), transient(503), transient(429));
+  const pending = compact();
+  for (const delay of [50, 100]) {
+    await nextTurn();
+    expect(clock.nextDelayMs()).toBe(delay);
+    expect(watermark()).toMatchObject({ compactedMessageRowid: 0, unmergedTurns: 1 });
+    expect(compactor.listDeadLetters(topicId)).toEqual([]);
+    clock.advanceByMs(delay);
+  }
+  await expect(pending).resolves.toMatchObject({ executed: false, reason: "distill_failed" });
+  expect(prompts).toHaveLength(4);
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
+  expect(watermark()).toMatchObject({
+    compactedSeq: 0,
+    compactedMessageRowid: 0,
+    unmergedTurns: 1,
+  });
+  expect(items()).toEqual([]);
+
+  replies.push(sseText("{bad"), sseText('{"unexpected":1}'), candidates(terms));
+  await expect(compact()).resolves.toMatchObject({ executed: true, noop: false });
+  expect(prompts).toHaveLength(7);
+  expect(prompts[4]).not.toContain("<previous-output-error>");
+  for (const prompt of prompts) expect(prompt).toContain("RETRY_SAME_BATCH");
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
+  expect(items()).toHaveLength(2);
+  expect(watermark()).toMatchObject({
+    compactedSeq: 1,
+    compactedMessageRowid: before.lastMessageRowid,
+    unmergedTurns: 0,
+  });
+});
+
+it("keeps retry budgets separate and advances exactly past the poison batch once", async () => {
+  const {
+    fx,
+    workerId,
+    topicId,
+    send,
+    clock,
+    compact,
+    compactor,
+    prompts,
+    replies,
+    watermark,
+    memory,
+    hold,
+  } = await manual();
   await fx.send(workerId, { text: "明确业务合同的审批条件与技术验收边界，后续项目均以此为准。" });
   await expect(compact()).resolves.toEqual({ executed: false, reason: "topic_busy" });
   await fx.wait(() => !fx.store.getActiveRunId(workerId));
-  await send("进一步确定合同付款周期、续约条件和交付要求。");
-  replies.push(
-    Response.json(
-      { error: { message: "429 Too Many Requests" } },
-      { status: 429, headers: { "x-should-retry": "false" } },
-    ),
-    sseText("{bad1"),
-    sseText("{bad2"),
-    sseText("{bad3"),
-  );
+  await send("进一步确定合同付款周期、续约条件和交付要求 POISON_BATCH。");
+  const before = memory.reconcileTopicWatermark(topicId).watermark;
+  expect(before).toMatchObject({ settledSeq: 2, compactedSeq: 0, unmergedTurns: 2 });
+  replies.push(transient(429), sseText("{bad1"), sseText('{"unexpected":1}'));
+  const release = hold();
   const result = compact();
   await nextTurn();
   expect(clock.nextDelayMs()).toBe(50);
   clock.advanceByMs(50);
-  await expect(result).resolves.toMatchObject({
+  await nextTurn();
+  expect(prompts).toHaveLength(4);
+  expect(prompts.map((text) => text.includes("<previous-output-error>"))).toEqual([
+    false,
+    false,
+    true,
+    true,
+  ]);
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
+  expect(watermark()).toMatchObject({
+    compactedSeq: 0,
+    compactedMessageRowid: 0,
+    unmergedTurns: 2,
+  });
+  // A turn that settles while the third response is in flight belongs to the next batch.
+  await send("新的批次 NEXT_BATCH 只需确认新的合同细则，没有新增长期约定。");
+  release(sseText("{bad3"));
+  const outcome = await result;
+  const letters = compactor.listDeadLetters(topicId);
+  expect(letters).toMatchObject([
+    {
+      topicId,
+      fromRowid: 0,
+      toRowid: before.lastMessageRowid,
+      attempts: 3,
+      rawOutputSha256: createHash("sha256").update("{bad3").digest("hex"),
+    },
+  ]);
+  expect(outcome).toMatchObject({
     executed: false,
     reason: "poison_pill_dead_lettered",
+    deadLetterId: letters[0]?.id,
   });
-  expect(prompts).toHaveLength(4);
-  expect(prompts.filter((text) => text.includes("<previous-output-error>"))).toHaveLength(2);
-  expect(compactor.listDeadLetters(topicId)).toMatchObject([{ attempts: 3 }]);
-  expect(watermark().compactedMessageRowid).toBeGreaterThan(0);
-  expect(watermark().unmergedTurns).toBe(0);
+  expect(watermark()).toMatchObject({
+    settledSeq: 3,
+    compactedSeq: 2,
+    compactedMessageRowid: before.lastMessageRowid,
+    unmergedTurns: 1,
+  });
+  expect(watermark().lastMessageRowid).toBeGreaterThan(before.lastMessageRowid);
+  replies.push(noop());
+  await expect(compact()).resolves.toMatchObject({ executed: true, noop: true, batch: null });
+  await expect(compact()).resolves.toEqual({ executed: false, reason: "below_watermark" });
+  expect(prompts).toHaveLength(5);
+  expect(prompts.at(-1)).toContain("NEXT_BATCH");
+  expect(prompts.at(-1)).not.toMatch(/POISON_BATCH|previous-output-error/);
+  expect(compactor.listDeadLetters(topicId)).toEqual(letters);
+  expect(watermark()).toMatchObject({ compactedSeq: 3, unmergedTurns: 0 });
+  expect(watermark().compactedMessageRowid).toBe(watermark().lastMessageRowid);
+});
+
+it("retains a previously committed watermark on permanent failure and shutdown during backoff", async () => {
+  const { topicId, send, compact, compactor, replies, clock, prompts, watermark } = await manual();
+  await send("第一批确认年度报价约束，后续项目均需遵守。");
+  replies.push(noop());
+  await expect(compact()).resolves.toMatchObject({ executed: true, noop: true });
+  const committed = watermark().compactedMessageRowid;
+  expect(committed).toBeGreaterThan(0);
+  await send("第二批细化交付验收条件，待下次压缩时归档。");
+  replies.push(Response.json({ error: { message: "401 Unauthorized" } }, { status: 401 }));
+  await expect(compact()).resolves.toMatchObject({ executed: false, reason: "distill_failed" });
+  expect(prompts).toHaveLength(2);
+  expect(clock.pendingDelays()).toEqual([]);
+
+  replies.push(transient(503));
+  const pending = compact();
+  await nextTurn();
+  expect(clock.nextDelayMs()).toBe(50);
+  compactor.stop();
+  await expect(pending).resolves.toEqual({ executed: false, reason: "coordinator_closed" });
+  expect(clock.pendingDelays()).toEqual([]);
+  expect(prompts).toHaveLength(3);
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
+  expect(watermark()).toMatchObject({
+    compactedSeq: 1,
+    compactedMessageRowid: committed,
+    settledSeq: 2,
+    unmergedTurns: 1,
+  });
+});
+
+it("rolls back the watermark when SQLite rejects the dead letter insert", async () => {
+  const { topicId, store, send, replies, compact, compactor, watermark } = await manual();
+  await send("确认合同付款周期、续约条件和交付要求，后续项目按此审批。");
+  store.executor.db.exec(`CREATE TEMP TRIGGER reject_dlq BEFORE INSERT ON memory_compaction_dead_letters
+    BEGIN SELECT RAISE(ABORT, 'DLQ unavailable'); END`);
+  replies.push(sseText("{bad1"), sseText("{bad2"), sseText("{bad3"));
+  await expect(compact()).rejects.toThrow("DLQ unavailable");
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
+  expect(watermark()).toMatchObject({
+    compactedSeq: 0,
+    compactedMessageRowid: 0,
+    unmergedTurns: 1,
+  });
+  store.executor.db.exec("DROP TRIGGER reject_dlq");
+  replies.push(noop());
+  await expect(compact()).resolves.toMatchObject({ executed: true, noop: true });
+  expect(watermark()).toMatchObject({ compactedSeq: 1, unmergedTurns: 0 });
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
 });

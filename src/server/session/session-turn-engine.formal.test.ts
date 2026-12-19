@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { createAssistantMessageEventStream, normalizeContext } from "@earendil-works/pi-ai";
 import { afterAll, describe, expect, it } from "vitest";
+import {
+  createTurnThinkSplitter,
+  wrapStreamFnWithTransientRetry,
+} from "../infra/llm-stream-retry.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import type { UnrefTimer } from "../infra/timers.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { dispatchWorker } from "./desk-operations.js";
 import { createSessionRuntime, type SessionRuntime } from "./session-runtime.js";
 import { SkillSessionManager } from "./session-skills.js";
-import { createSessionStore, type SessionStore } from "./session-store.js";
+import { createSessionStore } from "./session-store.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
@@ -14,20 +18,6 @@ import type {
   EmpiricalTurnEvidence,
 } from "./session-types.js";
 import { transitionWorkerLifecycle } from "./worker-lifecycle.js";
-
-function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean {
-  if (store.getActiveRunId(threadId)) return false;
-  if (threadId === "secretary") {
-    store.ensureSecretarySession();
-    return true;
-  }
-  const kind = store.getThreadKind(threadId);
-  if (!kind) return false;
-  if (kind === "secretary") return true;
-  const worker = store.getWorkerSession(threadId);
-  if (!worker || worker.workerState === "paused" || worker.dismissedAt !== null) return false;
-  return store.mailbox.listWorkerAskRelays(threadId, true).length === 0;
-}
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
@@ -125,10 +115,9 @@ interface ControlledTurnHandle {
   awaitingScoutWait: boolean;
   scoutOutcomeStatus: string | null;
   callbackDispatched: boolean;
-  abortedSignalSeen: boolean;
   staleEpochFencedInDb: boolean;
   settledInDriver: boolean;
-  retryTimerHandle: UnrefTimer | null;
+  readonly splitter: ReturnType<typeof createTurnThinkSplitter>;
   readonly rejectPromise: (error: Error) => void;
   readonly resolvePromise: (result: AgentTurnExecutionResult) => void;
 }
@@ -334,27 +323,17 @@ async function runReplaySession(
           awaitingScoutWait: false,
           scoutOutcomeStatus: null,
           callbackDispatched: false,
-          abortedSignalSeen: request.signal.aborted,
           staleEpochFencedInDb: false,
           settledInDriver: false,
-          retryTimerHandle: null,
+          splitter: createTurnThinkSplitter({
+            now: clock.nowPerfMs,
+            onTextDelta: request.onTextDelta,
+            onThinkingDelta: request.onThinkingDelta,
+          }),
           resolvePromise: resolve,
           rejectPromise: reject,
         };
-        const onAbort = () => {
-          handle.abortedSignalSeen = true;
-          if (handle.retryTimerHandle !== null) {
-            handle.retryTimerHandle.clear();
-            handle.retryTimerHandle = null;
-          }
-          handle.phase = "streaming";
-        };
-        request.setSteerHandler?.(() => !handle.settledInDriver && !handle.abortedSignalSeen);
-        if (request.signal.aborted) {
-          onAbort();
-        } else {
-          request.signal.addEventListener("abort", onAbort, { once: true });
-        }
+        request.setSteerHandler?.(() => !handle.settledInDriver && !request.signal.aborted);
         handlesByRunAlias.set(runAlias, handle);
       });
     },
@@ -491,11 +470,7 @@ async function runReplaySession(
           };
         });
         const parentNotices = desk.store.mailbox.listParentNotices();
-        const claimableWakeNoticeCount = parentNotices.filter((n) => {
-          const target = desk.store.sessions.resolveLiveTargetSessionId(n.update.targetSessionId);
-          return n.wake && isNoticeTargetClaimable(desk.store, target);
-        }).length;
-        return { allWorkers, threads, parentNotices, claimableWakeNoticeCount };
+        return { allWorkers, threads, parentNotices };
       }, "BEGIN");
 
     const computeSignatureFromState = (dbState: ReturnType<typeof readCoherentDbState>): string => {
@@ -534,7 +509,7 @@ async function runReplaySession(
         .sort((a, b) => a.runAlias.localeCompare(b.runAlias))
         .map(
           (h) =>
-            `${h.runAlias}@${h.threadAlias}:${h.phase}:c${h.streamChunks}:r${h.retriesUsed}:sw${h.awaitingScoutWait ? 1 : 0}:ss${h.spawnedScout ? 1 : 0}:cd${h.callbackDispatched ? 1 : 0}:ab${h.abortedSignalSeen ? 1 : 0}:ef${h.staleEpochFencedInDb ? 1 : 0}`,
+            `${h.runAlias}@${h.threadAlias}:${h.phase}:c${h.streamChunks}:r${h.retriesUsed}:sw${h.awaitingScoutWait ? 1 : 0}:ss${h.spawnedScout ? 1 : 0}:cd${h.callbackDispatched ? 1 : 0}:ab${h.request.signal.aborted ? 1 : 0}:ef${h.staleEpochFencedInDb ? 1 : 0}`,
         )
         .join(",");
 
@@ -626,8 +601,12 @@ async function runReplaySession(
             return `CONVERGENCE: thread ${snap.tAlias} left ${snap.queuedHumans} undrained queued human turn(s) while idle`;
           }
         }
-        if (dbState.claimableWakeNoticeCount > 0) {
-          return `CONVERGENCE: ${dbState.claimableWakeNoticeCount} claimable wake parentNotice(s) left unclaimed while target session is idle`;
+        for (const { wake, update } of dbState.parentNotices) {
+          if (!wake) continue;
+          const target = desk.store.sessions.resolveLiveTargetSessionId(update.targetSessionId);
+          if (workerById.get(target)?.workerState !== "paused") {
+            return "CONVERGENCE: undelivered wake notice for an idle recipient";
+          }
         }
       }
 
@@ -694,7 +673,7 @@ async function runReplaySession(
       last?.kind === "send_human" &&
       last.target === "secretary" &&
       threadByAlias.has("W2") &&
-      harness.handlesByRunAlias.get(previous.runAlias)?.abortedSignalSeen === true;
+      harness.handlesByRunAlias.get(previous.runAlias)?.request.signal.aborted === true;
     return { signature: finalSig, violation: finalViolation, actions, interruptedAfterDispatch };
   } finally {
     desk.shutdown();
@@ -734,31 +713,66 @@ async function applyAction(
     }
     case "driver_delta": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || h.abortedSignalSeen || h.phase !== "streaming") return;
+      if (!h || h.settledInDriver || h.request.signal.aborted || h.phase !== "streaming") return;
       harness.deltasUsed += 1;
       h.streamChunks += 1;
-      h.request.onThinkingDelta?.(`think-${h.runAlias}-${h.streamChunks}`);
-      h.request.onTextDelta?.(`chunk-${h.runAlias}-${h.streamChunks} `);
+      h.splitter.pushNativeThinking(`think-${h.runAlias}-${h.streamChunks}`);
+      h.splitter.pushTextDelta(`chunk-${h.runAlias}-${h.streamChunks} `);
       return;
     }
     case "driver_transient_drop": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || h.abortedSignalSeen || h.phase !== "streaming") return;
+      if (!h || h.settledInDriver || h.request.signal.aborted || h.phase !== "streaming") return;
       harness.transientDropsUsed += 1;
       h.phase = "retry_backoff";
-      h.retryTimerHandle = clock.timer(() => {
-        h.retryTimerHandle = null;
-        if (!h.abortedSignalSeen && !h.settledInDriver) {
-          h.retriesUsed += 1;
-          h.phase = "streaming";
-          h.request.onThinkingDelta?.(`retry-think-${h.retriesUsed}`, {
-            reset: true,
+      // Feed one transport failure to the same retry loop as the session driver.
+      // Its signal and virtual sleep decide whether a second stream ever opens.
+      const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      const retry = wrapStreamFnWithTransientRetry(
+        (model) => {
+          if (!h.retriesUsed) throw new Error("unexpected EOF");
+          h.splitter.pushNativeThinking("retry-think");
+          h.splitter.pushTextDelta("retry-body ");
+          const recovered = createAssistantMessageEventStream();
+          recovered.end({
+            role: "assistant",
+            model: model.id,
+            api: model.api,
+            provider: model.provider,
+            content: [{ type: "text", text: "retry-body " }],
+            stopReason: "stop",
+            timestamp: clock.nowMs(),
+            usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
           });
-          h.request.onTextDelta?.(`retry-body-${h.retriesUsed} `, {
-            reset: true,
-          });
-        }
-      }, RETRY_DELAY_MS);
+          return recovered;
+        },
+        {
+          clock,
+          signal: h.request.signal,
+          policy: { maxRetries: 1, jitterRatio: 0 },
+          onRetryAttemptStart: ({ attempt }) => {
+            h.splitter.resetFailedAttempt();
+            h.retriesUsed = attempt;
+            h.phase = "streaming";
+          },
+        },
+      );
+      await retry(
+        {
+          provider: "offline",
+          id: "formal",
+          name: "formal",
+          api: "openai-completions",
+          input: ["text"],
+          cost,
+          reasoning: false,
+          baseUrl: "https://model.invalid",
+          contextWindow: 8192,
+          maxTokens: 2048,
+        },
+        normalizeContext({ messages: [] }),
+      );
+      assert(clock.pendingDelays().includes(RETRY_DELAY_MS), "transient drop must arm a retry");
       return;
     }
     case "clock_advance_retry": {
@@ -772,7 +786,7 @@ async function applyAction(
     }
     case "driver_complete": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || h.abortedSignalSeen || h.phase !== "streaming") return;
+      if (!h || h.settledInDriver || h.request.signal.aborted || h.phase !== "streaming") return;
       h.settledInDriver = true;
       if (
         harness.cfg.mode === "secretary_callback_handoff" &&
@@ -810,7 +824,7 @@ async function applyAction(
     }
     case "driver_transient_fail": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || h.abortedSignalSeen || h.phase !== "streaming") return;
+      if (!h || h.settledInDriver || h.request.signal.aborted || h.phase !== "streaming") return;
       harness.transientDropsUsed += 1;
       h.settledInDriver = true;
       h.resolvePromise(
@@ -825,7 +839,7 @@ async function applyAction(
     }
     case "driver_ack_abort": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || !h.abortedSignalSeen) return;
+      if (!h || h.settledInDriver || !h.request.signal.aborted) return;
       h.settledInDriver = true;
       h.resolvePromise(
         makeExecResult({
@@ -842,7 +856,7 @@ async function applyAction(
       if (
         !h ||
         h.settledInDriver ||
-        h.abortedSignalSeen ||
+        h.request.signal.aborted ||
         h.staleEpochFencedInDb ||
         h.phase !== "streaming"
       ) {
@@ -865,7 +879,7 @@ async function applyAction(
     case "driver_zombie_fail":
     case "driver_zombie_complete": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || (!h.abortedSignalSeen && !h.staleEpochFencedInDb)) return;
+      if (!h || h.settledInDriver || (!h.request.signal.aborted && !h.staleEpochFencedInDb)) return;
       h.settledInDriver = true;
       harness.zombieAttemptedRuns.add(h.runAlias);
       if (act.kind === "driver_zombie_fail") {
@@ -886,7 +900,7 @@ async function applyAction(
       if (
         !h ||
         h.settledInDriver ||
-        h.abortedSignalSeen ||
+        h.request.signal.aborted ||
         h.request.toolSpec.plane !== "data" ||
         h.spawnedScout
       ) {
@@ -919,7 +933,7 @@ async function applyAction(
       if (
         !h ||
         h.settledInDriver ||
-        h.abortedSignalSeen ||
+        h.request.signal.aborted ||
         h.request.toolSpec.plane !== "data" ||
         h.spawnedScout
       ) {
@@ -943,7 +957,7 @@ async function applyAction(
       if (
         !h ||
         h.settledInDriver ||
-        h.abortedSignalSeen ||
+        h.request.signal.aborted ||
         h.callbackDispatched ||
         h.request.toolSpec.plane !== "control" ||
         h.request.promptSpec.plane !== "control" ||
@@ -1004,10 +1018,12 @@ function buildCandidateActions(
     .sort((a, b) => a.runAlias.localeCompare(b.runAlias));
 
   // 1. Aborted or DB-epoch-fenced handles MUST test cooperative ack_abort and late completion or failure
-  const staleHandles = openHandles.filter((h) => h.abortedSignalSeen || h.staleEpochFencedInDb);
+  const staleHandles = openHandles.filter(
+    (h) => h.request.signal.aborted || h.staleEpochFencedInDb,
+  );
   if (staleHandles.length > 0) {
     const firstStale = staleHandles[0] as ControlledTurnHandle;
-    if (firstStale.abortedSignalSeen) {
+    if (firstStale.request.signal.aborted) {
       actions.push({ kind: "driver_ack_abort", runAlias: firstStale.runAlias });
     }
     actions.push({ kind: "driver_zombie_fail", runAlias: firstStale.runAlias });

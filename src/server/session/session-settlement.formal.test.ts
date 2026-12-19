@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openDatabase } from "../infra/sqlite-executor.js";
+import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
+import { createTurnProject } from "../http/turn-service-fixture.js";
 import { computeManifestTreeSha256, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { DispatchPolicy } from "./session-policies.js";
 import {
@@ -12,7 +12,6 @@ import {
   TurnKernel,
   transitionAskRelay,
 } from "./session-settlement.js";
-import { createSessionStore } from "./session-store.js";
 import type { ObservedScriptRun } from "./session-types.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
@@ -464,39 +463,6 @@ const askRelayConfigs: readonly ExploreConfig[] = IS_FORMAL_FULL
 /* 2. Verification and retry state space        */
 /* -------------------------------------------------------------------------- */
 
-interface VerificationWorld {
-  hasCodeChange: boolean;
-  lastScript: "none" | "probe" | "unrelated" | "fail" | "pass" | "stale_after_pass";
-  followUpAttempt: number;
-  retryCount: number;
-  maxVerifRetries: 2 | 3 | 5;
-  phase:
-    | "working"
-    | "waiting_callback"
-    | "terminal_done"
-    | "terminal_unverified"
-    | "terminal_error";
-  violatedDoneOnFail: boolean;
-  probeClearedUnverified: boolean;
-  retryLimitExceeded: boolean;
-  maxReachedRetries: number;
-}
-
-function verifKey(w: VerificationWorld): string {
-  return [
-    w.hasCodeChange ? 1 : 0,
-    w.lastScript,
-    w.followUpAttempt,
-    w.retryCount,
-    w.maxVerifRetries,
-    w.phase,
-    w.violatedDoneOnFail ? 1 : 0,
-    w.probeClearedUnverified ? 1 : 0,
-    w.retryLimitExceeded ? 1 : 0,
-    w.maxReachedRetries,
-  ].join("|");
-}
-
 function passed(command: string, tree: string, args?: string[]): ObservedScriptRun {
   return {
     command,
@@ -506,22 +472,6 @@ function passed(command: string, tree: string, args?: string[]): ObservedScriptR
     timedOut: false,
     postExecTreeSha256: tree,
   };
-}
-
-function buildScriptRuns(lastScript: VerificationWorld["lastScript"], tree: string) {
-  switch (lastScript) {
-    case "none":
-      return [];
-    case "probe":
-      return [passed("node", tree, ["-v"])];
-    case "unrelated":
-      return [passed("node", tree, ["scripts/helper.mjs"])];
-    case "fail":
-      return [{ ...passed("npm", tree, ["test"]), ok: false, exitCode: 1 }];
-    case "pass":
-    case "stale_after_pass":
-      return [passed("pnpm", tree, ["check"]), passed("pnpm", tree, ["test:changed"])];
-  }
 }
 
 function synthesize(
@@ -546,194 +496,6 @@ function synthesize(
   }).receipt;
 }
 
-function createVerificationWorld(workspacePath: string) {
-  const db = openDatabase(":memory:");
-  const store = createSessionStore(db);
-  const topic = store.createTopic({
-    title: "Verification",
-    workspacePath,
-    capabilityPackIds: ["project_exec"],
-  });
-  const worker = store.createWorkerSession({ topicId: topic.id, name: "worker" });
-  const tree = computeManifestTreeSha256(scanWorkspaceManifest(workspacePath));
-  return {
-    close: () => db.close(),
-    settle(w: VerificationWorld) {
-      const current = w.lastScript === "stale_after_pass" ? "b".repeat(64) : tree;
-      const changed = w.hasCodeChange ? ["src/app.ts"] : ["README.md"];
-      const receipt = synthesize(buildScriptRuns(w.lastScript, tree), current, changed);
-      store.mailbox.setAutoRetryCount(worker.id, w.retryCount);
-      return resolveEmpiricalSettlementOutcome({
-        store,
-        topic,
-        worker,
-        env: { DESK_VERIFICATION_RETRY_BUDGET: String(w.maxVerifRetries) },
-        turn: {
-          runId: "formal",
-          ownerKind: "secretary",
-          empiricalFollowUpAttempt: w.followUpAttempt,
-        },
-        prepared: {
-          toolSpec: { plane: "data", topic, toolHandlers: {} },
-          replayReceipts: [],
-          internalState: { baselineManifest: null, workflowRunId: null },
-        },
-        capabilities: DispatchPolicy.resolveCapabilities("coworker"),
-        preparedCompletion: null,
-        finalReceipt: receipt,
-        hasAskRequest: false,
-        toolExecutions: [],
-      });
-    },
-  };
-}
-
-type Settle = ReturnType<typeof createVerificationWorld>["settle"];
-
-function verifSuccessors(w: VerificationWorld, settle: Settle): Array<[string, VerificationWorld]> {
-  if (w.phase.startsWith("terminal_")) return [];
-  const out: Array<[string, VerificationWorld]> = [];
-
-  if (w.phase === "working") {
-    if (!w.hasCodeChange) {
-      out.push(["edit_code", { ...w, hasCodeChange: true, lastScript: "none" }]);
-    }
-    if (w.lastScript === "pass") {
-      out.push(["edit_after_pass", { ...w, hasCodeChange: true, lastScript: "stale_after_pass" }]);
-    }
-    for (const nextScript of ["probe", "unrelated", "fail", "pass"] as const) {
-      if (w.lastScript !== nextScript) {
-        out.push([`run_${nextScript}`, { ...w, lastScript: nextScript }]);
-      }
-    }
-
-    const { finalReceipt: outcome, followUp, retryBudget } = settle(w);
-    const probeCleared =
-      w.probeClearedUnverified ||
-      ((w.lastScript === "probe" || w.lastScript === "unrelated") &&
-        w.hasCodeChange &&
-        (outcome.verificationStatus !== "unverified" ||
-          !outcome.unverified ||
-          outcome.treeVerified === true));
-
-    if (followUp.shouldFollowUp) {
-      out.push([
-        "auto_empirical_followup",
-        {
-          ...w,
-          followUpAttempt: followUp.nextAttempt,
-          probeClearedUnverified: probeCleared,
-        },
-      ]);
-    } else {
-      const settledError = outcome.status === "error";
-      const doneOnFail = w.violatedDoneOnFail || (w.lastScript === "fail" && !settledError);
-      const expectedHardCap = Math.min(3, w.maxVerifRetries);
-      const exceeded = w.retryLimitExceeded || (retryBudget > 0 && w.retryCount >= expectedHardCap);
-
-      if (retryBudget > 0) {
-        out.push([
-          "settle_to_callback",
-          {
-            ...w,
-            phase: "waiting_callback",
-            probeClearedUnverified: probeCleared,
-            violatedDoneOnFail: doneOnFail,
-            retryLimitExceeded: exceeded,
-          },
-        ]);
-      } else {
-        const nextPhase = settledError
-          ? "terminal_error"
-          : outcome.unverified
-            ? "terminal_unverified"
-            : "terminal_done";
-        out.push([
-          `settle_${nextPhase}`,
-          {
-            ...w,
-            phase: nextPhase,
-            probeClearedUnverified: probeCleared,
-            violatedDoneOnFail: doneOnFail,
-            retryLimitExceeded: exceeded,
-          },
-        ]);
-      }
-    }
-    return out;
-  }
-
-  out.push([
-    "secretary_redispatch",
-    {
-      ...w,
-      phase: "working",
-      followUpAttempt: 0,
-      retryCount: w.retryCount + 1,
-      maxReachedRetries: Math.max(w.maxReachedRetries, w.retryCount + 1),
-    },
-  ]);
-  out.push([
-    "secretary_escalate_terminal",
-    {
-      ...w,
-      phase: w.lastScript === "fail" ? "terminal_error" : "terminal_unverified",
-    },
-  ]);
-  return out;
-}
-
-function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5, settle: Settle): number {
-  const init: VerificationWorld = {
-    hasCodeChange: false,
-    lastScript: "none",
-    followUpAttempt: 0,
-    retryCount: 0,
-    maxVerifRetries,
-    phase: "working",
-    violatedDoneOnFail: false,
-    probeClearedUnverified: false,
-    retryLimitExceeded: false,
-    maxReachedRetries: 0,
-  };
-  const seen = new Map<string, [string, string] | null>([[verifKey(init), null]]);
-  let frontier: VerificationWorld[] = [init];
-  while (frontier.length > 0) {
-    const nextFrontier: VerificationWorld[] = [];
-    for (const s of frontier) {
-      const k = verifKey(s);
-      const edges = verifSuccessors(s, settle);
-      if (
-        s.violatedDoneOnFail ||
-        s.probeClearedUnverified ||
-        s.retryLimitExceeded ||
-        s.maxReachedRetries > Math.min(3, maxVerifRetries)
-      ) {
-        throw new Error(`Verification invariant violated at ${k}`);
-      }
-      if (
-        s.phase === "terminal_done" &&
-        (s.lastScript === "fail" || s.lastScript === "stale_after_pass")
-      ) {
-        throw new Error(
-          `Dead state violation: terminal_done reached with ${s.lastScript} script (${k})`,
-        );
-      }
-      if (!s.phase.startsWith("terminal_") && edges.length === 0) {
-        throw new Error(`Deadlock in verification state machine at ${k}`);
-      }
-      for (const [label, n] of edges) {
-        const nk = verifKey(n);
-        if (seen.has(nk)) continue;
-        seen.set(nk, [k, label]);
-        nextFrontier.push(n);
-      }
-    }
-    frontier = nextFrontier;
-  }
-  return seen.size;
-}
-
 describe("session-settlement bounded state-space model checking", () => {
   for (const cfg of askRelayConfigs) {
     it(`verifies safety, epoch fencing, and liveness invariants for ${cfg.name}`, () => {
@@ -743,19 +505,89 @@ describe("session-settlement bounded state-space model checking", () => {
     });
   }
 
-  it("verifies empirical follow-up, tree-hash drift rejection, and hard retry cap (k=2 and k=5 clamped to 3)", () => {
-    const root = mkdtempSync(join(tmpdir(), "settlement-"));
-    writeFileSync(join(root, "README.md"), "verify");
-    const world = createVerificationWorld(root);
-    try {
-      const v2 = exploreVerificationBfs(2, world.settle);
-      const v5 = exploreVerificationBfs(5, world.settle);
-      expect(v2).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 110 : 80);
-      expect(v5).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 150 : 100);
-    } finally {
-      world.close();
-      rmSync(root, { recursive: true, force: true });
+  it("settles each evidence, follow-up and persisted retry boundary against the real workspace", async () => {
+    const files = { "app.ts": "export const n = 1;" };
+    const llmFetch = modelTransport(() => sseText("ok"));
+    const fx = await createTurnProject(llmFetch, { files, capabilityPackIds: ["project_exec"] });
+    const { store, topic, workspace } = fx;
+    const worker = await fx.createWorker({ topicId: topic.id, name: "worker" });
+    const tree = computeManifestTreeSha256(scanWorkspaceManifest(workspace));
+    const valid = [passed("pnpm", tree, ["check"]), passed("pnpm", tree, ["test:changed"])];
+    const evidence = {
+      none: [],
+      probe: [passed("node", tree, ["-v"])],
+      unrelated: [passed("node", tree, ["scripts/helper.mjs"])],
+      fail: [{ ...passed("npm", tree, ["test"]), ok: false, exitCode: 1 }],
+      pass: valid,
+      stale: valid,
+    };
+    function settle(receipt: ReturnType<typeof synthesize>, attempt: number, budget: number) {
+      return resolveEmpiricalSettlementOutcome({
+        store,
+        topic,
+        worker,
+        env: { DESK_VERIFICATION_RETRY_BUDGET: String(budget) },
+        turn: { runId: "formal", ownerKind: "secretary", empiricalFollowUpAttempt: attempt },
+        prepared: {
+          toolSpec: { plane: "data", topic, toolHandlers: {} },
+          replayReceipts: [],
+          internalState: { baselineManifest: null, workflowRunId: null },
+        },
+        capabilities: DispatchPolicy.resolveCapabilities("coworker"),
+        preparedCompletion: { markDone: true, enrichedReceipt: receipt },
+        finalReceipt: receipt,
+        hasAskRequest: false,
+        toolExecutions: [],
+      });
     }
+
+    for (const [kind, scripts] of Object.entries(evidence)) {
+      for (const file of ["app.ts", "README.md"]) {
+        const current = kind === "stale" ? "b".repeat(64) : tree;
+        const receipt = synthesize(scripts, current, [file]);
+        const failed = kind === "fail";
+        const needsVerification = failed || (file === "app.ts" && kind !== "pass");
+        for (const budget of IS_FORMAL_FULL ? [1, 2, 3, 4, 5] : [2, 5]) {
+          for (let used = 0; used <= budget + 1; used++) {
+            store.mailbox.setAutoRetryCount(worker.id, used);
+            const label = `${kind} ${file} used=${used} budget=${budget}`;
+            const initial = settle(receipt, 0, budget);
+            expect(initial.followUp.shouldFollowUp, label).toBe(needsVerification);
+            expect(initial.retryBudget, label).toBe(0);
+            if (initial.followUp.shouldFollowUp) {
+              expect(initial.followUp).toMatchObject({ nextAttempt: 1, carryChangedFiles: [file] });
+              expect(initial.preparedCompletion?.markDone).toBe(false);
+            }
+            const final = settle(receipt, 1, budget);
+            expect(final.followUp.shouldFollowUp, label).toBe(false);
+            expect(final.finalReceipt.status, label).toBe(failed ? "error" : "done");
+            if (failed) expect(final.finalReceipt.blocker).toBe("verification_failed");
+            if (needsVerification) {
+              expect(final.finalReceipt.verificationStatus, label).toBe(
+                failed ? "failed" : "unverified",
+              );
+              expect(final.finalReceipt.unverified, label).toBeTruthy();
+              expect(final.finalReceipt.treeVerified, label).toBe(false);
+            }
+            if (kind === "pass") expect(final.finalReceipt.verifiedTreeSha256).toBe(tree);
+            expect(final.retryBudget, label).toBe(
+              Number(needsVerification && used < Math.min(3, budget)),
+            );
+          }
+        }
+      }
+    }
+
+    const verified = synthesize(valid, tree, ["app.ts"]);
+    expect(verified.treeVerified).toBe(true);
+    writeFileSync(join(workspace, "app.ts"), "export const n = 2;");
+    const drifted = settle(verified, 0, 2);
+    expect(drifted.finalReceipt).toMatchObject({
+      treeVerified: false,
+      verificationStatus: "unverified",
+    });
+    expect(drifted.finalReceipt.verifiedTreeSha256).toBeUndefined();
+    expect(drifted.followUp.shouldFollowUp).toBe(true);
   });
 });
 
