@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
+import { httpEndpoints } from "../../shared/http.js";
 import {
+  checkpointText,
   modelTransport,
   readWireMsgText,
   sseText,
@@ -7,10 +9,10 @@ import {
   streamDeltas,
   type WireReq,
 } from "../http/openai-stream-fixture.js";
-import { createTurnProject } from "../http/turn-service-fixture.js";
+import { createTurnProject, createTurnService } from "../http/turn-service-fixture.js";
+import { makeRealPng } from "../infra/png-fixture.js";
 import { encodeText } from "../infra/sql-primitives.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { checkpointText } from "./checkpoint-fixture.js";
 
 const checkpoint = (summary = "完成 #1", operations: unknown[] = []) =>
   sseText(checkpointText(summary, operations));
@@ -396,4 +398,517 @@ it("rebuilds just the appended suffix against a ready checkpoint and commits bot
     first?.inputMessageId,
     appended,
   ]);
+});
+
+const limitEnv = { OPENAI_INPUT_LIMIT: "15000" };
+const compactLarge = "老资料".repeat(6000);
+const compactCheckpoint = (summary = "保留 #1") =>
+  sseText(
+    checkpointText(summary, [
+      {
+        op: "add",
+        kind: "constraint",
+        text: "核心约束 #1",
+        source: 1,
+      },
+    ]),
+  );
+
+it("projects corrections and closes on a second roll with persistent source references and stable event indexes", async () => {
+  let constraintId = "";
+  let questionId = "";
+  const requests: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      requests.push(body);
+      if (requests.length === 1)
+        return sseText(
+          checkpointText("原先的要求 #1", [
+            { op: "add", kind: "constraint", source: 1, text: "old policy" },
+            { op: "add", kind: "open_question", source: 1, text: "pending question" },
+          ]),
+        );
+      return sseText(
+        checkpointText("消息 1–2 已核对，消息 888 不存在。", [
+          { op: "add", kind: "context_gap", source: 99, text: "forged" },
+          {
+            op: "add",
+            kind: "correction",
+            source: 1,
+            text: "new policy #1",
+            replaces: "old policy #1",
+            supersedes: constraintId,
+          },
+          {
+            op: "close",
+            id: questionId,
+            source: 2,
+            reason: "answered",
+            note: "see message 2",
+          },
+        ]),
+      );
+    }),
+  );
+  const threadId = await fx.coworker();
+  const ledger = () => fx.store.workingState.list(threadId);
+  const add = (value: string) => fx.store.appendUserMessage(threadId, value);
+  const first = add("old policy");
+  const initial = await fx.perform("handoff_session", { threadId });
+  expect(initial.handoffSummary).toContain(`[msg:${first}]`);
+  const [constraint, question] = ledger();
+  if (!constraint || !question) throw new Error("missing prior entries");
+  constraintId = constraint.id;
+  questionId = question.id;
+  const second = add("new policy");
+  const third = add("answer");
+  const final = await fx.perform("handoff_session", { threadId });
+  expect(texts(requests[1])).toContain(constraintId);
+  expect(texts(requests[1])).toContain(questionId);
+  // A stable message ID can contain the digits of the invalid ordinal.
+  expect(final.handoffSummary).toContain(`[msg:${second}] [msg:${third}] 已核对， 不存在。`);
+  expect(final.handoffSummary).toContain("closed:answered");
+  expect(final.handoffSummary).toContain(`new policy [msg:${second}]`);
+  expect(ledger()).toMatchObject([
+    { status: "superseded", sourceMessageId: first },
+    { status: "done", closeReason: "answered", closeNote: `see [msg:${third}]` },
+    {
+      status: "active",
+      supersedes: constraintId,
+      sourceMessageId: second,
+      replaces: "old policy #1",
+      text: `new policy [msg:${second}]`,
+    },
+  ]);
+  const events = fx.store.executor.db
+    .prepare("SELECT operation_id FROM working_state_events ORDER BY seq")
+    .all();
+  expect(events.map((row) => String(row.operation_id).split(":").at(-1))).toEqual([
+    "0",
+    "1",
+    "1",
+    "2",
+  ]);
+  expect(requests).toHaveLength(2);
+});
+
+it("reuses one successful generation while reducing a recent tail until the final request fits", async () => {
+  const checkpoints: WireReq[] = [];
+  const main: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (isCheckpoint(body)) {
+        checkpoints.push(body);
+        return compactCheckpoint("retained-tail-budget #1");
+      }
+      main.push(body);
+      return sseText("done");
+    }),
+    { env: limitEnv },
+  );
+  const id = await fx.coworker();
+  fx.store.appendUserMessage(id, compactLarge);
+  const recent = fx.store.appendUserMessage(id, "近".repeat(7700));
+  expect((await fx.sendAndWait(id, "当前".repeat(1400)))?.status).toBe("completed");
+  expect(checkpoints).toHaveLength(1);
+  expect(main).toHaveLength(1);
+  expect(texts(main[0])).toContain("retained-tail-budget");
+  expect(texts(main[0])).not.toContain("近".repeat(600));
+  expect(fx.store.sessions.getHandoffContext(id).boundaryMsgId).toBe(recent);
+  expect(fx.store.executor.db.prepare("SELECT count(*) n FROM working_state_events").get()?.n).toBe(
+    1,
+  );
+});
+
+it("bounds the last checkpoint candidate for one oversized historical query and never trims the current ask", async () => {
+  const candidate: WireReq[] = [];
+  const main: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (!isCheckpoint(body)) {
+        main.push(body);
+        return sseText("ok");
+      }
+      candidate.push(body);
+      return texts(body).includes(compactLarge) ? overflow() : compactCheckpoint("压缩单条消息 #1");
+    }),
+    { env: limitEnv },
+  );
+  const id = await fx.coworker();
+  const source = fx.store.appendUserMessage(id, `开头${compactLarge}结尾`);
+  const ask = "逐字保留🤖".repeat(450);
+  expect((await fx.sendAndWait(id, ask))?.status).toBe("completed");
+  expect(candidate).toHaveLength(3);
+  expect(candidate.map((c) => Boolean(c.tools?.length))).toEqual([true, false, true]);
+  expect(texts(candidate[2])).toContain("开头");
+  expect(texts(candidate[2])).toContain("结尾");
+  expect(texts(candidate[2])).toContain("#1 user");
+  expect(texts(candidate[2])).not.toContain(ask);
+  expect(texts(main[0])).toContain(ask);
+  expect(texts(main[0])).toContain(`[msg:${source}]`);
+  expect(fx.store.listMessages(id)[0]?.text).toEqual(`开头${compactLarge}结尾`);
+});
+
+it("expires a hung transport twice on the service clock before installing the structured safety net", async () => {
+  const clock = createDeterministicVirtualClock();
+  const signals: AbortSignal[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ request }) => {
+      signals.push(request.signal);
+      return new Promise<Response>(() => {});
+    }),
+    { clock },
+  );
+  const id = await fx.coworker();
+  fx.store.appendUserMessage(id, "必须保留约束");
+  const pending = fx.perform("handoff_session", { threadId: id });
+  await flush();
+  expect(signals).toHaveLength(1);
+  clock.advanceByMs(59_999);
+  await flush();
+  expect(signals[0]?.aborted).toBe(false);
+  clock.advanceByMs(1);
+  await flush();
+  expect(signals.map((s) => s.aborted)).toEqual([true, false]);
+  expect(fx.store.workingState.list(id)).toEqual([]);
+  clock.advanceByMs(60_000);
+  expect((await pending).rolled).toBe(true);
+  expect(signals.map((s) => s.aborted)).toEqual([true, true]);
+  expect(fx.store.workingState.list(id).map((e) => e.kind)).toEqual(["constraint", "context_gap"]);
+});
+
+it.each(["hard_line", "provider_limit", "overflow"])(
+  "recovers %s before resuming the exact pending tail",
+  async (mode) => {
+    const main: WireReq[] = [];
+    const checkpoints: WireReq[] = [];
+    const fx = await createTurnProject(
+      modelTransport(({ body }) => {
+        if (isCheckpoint(body)) {
+          checkpoints.push(body);
+          return compactCheckpoint();
+        }
+        main.push(body);
+        if (mode === "overflow" && main.length === 1) return overflow();
+        return sseText("recovered");
+      }),
+      {
+        env:
+          mode === "overflow"
+            ? {}
+            : mode === "hard_line"
+              ? { OPENAI_CONTEXT_WINDOW: "24000" }
+              : limitEnv,
+      },
+    );
+    const id = await fx.coworker();
+    const source = fx.store.appendUserMessage(id, compactLarge);
+    const result = await fx.sendAndWait(id, "精确保留的当前要求");
+    expect(result?.status).toBe("completed");
+    expect(checkpoints.length).toBeGreaterThanOrEqual(1);
+    expect(main).toHaveLength(mode === "overflow" ? 2 : 1);
+    const final = main.at(-1);
+    expect(texts(final)).not.toContain(compactLarge);
+    expect(texts(final)).toContain(`[msg:${source}]`);
+    expect(texts(final)).toContain("精确保留的当前要求");
+    expect(texts(checkpoints[0])).toContain(compactLarge);
+    expect(texts(checkpoints[0])).not.toContain("精确保留的当前要求");
+    expect(fx.store.workingState.list(id)).toHaveLength(1);
+    expect(fx.store.sessions.transcript(id).read({ message_id: source })).toMatchObject({
+      ok: true,
+      nextOffset: expect.any(Number),
+    });
+    if (mode === "overflow") {
+      expect(main[0]?.messages?.at(-1)).toEqual(final?.messages?.at(-1));
+      expect(main[0]?.tools).toEqual(final?.tools);
+      expect(JSON.stringify(final).length).toBeLessThan(JSON.stringify(main[0]).length);
+    }
+  },
+);
+
+it("does not replay a tool when the next stream overflows", async () => {
+  const main: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body, results }) => {
+      if (isCheckpoint(body)) return compactCheckpoint();
+      main.push(body);
+      if (!results.length) return sseToolCall("read_project_file", { path: "doc.md" });
+      return main.length === 2 ? overflow() : sseText("ok");
+    }),
+    { files: { "doc.md": "exact_tool_bytes" } },
+  );
+  const id = await fx.coworker();
+  fx.store.appendUserMessage(id, compactLarge);
+  expect((await fx.sendAndWait(id, "continue"))?.status).toBe("completed");
+  expect(main).toHaveLength(3);
+  expect(main[1]?.messages?.slice(-3)).toEqual(main[2]?.messages?.slice(-3));
+  expect(texts(main[2])).toContain("exact_tool_bytes");
+  expect(fx.store.receipts.listReplayReceipts(id)).toHaveLength(1);
+});
+
+it("advances to a media-free candidate on image rejection, without mutating the original CAS reference", async () => {
+  const requests: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (!isCheckpoint(body)) return sseText("success");
+      requests.push(body);
+      if (JSON.stringify(body).includes("data:image/png;base64"))
+        return Response.json({ error: { message: "too many images in request" } }, { status: 400 });
+      return compactCheckpoint();
+    }),
+    { env: { ...limitEnv, OPENAI_SUPPORTS_VISION: "true" } },
+  );
+  const threadId = await fx.coworker();
+  const ep = httpEndpoints.deskUploadAttachment;
+  const res = await fx.post(ep.path, {
+    mimeType: "image/png",
+    dataBase64: makeRealPng(32, 32).toString("base64"),
+  });
+  const { sha256 } = ep.json[200].parse(await res.json());
+  const message_id = fx.store.appendUserMessage(
+    threadId,
+    `[attachment: ${sha256}] ${compactLarge}`,
+  );
+  expect((await fx.sendAndWait(threadId, "continue"))?.status).toBe("completed");
+  expect(requests).toHaveLength(2);
+  expect(JSON.stringify(requests[0])).toContain("data:image/png;base64");
+  expect(JSON.stringify(requests[1])).not.toContain("data:image/png;base64");
+  expect(texts(requests[1])).toContain("[Media removed by context compaction.]");
+  expect(texts(requests[1])).toContain("candidate=hvideo");
+  const page = fx.store.sessions.transcript(threadId).read({ message_id });
+  expect(page.ok && page.text).toContain(sha256);
+  expect(fx.store.workingState.list(threadId)).toHaveLength(1);
+});
+
+it("never sends an oversized irreducible user tail or installs rejected ledger writes", async () => {
+  const main: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (isCheckpoint(body)) return compactCheckpoint();
+      main.push(body);
+      return sseText("unexpected");
+    }),
+    { env: limitEnv },
+  );
+  const id = await fx.coworker();
+  fx.store.appendUserMessage(id, compactLarge);
+  const result = await fx.sendAndWait(id, compactLarge);
+  expect(result).toMatchObject({ status: "failed", reason: "context_overflow" });
+  expect(main).toEqual([]);
+  expect(fx.store.sessions.getHandoffContext(id).boundaryMsgId).toBeNull();
+  expect(fx.store.workingState.list(id)).toEqual([]);
+});
+
+it("recovers an oversized first-turn tool round, then keeps the shorter view for later requests", async () => {
+  const bodies: WireReq[] = [];
+  const calls: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body, results }) => {
+      if (isCheckpoint(body)) {
+        calls.push(body);
+        return compactCheckpoint("已读过大输出 #1");
+      }
+      bodies.push(body);
+      if (!results.length) return sseToolCall("read_project_file", { path: "large.txt" });
+      if (bodies.length === 2) return overflow();
+      if (bodies.length === 3) return sseToolCall("conversation_search", { query: "detail" });
+      return sseText("recovered");
+    }),
+    { files: { "large.txt": "huge-body ".repeat(3500) } },
+  );
+  const id = await fx.coworker();
+  expect((await fx.sendAndWait(id, "keep the exact user request"))?.status).toBe("completed");
+  expect(calls).toHaveLength(1);
+  expect(bodies).toHaveLength(4);
+  expect(texts(bodies[1])).toContain("huge-body ".repeat(120));
+  for (const body of bodies.slice(2)) {
+    expect(texts(body)).toContain("keep the exact user request");
+    expect(texts(body)).toContain("已读过大输出");
+    expect(texts(body)).not.toContain("huge-body ".repeat(120));
+  }
+  const receipts = fx.store.receipts.listReplayReceipts(id);
+  expect(receipts.map((r) => r.toolName)).toEqual(["read_project_file", "conversation_search"]);
+  expect(receipts[0]?.replayText).toContain("huge-body ".repeat(120));
+  expect(fx.store.workingState.list(id)[0]?.sourceMessageId).toBe(fx.store.listMessages(id)[0]?.id);
+});
+
+it("merges the ready segment exactly once when admission also crosses the hard limit", async () => {
+  const main: WireReq[] = [];
+  let calls = 0;
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (isCheckpoint(body)) {
+        calls++;
+        return compactCheckpoint("来自就绪结果 #1");
+      }
+      main.push(body);
+      return sseText("ok");
+    }),
+    { env: { SESSION_ROLL_TOKENS: "15000", OPENAI_INPUT_LIMIT: "31000" } },
+  );
+  const id = await fx.coworker();
+  await fx.sendAndWait(id, "材料".repeat(7200));
+  await flush();
+  expect(calls).toBe(1);
+  expect(fx.store.sessions.getHandoffContext(id).boundaryMsgId).toBeNull();
+  const tail = "后续".repeat(4700);
+  await fx.sendAndWait(id, tail);
+  expect(texts(main[1])).toContain("来自就绪结果");
+  expect(texts(main[1])).toContain(tail);
+  expect(fx.store.workingState.list(id)).toHaveLength(1);
+  expect(fx.store.executor.db.prepare("SELECT count(*) n FROM working_state_events").get()?.n).toBe(
+    1,
+  );
+  expect(main).toHaveLength(2);
+  expect(calls).toBe(1);
+});
+
+it("advances the candidate ladder after both request shapes overflow, reducing paired tool bodies before dropping a round", async () => {
+  const checkpoints: WireReq[] = [];
+  const main: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (!isCheckpoint(body)) {
+        main.push(body);
+        return sseText("recovered");
+      }
+      checkpoints.push(body);
+      return body.messages?.some((m) => m.role === "tool") ? overflow() : compactCheckpoint();
+    }),
+    { env: limitEnv },
+  );
+  const threadId = await fx.coworker();
+  const { runId } = fx.store.startRun({
+    threadId,
+    submissionId: "large-tool",
+    userText: "user quoted",
+  });
+  const output = "payload-".repeat(12_000);
+  fx.store.receipts.recordTurnExecutions({
+    threadId,
+    runId,
+    workspacePath: fx.workspace,
+    executions: [
+      {
+        seq: 1,
+        llmTurnIndex: 1,
+        toolCallId: "call_1",
+        toolName: "read_project_file",
+        args: { path: "doc" },
+        rawOutput: output,
+        ok: true,
+        durationMs: 1,
+      },
+    ],
+  });
+  fx.store.completeRun({ threadId, runId, replyText: "previous" });
+  await fx.sendAndWait(threadId, "next");
+  const shared = checkpoints.filter((body) => body.tools?.length);
+  expect(shared.map((body) => /candidate=(\w+)/u.exec(texts(body))?.[1])).toEqual([
+    "h0",
+    "hall",
+    "hmid",
+  ]);
+  const toolSizes = shared.map(
+    (body) => readWireMsgText(body.messages?.find((m) => m.role === "tool")).length,
+  );
+  expect(toolSizes[0]).toBe(output.length);
+  expect(readWireMsgText(shared[1]?.messages?.find((m) => m.role === "tool"))).toBe(
+    "[Tool result removed by context compaction.]",
+  );
+  expect(toolSizes.at(-1)).toBe(0);
+  for (const body of checkpoints) {
+    const calls = body.messages?.filter((m) => m.tool_calls?.length).length;
+    expect(body.messages?.filter((m) => m.role === "tool")).toHaveLength(calls ?? 0);
+  }
+  expect(texts(main[0])).toContain("核心约束");
+  expect(texts(main[0])).not.toContain(output);
+  expect(fx.store.receipts.listReplayReceipts(threadId)[0]?.replayText).toBe(output);
+});
+
+it.each(["offline", "transient", "invalid", "denied"])(
+  "selects a structured safety net only on exhausted transport (%s)",
+  async (mode) => {
+    let calls = 0;
+    const fx = await createTurnProject(
+      modelTransport(({ body }) => {
+        if (!isCheckpoint(body)) return sseText("done");
+        calls++;
+        if (mode === "denied")
+          return Response.json(
+            { error: { message: "invalid_request_error: unsupported parameters" } },
+            { status: 422, headers: { "x-should-retry": "false" } },
+          );
+        if (mode === "invalid") return sseText("plain narrative");
+        if (mode === "transient" && calls > 1) return compactCheckpoint();
+        return Response.json(
+          { error: { message: "connection refused" } },
+          { status: 503, headers: { "x-should-retry": "false" } },
+        );
+      }),
+    );
+    const id = await fx.coworker();
+    const source = fx.store.appendUserMessage(id, `严禁删除旧表。${compactLarge}`);
+    const result = await fx.perform("handoff_session", { threadId: id });
+    const entries = fx.store.workingState.list(id);
+    if (mode === "invalid" || mode === "denied") {
+      expect(result.rolled).toBe(false);
+      expect(result.handoffSummary).toBeNull();
+      expect(entries).toHaveLength(0);
+      return;
+    }
+    expect(calls).toBe(2);
+    expect(result.rolled).toBe(true);
+    expect(result.handoffSummary).toContain(`[msg:${source}]`);
+    if (mode === "offline") {
+      expect(entries.map((e) => e.kind)).toEqual(["constraint", "context_gap"]);
+      expect(result.handoffSummary).toContain("严禁删除旧表");
+      expect(result.handoffSummary).toContain("模型不可用");
+    } else {
+      expect(entries).toHaveLength(1);
+      expect(result.handoffSummary).toContain("核心约束");
+    }
+  },
+);
+
+it("conserves the physical provider anchor, then persists only valid image descriptions and serves them through FTS and read", async () => {
+  const asset = "a".repeat(64);
+  const fx = createTurnService(
+    modelTransport(({ user }) => {
+      if (user.includes("<context-compaction>"))
+        return sseText(
+          checkpointText(
+            "附件 #1",
+            [],
+            [
+              { asset, source: 1, description: "没有看过内容，仅知蓝鲸资料", seen: false },
+              { asset: "other", source: 1, description: "伪造", seen: true },
+            ],
+          ),
+        );
+      return streamDeltas([{ content: "确认" }], {
+        usage: {
+          prompt_tokens: 17500,
+          prompt_tokens_details: { cached_tokens: 5000 },
+          completion_tokens: 1024,
+        },
+      })("turn-model");
+    }),
+  );
+  await fx.sendAndWait("secretary", `[attachment: ${asset}] 第一份`);
+  const telemetry = (await fx.session("secretary")).contextTelemetry;
+  expect(telemetry?.footprint).toMatchObject({
+    source: "provider_anchor",
+    anchoredPromptTokens: 17500,
+  });
+  expect(telemetry?.usedTokens).toBe(17500 + (telemetry?.footprint.estimatedSuffixTokens ?? 0));
+  expect(telemetry?.segments.reduce((n, s) => n + s.tokens, 0)).toBe(telemetry?.usedTokens);
+  expect((await fx.perform("handoff_session", { threadId: "secretary" })).rolled).toBe(true);
+  const page = fx.store.sessions.transcript("secretary");
+  const found = page.search({ query: "蓝鲸" });
+  if (!found.ok || !found.items[0]) throw new Error("missing indexed description");
+  expect(page.read({ message_id: found.items[0].messageId })).toMatchObject({
+    media: [{ asset, seen: false }],
+  });
+  expect(page.search({ query: "伪造" })).toMatchObject({ total: 0 });
 });

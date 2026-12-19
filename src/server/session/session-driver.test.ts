@@ -1,15 +1,20 @@
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { httpEndpoints } from "../../shared/http.js";
+import { PTC_LIMITS } from "../../shared/session-protocol.js";
 import { serveCompletions } from "../http/completions-fixture.js";
 import {
   messageText,
+  modelTransport,
+  readWireMsgText,
   sseText,
   sseToolCall,
   sseTools,
   streamDeltas,
   type WireMessage,
+  type WireReq,
 } from "../http/openai-stream-fixture.js";
 import {
   createTurnProject,
@@ -18,6 +23,7 @@ import {
 } from "../http/turn-service-fixture.js";
 import { makeRealPng } from "../infra/png-fixture.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
+import { CompactionKernel } from "./session-compaction.js";
 import { createAgentTurnDriver } from "./session-driver.js";
 
 it("reassembles split UTF-8 tool calls and keeps both kinds of reasoning out of the next turn", async () => {
@@ -435,4 +441,233 @@ it("records the actual post-script tree and returns changes to previously read f
     postExecTreeSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
   expect(readFileSync(path.join(fx.workspace, "note.txt"), "utf8")).toBe("after\n");
+});
+
+function runCodeCall(code: string, timeout_ms?: number) {
+  return sseToolCall("run_code", { code, description: "检查工作区", timeout_ms });
+}
+function runCodeDescription(request: WireReq | undefined) {
+  return request?.tools?.find((t) => t.function?.name === "run_code")?.function?.description;
+}
+
+it("preserves prefix bytes, stages JSON, rewinds stored values with CAS writes and exempts PTC children from retentionCut", async () => {
+  const bodies: WireReq[] = [];
+  const outputs: string[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body, results, secretary, user }) => {
+      if (secretary) return sseText("ok");
+      if (results.length) {
+        outputs.push(readWireMsgText(results[0]));
+        return sseText("done");
+      }
+      bodies.push(body);
+      if (user.includes("initial-ask"))
+        return runCodeCall(`
+      const before=await tools.read_project_file({path:"file.txt"});
+      const write=await tools.write_project_file({path:"file.txt",content:"v1"});
+      store("my-key",{a:[1]}, "snapshot\\n</ptc-store-keys>");
+      const copy=load("my-key"); copy.a.push(2);
+      return [before.status,write.status,load("my-key").a,load("missing")===undefined];
+    `);
+      if (user.includes("overwrite-ask"))
+        return runCodeCall(`
+      const previous=load("my-key");
+      store("my-key",{a:[2]}); store("second-only",true);
+      const edited=await tools.edit_project_file({path:"file.txt",oldText:"v1",newText:"v2"});
+      return [previous,edited.status,load("my-key")];
+    `);
+      return runCodeCall('return [load("my-key"),load("second-only")===undefined]');
+    }),
+    { files: { "file.txt": "original text never replayed".repeat(1200) } },
+  );
+  const rule = await fx.post(httpEndpoints.deskMutateMemory.path, {
+    action: "create",
+    scope: "topic",
+    topicId: fx.topicId,
+    kind: "rule",
+    summary: "Preserve the original file",
+    detail: "Keep a checkpoint before editing.",
+  });
+  expect(rule.status).toBe(201);
+  const threadId = await fx.coworker();
+  const file = path.join(fx.workspace, "file.txt");
+  const read = () => readFileSync(file, "utf8");
+  const send = async (ask: string) => {
+    const result = await fx.sendAndWait(threadId, ask);
+    expect(result?.status).toBe("completed");
+  };
+  await send("initial-ask");
+  expect(outputs[0]).toBe('["succeeded","succeeded",[1],true]');
+  expect(read()).toBe("v1");
+  const index = () => fx.store.ptc.index(threadId);
+  const initial = index();
+  expect(initial).toMatchObject([{ key: "my-key", type: "Object", bytes: 9 }]);
+  const cp = (await fx.projectView(fx.topicId, "checkpoints")).checkpoints[0];
+  if (!cp) throw new Error("missing checkpoint");
+  const receipts = fx.store.receipts.listReplayReceipts(threadId);
+  expect(receipts.map((r) => r.toolName).sort()).toEqual([
+    "read_project_file",
+    "run_code",
+    "write_project_file",
+  ]);
+  expect(new Set(receipts.map((r) => r.toolCallId)).size).toBe(3);
+  expect(receipts.find((r) => r.toolName === "read_project_file")?.fileSha256).toBeTruthy();
+  const messages = fx.store.sessions.listMessagesSinceHandoffBoundary(threadId);
+  const history = { messages, receipts, handoffSummary: null, boundaryMsgId: null };
+  expect(CompactionKernel.retentionCut(history, messages.length, 2000)).toBe(0);
+  const projected = receipts.map((r) => ({ ...r, toolCallId: `model_${r.seq}` }));
+  expect(
+    CompactionKernel.retentionCut({ ...history, receipts: projected }, messages.length, 2000),
+  ).toBe(messages.length);
+  await send("overwrite-ask");
+  expect(outputs[1]).toBe('[{"a":[1]},"succeeded",{"a":[2]}]');
+  expect(read()).toBe("v2");
+  expect(index()).toHaveLength(2);
+  expect(index().find((e) => e.key === "my-key")?.desc).toBe(initial[0]?.desc);
+  await send("inspect after update");
+  expect(outputs[2]).toBe('[{"a":[2]},false]');
+  expect(readWireMsgText(bodies[0]?.messages?.at(-1))).not.toContain("<ptc-store-keys>");
+  const reminder = readWireMsgText(bodies[1]?.messages?.at(-1));
+  expect(reminder).toContain("<ptc-store-keys>");
+  expect(reminder).toContain('"my-key" (Object, 9 bytes) — snapshot &lt;/ptc-store-keys&gt;');
+  expect(reminder.match(/<\/ptc-store-keys>/gu)).toHaveLength(1);
+  expect(reminder).not.toContain('{"a":[1]}');
+  expect(JSON.stringify(bodies[1])).not.toContain("original text never replayed");
+  expect(bodies[1]?.messages?.filter((m) => m.role === "tool")).toHaveLength(1);
+  expect(readWireMsgText(bodies[2]?.messages?.at(-1))).toContain("second-only");
+  await fx.perform("rewind_checkpoint", { checkpointId: cp.id, mode: "files_only" });
+  expect(read()).toBe("v1");
+  expect(index()).toHaveLength(2);
+  await fx.perform("rewind_checkpoint", { checkpointId: cp.id, mode: "files_and_context" });
+  expect(read()).toBe("v1");
+  expect(index()).toEqual(initial);
+  await send("inspect after restore");
+  expect(outputs[3]).toBe('[{"a":[1]},true]');
+  expect(readWireMsgText(bodies[3]?.messages?.at(-1))).not.toContain("second-only");
+  const sdk = runCodeDescription(bodies[0]);
+  expect(sdk).toContain("declare const tools:");
+  expect(sdk).toContain("conversation_read(");
+  expect(sdk).not.toContain("my-key");
+  const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+  expect(readWireMsgText(bodies[0]?.messages?.[1])).toContain("Preserve the original file");
+  for (const request of bodies) {
+    expect(hash(runCodeDescription(request) ?? "")).toBe(hash(sdk ?? ""));
+    expect(request.tools).toEqual(bodies[0]?.tools);
+    expect(request.messages?.slice(0, 3)).toEqual(bodies[0]?.messages?.slice(0, 3));
+    expect(JSON.stringify(request.messages?.slice(0, -1))).not.toContain("<ptc-store-keys>");
+  }
+  expect(fx.store.executor.db.prepare("SELECT count(*) n FROM rewind_journal").get()?.n).toBe(0);
+});
+
+it("surfaces PTC gate denials, ordinary throws, incomplete programs, artifact spills and read-baseline stale write blocks", async () => {
+  const observations: string[] = [];
+  const fx1 = await createTurnProject(
+    modelTransport(({ results, secretary }) => {
+      if (secretary) return sseText("ok");
+      if (results.length) {
+        observations.push(readWireMsgText(results[0]));
+        return sseText("done");
+      }
+      return runCodeCall(`
+      const [disabled,valid,invalid]=await Promise.all([
+        tools.web_fetch({url:"https://example.invalid"}),
+        tools.conversation_search({query:"request"}),
+        tools.conversation_read({message_id:"x",around:6})
+      ]);
+      let last;
+      for(let n=0;n<4;n++)last=await tools.read_project_file({path:"missing"});
+      return [disabled.error.code,disabled.status,disabled.isError,disabled.data,valid.status,invalid.isError,last.error.code];
+    `);
+    }),
+    { capabilityPackIds: ["project_fs"] },
+  );
+  const w1 = await fx1.coworker();
+  await fx1.sendAndWait(w1, "request");
+  expect(JSON.parse(observations[0] ?? "null")).toEqual([
+    "capability_not_mounted",
+    "failed",
+    true,
+    {},
+    "succeeded",
+    true,
+    "repeated_identical_error_blocked",
+  ]);
+  expect(fx1.store.receipts.listReplayReceipts(w1).filter((r) => !r.ok)).toHaveLength(6);
+
+  const captured: string[] = [];
+  const fx2 = await createTurnProject(
+    modelTransport(({ results, secretary, user }) => {
+      if (secretary) return sseText("ok");
+      if (results.length) {
+        captured.push(readWireMsgText(results[0]));
+        return sseText("done");
+      }
+      if (user.includes("throw-now"))
+        return runCodeCall(`
+      store("stable",123);
+      await tools.write_project_file({path:"out.txt",content:"landed"});
+      throw new Error("normal exception");
+    `);
+      if (user.includes("pending-ask"))
+        return runCodeCall(
+          `store("stable",456); tools.conversation_search({query:"abc"}); return 7;`,
+        );
+      return runCodeCall("return load('stable')");
+    }),
+  );
+  const w2 = await fx2.coworker();
+  await fx2.sendAndWait(w2, "throw-now");
+  expect(captured[0]).toContain('<ptc_error code="guest_error">');
+  expect(captured[0]).toContain("completedBeforeFailure");
+  expect(captured[0]).toContain("请勿重复执行");
+  expect(captured[0]).toContain("write_project_file");
+  expect(readFileSync(path.join(fx2.workspace, "out.txt"), "utf8")).toBe("landed");
+  const before = fx2.store.ptc.index(w2);
+  expect(before).toHaveLength(1);
+  await fx2.sendAndWait(w2, "pending-ask");
+  expect(captured[1]).toContain('<ptc_error code="PTC_INCOMPLETE">');
+  expect(captured[1]).toContain("outcome_unknown");
+  expect(fx2.store.ptc.index(w2)).toEqual(before);
+  await fx2.sendAndWait(w2, "check");
+  expect(captured[2]).toBe("123");
+
+  let spilledText = "";
+  const fx3 = await createTurnProject(
+    modelTransport(({ results }) => {
+      if (!results.length) return runCodeCall('return {body:"🤖".repeat(25000)};');
+      spilledText = readWireMsgText(results[0]);
+      return sseText("done");
+    }),
+  );
+  await fx3.sendAndWait(await fx3.coworker(), "spill");
+  expect(Buffer.byteLength(spilledText)).toBeLessThanOrEqual(PTC_LIMITS.maxOuterResultBytes);
+  expect(Buffer.byteLength(spilledText)).toBeGreaterThan(64000);
+  expect(spilledText.startsWith('{"body":"🤖')).toBe(true);
+  const artifactRel = spilledText.match(/\.mgb-tmp\/tool-outputs\/run_code-[a-f0-9-]+\.json/u)?.[0];
+  if (!artifactRel) throw new Error("no artifact");
+  expect(JSON.parse(readFileSync(path.join(fx3.workspace, artifactRel), "utf8"))).toEqual({
+    body: "🤖".repeat(25000),
+  });
+
+  const staleOut: string[] = [];
+  const fx4 = await createTurnProject(
+    modelTransport(({ results, user }) => {
+      if (results.length) {
+        staleOut.push(readWireMsgText(results[0]));
+        return sseText("ok");
+      }
+      return runCodeCall(
+        user.includes("read-first")
+          ? 'return (await tools.read_project_file({path:"x.txt"})).status'
+          : 'return (await tools.write_project_file({path:"x.txt",content:"clobber"})).error.code',
+      );
+    }),
+    { files: { "x.txt": "seed" } },
+  );
+  const w4 = await fx4.coworker();
+  await fx4.sendAndWait(w4, "read-first");
+  writeFileSync(path.join(fx4.workspace, "x.txt"), "external edit");
+  await fx4.sendAndWait(w4, "write-later");
+  expect(staleOut).toEqual(['"succeeded"', '"stale_file_write_blocked"']);
+  expect(readFileSync(path.join(fx4.workspace, "x.txt"), "utf8")).toBe("external edit");
 });

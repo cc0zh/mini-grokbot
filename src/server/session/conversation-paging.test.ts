@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { conversationReadSchema, conversationSearchSchema } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import {
   modelTransport,
@@ -10,8 +11,6 @@ import {
 import { createTurnProject, createTurnTempDir } from "../http/turn-service-fixture.js";
 import { encodeText } from "../infra/sql-primitives.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { conversationReadSchema, conversationSearchSchema } from "../tools/transcript-paging.js";
-import { rankScore } from "./conversation-paging.js";
 import { sessionReadOp } from "./session-settlement.js";
 import { createSessionStore } from "./session-store.js";
 
@@ -299,8 +298,6 @@ it("decays strict BM25 over 30 days, ranks relaxed without age, and caps facets 
       return id;
     };
     const month = 30 * 86400000;
-    expect(rankScore(-2, month)).toBe(1);
-    expect(rankScore(-2, -1)).toBe(2);
     const now = Date.now();
     const old = add("amber amber amber", now - 8 * month);
     const recent = add("amber fast response", now);

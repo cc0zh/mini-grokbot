@@ -12,9 +12,11 @@ import type { AttachmentCasStore } from "../infra/attachment-cas.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import { DEFAULT_CONTEXT_WINDOW, modelContextSettings } from "../infra/model-config.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
-import { estimateProjected, resolveCompactionBudget } from "../session/context-footprint.js";
-import { ptcStoreKeysBlock } from "../session/ptc-dispatch.js";
-import type { SessionCompaction } from "../session/session-compaction.js";
+import {
+  estimateProjected,
+  resolveCompactionBudget,
+  type SessionCompaction,
+} from "../session/session-compaction.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -27,6 +29,7 @@ import type {
   CollectedSessionContextData,
   RawSessionContextData,
 } from "../session/session-types.js";
+import { ptcStoreKeysBlock } from "../tools/run-code.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,

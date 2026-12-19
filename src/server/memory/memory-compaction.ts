@@ -5,6 +5,7 @@ import {
   MAX_MEMORY_SUMMARY_CHARS,
   type MemoryBasis,
   type MemoryCategory,
+  type MemoryConsolidationStatus,
   type MemoryItem,
   type MemoryScope,
   mainlineMemoryStatusSchema,
@@ -14,21 +15,19 @@ import {
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
-import type { SqliteExecutorTarget } from "../infra/sqlite-executor.js";
+import type { SqliteDatabase, SqliteExecutorTarget } from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
-import { type Clock, systemClock } from "../infra/timers.js";
+import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import {
   inspectWorkspaceMemoryFileState,
   readWorkspaceFileRange,
 } from "../workspace/workspace-fs.js";
-import { createConsolidationTrigger } from "./consolidation-trigger.js";
 import {
   type DirtyMemoryReauditDecision,
   getMemoryStore,
   type MemoryCompactionPriorRecord,
   type MemoryCompactionWatermark,
-  type MemoryConsolidationSource,
   type MemoryFunnelStats,
   type MemoryStore,
   MemoryTextGuard,
@@ -114,8 +113,194 @@ type CompactionSessionStoreView = SqliteExecutorTarget & {
   transaction<T>(fn: () => T, mode?: "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE" | "BEGIN"): T;
   getTopic(topicId: string): CompactionTopicRecord | null;
   listTopics(): readonly CompactionTopicRecord[];
-  readonly consolidation: MemoryConsolidationSource;
 };
+
+export const IDLE_MS = 30 * 60_000;
+export const DAILY_CONSOLIDATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const MIN_DELAY_MS = 5_000;
+const BACKOFF_BASE_MS = 60_000;
+const BACKOFF_MAX_MS = 3_600_000;
+
+type ConsolidationRunOptions = {
+  readonly force?: boolean | undefined;
+  readonly topicId?: string | undefined;
+};
+
+export interface ConsolidationCycle<T> {
+  readonly status: MemoryConsolidationStatus;
+  readonly lint: readonly T[];
+  readonly afterLint: readonly T[];
+}
+
+function createConsolidationTrigger<T>(deps: {
+  readonly db: SqliteDatabase;
+  readonly events: DeskEventBus;
+  readonly clock: Clock;
+  readonly idleMs?: number | undefined;
+  readonly runGuarded: (label: string, fn: () => Promise<unknown>) => void;
+  readonly isClosed: () => boolean;
+  readonly busy: () => boolean;
+  readonly consolidate: (signal: AbortSignal, topicId?: string) => Promise<ConsolidationCycle<T>>;
+}) {
+  const { clock, db } = deps;
+  const idleMs = deps.idleMs ?? IDLE_MS;
+  let timer: UnrefTimer | undefined;
+  let running: AbortController | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let closed = false;
+  const stopped = () => closed || deps.isClosed();
+  function state() {
+    const row = stmt(db, "SELECT * FROM memory_consolidation_state WHERE id=1").get();
+    return {
+      activity: Number(row?.last_activity_ms ?? clock.nowMs()),
+      lastLint: row?.last_lint_ms == null ? null : Number(row.last_lint_ms),
+      failures: Number(row?.failures ?? 0),
+      retryAt: Number(row?.retry_at_ms ?? 0),
+    };
+  }
+  function initialize() {
+    stmt(
+      db,
+      "INSERT OR IGNORE INTO memory_consolidation_state(id,last_activity_ms) VALUES(1,?)",
+    ).run(clock.nowMs());
+  }
+  function backOff() {
+    const failures = state().failures;
+    const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(failures, 6));
+    stmt(
+      db,
+      "UPDATE memory_consolidation_state SET failures=failures+1,retry_at_ms=? WHERE id=1",
+    ).run(clock.nowMs() + delay);
+  }
+  function clear() {
+    timer?.clear();
+    timer = undefined;
+  }
+  function dueAt() {
+    const s = state();
+    return Math.max(
+      s.activity + idleMs,
+      s.retryAt,
+      s.lastLint === null ? 0 : s.lastLint + DAILY_CONSOLIDATION_INTERVAL_MS,
+    );
+  }
+  function arm() {
+    clear();
+    if (!unsubscribe || stopped() || running) return;
+    timer = clock.timer(
+      () => {
+        timer = undefined;
+        if (stopped() || deps.busy()) return;
+        if (clock.nowMs() < dueAt()) {
+          arm();
+          return;
+        }
+        deps.runGuarded("idle_memory_consolidation", () => run({}, true));
+      },
+      Math.min(2_147_483_647, Math.max(MIN_DELAY_MS, dueAt() - clock.nowMs())),
+    );
+  }
+  function activity() {
+    if (stopped()) return;
+    clear();
+    running?.abort();
+    stmt(db, "UPDATE memory_consolidation_state SET last_activity_ms=? WHERE id=1").run(
+      clock.nowMs(),
+    );
+    arm();
+  }
+  function subscribe() {
+    return deps.events.subscribe((frame) => {
+      switch (frame.event) {
+        case "desk.run_started":
+        case "desk.run_finished":
+          activity();
+          break;
+        case "desk.updated":
+          if (frame.data.reason !== "memory_updated" && frame.data.reason !== "schedule_updated")
+            activity();
+          break;
+      }
+    });
+  }
+  async function run(
+    options: ConsolidationRunOptions = {},
+    automatic = false,
+  ): Promise<ConsolidationCycle<T>> {
+    const skip = (status: MemoryConsolidationStatus): ConsolidationCycle<T> => ({
+      status,
+      lint: [],
+      afterLint: [],
+    });
+    if (stopped()) return skip("coordinator_closed");
+    if (running) return skip("consolidation_running");
+    if (deps.busy()) return skip("foreground_activity");
+    initialize();
+    const now = clock.nowMs(),
+      s = state();
+    if (!options.force) {
+      if (s.lastLint !== null && now < s.lastLint + DAILY_CONSOLIDATION_INTERVAL_MS)
+        return skip("already_linted");
+      if (now < s.retryAt) return skip("model_backoff");
+      if (automatic && now < s.activity + idleMs) {
+        arm();
+        return skip("foreground_activity");
+      }
+    }
+    clear();
+    let reschedule = true;
+    const controller = new AbortController();
+    running = controller;
+    const release = unsubscribe ? undefined : subscribe();
+    try {
+      const cycle = await deps.consolidate(controller.signal, options.topicId);
+      if (stopped()) return { ...cycle, status: "coordinator_closed" };
+      if (controller.signal.aborted || deps.busy())
+        return { ...cycle, status: "foreground_activity" };
+      if (cycle.status === "completed") {
+        reschedule = Boolean(options.topicId);
+        if (!options.topicId) {
+          const lintAt = cycle.lint.length || cycle.afterLint.length ? clock.nowMs() : s.lastLint;
+          stmt(
+            db,
+            "UPDATE memory_consolidation_state SET last_lint_ms=?, failures=0,retry_at_ms=NULL WHERE id=1",
+          ).run(lintAt);
+        }
+      } else if (cycle.status === "distill_failed") backOff();
+      return cycle;
+    } catch (error) {
+      if (stopped()) return skip("coordinator_closed");
+      if (controller.signal.aborted) return skip("foreground_activity");
+      backOff();
+      throw error;
+    } finally {
+      running = undefined;
+      release?.();
+      if (reschedule) arm();
+    }
+  }
+  return {
+    start() {
+      if (stopped() || unsubscribe) return;
+      initialize();
+      unsubscribe = subscribe();
+      arm();
+    },
+    stop() {
+      closed = true;
+      clear();
+      unsubscribe?.();
+      unsubscribe = undefined;
+      running?.abort();
+    },
+    notifyInferenceChange() {
+      if (stopped()) return;
+      running?.abort();
+      arm();
+    },
+    runConsolidationNow: (options?: ConsolidationRunOptions) => run(options),
+  };
+}
 
 const MAX_COMPACTION_NEW_ITEMS_PER_BATCH = 2;
 const MAX_COMPACTION_PARSE_RETRIES = 2;
@@ -1515,11 +1700,10 @@ export function createMemoryCompactionRunner(
 ) {
   const { store, events, globalMemoryDir, driver } = deps;
   const memory = deps.memory ?? getMemoryStore(store);
-  const source = store.consolidation;
   const db = memory.executor.db;
   const mirrorDeps = { store, globalMemoryDir };
   const clock = options.clock ?? systemClock;
-  const busy = () => source.hasForeground() || Boolean(deps.otherInferenceRunning?.());
+  const busy = () => memory.hasForegroundActivity() || Boolean(deps.otherInferenceRunning?.());
   const scopeInfo = (topicId: string | null) =>
     topicId === null
       ? { title: "秘书全局会话", workspacePath: null, archivedAt: null }
@@ -1534,8 +1718,8 @@ export function createMemoryCompactionRunner(
       const topic = scopeInfo(topicId);
       if (!topic) return { executed: false as const, reason: "topic_not_found" as const };
       if (topic.archivedAt) return { executed: false as const, reason: "topic_archived" as const };
-      const { watermark: from, unmergedSlices } = memory.reconcileWatermark(topicId, source);
-      const ledger = source.settledLedger(topicId, clock.nowMs());
+      const { watermark: from, unmergedSlices } = memory.reconcileWatermark(topicId);
+      const ledger = memory.settledLedger(topicId, clock.nowMs());
       const ownLedger = ledger.filter((e) => topicId === null || e.threadId !== "secretary");
       const throughLedger = ownLedger.reduce((seq, e) => Math.max(e.seq, seq), from.ledgerSeq);
       const turns = stage === "lint" ? selectTurns(unmergedSlices) : [];
@@ -1650,9 +1834,9 @@ export function createMemoryCompactionRunner(
       if (topic.workspacePath !== prepared.workspacePath)
         return { executed: false, reason: "workspace_changed" };
       if (signal.aborted || busy()) return { executed: false, reason: "foreground_activity" };
-      const { watermark, unmergedSlices } = memory.reconcileWatermark(topicId, source);
+      const { watermark, unmergedSlices } = memory.reconcileWatermark(topicId);
       const records = memory.listAllActiveForCompaction(topicId);
-      const ledger = source.settledLedger(topicId, clock.nowMs());
+      const ledger = memory.settledLedger(topicId, clock.nowMs());
       if (
         prepared.dirtyFiles.some((f) => {
           const current = inspectWorkspaceMemoryFileState(topic.workspacePath, f.relPath);

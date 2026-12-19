@@ -4,6 +4,7 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { deskActions } from "../../shared/http.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
+import { checkpointText } from "../http/openai-stream-fixture.js";
 import { createTurnProject, createTurnService } from "../http/turn-service-fixture.js";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
@@ -13,7 +14,6 @@ import {
   createTopicCapabilityRegistry,
   defineToolSet,
 } from "../tools/tool-core.js";
-import { checkpointText } from "./checkpoint-fixture.js";
 import { SessionCompaction } from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,

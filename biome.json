@@ -1,11 +1,22 @@
 {
-  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "formatter": { "indentStyle": "space", "lineWidth": 100 },
-  "files": { "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"] },
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  },
+  "files": {
+    "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"]
+  },
   "linter": {
     "enabled": true,
     "rules": {
-      "performance": { "noBarrelFile": "error" },
+      "performance": {
+        "noBarrelFile": "error"
+      },
       "suspicious": {
         "noImportCycles": "error",
         "noFocusedTests": "error",
@@ -30,11 +41,26 @@
                 "property": "vi",
                 "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
               },
-              { "property": "toHaveBeenCalled", "message": "NO_PROCESS_ASSERTION" },
-              { "property": "toHaveBeenCalledTimes", "message": "NO_PROCESS_ASSERTION" },
-              { "property": "toHaveBeenCalledWith", "message": "NO_PROCESS_ASSERTION" },
-              { "property": "skipIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" },
-              { "property": "runIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" }
+              {
+                "property": "toHaveBeenCalled",
+                "message": "NO_PROCESS_ASSERTION"
+              },
+              {
+                "property": "toHaveBeenCalledTimes",
+                "message": "NO_PROCESS_ASSERTION"
+              },
+              {
+                "property": "toHaveBeenCalledWith",
+                "message": "NO_PROCESS_ASSERTION"
+              },
+              {
+                "property": "skipIf",
+                "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+              },
+              {
+                "property": "runIf",
+                "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+              }
             ]
           }
         }
@@ -71,6 +97,21 @@
                 "group": ["vitest"],
                 "importNamePattern": "vitest",
                 "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+              },
+              {
+                "group": ["**/quickjs-worker*"],
+                "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+              },
+              {
+                "group": [
+                  "**/workspace/**/*fixture*",
+                  "**/tools/**/*fixture*",
+                  "**/memory/**/*fixture*",
+                  "**/session/**/*fixture*",
+                  "**/workflow/**/*fixture*",
+                  "**/schedule/**/*fixture*"
+                ],
+                "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
               }
             ]
           }
@@ -129,6 +170,21 @@
                   {
                     "group": ["node:*", "node:*/**", "**/server/**", "**/web/**"],
                     "message": "SHARED_ISOLATION — src/shared/ is platform-neutral. Move Node/server logic to src/server/ and browser logic to src/web/."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -145,7 +201,9 @@
               }
             }
           },
-          "correctness": { "noNodejsModules": "error" }
+          "correctness": {
+            "noNodejsModules": "error"
+          }
         }
       }
     },
@@ -214,6 +272,21 @@
                   {
                     "group": ["**"],
                     "message": "SERVER_LAYOUT — Keep code inside an assigned src/server/ domain. Put runtime wiring in src/server/http/ and shared contracts in src/shared/."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -285,6 +358,21 @@
                       "**/http/**"
                     ],
                     "message": "INFRA_ISOLATION — src/server/infra/ cannot depend on workspace, tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -354,6 +442,21 @@
                       "**/http/**"
                     ],
                     "message": "WORKSPACE_ISOLATION — src/server/workspace/ cannot depend on tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -422,6 +525,21 @@
                       "**/http/**"
                     ],
                     "message": "TOOLS_ISOLATION — src/server/tools/ cannot depend on memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -490,6 +608,21 @@
                       "**/http/**"
                     ],
                     "message": "MEMORY_ISOLATION — src/server/memory/ cannot depend on tools, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -552,6 +685,21 @@
                   {
                     "group": ["**/workflow/**", "**/schedule/**", "**/http/**"],
                     "message": "SESSION_ISOLATION — src/server/session/ cannot depend on workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -614,6 +762,21 @@
                   {
                     "group": ["**/schedule/**", "**/http/**"],
                     "message": "WORKFLOW_ISOLATION — src/server/workflow/ cannot depend on schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -676,6 +839,21 @@
                   {
                     "group": ["**/workflow/**", "**/http/**"],
                     "message": "SCHEDULE_ISOLATION — src/server/schedule/ cannot depend on workflow, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -734,6 +912,21 @@
                   {
                     "group": ["**/web/**"],
                     "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -744,7 +937,13 @@
     },
     {
       "includes": ["src/web/**"],
-      "linter": { "rules": { "a11y": { "noSvgWithoutTitle": "off" } } }
+      "linter": {
+        "rules": {
+          "a11y": {
+            "noSvgWithoutTitle": "off"
+          }
+        }
+      }
     },
     {
       "includes": ["src/web/dom-test-fixture.ts"],
@@ -778,6 +977,21 @@
                   {
                     "group": ["node:*", "node:*/**", "**/server/**"],
                     "message": "WEB_ISOLATION — Browser code cannot load Node or server modules. Use src/shared/ contracts and call HTTP through src/web/stores/."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -794,7 +1008,9 @@
               }
             }
           },
-          "correctness": { "noNodejsModules": "error" }
+          "correctness": {
+            "noNodejsModules": "error"
+          }
         }
       }
     },
@@ -848,6 +1064,21 @@
                   {
                     "group": ["node:*", "node:*/**", "**/server/**"],
                     "message": "WEB_ISOLATION — Browser code cannot load Node or server modules. Use src/shared/ contracts and call HTTP through src/web/stores/."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -864,7 +1095,9 @@
               }
             }
           },
-          "correctness": { "noNodejsModules": "error" }
+          "correctness": {
+            "noNodejsModules": "error"
+          }
         }
       }
     },
@@ -900,6 +1133,21 @@
                   {
                     "group": ["../src/**", "../../src/**", "../../../src/**", "**/src/**"],
                     "message": "OUTER_VERIFY_BOUNDARY"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }
@@ -948,6 +1196,21 @@
                   {
                     "group": ["**/sqlite-executor*"],
                     "message": "TEST_PUBLIC_SEAM_ONLY — 上层与前端测试禁止直接导入 sqlite-executor 裸写数据库表；请通过 createTurnService / createDeskFixture / deskActions 公开协议构造测试状态。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
                   }
                 ]
               }

@@ -29,7 +29,11 @@ import {
   resolveLlmStreamRetryPolicyFromEnv,
   wrapStreamFnWithTransientRetry,
 } from "../infra/llm-stream-retry.js";
-import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "../infra/model-config.js";
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  reasoningEffort,
+  resolveModelConfig,
+} from "../infra/model-config.js";
 import {
   DESK_STEER_CLOSE_TAG,
   DESK_STEER_OPEN_TAG,
@@ -46,6 +50,7 @@ import {
   type MemoryCompactionDistillResult,
   MemoryCompactionPrompt,
 } from "../memory/memory-compaction.js";
+import { createPtcDispatcher, type PtcEvents, ptcStoreKeysBlock } from "../tools/run-code.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
@@ -66,10 +71,11 @@ import {
   type WebCapabilityProvider,
   type WebCapabilityProviderOptions,
 } from "../tools/web-tools.js";
-import { reasoningEffort } from "./compact-context.js";
-import { resolveCompactionBudget } from "./context-footprint.js";
-import { createPtcDispatcher, type PtcEvents, ptcStoreKeysBlock } from "./ptc-dispatch.js";
-import type { CompactionFrame, SessionCompaction } from "./session-compaction.js";
+import {
+  type CompactionFrame,
+  resolveCompactionBudget,
+  type SessionCompaction,
+} from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,

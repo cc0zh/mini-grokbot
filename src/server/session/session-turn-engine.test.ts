@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { httpEndpoints } from "../../shared/http.js";
 import {
+  checkpointText,
   modelTransport,
   sseText,
   sseToolCall,
@@ -20,7 +21,6 @@ import {
 } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
-import { checkpointText } from "./checkpoint-fixture.js";
 
 function gate() {
   let release!: () => void;

@@ -1,7 +1,7 @@
 import { CONTROL_TOOLS } from "./control-tools.js";
 import { PROJECT_EXEC_TOOLS } from "./project-exec.js";
 import { PROJECT_FILE_TOOLS } from "./project-file-tools.js";
-import { runCodeTool } from "./ptc/run-code-tool.js";
+import { runCodeTool } from "./run-code.js";
 import { type DefinedTool, defineToolSet } from "./tool-core.js";
 import { WEB_TOOLS } from "./web-tools.js";
 import { WORKER_SESSION_TOOLS } from "./worker-session-tools.js";

@@ -3,9 +3,14 @@ import path from "node:path";
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { checkpointText } from "../session/checkpoint-fixture.js";
 import { sessionEnvironment } from "../session/session-policies.js";
-import { readWireMsgText, sseText, sseToolCall, type WireReq } from "./openai-stream-fixture.js";
+import {
+  checkpointText,
+  readWireMsgText,
+  sseText,
+  sseToolCall,
+  type WireReq,
+} from "./openai-stream-fixture.js";
 import { resolveServerConfig } from "./server-config.js";
 import { createService } from "./service.js";
 import { createTurnTempDir, waitForDesk } from "./turn-service-fixture.js";

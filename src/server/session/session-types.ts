@@ -16,14 +16,17 @@ import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
   DeskBlockedToolAttempt,
   Message,
+  PtcStorePort,
   RawLlmUsage,
   TaskLifecycleMode,
   TaskTodo,
   Topic,
+  TranscriptPagingPort,
   VerificationStatus,
   WorkerReceipt,
   WorkerSession,
   WorkerState,
+  WorkingStatePort,
 } from "../../shared/session-protocol.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { DeskQueuedUpdate, MemorySummaryItem } from "../infra/prompt-xml.js";
@@ -33,10 +36,7 @@ import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionDistillResult,
 } from "../memory/memory-compaction.js";
-import type { PtcStorePort } from "../tools/ptc/contracts.js";
 import type { TypedToolHandlerMap } from "../tools/tool-core.js";
-import type { TranscriptPagingPort } from "../tools/transcript-paging.js";
-import type { WorkingStatePort } from "../tools/working-state-port.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
