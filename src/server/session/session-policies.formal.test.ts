@@ -42,16 +42,16 @@ describe("session policy invariants", () => {
     }
   });
 
-  it("enforces CompactionPolicy 120K roll threshold, 20K tail cut on user boundaries, and native toolResult pairing", () => {
-    expect(CompactionPolicy.DEFAULT_SESSION_ROLL_TOKENS).toBe(120_000);
+  it("enforces the soft threshold with a capped output reserve, 20K tail cut on user boundaries, and native toolResult pairing", () => {
+    expect(CompactionPolicy.DEFAULT_SESSION_ROLL_TOKENS).toBe(153_969);
     expect(CompactionPolicy.DEFAULT_KEEP_RECENT_TOKENS).toBe(20_000);
 
-    expect(CompactionPolicy.resolveEffectiveRollThreshold({ contextWindow: 64_000 })).toBe(51_200);
+    expect(CompactionPolicy.resolveEffectiveRollThreshold({ contextWindow: 64_000 })).toBe(28_800);
     expect(
       CompactionPolicy.resolveEffectiveRollThreshold({
         contextWindow: 200_000,
       }),
-    ).toBe(120_000);
+    ).toBe(110_169);
     expect(
       CompactionPolicy.resolveEffectiveRollThreshold({
         configuredThreshold: 80_000,
@@ -59,8 +59,8 @@ describe("session policy invariants", () => {
       }),
     ).toBe(80_000);
 
-    expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 119_999 })).toBe(false);
-    expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 120_000 })).toBe(true);
+    expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 153_969 })).toBe(false);
+    expect(CompactionPolicy.shouldRollHandoff({ estimatedTokens: 153_970 })).toBe(true);
     expect(
       CompactionPolicy.shouldRollHandoff({
         estimatedTokens: 100,

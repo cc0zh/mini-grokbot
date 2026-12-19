@@ -45,6 +45,9 @@ describe("transport createService end-to-end orchestration invariants", () => {
     const llmFetch: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
       const bodyRaw = await request.text();
+      if (bodyRaw.includes("<context-compaction>")) {
+        return sseText(JSON.stringify({ summary: "已完成 #1。", ledger_delta: [] }));
+      }
       const sessionHdr = request.headers.get("x-magpie-session");
       if (sessionHdr === "desk:secretary") {
         secCallNum += 1;
@@ -165,7 +168,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
     expect(workerId.length).toBeGreaterThan(0);
 
     // Force session handoff compaction and verify active rule + modified file anchor survive in summary
-    const handoff = svc.desk.handoffSession({
+    const handoff = await svc.desk.handoffSession({
       threadId: workerId,
       reason: "unit_compaction_check",
     });

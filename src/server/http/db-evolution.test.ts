@@ -134,7 +134,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
 
         const rows = invDb
           .prepare(
-            "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'memory_items_fts*' ORDER BY name",
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'memory_items_fts*' AND name NOT GLOB 'messages_fts*' ORDER BY name",
           )
           .all() as Array<{ name: string; sql: string }>;
         expect(rows.length).toBeGreaterThanOrEqual(10);
@@ -148,6 +148,8 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           "threads",
           "runs",
           "messages",
+          "working_state_entries",
+          "working_state_events",
           "session_mailbox",
           "worker_ask_relays",
           "attention_items",
@@ -161,6 +163,9 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
             .get(table) as { sql?: string } | undefined;
           expect(info?.sql).toContain("STRICT");
         }
+        expect(
+          invDb.prepare("SELECT sql FROM sqlite_schema WHERE name = 'messages_fts'").get()?.sql,
+        ).toMatch(/USING fts5/i);
 
         for (const absentTable of [
           "bots",

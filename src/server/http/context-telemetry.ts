@@ -10,7 +10,8 @@ import type { Message } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { CAPABILITY_PACK_CATALOG } from "../infra/agent-catalog.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../infra/model-config.js";
-import { CompactionPolicy } from "../session/session-policies.js";
+import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import { type CompactionBudget, resolveCompactionBudget } from "../session/context-footprint.js";
 import {
   assemblePromptEnvelope,
   PromptSegments,
@@ -222,6 +223,7 @@ function finalizeRoleMetrics(input: {
 function computeDispatcherMetrics(
   data: RawDispatcherContextData,
   contextWindow: number,
+  budget: CompactionBudget,
   registry: TopicCapabilityRegistry,
   toolById: ReadonlyMap<string, DefinedTool>,
 ) {
@@ -236,6 +238,7 @@ function computeDispatcherMetrics(
   const situationXml = situationRendered.xml;
   const roleLabels = { user: "user", assistant: "secretary" };
   const { hardRulesXml, handoffXml, trimmed } = assemblePromptEnvelope({
+    previewReserve: budget.outputReserveTokens,
     systemPrompt,
     tools: toolBreakdown.toolPayloads,
     hardRules: data.hardRules,
@@ -327,6 +330,7 @@ function computeDispatcherMetrics(
 function computeWorkerMetrics(
   data: RawWorkerContextData,
   contextWindow: number,
+  budget: CompactionBudget,
   registry: TopicCapabilityRegistry,
   toolById: ReadonlyMap<string, DefinedTool>,
 ) {
@@ -345,7 +349,9 @@ function computeWorkerMetrics(
   );
   const checkpointsXml = PromptSegments.formatRecentCheckpointsXml(data.recentCheckpoints);
   const roleLabels = { user: "user", assistant: "worker" };
-  const { hardRulesXml, trimmed } = assemblePromptEnvelope({
+  const { hardRulesXml, handoffXml, trimmed } = assemblePromptEnvelope({
+    previewReserve: budget.outputReserveTokens,
+    handoffSummary: data.worker.handoffSummary,
     systemPrompt,
     tools: toolBreakdown.toolPayloads,
     hardRules: data.hardRules,
@@ -364,6 +370,7 @@ function computeWorkerMetrics(
     userLabel: "指令与输入",
     botLabel: "执行记录与结论",
     trackDeskUpdates: false,
+    handoffXml,
   });
   const systemPromptTokens = estimateTextTokens(systemPrompt);
   const rulesTokens = hardRulesXml ? estimateTextTokens(hardRulesXml) : 0;
@@ -390,7 +397,7 @@ function computeWorkerMetrics(
 
   return finalizeRoleMetrics({
     roleLabel: `执行 · ${data.worker.name}`,
-    rollThresholdTokens: null,
+    rollThresholdTokens: budget.softLine,
     historyIncluded: trimmed.historyIncluded,
     historyOmitted: trimmed.historyOmitted,
     hasActiveRun: data.hasActiveRun,
@@ -445,13 +452,14 @@ function computePeerEntry(
   peer: RawSessionContextData,
   currentThreadId: string,
   contextWindow: number,
+  budget: CompactionBudget,
   registry: TopicCapabilityRegistry,
   toolById: ReadonlyMap<string, DefinedTool>,
 ): ContextPeerSession {
   const usedTokens =
     peer.kind === "dispatcher"
-      ? computeDispatcherMetrics(peer, contextWindow, registry, toolById).usedTokens
-      : computeWorkerMetrics(peer, contextWindow, registry, toolById).usedTokens;
+      ? computeDispatcherMetrics(peer, contextWindow, budget, registry, toolById).usedTokens
+      : computeWorkerMetrics(peer, contextWindow, budget, registry, toolById).usedTokens;
   return {
     threadId: peer.threadId,
     name: peer.name,
@@ -473,18 +481,23 @@ export function buildContextWindowTelemetry(input: {
   tools?: readonly DefinedTool[] | undefined;
 }): DeskContextTelemetry {
   const contextWindow = resolveContextWindow(input.env);
+  const budget = resolveCompactionBudget(
+    contextWindow,
+    parsePositiveIntEnv(input.env.OPENAI_MAX_TOKENS),
+    input.env,
+  );
   const modelId = input.env.OPENAI_MODEL?.trim() || null;
   const { current, peers } = input.collected;
   const toolById = new Map((input.tools ?? []).map((t) => [t.descriptor.id, t]));
   const metrics =
     current.kind === "dispatcher"
-      ? computeDispatcherMetrics(current, contextWindow, input.capabilityRegistry, toolById)
-      : computeWorkerMetrics(current, contextWindow, input.capabilityRegistry, toolById);
+      ? computeDispatcherMetrics(current, contextWindow, budget, input.capabilityRegistry, toolById)
+      : computeWorkerMetrics(current, contextWindow, budget, input.capabilityRegistry, toolById);
   return deskContextTelemetrySchema.parse({
     modelId,
     roleLabel: metrics.roleLabel,
     contextWindow,
-    outputReserveTokens: CompactionPolicy.OUTPUT_RESERVE_TOKENS,
+    outputReserveTokens: budget.outputReserveTokens,
     usedTokens: metrics.usedTokens,
     remainingTokens: Math.max(0, contextWindow - metrics.usedTokens),
     cachedPrefixTokens: metrics.cachedPrefixTokens,
@@ -494,7 +507,14 @@ export function buildContextWindowTelemetry(input: {
     rollThresholdTokens: metrics.rollThresholdTokens,
     segments: metrics.segments,
     peerSessions: peers.map((peer) =>
-      computePeerEntry(peer, current.threadId, contextWindow, input.capabilityRegistry, toolById),
+      computePeerEntry(
+        peer,
+        current.threadId,
+        contextWindow,
+        budget,
+        input.capabilityRegistry,
+        toolById,
+      ),
     ),
   });
 }

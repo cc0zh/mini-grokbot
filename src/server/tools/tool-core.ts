@@ -22,6 +22,7 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
 } from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
+import type { TranscriptPagingPort } from "./transcript-paging.js";
 
 export interface TodoWriteInput {
   todos: Array<{
@@ -594,6 +595,7 @@ export function truncateToolOutputText(
 }
 
 export interface ToolContext {
+  transcript?: TranscriptPagingPort;
   topicId?: string | null;
   workspacePath?: string | null;
   executionRootDir?: string | null;

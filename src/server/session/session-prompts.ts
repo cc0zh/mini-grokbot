@@ -1,5 +1,5 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
+  Message as AgentMessage,
   AssistantMessage,
   ImageContent,
   TextContent,
@@ -9,19 +9,14 @@ import type {
   UserMessage,
 } from "@earendil-works/pi-ai";
 import { ATTACHMENT_TAG_SOURCE, MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
-import type { AttentionItem } from "../../shared/attention-protocol.js";
-import type { SessionHandoffResult } from "../../shared/http.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
 import {
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
   type Message,
-  type SessionKind,
 } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
-import type { DeskEventBus } from "../infra/desk-events.js";
-import { isFileTargetTool, isTreeHashExecTool } from "../infra/exec-argv.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import {
   DESK_UPDATES_CLOSE_TAG,
@@ -32,19 +27,16 @@ import {
   type MemorySummaryItem,
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
-import type { MemoryStore } from "../memory/memory.js";
 import type { ToolDescriptor } from "../tools/tool-core.js";
-import { AttentionPolicy, CompactionPolicy, DispatchPolicy } from "./session-policies.js";
+import { CompactionPolicy } from "./session-policies.js";
 import {
   type DiscoveredSkillMeta,
   expandLeadingSkillsForPrompt,
   SkillPolicy,
 } from "./session-skills.js";
-import { isMessageExcludedByRewind, type SessionStore } from "./session-store.js";
 import type {
   DeskSituationSnapshot,
   HistoryModelMeta,
-  SessionEnvironment,
   StaleReadNotice,
   ToolReceiptReplayRow,
   PromptVisionLookup as VisionHydrationOptions,
@@ -281,6 +273,7 @@ function buildSituationXml(situation: DeskSituationSnapshot): {
 }
 
 export const PromptSegments = Object.freeze({
+  formatHandoffAnchorXml,
   isDeskUpdateMessage,
   formatHistoryMessageLine,
   formatMemoryIndexXml,
@@ -363,42 +356,11 @@ function formatDeskUpdateEntryXml(u: DeskUpdateFormatItem): string {
   return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyLines.join("\n"))}\n  </update>`;
 }
 
-function extractTagLines(text: string, tag: "read-files" | "modified-files"): string[] {
-  const re = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "gi");
-  const out: string[] = [];
-  let match: RegExpExecArray | null = re.exec(text);
-  while (match) {
-    for (const raw of (match[1] ?? "").split(/\r?\n/)) {
-      const cleaned = raw.replace(/^\s*[-*]\s*/, "").trim();
-      if (cleaned) out.push(cleaned);
-    }
-    match = re.exec(text);
-  }
-  return [...new Set(out)];
-}
-
 function formatHandoffAnchorXml(rawSummary: string | null | undefined): string {
-  const trimmed = rawSummary?.trim() ?? "";
-  if (!trimmed) return "";
-  const readFiles = extractTagLines(trimmed, "read-files");
-  const modifiedFiles = extractTagLines(trimmed, "modified-files");
-  const prose = trimmed
-    .replace(/<read-files>[\s\S]*?<\/read-files>/gi, "")
-    .replace(/<modified-files>[\s\S]*?<\/modified-files>/gi, "")
-    .trim();
-  const blocks: string[] = [];
-  if (prose) blocks.push(escapePromptData(prose));
-  if (readFiles.length > 0) {
-    blocks.push(
-      `<read-files>\n${readFiles.map((f) => `- ${escapePromptData(f)}`).join("\n")}\n</read-files>`,
-    );
-  }
-  if (modifiedFiles.length > 0) {
-    blocks.push(
-      `<modified-files>\n${modifiedFiles.map((f) => `- ${escapePromptData(f)}`).join("\n")}\n</modified-files>`,
-    );
-  }
-  return `<handoff-summary>\n${blocks.join("\n")}\n</handoff-summary>`;
+  const value = rawSummary?.trim() ?? "";
+  if (!value || value.startsWith("<handoff-summary>")) return value;
+  // Read legacy rows safely until the next checkpoint replaces their boundary.
+  return `<handoff-summary>\n${escapePromptData(value)}\n</handoff-summary>`;
 }
 
 const ZERO_USAGE: Usage = {
@@ -629,7 +591,7 @@ function makeUserMsg(
   };
 }
 
-function buildNativeHistoryMessages(input: {
+export function buildNativeHistoryMessages(input: {
   stablePrefix: string;
   handoffAnchor?: string;
   retainedMessages: readonly Message[];
@@ -646,11 +608,10 @@ function buildNativeHistoryMessages(input: {
     const prev = out.at(-1);
     if (prev && prev.role === role) {
       if (prev.role === "user") {
-        const prevText =
-          typeof prev.content === "string"
-            ? prev.content
-            : prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
-        out[out.length - 1] = makeUserMsg(`${prevText}\n\n${text}`, prev.timestamp, input.vision);
+        // Keep the acknowledgement at the end of an interrupted user turn stable
+        // when another user message is appended.
+        out.push(makeAssistantMsg("收到。", prev.timestamp, modelMeta));
+        out.push(makeUserMsg(text, timestamp, input.vision));
       } else if (prev.role === "assistant" && !prev.content.some((p) => p.type === "toolCall")) {
         const prevText = prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
         out[out.length - 1] = makeAssistantMsg(`${prevText}\n\n${text}`, prev.timestamp, modelMeta);
@@ -667,11 +628,13 @@ function buildNativeHistoryMessages(input: {
   };
 
   if (input.stablePrefix) {
-    pushMessage("user", input.stablePrefix, 0);
+    out.push(makeUserMsg(input.stablePrefix, 0));
     pushMessage("assistant", "已确认规则与上下文。", 0);
   }
   if (input.handoffAnchor) {
-    pushMessage("user", input.handoffAnchor, 0);
+    // Attachment IDs in a summary are references. Hydrating them here would
+    // pull old media back into the request immediately after compaction.
+    out.push(makeUserMsg(input.handoffAnchor, 0));
     pushMessage("assistant", "已确认前序交接摘要。", 0);
   }
   if (input.omittedCount > 0) {
@@ -871,6 +834,8 @@ interface PromptEnvelopeSpec {
   readonly tailBlocks: readonly string[];
   readonly replayReceipts?: readonly ToolReceiptReplayRow[];
   readonly contextWindow: number;
+  readonly stablePrefix?: string | undefined;
+  readonly previewReserve?: number;
   readonly historyTokenBudgetOverride?: number;
   readonly model?: HistoryModelMeta;
   readonly vision?: VisionHydrationOptions;
@@ -900,10 +865,15 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
   const memoryIndexXml = spec.memoryIndexXml?.trim() ?? "";
   const availableSkillsXml = spec.availableSkillsXml?.trim() ?? "";
   const handoffXml = formatHandoffAnchorXml(spec.handoffSummary);
-  const stablePrefix = [hardRulesXml, memoryIndexXml, availableSkillsXml]
+  const currentPrefix = [hardRulesXml, memoryIndexXml, availableSkillsXml]
     .filter(Boolean)
     .join("\n");
-  const promptMessage = spec.tailBlocks.filter(Boolean).join("\n");
+  const stablePrefix = spec.stablePrefix ?? currentPrefix;
+  const delta =
+    stablePrefix === currentPrefix
+      ? ""
+      : `<current-rules-and-catalog replaces="frozen">\n${currentPrefix}\n</current-rules-and-catalog>`;
+  const promptMessage = [delta, ...spec.tailBlocks].filter(Boolean).join("\n");
   const baseEnvelope = [
     stablePrefix,
     handoffXml,
@@ -931,6 +901,7 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
   const budgetTokens = CompactionPolicy.computeHistoryBudgetTokens({
     contextWindow: spec.contextWindow,
     baseOverheadTokens,
+    ...(spec.previewReserve !== undefined ? { outputReserveTokens: spec.previewReserve } : {}),
     ...(spec.historyTokenBudgetOverride !== undefined
       ? { overrideTokens: spec.historyTokenBudgetOverride }
       : {}),
@@ -939,7 +910,11 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
   const trimmed = trimThreadHistory({
     messages: spec.history,
     roleLabels: spec.roleLabels,
-    budgetTokens,
+    // The coordinator must see every active message before choosing a cut.
+    budgetTokens:
+      spec.previewReserve !== undefined
+        ? budgetTokens
+        : (spec.historyTokenBudgetOverride ?? Number.MAX_SAFE_INTEGER),
   });
 
   const historyMessages = buildNativeHistoryMessages({
@@ -1005,10 +980,12 @@ export function buildSecretaryUserPrompt(input: {
   systemPrompt: string;
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
+  stablePrefix?: string | undefined;
   historyTokenBudgetOverride?: number;
   model?: HistoryModelMeta;
   vision?: VisionHydrationOptions;
 }): {
+  stablePrefix: string;
   userPrompt: string;
   historyMessages: AgentMessage[];
   promptMessage: string;
@@ -1039,6 +1016,7 @@ export function buildSecretaryUserPrompt(input: {
     : `<request>${escapePromptData(expanded.displayText)}</request>`;
 
   const envelope = assemblePromptEnvelope({
+    stablePrefix: input.stablePrefix,
     systemPrompt: input.systemPrompt,
     tools: input.tools,
     ...(input.hardRules ? { hardRules: input.hardRules } : {}),
@@ -1057,6 +1035,7 @@ export function buildSecretaryUserPrompt(input: {
   });
 
   return {
+    stablePrefix: envelope.stablePrefix,
     userPrompt: envelope.userPrompt,
     historyMessages: envelope.historyMessages,
     promptMessage: envelope.promptMessage,
@@ -1101,10 +1080,12 @@ export function buildWorkerUserPrompt(input: {
   systemPrompt: string;
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
+  stablePrefix?: string | undefined;
   historyTokenBudgetOverride?: number;
   model?: HistoryModelMeta;
   vision?: VisionHydrationOptions;
 }): {
+  stablePrefix: string;
   userPrompt: string;
   historyMessages: AgentMessage[];
   promptMessage: string;
@@ -1137,6 +1118,7 @@ export function buildWorkerUserPrompt(input: {
   const taskSection = `<task>${escapePromptData(expanded.displayText)}</task>`;
 
   const envelope = assemblePromptEnvelope({
+    stablePrefix: input.stablePrefix,
     systemPrompt: input.systemPrompt,
     tools: input.tools,
     ...(input.hardRules ? { hardRules: input.hardRules } : {}),
@@ -1164,6 +1146,7 @@ export function buildWorkerUserPrompt(input: {
   });
 
   return {
+    stablePrefix: envelope.stablePrefix,
     userPrompt: envelope.userPrompt,
     historyMessages: envelope.historyMessages,
     promptMessage: envelope.promptMessage,
@@ -1196,525 +1179,4 @@ export function formatToolDetail(
     (typeof rec.path === "string" ? rec.path : undefined) ??
     (typeof rec.pattern === "string" ? rec.pattern : undefined);
   return typeof raw === "string" ? raw.trim().slice(0, 42) || null : null;
-}
-
-const HARD_RULES_HEADER = "【硬规矩与长期约束（必须持续遵守）】";
-const WORKSPACE_PROGRESS_HEADER = "【工作区进度锚点】";
-const MODIFIED_FILES_PREFIX = "- 已改动文件：";
-const UNRESOLVED_HEADER = "【未决事项（优先跟进）】";
-const ROLLED_COUNT_RE = /^【已滚动归档消息】累计\s*(\d+)\s*条/;
-const INLINE_CONSTRAINT_RE =
-  /(?:硬性规则|硬规矩|严禁|禁止|必须|务必|绝对不|切勿|底线|约束|原则|要求[:：]|never\b|must\b|do not\b|don't\b)/i;
-const MAX_HANDOFF_SUMMARY_CHARS = 2800;
-
-function extractInlineConstraints(messages: readonly Message[]): string[] {
-  const out: string[] = [];
-  for (const msg of messages) {
-    if (msg.author !== "user" || msg.text.trim().startsWith("<desk-updates")) continue;
-    for (const rawClause of msg.text.split(/[\r\n。！？!?]+/u)) {
-      const clause = rawClause.replace(/\s+/g, " ").trim();
-      if (clause.length < 4 || !INLINE_CONSTRAINT_RE.test(clause)) continue;
-      out.push(clause.slice(0, 120));
-    }
-  }
-  return out;
-}
-
-function parsePrevProgressLine(line: string, pinnedFiles: string[]): void {
-  if (!line.startsWith(MODIFIED_FILES_PREFIX)) return;
-  for (const item of line.slice(MODIFIED_FILES_PREFIX.length).split(",")) {
-    const trimmed = item.trim();
-    if (trimmed) pinnedFiles.push(trimmed);
-  }
-}
-
-function extractTaggedFileLines(text: string, tag: "read-files" | "modified-files"): string[] {
-  const re = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "gi");
-  const files: string[] = [];
-  let match: RegExpExecArray | null = re.exec(text);
-  while (match) {
-    for (const raw of (match[1] ?? "").split(/\r?\n/)) {
-      const cleaned = raw.replace(/^\s*[-*]\s*/, "").trim();
-      if (cleaned) files.push(cleaned);
-    }
-    match = re.exec(text);
-  }
-  return files;
-}
-
-function extractPrevHandoffMeta(prevSummary: string | null): {
-  pinnedRules: string[];
-  pinnedFiles: string[];
-  pinnedReadFiles: string[];
-  prevRolledCount: number;
-  narrative: string;
-} {
-  if (!prevSummary) {
-    return {
-      pinnedRules: [],
-      pinnedFiles: [],
-      pinnedReadFiles: [],
-      prevRolledCount: 0,
-      narrative: "",
-    };
-  }
-  const pinnedReadFiles = extractTaggedFileLines(prevSummary, "read-files");
-  const pinnedFiles = extractTaggedFileLines(prevSummary, "modified-files");
-  const body = prevSummary
-    .replace(/<read-files>[\s\S]*?<\/read-files>/gi, "")
-    .replace(/<modified-files>[\s\S]*?<\/modified-files>/gi, "");
-  const pinnedRules: string[] = [];
-  const narrativeLines: string[] = [];
-  let prevRolledCount = 0;
-  let section: "none" | "rules" | "progress" = "none";
-  for (const rawLine of body.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (line === HARD_RULES_HEADER) {
-      section = "rules";
-      continue;
-    }
-    if (line === WORKSPACE_PROGRESS_HEADER) {
-      section = "progress";
-      continue;
-    }
-    if (line.startsWith("【")) {
-      section = "none";
-      const rolledMatch = ROLLED_COUNT_RE.exec(line);
-      if (rolledMatch) {
-        prevRolledCount = Number.parseInt(rolledMatch[1] ?? "0", 10) || 0;
-        continue;
-      }
-      if (line.startsWith("【交接原因】") || line === "【自动滚动交接摘要】") {
-        continue;
-      }
-    }
-    if (section === "rules" && line.startsWith("- ")) {
-      const rule = line.slice(2).trim();
-      if (rule) pinnedRules.push(rule);
-      continue;
-    }
-    if (section === "progress" && line.startsWith("- ")) {
-      parsePrevProgressLine(line, pinnedFiles);
-      continue;
-    }
-    narrativeLines.push(line);
-  }
-  return {
-    pinnedRules,
-    pinnedFiles,
-    pinnedReadFiles,
-    prevRolledCount,
-    narrative: narrativeLines.join(" ").replace(/\s+/g, " ").trim(),
-  };
-}
-
-function buildProgressAnchorLines(
-  mergedFiles: readonly string[],
-  recentReceiptAnchors: readonly string[] | undefined,
-): string[] {
-  const lines: string[] = [];
-  if (mergedFiles.length > 0) {
-    lines.push(`${MODIFIED_FILES_PREFIX}${mergedFiles.join(", ")}`);
-  }
-  for (const anchor of (recentReceiptAnchors ?? []).slice(0, 4)) {
-    lines.push(`- 最近存根：${anchor}`);
-  }
-  return lines.length > 0 ? [WORKSPACE_PROGRESS_HEADER, ...lines] : [];
-}
-
-function buildFileTagBlocks(
-  readFiles: readonly string[],
-  modifiedFiles: readonly string[],
-): string[] {
-  const blocks: string[] = [];
-  if (readFiles.length > 0) {
-    blocks.push(`<read-files>\n${readFiles.map((f) => `- ${f}`).join("\n")}\n</read-files>`);
-  }
-  if (modifiedFiles.length > 0) {
-    blocks.push(
-      `<modified-files>\n${modifiedFiles.map((f) => `- ${f}`).join("\n")}\n</modified-files>`,
-    );
-  }
-  return blocks;
-}
-
-function buildCompactHandoffSummary(
-  messages: readonly Message[],
-  prevSummary: string | null,
-  reason?: string,
-  anchors?: {
-    openAttentions?: readonly string[];
-    activeWorkers?: readonly string[];
-    hardRules?: readonly string[];
-    readFiles?: readonly string[];
-    modifiedFiles?: readonly string[];
-    recentReceiptAnchors?: readonly string[];
-    rolledMessageCount?: number;
-  },
-): string {
-  const prevMeta = extractPrevHandoffMeta(prevSummary);
-  const inlineConstraints = extractInlineConstraints(messages);
-  const mergedRules = [
-    ...new Set([...(anchors?.hardRules ?? []), ...prevMeta.pinnedRules, ...inlineConstraints]),
-  ]
-    .map((rule) => rule.replace(/\s+/g, " ").trim().slice(0, 120))
-    .filter(Boolean)
-    .slice(0, 8);
-  const mergedFiles = [...new Set([...prevMeta.pinnedFiles, ...(anchors?.modifiedFiles ?? [])])]
-    .filter(Boolean)
-    .slice(0, 24);
-  const mergedReadFiles = [...new Set([...prevMeta.pinnedReadFiles, ...(anchors?.readFiles ?? [])])]
-    .filter(Boolean)
-    .slice(0, 32);
-  const rolledThisTurn = messages.length;
-  const totalRolled = anchors?.rolledMessageCount ?? prevMeta.prevRolledCount + rolledThisTurn;
-
-  const recentUsers = messages
-    .filter((m) => m.author === "user" && !m.text.trim().startsWith("<desk-updates"))
-    .slice(-4)
-    .map((m) => `- 用户诉求：${m.text.replace(/\s+/g, " ").trim().slice(0, 140)}`);
-  const recentAssistants = messages
-    .filter((m) => m.author === "assistant")
-    .slice(-3)
-    .map((m) => `- 最新进展：${m.text.replace(/\s+/g, " ").trim().slice(0, 160)}`);
-  const progressLines = buildProgressAnchorLines(mergedFiles, anchors?.recentReceiptAnchors);
-  const unresolvedLines = [
-    ...(anchors?.openAttentions ?? []).slice(0, 5).map((item) => `- 待拍板：${item}`),
-    ...(anchors?.activeWorkers ?? []).slice(0, 5).map((item) => `- 推进中：${item}`),
-  ];
-
-  const pinnedLines = [
-    reason ? `【交接原因】${reason}` : "【自动滚动交接摘要】",
-    ...(mergedRules.length > 0
-      ? [HARD_RULES_HEADER, ...mergedRules.map((rule) => `- ${rule}`)]
-      : []),
-    ...progressLines,
-    ...buildFileTagBlocks(mergedReadFiles, mergedFiles),
-    ...(unresolvedLines.length > 0 ? [UNRESOLVED_HEADER, ...unresolvedLines] : []),
-    `【已滚动归档消息】累计 ${totalRolled} 条（本轮归档 ${rolledThisTurn} 条）`,
-  ];
-  const tailLines = [
-    ...(prevMeta.narrative ? [`前序摘要：${prevMeta.narrative.slice(0, 220)}`] : []),
-    ...recentUsers,
-    ...recentAssistants,
-  ];
-
-  const pinnedText = pinnedLines.join("\n");
-  if (pinnedText.length >= MAX_HANDOFF_SUMMARY_CHARS) {
-    return pinnedText.slice(0, MAX_HANDOFF_SUMMARY_CHARS);
-  }
-  const out = [...pinnedLines];
-  let used = pinnedText.length;
-  for (const line of tailLines) {
-    const remaining = MAX_HANDOFF_SUMMARY_CHARS - used - 1;
-    if (remaining <= 16) break;
-    const fitted = line.length <= remaining ? line : `${line.slice(0, remaining - 1)}…`;
-    out.push(fitted);
-    used += 1 + fitted.length;
-  }
-  return out.join("\n");
-}
-
-function selectCompactionWindowReceipts(
-  activeMessages: readonly Message[],
-  receipts: readonly ToolReceiptReplayRow[],
-): ToolReceiptReplayRow[] {
-  const activeMsgIds = new Set<string>();
-  const activeRunIds = new Set<string>();
-  for (const msg of activeMessages) {
-    activeMsgIds.add(msg.id);
-    if (msg.author === "assistant" && msg.runId) activeRunIds.add(msg.runId);
-  }
-  return receipts.filter(
-    (rec) =>
-      activeRunIds.has(rec.runId) ||
-      (typeof rec.inputMessageId === "string" && activeMsgIds.has(rec.inputMessageId)),
-  );
-}
-
-function extractWorkspaceReceiptAnchors(receipts: readonly ToolReceiptReplayRow[]): {
-  readFiles: string[];
-  modifiedFiles: string[];
-  recentReceiptAnchors: string[];
-} {
-  const readFiles: string[] = [];
-  const modifiedFiles: string[] = [];
-  const relevantReceipts: ToolReceiptReplayRow[] = [];
-  for (const rec of receipts) {
-    const isFileTool = isFileTargetTool(rec.toolName);
-    if (
-      rec.ok &&
-      isFileTool &&
-      rec.isReadTool &&
-      rec.targetPath.length > 0 &&
-      !readFiles.includes(rec.targetPath)
-    ) {
-      readFiles.push(rec.targetPath);
-    }
-    const isWrite = !rec.isReadTool && isFileTool;
-    if (rec.ok && isWrite && rec.targetPath.length > 0 && !modifiedFiles.includes(rec.targetPath)) {
-      modifiedFiles.push(rec.targetPath);
-    }
-    if (!rec.ok || isWrite || isTreeHashExecTool(rec.toolName)) {
-      relevantReceipts.push(rec);
-    }
-  }
-  const recentReceiptAnchors = relevantReceipts.slice(-4).map((rec) => {
-    const argPart = rec.argsSummary ? `(${rec.argsSummary.slice(0, 48)})` : "";
-    return `#${rec.receiptId} ${rec.toolName}${argPart} [${rec.ok ? "ok" : "failed"}]`;
-  });
-  return { readFiles, modifiedFiles, recentReceiptAnchors };
-}
-
-function summarizeAttentionForHandoff(item: AttentionItem): string {
-  switch (item.type) {
-    case "APPROVAL_DISPATCH":
-      return item.payload.summary ?? item.payload.task ?? item.payload.prompt ?? item.type;
-    case "NEED_DECISION":
-      return item.payload.summary ?? item.payload.question ?? item.payload.reason ?? item.type;
-    case "READY_FOR_REVIEW":
-      return item.payload.summary ?? item.type;
-    case "STALLED_OR_ERROR":
-      return item.payload.summary ?? item.payload.blocker ?? item.type;
-  }
-}
-
-interface CompactionEvaluation {
-  kind: SessionKind;
-  shouldRoll: boolean;
-  summary: string;
-  keepFromMessageId: string | null;
-  estimatedTokens: number;
-}
-
-function computePerMessageTokens(
-  activeMessages: readonly Message[],
-  allReceipts: readonly ToolReceiptReplayRow[],
-): number[] {
-  const byRun = new Map<string, number>();
-  const byInputMsg = new Map<string, number>();
-  for (const rec of allReceipts) {
-    const t = estimateTextTokens(rec.replayText) + estimateTextTokens(rec.argsJson) + 16;
-    byRun.set(rec.runId, (byRun.get(rec.runId) ?? 0) + t);
-    if (rec.inputMessageId) {
-      byInputMsg.set(rec.inputMessageId, (byInputMsg.get(rec.inputMessageId) ?? 0) + t);
-    }
-  }
-  return activeMessages.map((msg) => {
-    const base = CompactionPolicy.estimateMessageTokens(msg);
-    const receiptTokens =
-      msg.author === "assistant" && msg.runId
-        ? (byRun.get(msg.runId) ?? 0)
-        : (byInputMsg.get(msg.id) ?? 0);
-    return base + receiptTokens;
-  });
-}
-
-/**
- * Role-colorblind evaluation of whether a session has crossed its token budget,
- * producing a rule-preserving handoff summary driven exclusively by `RoleCapabilities`.
- */
-function evaluateSessionCompaction(
-  store: SessionStore,
-  threadId: string,
-  options: {
-    thresholdTokens: number;
-    force?: boolean;
-    reason?: string;
-    memory?: MemoryStore | undefined;
-  },
-): CompactionEvaluation | null {
-  const kind = store.getThreadKind(threadId);
-  if (!kind) return null;
-  const caps = DispatchPolicy.resolveCapabilities(kind);
-
-  const rawActive = store.sessions.listMessagesSinceHandoffBoundary(threadId);
-  const taskMeta = caps.recordStructuredReceipt ? store.tasks.get(threadId) : null;
-  const activeMessages = taskMeta
-    ? rawActive.filter((m) => !isMessageExcludedByRewind(m.id, taskMeta.rewoundMessageGroups))
-    : rawActive;
-  const allReceipts = caps.recordStructuredReceipt
-    ? store.receipts.listReplayReceipts(threadId)
-    : [];
-  const tokensPerMessage = computePerMessageTokens(activeMessages, allReceipts);
-  const estimatedTokens = tokensPerMessage.reduce((sum, n) => sum + n, 0);
-  const prev = store.sessions.getHandoffContext(threadId);
-  const shouldRoll = CompactionPolicy.shouldRollHandoff({
-    estimatedTokens,
-    thresholdTokens: options.thresholdTokens,
-    ...(options.force !== undefined ? { force: options.force } : {}),
-  });
-
-  if (!shouldRoll) {
-    return {
-      kind,
-      shouldRoll: false,
-      summary: prev.handoffSummary ?? "",
-      keepFromMessageId: prev.boundaryMsgId,
-      estimatedTokens,
-    };
-  }
-
-  const keepRecentTokens = options.force
-    ? 0
-    : Math.min(
-        CompactionPolicy.DEFAULT_KEEP_RECENT_TOKENS,
-        Math.floor(options.thresholdTokens * 0.5),
-      );
-  const cutIdx = CompactionPolicy.selectHandoffCutIndex({
-    messages: activeMessages,
-    tokensPerMessage,
-    keepRecentTokens,
-    force: Boolean(options.force),
-  });
-  if (cutIdx <= 0 && !options.force) {
-    return {
-      kind,
-      shouldRoll: false,
-      summary: prev.handoffSummary ?? "",
-      keepFromMessageId: prev.boundaryMsgId,
-      estimatedTokens,
-    };
-  }
-  const archivedMessages = activeMessages.slice(0, cutIdx);
-
-  const scopedTopicId = store.getThreadTopicId(threadId);
-  const openAttentions = store
-    .listAttentionItems({
-      status: "open",
-      ...(scopedTopicId ? { topicId: scopedTopicId } : {}),
-    })
-    .filter((item) => AttentionPolicy.isBlocking(item))
-    .map((item) => {
-      const summary = summarizeAttentionForHandoff(item);
-      return `${item.type}: ${summary.replace(/\s+/g, " ").trim().slice(0, 90)}`;
-    });
-  const activeWorkers = store
-    .listWorkerSessions(scopedTopicId ?? undefined)
-    .filter(
-      (w) =>
-        w.workerState === "running" ||
-        w.workerState === "waiting_user" ||
-        w.workerState === "stalled",
-    )
-    .map(
-      (w) =>
-        `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
-    );
-  const rules = options.memory?.listActiveRulesForPrompt(scopedTopicId);
-  const hardRules = [...(rules?.globalRules ?? []), ...(rules?.topicRules ?? []).slice(0, 12)]
-    .map((item) => item.summary.replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-  const workspaceAnchors = caps.recordStructuredReceipt
-    ? extractWorkspaceReceiptAnchors(selectCompactionWindowReceipts(archivedMessages, allReceipts))
-    : null;
-  const summary = buildCompactHandoffSummary(
-    archivedMessages,
-    prev.handoffSummary,
-    options.reason,
-    {
-      openAttentions,
-      activeWorkers,
-      hardRules,
-      ...(workspaceAnchors
-        ? {
-            readFiles: workspaceAnchors.readFiles,
-            modifiedFiles: workspaceAnchors.modifiedFiles,
-            recentReceiptAnchors: workspaceAnchors.recentReceiptAnchors,
-          }
-        : {}),
-    },
-  );
-  return {
-    kind,
-    shouldRoll: true,
-    summary,
-    keepFromMessageId: archivedMessages.at(-1)?.id ?? prev.boundaryMsgId,
-    estimatedTokens,
-  };
-}
-
-/**
- * Executes a zero-clutter rolling handoff according to `RoleCapabilities.compactionStrategy`
- * (`in_place` vs `fork_child`) with zero role-literal branching.
- */
-export function rollSessionIfNeeded(
-  store: SessionStore,
-  threadId: string,
-  options: {
-    thresholdTokens?: number;
-    env?: SessionEnvironment | NodeJS.ProcessEnv;
-    force?: boolean;
-    reason?: string;
-    memory?: MemoryStore | undefined;
-  },
-): SessionHandoffResult | null {
-  const thresholdTokens =
-    options.thresholdTokens ?? CompactionPolicy.resolveSessionRollThreshold(options.env ?? {});
-  return store.transaction(() => {
-    const evaluated = evaluateSessionCompaction(store, threadId, {
-      ...options,
-      thresholdTokens,
-    });
-    if (!evaluated) return null;
-
-    if (!evaluated.shouldRoll) {
-      return {
-        rolled: false,
-        previousSessionId: threadId,
-        activeSessionId: threadId,
-        handoffSummary: evaluated.summary || null,
-        estimatedTokens: evaluated.estimatedTokens,
-      };
-    }
-
-    store.sessions.setHandoffBoundary(threadId, evaluated.summary, evaluated.keepFromMessageId);
-    return {
-      rolled: true,
-      previousSessionId: threadId,
-      activeSessionId: threadId,
-      handoffSummary: evaluated.summary,
-      estimatedTokens: evaluated.estimatedTokens,
-    };
-  });
-}
-
-export function applySessionCompactionRoll(
-  ctx: {
-    readonly store: SessionStore;
-    readonly env: SessionEnvironment | NodeJS.ProcessEnv;
-    readonly memory?: MemoryStore | undefined;
-    readonly emitUpdate: DeskEventBus["emitUpdate"];
-  },
-  threadId: string,
-  expectedEpoch?: number,
-  forceOverflow?: boolean,
-): void {
-  const rolled = ctx.store.transaction(() => {
-    if (
-      expectedEpoch !== undefined &&
-      !ctx.store.mailbox.isThreadEpochCurrent(threadId, expectedEpoch)
-    ) {
-      return null;
-    }
-    const decision = evaluateSessionCompaction(ctx.store, threadId, {
-      thresholdTokens: CompactionPolicy.resolveSessionRollThreshold(ctx.env),
-      ...(forceOverflow ? { force: true, reason: "上下文达到窗口上限自动滚动" } : {}),
-      ...(ctx.memory ? { memory: ctx.memory } : {}),
-    });
-    if (!decision?.shouldRoll) return null;
-    const caps = DispatchPolicy.resolveCapabilities(decision.kind);
-    ctx.store.sessions.setHandoffBoundary(threadId, decision.summary, decision.keepFromMessageId);
-    return {
-      activeSessionId: threadId,
-      isDataPlane: caps.recordStructuredReceipt,
-    };
-  });
-  if (rolled) {
-    ctx.emitUpdate("session_handoff", {
-      threadId: rolled.activeSessionId,
-      ...(rolled.isDataPlane ? { workerSessionId: threadId } : {}),
-    });
-  }
 }

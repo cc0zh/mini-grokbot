@@ -18,6 +18,8 @@ const CANONICAL_TOOL_ORDER = [
   "session_stats",
   "session_activity",
   "session_read",
+  "conversation_search",
+  "conversation_read",
   "inspect_receipt",
   "reply_worker_ask",
   "manage_schedule",

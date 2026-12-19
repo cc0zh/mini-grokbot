@@ -65,8 +65,18 @@ import {
 } from "../infra/sql-primitives.js";
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
+import { bindTranscript } from "./conversation-paging.js";
 import { createReceiptStore } from "./session-receipts.js";
 import type { AttentionPayloadMap, InheritedFileReadBaseline } from "./session-types.js";
+import {
+  closeReasons,
+  type WorkingStateDelta,
+  type WorkingStateDrop,
+  type WorkingStateEntry,
+  type WorkingStateOperation,
+  workingStateKinds,
+  workingStateOperation,
+} from "./working-state.js";
 
 const MAILBOX_SIGNAL_KINDS = [
   "human_turn",
@@ -108,6 +118,7 @@ interface StoredThreadMetaJson {
   writeScope?: string[];
   subagentMode?: "scout" | "subworker";
   frozenL1Memory?: FrozenSessionL1Memory;
+  frozenPromptPrefix?: string;
   inheritedFileReads?: Record<string, InheritedFileReadBaseline>;
   scoutHandoffConsumedRunId?: string | null;
   seededScoutRunIds?: string[];
@@ -239,6 +250,65 @@ const SESSION_SCHEMA_DDL = `
     FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id, id),
     CHECK ((role = 'assistant') = (run_id IS NOT NULL))
   ) STRICT;
+
+  CREATE VIEW IF NOT EXISTS session_live_messages AS
+    SELECT m.rowid AS message_rowid, m.*
+    FROM messages m JOIN threads t ON t.id = m.thread_id
+    WHERE NOT EXISTS (
+      SELECT 1 FROM json_each(t.meta_json, '$.rewoundMessageGroups') g,
+                    json_each(g.value, '$.excludedMessageIds') x
+      WHERE x.value = m.id
+    );
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='unicode61');
+  CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, json_extract(new.text, '$'));
+  END;
+  CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.rowid;
+    INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, json_extract(new.text, '$'));
+  END;
+  CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.rowid;
+  END;
+  INSERT INTO messages_fts(rowid, text)
+    SELECT m.rowid, json_extract(m.text, '$') FROM messages m
+    WHERE NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.rowid);
+
+  CREATE TABLE IF NOT EXISTS working_state_entries (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN (${sqlEnumList(workingStateKinds)})),
+    text TEXT NOT NULL CHECK (json_type(text) = 'text'),
+    replaces TEXT CHECK (replaces IS NULL OR (kind = 'correction' AND json_type(replaces) = 'text')),
+    supersedes TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'done')),
+    close_reason TEXT CHECK (close_reason IN (${sqlEnumList(closeReasons)})),
+    close_note TEXT CHECK (close_note IS NULL OR json_type(close_note) = 'text'),
+    source_message_id TEXT NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('compactor', 'front', 'user')),
+    inferred INTEGER NOT NULL DEFAULT 1 CHECK (inferred IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, kind, source_message_id),
+    FOREIGN KEY (thread_id, source_message_id) REFERENCES messages(thread_id, id),
+    CHECK ((status = 'done') = (close_reason IS NOT NULL)),
+    CHECK (status = 'done' OR close_note IS NULL)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS working_state_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    operation_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    operation_json TEXT NOT NULL CHECK (json_type(operation_json) = 'object'),
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, operation_id),
+    FOREIGN KEY (thread_id, source_message_id) REFERENCES messages(thread_id, id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS working_state_by_thread ON working_state_events(thread_id, seq);
 
   CREATE TABLE IF NOT EXISTS session_mailbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -770,6 +840,147 @@ export function createSessionStore(
   const executor = getSqliteExecutor(db);
   executor.ensureModuleDdl("sessions", SESSION_SCHEMA_DDL);
 
+  // Only the projection is mutable. Both live application and replay use this transition,
+  // including the target of a correction (one operation, one event).
+  function projectLedgerOperation(
+    threadId: string,
+    id: string,
+    op: WorkingStateOperation,
+    at: string,
+  ): WorkingStateDrop | null {
+    if (op.op === "close") {
+      const result = stmt(
+        db,
+        `UPDATE working_state_entries
+        SET status='done', close_reason=?, close_note=?, updated_at=?
+        WHERE thread_id=? AND id=? AND status='active'`,
+      ).run(op.reason, op.note ? encodeText(op.note) : null, at, threadId, id);
+      return result.changes ? null : "target-not-active";
+    }
+    if (
+      stmt(
+        db,
+        `SELECT 1 FROM working_state_entries
+        WHERE thread_id=? AND kind=? AND source_message_id=?`,
+      ).get(threadId, op.kind, op.sourceMessageId)
+    )
+      return "duplicate";
+    if (op.supersedes) {
+      const target = stmt(
+        db,
+        `UPDATE working_state_entries SET status='superseded', updated_at=?
+        WHERE thread_id=? AND id=? AND status='active'`,
+      ).run(at, threadId, op.supersedes);
+      if (!target.changes) return "target-not-active";
+    }
+    stmt(
+      db,
+      `INSERT INTO working_state_entries
+      (thread_id,id,kind,text,replaces,supersedes,status,source_message_id,author,inferred,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,'active',?,'compactor',1,?,?)`,
+    ).run(
+      threadId,
+      id,
+      op.kind,
+      encodeText(op.text),
+      op.kind === "correction" && op.replaces ? encodeText(op.replaces) : null,
+      op.supersedes ?? null,
+      op.sourceMessageId,
+      at,
+      at,
+    );
+    return null;
+  }
+
+  function rebuildWorkingState(threadId: string) {
+    stmt(db, "DELETE FROM working_state_entries WHERE thread_id=?").run(threadId);
+    const events = stmt(
+      db,
+      `SELECT e.* FROM working_state_events e
+      JOIN session_live_messages m ON m.thread_id=e.thread_id AND m.id=e.source_message_id
+      WHERE e.thread_id=? ORDER BY e.seq`,
+    ).all(threadId);
+    for (const event of events) {
+      const op = workingStateOperation.parse(JSON.parse(String(event.operation_json)));
+      // If a target itself left this branch, dependent closes/replacements have no effect.
+      projectLedgerOperation(threadId, String(event.entry_id), op, String(event.created_at));
+    }
+  }
+
+  const workingState = Object.freeze({
+    list(threadId: string): WorkingStateEntry[] {
+      return stmt(db, "SELECT * FROM working_state_entries WHERE thread_id=? ORDER BY rowid")
+        .all(threadId)
+        .map((row) => ({
+          id: String(row.id),
+          kind: row.kind as WorkingStateEntry["kind"],
+          text: decodeText(row.text),
+          replaces: row.replaces == null ? null : decodeText(row.replaces),
+          supersedes: row.supersedes == null ? null : String(row.supersedes),
+          status: row.status as WorkingStateEntry["status"],
+          closeReason: row.close_reason as WorkingStateEntry["closeReason"],
+          closeNote: row.close_note == null ? null : decodeText(row.close_note),
+          sourceMessageId: String(row.source_message_id),
+          author: row.author as WorkingStateEntry["author"],
+          inferred: Boolean(row.inferred),
+          createdAt: String(row.created_at),
+          updatedAt: String(row.updated_at),
+        }));
+    },
+
+    applyDelta({ threadId, batchId, coveredMessageIds, operations }: WorkingStateDelta) {
+      if (!batchId.trim()) throw new TypeError("batchId is required");
+      return executor.transaction(() => {
+        const covered = new Set(coveredMessageIds);
+        const alreadyApplied = stmt(
+          db,
+          "SELECT 1 FROM working_state_events WHERE thread_id=? AND operation_id=?",
+        );
+        const live = stmt(db, "SELECT 1 FROM session_live_messages WHERE thread_id=? AND id=?");
+        const insert = stmt(
+          db,
+          `INSERT INTO working_state_events
+          (thread_id,operation_id,entry_id,source_message_id,operation_json,created_at)
+          VALUES (?,?,?,?,?,?)`,
+        );
+        const at = nowIso();
+        const drops: Array<{ index: number; reason: WorkingStateDrop }> = [];
+        const entryIds: string[] = [];
+        let replayed = 0;
+        operations.forEach((raw, index) => {
+          const operationId = `${batchId}:${index}`;
+          if (alreadyApplied.get(threadId, operationId)) {
+            replayed++;
+            return;
+          }
+          const parsed = workingStateOperation.safeParse(raw);
+          if (!parsed.success) {
+            const badSource = parsed.error.issues.some(
+              (issue) => issue.path[0] === "sourceMessageId",
+            );
+            drops.push({ index, reason: badSource ? "source-out-of-range" : "invalid" });
+            return;
+          }
+          const op = parsed.data;
+          if (!covered.has(op.sourceMessageId) || !live.get(threadId, op.sourceMessageId)) {
+            drops.push({ index, reason: "source-out-of-range" });
+            return;
+          }
+          if (op.op === "add" && op.kind !== "correction") delete op.replaces;
+          const id = op.op === "close" ? op.entryId : randomUUID();
+          const reason = projectLedgerOperation(threadId, id, op, at);
+          if (reason) {
+            drops.push({ index, reason });
+            return;
+          }
+          insert.run(threadId, operationId, id, op.sourceMessageId, JSON.stringify(op), at);
+          entryIds.push(id);
+        });
+        return { written: entryIds.length, entryIds, replayed, dropped: drops.length, drops };
+      });
+    },
+  });
+
   function getTopic(topicId: string): Topic | null {
     const row = stmt(db, "SELECT * FROM topics WHERE id = ?").get(topicId);
     return row ? topicFromRow(row) : null;
@@ -853,11 +1064,18 @@ export function createSessionStore(
     return row ? Number(row.run_epoch ?? 0) : null;
   }
 
+  const epochListeners = new Set<(threadId: string) => void>();
+  const admissionListeners = new Set<(threadId: string, input: string) => void>();
+
   function bumpThreadEpoch(threadId: string): number {
     const row = stmt(
       db,
       "UPDATE threads SET run_epoch = run_epoch + 1, updated_at = ? WHERE id = ? RETURNING run_epoch",
     ).get(nowIso(), threadId);
+    if (row)
+      executor.afterCommit(() => {
+        for (const invalidate of epochListeners) invalidate(threadId);
+      });
     return row ? Number(row.run_epoch ?? 0) : 0;
   }
 
@@ -1459,7 +1677,12 @@ export function createSessionStore(
         lastHeartbeatAt: ts,
         updatedAt: ts,
       });
-      writeTaskMeta(db, updated);
+      if (patch.addRewoundGroup || restoreSet) {
+        executor.transaction(() => {
+          writeTaskMeta(db, updated);
+          rebuildWorkingState(taskId);
+        });
+      } else writeTaskMeta(db, updated);
       return updated;
     },
 
@@ -1525,6 +1748,57 @@ export function createSessionStore(
   });
 
   const sessions = Object.freeze({
+    observeCompaction(
+      beforeTurn: (threadId: string, input: string) => void,
+      invalidate: (threadId: string) => void,
+    ) {
+      admissionListeners.add(beforeTurn);
+      epochListeners.add(invalidate);
+      return () => {
+        admissionListeners.delete(beforeTurn);
+        epochListeners.delete(invalidate);
+      };
+    },
+    // Called inside admission, while the previous settlement epoch is still current.
+    commitReadyAtTurnStart(threadId: string, input: string) {
+      for (const beforeTurn of admissionListeners) beforeTurn(threadId, input);
+    },
+    frozenPrefix(threadId: string): string | undefined {
+      const row = stmt(db, "SELECT meta_json FROM threads WHERE id=?").get(threadId);
+      return row ? parseRawThreadMeta(row).frozenPromptPrefix : undefined;
+    },
+    freezePrefix(threadId: string, runEpoch: number, prefix: string) {
+      stmt(
+        db,
+        `UPDATE threads SET meta_json=json_set(meta_json,'$.frozenPromptPrefix',json_extract(?, '$'))
+        WHERE id=? AND run_epoch=? AND json_type(meta_json,'$.frozenPromptPrefix') IS NULL`,
+      ).run(encodeText(prefix), threadId, runEpoch);
+    },
+    archivedCount(threadId: string) {
+      return Number(
+        stmt(
+          db,
+          `SELECT count(*) n FROM session_live_messages m
+        JOIN threads t ON t.id=m.thread_id
+        JOIN messages b ON b.thread_id=t.id AND b.id=t.handoff_boundary_msg_id
+        WHERE m.thread_id=? AND m.position<=b.position`,
+        ).get(threadId)?.n ?? 0,
+      );
+    },
+    pendingOverflow(threadId: string) {
+      return (
+        stmt(
+          db,
+          `SELECT r.failure_code FROM runs r
+        JOIN session_live_messages m ON m.thread_id=r.thread_id AND m.id=r.input_message_id
+        JOIN threads t ON t.id=r.thread_id
+        LEFT JOIN messages b ON b.thread_id=t.id AND b.id=t.handoff_boundary_msg_id
+        WHERE r.thread_id=? AND r.status!='running' AND m.position>COALESCE(b.position,0)
+        ORDER BY r.rowid DESC LIMIT 1`,
+        ).get(threadId)?.failure_code === "context_overflow"
+      );
+    },
+    transcript: (threadId: string) => bindTranscript(executor, threadId),
     setHandoffBoundary,
 
     clearHandoffBoundary(threadId: string): void {
@@ -1680,7 +1954,7 @@ export function createSessionStore(
       }
       return stmt(
         db,
-        "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position",
+        "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM session_live_messages WHERE thread_id = ? AND position > ? ORDER BY position",
       )
         .all(threadId, minPos)
         .map(messageFromRow);
@@ -2630,6 +2904,7 @@ export function createSessionStore(
     mailbox,
     tasks,
     sessions,
+    workingState,
     receipts,
     executor,
     transaction: executor.transaction.bind(executor),

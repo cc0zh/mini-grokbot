@@ -274,13 +274,18 @@ describe("Context window", () => {
   });
 
   it("requests handoff for the active secretary session", async () => {
-    const fx = createDeskFixture();
+    const fx = createDeskFixture({
+      reply: JSON.stringify({ summary: "已检查 #1", ledger_delta: [] }),
+    });
     fx.store.ensureSecretarySession();
     fx.seedTurn("secretary", "查看模块", "已检查分层。");
     const dom = await mountDesk(fx);
     await dom.click("context-gauge-trigger");
     await dom.click("context-handoff-btn");
     expect(fx.actions).toContainEqual({ action: "handoff_session", threadId: "secretary" });
+    expect(fx.store.sessions.getHandoffContext("secretary").handoffSummary).toContain(
+      "已检查 [msg:",
+    );
   });
 });
 

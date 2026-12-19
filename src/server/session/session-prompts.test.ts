@@ -5,7 +5,7 @@ import { deskActions } from "../../shared/http.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
 import { createTurnProject, createTurnService } from "../http/turn-service-fixture.js";
-import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
+import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
@@ -86,6 +86,11 @@ function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string):
 }
 
 describe("session-prompts prefix immutability, telemetry, orphan receipt replay & rolling handoff", () => {
+  it("keeps the secretary prompt in sync with its exact control tool list", () => {
+    const line = /你仅能使用以下控制面工具：([^。]+)。/.exec(SECRETARY_SYSTEM_PROMPT);
+    expect(line?.[1]?.split("、")).toEqual([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]);
+  });
+
   it("sorts Position-0 tool bindings deterministically and strips write/coworker-only tools for readonly, depth-2, and scout roles", () => {
     const secTools = bindSecretaryTools(promptTools, {});
     const secNames = secTools.map((t) => t.name);
@@ -383,6 +388,10 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
 
     const llmFetch = modelTransport(
       ({ messages: msgs, user: lastUserText, secretary: isSecretary, results }) => {
+        if (lastUserText.includes("<context-compaction>"))
+          return sseTextResponse(
+            JSON.stringify({ summary: "保留工作区回执 #1", ledger_delta: [] }),
+          );
         const lastMsg = msgs.at(-1);
         const allText = msgs.map(readMsgText).join("\n");
         const toolResultCount = results.length;
@@ -644,8 +653,27 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
 
   it("rolls worker session in-place preserving workerSessionId and retains owner hard rules + cumulative archived counts across 3 consecutive threshold rolls", async () => {
     const fx = createTurnService(
-      modelTransport(({ user }) => sseTextResponse(`已记录会话内容：${user.slice(0, 36)}`)),
-      { env: { SESSION_ROLL_TOKENS: "120" } },
+      modelTransport(({ user }) => {
+        if (!user.includes("<context-compaction>"))
+          return sseTextResponse(`已记录会话内容：${user.slice(0, 36)}`);
+        const source = /^#(\d+) user "硬性规则/mu.exec(user)?.[1];
+        return sseTextResponse(
+          JSON.stringify({
+            summary: "本段已完成 #1",
+            ledger_delta: source
+              ? [
+                  {
+                    op: "add",
+                    kind: "constraint",
+                    source: Number(source),
+                    text: "严禁删除生产表，必须保留P99基线。",
+                  },
+                ]
+              : [],
+          }),
+        );
+      }),
+      { env: { SESSION_ROLL_TOKENS: "18000" } },
     );
     const topic = fx.desk.createTopic({
       title: "Rolling Handoff Topic",
@@ -691,10 +719,14 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     const sendAndExpectRoll = async (text: string) => {
       const res = await fx.send(sessionId, {
         topicId: topic.id,
-        text,
+        text: text + "长会话材料".repeat(3000),
       });
       expect(res.status).toBe(200);
       await fx.wait(() => !fx.store.getActiveRunId(sessionId));
+      // Background generation cannot move the boundary. The next admission does.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(fx.store.getWorkerSession(sessionId)?.handoffSummary).toBe(prevSummary);
+      await fx.sendAndWait(sessionId, "继续。");
       const updated = fx.store.transaction(() => fx.store.getWorkerSession(sessionId), "BEGIN");
       expect(updated?.id).toBe(sessionId);
       expect(updated?.handoffSummary).not.toBeNull();
@@ -717,6 +749,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       `第三轮常规推进讨论：${"这是用于触发第三轮滚动交接的常规沟通记录。".repeat(16)}`,
     );
     expect(summary3).toContain("严禁删除生产表");
-    expect(/(?:滚动|历史|rolled|归档).*\d+|\d+\s*(?:条|messages?)/i.test(summary3)).toBe(true);
+    expect(summary3).toContain('archived="10"');
+    expect(fx.store.workingState.list(sessionId)).toHaveLength(1);
   });
 });

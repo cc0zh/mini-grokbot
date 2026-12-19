@@ -26,6 +26,15 @@
 
 Biome 的目录规则同时检查依赖方向和生产代码对测试资产的导入。TypeScript 项目引用按上述依赖方向连接 `tsconfig/server/` 下的八个子项目，编译时也会拒绝使用内联 `import()` 类型引用越界。共享与浏览器项目单独检查。Desk 的业务测试在 `src/web/` 使用真实 DOM，通过 HTTP 测试 fixture 调用 `createService` 和 `app.request`。`dom-test-fixture.ts` 只处理浏览器环境。
 
+### 会话压缩、工作态与原文调页
+
+`session/` 按线程、模型、`run_epoch` 和系统工具指纹绑定最近一次结算的输入用量。锚点只计输入和缓存读写，追加消息单独估算。压缩前后比较始终使用同一套本地投影。输入预算从上下文窗口中扣除最大输出量，最多预留四分之一窗口。
+
+- 结算后输入超过预算的 60%（可用 `SESSION_ROLL_TOKENS` 覆盖），或工具输出文本超过 256 KiB 时，在后台生成分段摘要与账本增量。下轮准入先复核纪元与覆盖前缀的 SHA-256，再在同一事务中试写账本、组装交接头并检查净收益。重建前缀最多占软线的 80%，仅允许新增尾部把总量推过该线。拒收时回滚所有试写并退避。
+- 发送前超过预算的 95% 或 `OPENAI_INPUT_LIMIT`，以及模型报告窗口溢出时，先尝试合并就绪结果。同步压缩逐级缩短保留历史、工具正文和附件，保留当前用户要求。仅在传输重试耗尽后写入带原文引用和上下文缺口的确定性交接。
+- 同模型且未降低推理努力度时，压缩请求复用主请求前缀，仅追加一条协议指令。工具调用、空输出和输入溢出会触发同候选单次隔离重发。异构或低努力度模型直接使用独立系统提示词和空工具集。常规回合读取冻结前缀和已提交的交接头，规则与目录更新追加在尾部。
+- `working_state_events` 按批次和操作下标去重。回退时按仍存活的来源事件重建 `working_state_entries`，恢复被撤销的关闭和替代关系。`tools/` 定义 `TranscriptPagingPort`，由 `session/` 绑定线程。`conversation_search` 使用 `messages_fts`，`conversation_read` 按 Unicode 码点分页。二者所有查询均通过 `session_live_messages` 排除已回退分支。
+
 ## 3. 验证边界
 
 `pnpm test`、`pnpm test:unit` 和 `pnpm test:changed` 直接执行源码。单个服务使用独立的 SQLite 内存库、临时工作区与模型传输。事故回放显式推进该服务的时钟。常规套件探索小界限，`pnpm run verify:ci` 用 `FORMAL_FULL=1` 扩展搜索范围并构建和审计。真实服务监听、静态文件、鉴权缓存头和 Chromium 交互由 `pnpm run verify:e2e` 在构建后验证。

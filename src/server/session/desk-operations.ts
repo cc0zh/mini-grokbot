@@ -16,7 +16,6 @@ import type {
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
-  SessionHandoffResult,
   StageLoopCounts,
   StageLoopItem,
   StageLoopNode,
@@ -51,7 +50,6 @@ import {
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
 import { AttentionPolicy, CompactionPolicy, DispatchPolicy } from "./session-policies.js";
-import { rollSessionIfNeeded } from "./session-prompts.js";
 import { projectLiveAskRelayState, transitionAskRelay } from "./session-settlement.js";
 import type { SkillAssignmentTracker } from "./session-skills.js";
 import {
@@ -1047,37 +1045,6 @@ function createCoworkerSessionOp(
   return created;
 }
 
-function handoffSessionOp(
-  ctx: {
-    readonly store: SessionStore;
-    readonly env: SessionEnvironment | NodeJS.ProcessEnv;
-    readonly memory?: MemoryStore | undefined;
-    readonly emitUpdate: DeskEventBus["emitUpdate"];
-  },
-  threadId: string,
-  reason?: string,
-):
-  | { status: 200; data: SessionHandoffResult }
-  | { status: 404; code: "thread_not_found" }
-  | { status: 409; code: "handoff_not_supported" } {
-  const kind = ctx.store.transaction(() => ctx.store.getThreadKind(threadId), "BEGIN");
-  if (!kind) return { status: 404, code: "thread_not_found" };
-  const rolled = rollSessionIfNeeded(ctx.store, threadId, {
-    env: ctx.env,
-    force: true,
-    ...(reason ? { reason } : {}),
-    ...(ctx.memory ? { memory: ctx.memory } : {}),
-  });
-  if (!rolled) return { status: 404, code: "thread_not_found" };
-  if (rolled.rolled) {
-    ctx.emitUpdate("session_handoff", {
-      threadId: rolled.activeSessionId,
-      ...(kind !== "secretary" ? { workerSessionId: threadId } : {}),
-    });
-  }
-  return { status: 200, data: rolled };
-}
-
 function getStageLoopViewOp(
   ctx: { readonly store: SessionStore; readonly workflows?: WorkflowSummaryReader | undefined },
   topicId: string,
@@ -1960,7 +1927,6 @@ export function createDeskOperations(deps: {
     skillSessions,
   } = deps;
   const topicCtx = { defaultWorkspacesDir, store, memory, workflows, emitUpdate };
-  const handoffCtx = { store, env, memory, emitUpdate };
   const stageCtx = { store, workflows };
   const taskMetaCtx = { store, emitUpdate };
   const deskSnapCtx = { store, workflows, schedules, events, env };
@@ -1988,8 +1954,6 @@ export function createDeskOperations(deps: {
       readonly decision: DeskResolveAttentionDecision;
       readonly note?: string | undefined;
     }) => resolveAttentionItemOp(attentionCtx, input.attentionId, input.decision, input.note),
-    handoffSession: (input: { readonly threadId: string; readonly reason?: string | undefined }) =>
-      handoffSessionOp(handoffCtx, input.threadId, input.reason),
     getDeskSnapshot: () => getDeskSnapshotOp(deskSnapCtx),
     getSessionSnapshot: (threadId: string) => getSessionSnapshotOp(sessionSnapCtx, threadId),
     getStageLoopView: (topicId: string) => getStageLoopViewOp(stageCtx, topicId),

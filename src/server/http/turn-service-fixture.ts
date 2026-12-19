@@ -17,7 +17,25 @@ import {
 } from "../../shared/http.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
+import type { Clock } from "../infra/timers.js";
+import { createAgentTurnDriver } from "../session/session-driver.js";
+import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { createService } from "./service.js";
+
+export function createMaintenanceDriver(
+  env: NodeJS.ProcessEnv,
+  clock: Clock,
+  llmFetch: typeof fetch,
+) {
+  const driver = createAgentTurnDriver({
+    env,
+    clock,
+    llmFetch,
+    capabilityRegistry: createTopicCapabilityRegistry(() => []),
+  });
+  if (!driver.distillTopicMemory) throw new Error("Missing memory maintenance driver");
+  return { distillTopicMemory: driver.distillTopicMemory };
+}
 
 export async function waitForDesk(events: DeskEventBus, ready: () => boolean): Promise<void> {
   if (ready()) return;
@@ -48,7 +66,11 @@ export function captureDatabase() {
       const changes = journal.changeset();
       journal.close();
       return (db: DatabaseSync) => {
-        if (!db.applyChangeset(changes)) throw new Error("Failed to restore committed rows");
+        // INSERT on messages rebuilds FTS from the restored rowids. Replaying the
+        // source database's shadow pages as well corrupts the destination index.
+        const filter = (table: string) => !table.startsWith("messages_fts_");
+        if (!db.applyChangeset(changes, { filter }))
+          throw new Error("Failed to restore committed rows");
       };
     },
   };

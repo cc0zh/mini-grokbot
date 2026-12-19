@@ -73,7 +73,7 @@ import {
   settleForkedCoworkerTurnOp,
 } from "./session-checkpoints.js";
 import { DispatchPolicy, FailurePolicy, sessionEnvironment } from "./session-policies.js";
-import { applySessionCompactionRoll, formatDeskDispatchEnvelope } from "./session-prompts.js";
+import { formatDeskDispatchEnvelope } from "./session-prompts.js";
 import {
   extractAskRelayFromEvidence,
   extractHumanAskEscalationFromEvidence,
@@ -1234,6 +1234,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
       };
 
       const rawHooks: DataTurnRuntimeHooks = {
+        transcript: store.sessions.transcript(worker.id),
         onExecStart,
         onExecEnd,
         listSnapshotFiles: (snapshotId) =>
@@ -2246,16 +2247,16 @@ export interface SessionRuntime {
   handoffSession(input: {
     readonly threadId: string;
     readonly reason?: string | undefined;
-  }):
+  }): Promise<
     | { status: 200; data: SessionHandoffResult }
     | { status: 404; code: "thread_not_found" }
-    | { status: 409; code: "handoff_not_supported" };
+    | { status: 409; code: "handoff_not_supported" }
+  >;
   shutdown(): void;
 }
 
 export function createSessionRuntime(options: CreateSessionRuntimeOptions): SessionRuntime {
   const rawEnv = (options.env ?? process.env) as NodeJS.ProcessEnv;
-  const cleanEnv = sessionEnvironment(rawEnv);
   const globalMemoryDir =
     options.globalMemoryDir !== undefined
       ? options.globalMemoryDir
@@ -2331,13 +2332,6 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
         if (topic) options.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
       }
     },
-    onRollCompaction: (threadId, epoch, forceOverflow) =>
-      applySessionCompactionRoll(
-        { store, env: cleanEnv, memory: options.memory, emitUpdate },
-        threadId,
-        epoch,
-        forceOverflow,
-      ),
     isClosed,
     runGuarded,
     onTurnSettled: boundRoles.settleTurn,
@@ -2394,9 +2388,21 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
           : undefined,
       ),
     dismissCoworker: (input) => dismissCoworkerOp(lifecycleDeps, input.workerId),
-    handoffSession: deskOps.handoffSession,
+    async handoffSession({ threadId, reason }) {
+      const data = deskOps.collectSessionContext({ threadId, includePeers: false })?.current;
+      if (!data) return { status: 404, code: "thread_not_found" };
+      if (data.hasActiveRun || !options.driver.handoff)
+        return { status: 409, code: "handoff_not_supported" };
+      const handoff = await options.driver.handoff(
+        data,
+        store.mailbox.getThreadEpoch(threadId),
+        reason,
+      );
+      return { status: 200, data: handoff };
+    },
     shutdown: () => {
       closed = true;
+      options.driver.close?.();
       taskWatchdog.stop();
       workflowRunner.close();
       engine.stop();

@@ -5,15 +5,18 @@ import {
   type AgentTool,
   type QueueMode,
   type StreamFn,
+  type ThinkingLevel,
   type ToolExecutionMode,
 } from "@earendil-works/pi-agent-core";
 import {
   type Api,
   type AssistantMessage,
+  createInitialSystemMessage,
   createModels,
   createProvider,
   type Model,
   type StopReason,
+  toToolDeclaration,
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { DeskBlockedToolAttempt, RawLlmUsage } from "../../shared/session-protocol.js";
@@ -63,6 +66,9 @@ import {
   type WebCapabilityProvider,
   type WebCapabilityProviderOptions,
 } from "../tools/web-tools.js";
+import { reasoningEffort } from "./compact-context.js";
+import { resolveCompactionBudget } from "./context-footprint.js";
+import type { CompactionFrame, SessionCompaction } from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -344,10 +350,11 @@ function wrapStreamFnWithTraceTap(
     };
     extraHeaders?: Readonly<Record<string, string>> | undefined;
     onUsage?: ((usage: RawLlmUsage) => void) | undefined;
+    onSettled?: ReturnType<SessionCompaction["beginTurn"]>["settled"] | undefined;
   },
 ): StreamFn {
   const { traceCollector, systemPromptHash, historyStats, extraHeaders, onUsage } = params;
-  if (!traceCollector && !extraHeaders && !onUsage) return baseStreamFn;
+  if (!traceCollector && !extraHeaders && !onUsage && !params.onSettled) return baseStreamFn;
 
   let turnIndex = 0;
   return (model, context, options) => {
@@ -374,7 +381,7 @@ function wrapStreamFnWithTraceTap(
     };
 
     const streamOrPromise = baseStreamFn(model, context, mergedOptions);
-    if (!traceCollector && !onUsage) {
+    if (!traceCollector && !onUsage && !params.onSettled) {
       return streamOrPromise;
     }
 
@@ -383,6 +390,7 @@ function wrapStreamFnWithTraceTap(
         .result()
         .then((message) => {
           const usage = rawChunkUsage ?? fallbackUsageFromMessage(message);
+          params.onSettled?.(context.messages, message);
           if (usage) onUsage?.(usage);
           if (!traceCollector) return;
           const orderedCalls: TraceRawToolCall[] =
@@ -513,6 +521,8 @@ async function runTappedProjectScript(
 type SessionLoopStatus = "completed" | "truncated" | "aborted" | "error";
 
 interface RunSessionLoopInput {
+  thinkingLevel?: ThinkingLevel;
+  prepareMessages?: ReturnType<SessionCompaction["beginTurn"]>["prepare"] | undefined;
   clock: Clock;
   llmFetch: typeof fetch | undefined;
   model: Model<Api>;
@@ -631,6 +641,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
   const agent = new Agent({
     initialState: {
       model: input.model,
+      thinkingLevel: input.thinkingLevel ?? "off",
       systemPrompt: input.systemPrompt,
       tools: input.tools,
       messages: input.historyMessages,
@@ -639,6 +650,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     steeringMode: input.steeringMode ?? "all",
     toolExecution: input.toolExecution ?? "parallel",
     streamFn: wrapStreamFnWithTransientRetry(withModelTransport(input), {
+      prepareMessages: input.prepareMessages,
       signal: input.signal,
       livenessCheck: input.livenessCheck,
       policy: input.retryPolicy,
@@ -1094,6 +1106,7 @@ function bindGatedTurnTools(params: {
       : null;
   };
   const dataContext: ToolContext = {
+    ...(toolSpec.transcript ? { transcript: toolSpec.transcript } : {}),
     topicId: toolSpec.topic.id,
     workspacePath: toolSpec.topic.workspacePath,
     executionRootDir,
@@ -1151,6 +1164,7 @@ function bindGatedTurnTools(params: {
 }
 
 function assembleEnvelopeForSpec(params: {
+  stablePrefix?: string | undefined;
   request: AgentTurnExecutionRequest;
   promptSpec: TurnPromptContextSpec;
   tools: readonly AgentTool[];
@@ -1162,6 +1176,7 @@ function assembleEnvelopeForSpec(params: {
   if (promptSpec.plane === "control") {
     const systemPrompt = SECRETARY_SYSTEM_PROMPT;
     const assembled = buildSecretaryUserPrompt({
+      stablePrefix: params.stablePrefix,
       history: request.history,
       situation: promptSpec.situation,
       ...(request.handoffSummary ? { handoffSummary: request.handoffSummary } : {}),
@@ -1189,6 +1204,7 @@ function assembleEnvelopeForSpec(params: {
 
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const assembled = buildWorkerUserPrompt({
+    stablePrefix: params.stablePrefix,
     history: request.history,
     ...(request.replayReceipts ? { replayReceipts: request.replayReceipts } : {}),
     ...(promptSpec.staleReads && promptSpec.staleReads.length > 0
@@ -1228,6 +1244,7 @@ function assembleEnvelopeForSpec(params: {
 }
 
 export function createAgentTurnDriver({
+  compaction,
   clock = systemClock,
   llmFetch,
   retryRandom,
@@ -1238,6 +1255,7 @@ export function createAgentTurnDriver({
   externalTape,
   webCapabilityOptions,
 }: {
+  compaction?: SessionCompaction;
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   tools?: readonly DefinedTool[] | undefined;
@@ -1257,6 +1275,7 @@ export function createAgentTurnDriver({
   }): Promise<{
     liveModel: Model<Api>;
     liveStreamFn: StreamFn;
+    config: Awaited<ReturnType<typeof resolveModelConfig>>;
   }> {
     const config = await resolveModelConfig(env);
     const activeModelId = options?.useBackgroundModel ? config.backgroundModelId : config.modelId;
@@ -1267,7 +1286,12 @@ export function createAgentTurnDriver({
       provider,
       baseUrl: config.baseUrl,
       api: "openai-completions",
-      reasoning: false,
+      reasoning:
+        reasoningEffort(
+          options?.useBackgroundModel
+            ? (config.backgroundReasoningEffort ?? config.reasoningEffort)
+            : config.reasoningEffort,
+        ) !== "off",
       input: config.supportsVision ? ["text", "image"] : ["text"],
       contextWindow: config.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
       maxTokens: config.explicitMaxTokens ?? Math.max(config.maxTokens, 16_384),
@@ -1290,6 +1314,7 @@ export function createAgentTurnDriver({
       }),
     );
     return {
+      config,
       liveModel: model,
       liveStreamFn: (m, ctx, opts) => {
         paidLlmCalls += 1;
@@ -1298,7 +1323,93 @@ export function createAgentTurnDriver({
     };
   }
 
+  function compactionFrame(
+    threadId: string,
+    runEpoch: number,
+    sessionId: string,
+    systemPrompt: string,
+    stablePrefix: string,
+    tools: AgentTool[],
+    live: Awaited<ReturnType<typeof resolveLiveModel>>,
+    hardRules: AgentTurnExecutionRequest["hardRules"],
+  ): CompactionFrame {
+    const system = createInitialSystemMessage(systemPrompt, tools.map(toToolDeclaration));
+    if (!system) throw new Error("Missing system prompt");
+    const { liveModel: model, config } = live;
+    const mainEffort = reasoningEffort(config.reasoningEffort);
+    const effort = reasoningEffort(config.backgroundReasoningEffort, mainEffort);
+    return {
+      threadId,
+      runEpoch,
+      system,
+      stablePrefix,
+      rules: [...hardRules.global, ...hardRules.topic].map((r) => r.summary),
+      model: { api: model.api, provider: model.provider, id: model.id },
+      vision: { supportsVision: model.input.includes("image"), attachmentCas },
+      budget: resolveCompactionBudget(model.contextWindow, model.maxTokens, config.compaction),
+      route: {
+        sessionId,
+        mainModel: model.id,
+        mainEffort,
+        effort,
+        model: {
+          ...model,
+          id: config.backgroundModelId,
+          name: config.backgroundModelId,
+          reasoning: effort !== "off",
+        },
+        stream: async (target, context, options) => {
+          const route =
+            target.id === model.id ? live : await resolveLiveModel({ useBackgroundModel: true });
+          return route.liveStreamFn(target, context, {
+            ...options,
+            ...(llmFetch ? { fetch: llmFetch } : {}),
+          });
+        },
+      },
+    };
+  }
+
   return {
+    close() {
+      compaction?.close();
+    },
+    async handoff(data, epoch, reason) {
+      if (!compaction) throw new Error("Session compaction unavailable");
+      const sessionId =
+        data.kind === "dispatcher" ? "desk:secretary" : `desk:${data.sessionKind}:${data.threadId}`;
+      const live = await resolveLiveModel({ extraHeaders: { "X-Magpie-Session": sessionId } });
+      const tools =
+        data.kind === "dispatcher"
+          ? bindSecretaryTools(definedTools)
+          : bindWorkerToolsForTopic(
+              definedTools,
+              data.topic.id,
+              capabilityRegistry,
+              {},
+              {
+                sessionKind: data.sessionKind,
+                agentType: data.agentType,
+                callerDepth: data.worker.depth,
+                allowedPacks: data.worker.allowedPacks,
+                workflowRunId: data.worker.workflowRunId,
+              },
+            );
+      const system = data.kind === "dispatcher" ? SECRETARY_SYSTEM_PROMPT : WORKER_SYSTEM_PROMPT;
+      return compaction.manual(
+        compactionFrame(
+          data.threadId,
+          epoch,
+          sessionId,
+          system,
+          compaction.frozenPrefix(data.threadId) ?? "",
+          tools,
+          live,
+          data.hardRules,
+        ),
+        reason,
+      );
+    },
     async distillTopicMemory(
       request: MemoryCompactionDistillRequest,
     ): Promise<MemoryCompactionDistillResult> {
@@ -1388,9 +1499,10 @@ export function createAgentTurnDriver({
         scriptRuns: [],
       };
       const magpieHeaders = resolveMagpieHeadersForRequest(request);
-      const { liveModel: model, liveStreamFn } = await resolveLiveModel({
+      const live = await resolveLiveModel({
         extraHeaders: magpieHeaders,
       });
+      const { liveModel: model, liveStreamFn } = live;
       const supportsVision = model.input.includes("image");
       const vision: PromptVisionLookup = {
         supportsVision,
@@ -1409,12 +1521,29 @@ export function createAgentTurnDriver({
         supportsVision,
       });
       const assembled = assembleEnvelopeForSpec({
+        stablePrefix: compaction?.frozenPrefix(request.threadId),
         request,
         promptSpec: request.promptSpec,
         tools,
         model,
         vision,
       });
+      const frame = compactionFrame(
+        request.threadId,
+        request.runEpoch ?? 0,
+        assembled.sessionId,
+        assembled.systemPrompt,
+        assembled.stablePrefix,
+        tools,
+        live,
+        request.hardRules,
+      );
+      const window = compaction?.beginTurn(
+        frame,
+        request.inputMessageId ?? null,
+        [frame.system, ...assembled.historyMessages],
+        request.signal,
+      );
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
       const usageAcc = createUsageAccumulator();
       const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
@@ -1428,9 +1557,12 @@ export function createAgentTurnDriver({
         },
         extraHeaders: magpieHeaders,
         onUsage: usageAcc.record,
+        onSettled: window?.settled,
       });
 
       const loopResult = await runSessionLoop({
+        prepareMessages: window?.prepare,
+        thinkingLevel: frame.route.mainEffort,
         clock,
         llmFetch,
         model,
@@ -1498,6 +1630,7 @@ export function createAgentTurnDriver({
 
       const usage = usageAcc.snapshot();
       return {
+        ...(window ? { afterTurn: window.afterTurn } : {}),
         status: loopResult.status,
         finalTurnText: loopResult.finalTurnText,
         lastAnyTurnText: loopResult.lastAnyTurnText,
