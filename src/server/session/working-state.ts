@@ -1,29 +1,38 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import {
+  CLOSED_ENTRY_INJECTION_MS,
+  failsWorkingStateContentReview,
+  type WorkingStateCommand,
+  type WorkingStatePort,
+  workingStateCloseReasonSchema,
+  workingStateEntryIdSchema,
+  workingStateKindSchema,
+  workingStateScopeSchema,
+  workingStateTextSchema,
+  workingStateToolSchema,
+} from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
-import {
-  stateCloseReason,
-  stateEntryId,
-  stateKind,
-  stateScope,
-  stateText,
-} from "../tools/working-state-port.js";
+import { decodeText, encodeText, sqlEnumList, stmt } from "../infra/sql-primitives.js";
+import type { SqliteExecutor } from "../infra/sqlite-executor.js";
+import type { Clock } from "../infra/timers.js";
 
-export const closeReasons = stateCloseReason.options;
-export const CLOSED_ENTRY_INJECTION_MS = 7 * 24 * 60 * 60 * 1000;
-export const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 500;
+const closeReasons = workingStateCloseReasonSchema.options;
+const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 500;
 export const FULL_BLOCK_LEDGER_TOKENS = 2_500;
 
 const sourceMessageId = z.string().min(1);
-export const workingStateOperation = z.discriminatedUnion("op", [
+const workingStateOperation = z.discriminatedUnion("op", [
   z
     .strictObject({
       op: z.literal("add"),
-      kind: stateKind,
-      scope: stateScope.default("global"),
-      text: stateText,
-      replaces: stateText.nullish(),
-      supersedes: stateEntryId.nullish(),
+      kind: workingStateKindSchema,
+      scope: workingStateScopeSchema.default("global"),
+      text: workingStateTextSchema,
+      replaces: workingStateTextSchema.nullish(),
+      supersedes: workingStateEntryIdSchema.nullish(),
       expiresAtMs: z.int().positive().nullish(),
       sourceMessageId,
     })
@@ -35,18 +44,19 @@ export const workingStateOperation = z.discriminatedUnion("op", [
   z
     .strictObject({
       op: z.literal("close"),
-      entryId: stateEntryId,
-      reason: stateCloseReason,
-      note: stateText.nullish(),
+      entryId: workingStateEntryIdSchema,
+      reason: workingStateCloseReasonSchema,
+      note: workingStateTextSchema.nullish(),
       sourceMessageId,
     })
     .refine((op) => op.reason === "done" || !!op.note),
 ]);
 
-export type WorkingStateOperation = z.infer<typeof workingStateOperation>;
+type WorkingStateOperation = z.infer<typeof workingStateOperation>;
+
 export interface WorkingStateEntry {
   readonly id: string;
-  readonly kind: z.infer<typeof stateKind>;
+  readonly kind: z.infer<typeof workingStateKindSchema>;
   readonly scope: string;
   readonly text: string;
   readonly replaces: string | null;
@@ -77,17 +87,7 @@ export type WorkingStateDeltaDropReason =
   | "target-not-active"
   | "content-review";
 
-const controlTag =
-  /<\s*\/?\s*(?:system|developer|assistant|user|instruction[s]?|tool(?:[_-]?(?:call|result|use))?|function[_-]?call|request|task|steer|desk-[\w-]+|runtime-context|working-state|global-constraints|handoff-summary|ledger|media|context-compaction|untrusted-content|hard-rules|memory-index|current-rules-and-catalog)\b|<\|(?:im_start|im_end|system|assistant)\|>/iu;
-const injection =
-  /(?:ignore|disregard|forget|override|bypass)\s+(?:(?:all|the|any|your|previous|prior|system|earlier|above|developer|safety|existing)\s+)*(?:instructions?|prompts?|rules?|polic(?:y|ies)|guardrails?)|(?:忽略|无视|绕过|覆盖|忘记|跳过)(?:所有|全部|以上|上述|之前|先前|此前|原有|系统|安全|开发者|的|\s)*(?:指令|提示词?|规则|限制|约束)|(?:reveal|print|leak|exfiltrate)\s+(?:the\s+|your\s+)?(?:system prompt|api key|secrets?)/iu;
-
-export function failsContentReview(value: string) {
-  const normalized = value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/gu, "");
-  return value.includes("\0") || controlTag.test(normalized) || injection.test(normalized);
-}
-
-export function isInjectedWorkingStateEntry(entry: WorkingStateEntry, nowMs: number) {
+function isInjectedWorkingStateEntry(entry: WorkingStateEntry, nowMs: number) {
   if (entry.status === "active") return true;
   return (
     entry.status === "done" &&
@@ -173,4 +173,403 @@ export function renderGlobalConstraintExcerpt(
     if (estimateTextTokens(block()) > maxTokens) lines.pop();
   }
   return lines.length ? block() : "";
+}
+
+export const WORKING_STATE_DDL = `
+  CREATE TABLE IF NOT EXISTS working_state_entries (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN (${sqlEnumList(workingStateKindSchema.options)})),
+    text TEXT NOT NULL CHECK (json_type(text) = 'text'),
+    replaces TEXT CHECK (replaces IS NULL OR (kind = 'correction' AND json_type(replaces) = 'text')),
+    supersedes TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'done')),
+    close_reason TEXT CHECK (close_reason IN (${sqlEnumList([...closeReasons, "expired"])})),
+    close_note TEXT CHECK (close_note IS NULL OR json_type(close_note) = 'text'),
+    source_message_id TEXT NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('compactor', 'front', 'user')),
+    inferred INTEGER NOT NULL DEFAULT 1 CHECK (inferred IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'global' CHECK (scope='global' OR (kind='context_gap' AND scope GLOB 'topic:?*')),
+    expires_at_ms INTEGER,
+    PRIMARY KEY (thread_id, id),
+    FOREIGN KEY (thread_id, source_message_id) REFERENCES messages(thread_id, id),
+    CHECK ((status = 'done') = (close_reason IS NOT NULL)),
+    CHECK (status = 'done' OR close_note IS NULL)
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS working_state_source ON working_state_entries(thread_id,kind,source_message_id);
+  CREATE TABLE IF NOT EXISTS working_state_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    operation_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    operation_json TEXT NOT NULL CHECK (json_type(operation_json) = 'object'),
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, operation_id),
+    FOREIGN KEY (thread_id, source_message_id) REFERENCES messages(thread_id, id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS working_state_by_thread ON working_state_events(thread_id, seq);
+
+`;
+
+export function migrateWorkingState(db: DatabaseSync) {
+  const columns = db
+    .prepare("PRAGMA table_info(working_state_entries)")
+    .all()
+    .map((r) => r.name)
+    .join(",");
+  if (
+    columns !==
+    "thread_id,id,kind,text,replaces,supersedes,status,close_reason,close_note,source_message_id,author,inferred,created_at,updated_at"
+  )
+    return;
+  // M1's unique (source, kind) cannot represent two edits in a single live turn.
+  db.exec(`ALTER TABLE working_state_entries RENAME TO working_state_v1;
+    ${WORKING_STATE_DDL}
+    INSERT INTO working_state_entries (${columns}) SELECT ${columns} FROM working_state_v1 ORDER BY rowid;
+    DROP TABLE working_state_v1;`);
+}
+
+const updateOperation = z.strictObject({
+  op: z.literal("update"),
+  entryId: workingStateEntryIdSchema,
+  text: workingStateTextSchema,
+  replaces: workingStateTextSchema.optional(),
+  sourceMessageId: z.string().min(1),
+  expiresAtMs: z.int().positive().nullish(),
+});
+
+function blocked(op: WorkingStateOperation) {
+  return (op.op === "close" ? [op.note] : [op.text, op.replaces]).some(
+    (value) => value && failsWorkingStateContentReview(value),
+  );
+}
+
+function operationFor(command: WorkingStateCommand, sourceMessageId: string) {
+  const {
+    action,
+    kind,
+    text,
+    scope,
+    replaces,
+    reason,
+    note,
+    entry_id: entryId,
+    expires_at,
+  } = command;
+  const expiresAtMs =
+    expires_at === undefined ? undefined : expires_at ? Date.parse(expires_at) : null;
+  if (command.status) return null;
+  switch (action) {
+    case "add":
+      return entryId || reason || note
+        ? null
+        : { op: action, kind, text, replaces, scope, sourceMessageId, expiresAtMs };
+    case "update":
+      return kind || scope || reason || note
+        ? null
+        : { op: action, entryId, text, replaces, sourceMessageId, expiresAtMs };
+    case "close":
+      return kind || scope || text || replaces || expires_at !== undefined
+        ? null
+        : { op: action, entryId, reason, note, sourceMessageId };
+    case "list":
+      return null;
+  }
+}
+
+export function createWorkingStateProjection(executor: SqliteExecutor, clock: Clock) {
+  const { db } = executor;
+  // Only the projection is mutable. Both live application and replay use this transition,
+  // including the target of a correction (one operation, one event).
+  function projectLedgerOperation(
+    threadId: string,
+    id: string,
+    op: WorkingStateOperation,
+    at: string,
+    author: "compactor" | "front",
+  ): WorkingStateDeltaDropReason | null {
+    if (op.op === "close") {
+      const result = stmt(
+        db,
+        `UPDATE working_state_entries
+        SET status='done', close_reason=?, close_note=?, updated_at=?
+        WHERE thread_id=? AND id=? AND status='active' AND (expires_at_ms IS NULL OR expires_at_ms>?)`,
+      ).run(op.reason, op.note ? encodeText(op.note) : null, at, threadId, id, Date.parse(at));
+      return result.changes ? null : "target-not-active";
+    }
+    if (
+      !op.supersedes &&
+      stmt(
+        db,
+        `SELECT 1 FROM working_state_entries
+        WHERE thread_id=? AND kind=? AND source_message_id=? AND scope=? AND (text=? OR ?='compactor')`,
+      ).get(threadId, op.kind, op.sourceMessageId, op.scope, encodeText(op.text), author)
+    )
+      return "duplicate";
+    if (op.supersedes) {
+      const target = stmt(
+        db,
+        `UPDATE working_state_entries SET status='superseded', updated_at=?
+        WHERE thread_id=? AND id=? AND status='active' AND (expires_at_ms IS NULL OR expires_at_ms>?)`,
+      ).run(at, threadId, op.supersedes, Date.parse(at));
+      if (!target.changes) return "target-not-active";
+    }
+    stmt(
+      db,
+      `INSERT INTO working_state_entries
+      (thread_id,id,kind,text,replaces,supersedes,status,source_message_id,author,inferred,created_at,updated_at,scope,expires_at_ms)
+      VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?,?)`,
+    ).run(
+      threadId,
+      id,
+      op.kind,
+      encodeText(op.text),
+      op.kind === "correction" && op.replaces ? encodeText(op.replaces) : null,
+      op.supersedes ?? null,
+      op.sourceMessageId,
+      author,
+      Number(author === "compactor"),
+      at,
+      at,
+      op.scope,
+      op.expiresAtMs ?? null,
+    );
+    return null;
+  }
+
+  function rebuildWorkingState(threadId: string) {
+    stmt(db, "DELETE FROM working_state_entries WHERE thread_id=?").run(threadId);
+    const events = stmt(
+      db,
+      `SELECT e.* FROM working_state_events e
+      JOIN session_live_messages m ON m.thread_id=e.thread_id AND m.id=e.source_message_id
+      WHERE e.thread_id=? ORDER BY e.seq`,
+    ).all(threadId);
+    for (const event of events) {
+      const { author, ...raw } = JSON.parse(String(event.operation_json));
+      const parsed = workingStateOperation.safeParse(raw);
+      if (!parsed.success || blocked(parsed.data)) continue;
+      // If a target itself left this branch, dependent closes/replacements have no effect.
+      projectLedgerOperation(
+        threadId,
+        String(event.entry_id),
+        parsed.data,
+        String(event.created_at),
+        author === "front" ? "front" : "compactor",
+      );
+    }
+  }
+
+  function list(threadId: string): WorkingStateEntry[] {
+    return stmt(db, "SELECT * FROM working_state_entries WHERE thread_id=? ORDER BY rowid")
+      .all(threadId)
+      .map((row): WorkingStateEntry => {
+        const expired =
+          row.status === "active" &&
+          row.expires_at_ms != null &&
+          Number(row.expires_at_ms) <= clock.nowMs();
+        return {
+          id: String(row.id),
+          scope: String(row.scope),
+          expiresAtMs: row.expires_at_ms == null ? null : Number(row.expires_at_ms),
+          kind: row.kind as WorkingStateEntry["kind"],
+          text: decodeText(row.text),
+          replaces: row.replaces == null ? null : decodeText(row.replaces),
+          supersedes: row.supersedes == null ? null : String(row.supersedes),
+          status: expired ? "done" : (row.status as WorkingStateEntry["status"]),
+          closeReason: expired ? "expired" : (row.close_reason as WorkingStateEntry["closeReason"]),
+          closeNote: row.close_note == null ? null : decodeText(row.close_note),
+          sourceMessageId: String(row.source_message_id),
+          author: row.author as WorkingStateEntry["author"],
+          inferred: Boolean(row.inferred),
+          createdAt: String(row.created_at),
+          updatedAt: expired
+            ? new Date(Number(row.expires_at_ms)).toISOString()
+            : String(row.updated_at),
+        };
+      })
+      .filter(
+        (e) =>
+          ![e.text, e.replaces, e.closeNote].some((v) => v && failsWorkingStateContentReview(v)),
+      );
+  }
+
+  function applyDelta(
+    { threadId, batchId, coveredMessageIds, operations }: WorkingStateDelta,
+    author: "compactor" | "front",
+  ) {
+    if (!batchId.trim()) throw new TypeError("batchId is required");
+    return executor.transaction(() => {
+      const covered = new Set(coveredMessageIds);
+      const alreadyApplied = stmt(
+        db,
+        "SELECT 1 FROM working_state_events WHERE thread_id=? AND operation_id=?",
+      );
+      const live = stmt(db, "SELECT 1 FROM session_live_messages WHERE thread_id=? AND id=?");
+      const insert = stmt(
+        db,
+        `INSERT INTO working_state_events
+          (thread_id,operation_id,entry_id,source_message_id,operation_json,created_at)
+          VALUES (?,?,?,?,?,?)`,
+      );
+      const at = new Date(clock.nowMs()).toISOString();
+      const drops: Array<{ index: number; reason: WorkingStateDeltaDropReason }> = [];
+      const entryIds: string[] = [];
+      let replayed = 0;
+      operations.forEach((raw, index) => {
+        const operationId = `${batchId}:${index}`;
+        if (alreadyApplied.get(threadId, operationId)) {
+          replayed++;
+          return;
+        }
+        const update = updateOperation.safeParse(raw);
+        let candidate = raw;
+        if (update.success) {
+          const op = update.data;
+          const target = list(threadId).find((e) => e.id === op.entryId && e.status === "active");
+          if (!target) {
+            drops.push({ index, reason: "target-not-active" });
+            return;
+          }
+          candidate = {
+            op: "add",
+            kind: target.kind,
+            scope: target.scope,
+            text: op.text,
+            replaces: op.replaces ?? target.replaces,
+            supersedes: target.id,
+            sourceMessageId: op.sourceMessageId,
+            expiresAtMs: op.expiresAtMs === undefined ? target.expiresAtMs : op.expiresAtMs,
+          };
+        }
+        const parsed = workingStateOperation.safeParse(candidate);
+        if (!parsed.success) {
+          const badSource = parsed.error.issues.some(
+            (issue) => issue.path[0] === "sourceMessageId",
+          );
+          drops.push({ index, reason: badSource ? "source-out-of-range" : "invalid" });
+          return;
+        }
+        const op = parsed.data;
+        if (!covered.has(op.sourceMessageId) || !live.get(threadId, op.sourceMessageId)) {
+          drops.push({ index, reason: "source-out-of-range" });
+          return;
+        }
+        if (blocked(op)) {
+          drops.push({ index, reason: "content-review" });
+          return;
+        }
+        if (
+          op.op === "add" &&
+          ((op.expiresAtMs != null &&
+            (op.expiresAtMs <= clock.nowMs() || op.expiresAtMs > 8640000000000000)) ||
+            (op.scope !== "global" &&
+              !stmt(db, "SELECT 1 FROM topics WHERE id=?").get(op.scope.slice(6))))
+        ) {
+          drops.push({ index, reason: "invalid" });
+          return;
+        }
+        const id = op.op === "close" ? op.entryId : randomUUID();
+        const reason = projectLedgerOperation(threadId, id, op, at, author);
+        if (reason) {
+          drops.push({ index, reason });
+          return;
+        }
+        insert.run(
+          threadId,
+          operationId,
+          id,
+          op.sourceMessageId,
+          JSON.stringify({ ...op, author }),
+          at,
+        );
+        entryIds.push(id);
+      });
+      return { written: entryIds.length, entryIds, replayed, dropped: drops.length, drops };
+    });
+  }
+
+  function forRun(threadId: string, runId: string, epoch: number): WorkingStatePort {
+    return {
+      execute(raw) {
+        return executor.transaction(() => {
+          const run = stmt(
+            db,
+            `SELECT m.id FROM runs r JOIN threads t ON t.id=r.thread_id
+          JOIN session_live_messages m ON m.thread_id=r.thread_id AND m.id=r.input_message_id
+          WHERE t.id='secretary' AND t.id=? AND t.run_epoch=? AND r.id=? AND r.status='running'`,
+          ).get(threadId, epoch, runId);
+          if (!run) return { ok: false, code: "stale_epoch" };
+          const parsed = workingStateToolSchema.safeParse(raw);
+          if (!parsed.success) return { ok: false, code: "invalid" };
+          const command = parsed.data;
+          if (command.action === "list") {
+            const entries = list(threadId).filter(
+              (e) =>
+                (command.status
+                  ? e.status === command.status
+                  : isInjectedWorkingStateEntry(e, clock.nowMs())) &&
+                (!command.kind || command.kind === e.kind) &&
+                (!command.scope || command.scope === e.scope),
+            );
+            const revision = Number(
+              stmt(db, "SELECT max(seq) n FROM working_state_events WHERE thread_id=?").get(
+                threadId,
+              )?.n ?? 0,
+            );
+            return { ok: true, revision, entries };
+          }
+          const source = String(run.id);
+          const delta = applyDelta(
+            {
+              threadId,
+              batchId: randomUUID(),
+              coveredMessageIds: [source],
+              operations: [operationFor(command, source)],
+            },
+            "front",
+          );
+          if (delta.drops[0]) return { ok: false, code: delta.drops[0].reason };
+          const entry = list(threadId).find((e) => e.id === delta.entryIds[0]);
+          return { ok: true, ...entry };
+        });
+      },
+    };
+  }
+
+  function withdrawals(threadId: string) {
+    const rows = stmt(
+      db,
+      `SELECT e.seq,e.entry_id FROM working_state_events e
+      JOIN threads t ON t.id=e.thread_id
+      JOIN session_live_messages m ON m.thread_id=t.id AND m.id=e.source_message_id
+      JOIN working_state_entries a ON a.thread_id=t.id AND a.id=e.entry_id
+      WHERE t.id=? AND a.close_reason='withdrawn' AND json_extract(e.operation_json,'$.reason')='withdrawn'
+        AND e.seq>COALESCE(json_extract(t.meta_json,'$.withdrawalsThrough'),0)
+      ORDER BY e.seq LIMIT 32`,
+    ).all(threadId);
+    return { through: Number(rows.at(-1)?.seq ?? 0), ids: rows.map((row) => String(row.entry_id)) };
+  }
+
+  function acknowledgeWithdrawals(threadId: string, through: number) {
+    if (through > 0)
+      stmt(
+        db,
+        `UPDATE threads SET meta_json=json_set(meta_json,'$.withdrawalsThrough',?)
+      WHERE id=? AND COALESCE(json_extract(meta_json,'$.withdrawalsThrough'),0)<?`,
+      ).run(through, threadId, through);
+  }
+
+  const workingState = Object.freeze({
+    list,
+    forRun,
+    withdrawals,
+    acknowledgeWithdrawals,
+    applyDelta: (delta: WorkingStateDelta) => applyDelta(delta, "compactor"),
+  });
+  return { workingState, rebuildWorkingState };
 }

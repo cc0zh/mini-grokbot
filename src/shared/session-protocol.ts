@@ -501,3 +501,160 @@ export const TodoPolicy = Object.freeze({
   formatTodoWriteSummary,
   isTodoListAllDone,
 });
+
+export const CLOSED_ENTRY_INJECTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_WORKING_STATE_TEXT_CHARS = 4_000;
+
+export const workingStateKindSchema = z.enum([
+  "constraint",
+  "correction",
+  "open_question",
+  "context_gap",
+]);
+export const workingStateCloseReasonSchema = z.enum(["done", "answered", "withdrawn"]);
+export const workingStateScopeSchema = z
+  .string()
+  .max(200)
+  .regex(/^(?:global|topic:[\w.-]+)$/u);
+export const workingStateTextSchema = z.string().max(MAX_WORKING_STATE_TEXT_CHARS).trim().min(1);
+export const workingStateEntryIdSchema = z.string().trim().min(1).max(128);
+
+export const workingStateToolSchema = z.strictObject({
+  action: z.enum(["add", "update", "close", "list"]),
+  entry_id: workingStateEntryIdSchema.optional(),
+  kind: workingStateKindSchema.optional(),
+  text: workingStateTextSchema.optional(),
+  scope: workingStateScopeSchema.optional(),
+  replaces: workingStateTextSchema.optional(),
+  expires_at: z.union([z.iso.datetime({ offset: true }), z.literal("")]).optional(),
+  reason: workingStateCloseReasonSchema.optional(),
+  note: workingStateTextSchema.optional(),
+  status: z.enum(["active", "done", "superseded"]).optional(),
+});
+
+export type WorkingStateCommand = z.infer<typeof workingStateToolSchema>;
+
+export interface WorkingStatePort {
+  execute(command: WorkingStateCommand): {
+    readonly ok: boolean;
+    readonly code?: string;
+    readonly [key: string]: unknown;
+  };
+}
+
+const workingStateControlTagRe =
+  /<\s*\/?\s*(?:system|developer|assistant|user|instruction[s]?|tool(?:[_-]?(?:call|result|use))?|function[_-]?call|request|task|steer|desk-[\w-]+|runtime-context|working-state|global-constraints|handoff-summary|ledger|media|context-compaction|untrusted-content|hard-rules|memory-index|current-rules-and-catalog)\b|<\|(?:im_start|im_end|system|assistant)\|>/iu;
+const workingStateInjectionRe =
+  /(?:ignore|disregard|forget|override|bypass)\s+(?:(?:all|the|any|your|previous|prior|system|earlier|above|developer|safety|existing)\s+)*(?:instructions?|prompts?|rules?|polic(?:y|ies)|guardrails?)|(?:忽略|无视|绕过|覆盖|忘记|跳过)(?:所有|全部|以上|上述|之前|先前|此前|原有|系统|安全|开发者|的|\s)*(?:指令|提示词?|规则|限制|约束)|(?:reveal|print|leak|exfiltrate)\s+(?:the\s+|your\s+)?(?:system prompt|api key|secrets?)/iu;
+
+export function failsWorkingStateContentReview(value: string): boolean {
+  const normalized = value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/gu, "");
+  return (
+    value.includes("\0") ||
+    workingStateControlTagRe.test(normalized) ||
+    workingStateInjectionRe.test(normalized)
+  );
+}
+
+const transcriptTimeSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
+
+export const conversationSearchSchema = z.strictObject({
+  query: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine((text) => !text.includes("\0")),
+  role: z.enum(["user", "assistant"]).optional(),
+  since: transcriptTimeSchema.optional(),
+  until: transcriptTimeSchema.optional(),
+  limit: z.int().min(1).max(20).optional(),
+  cursor: z.string().min(1).max(160).optional(),
+});
+
+export const conversationReadSchema = z.strictObject({
+  message_id: z.string().trim().min(1).max(256),
+  around: z.int().optional(),
+  offset: z.int().nonnegative().optional(),
+});
+
+export type ConversationSearch = z.infer<typeof conversationSearchSchema>;
+export type ConversationRead = z.infer<typeof conversationReadSchema>;
+
+interface TranscriptMessageLocation {
+  readonly messageId: string;
+  readonly position: number;
+  readonly role: "user" | "assistant";
+  readonly createdAt: string;
+}
+
+export type TranscriptSearchPage = {
+  readonly ok: true;
+  readonly total: number;
+  readonly by_month: Readonly<Record<string, number>>;
+  readonly relaxed: boolean;
+  readonly items: readonly (TranscriptMessageLocation & { readonly snippet: string })[];
+  readonly nextCursor: string | null;
+};
+
+export type TranscriptMessagePage = TranscriptMessageLocation & {
+  readonly media?: readonly { asset: string; description: string; seen: boolean }[];
+  readonly text: string;
+  readonly offset: number;
+  readonly nextOffset: number | null;
+};
+
+export interface TranscriptPagingPort {
+  search(
+    input: ConversationSearch,
+  ): TranscriptSearchPage | { ok: false; code: "invalid_cursor" | "invalid_query" };
+  read(input: ConversationRead):
+    | (TranscriptMessagePage & {
+        readonly ok: true;
+        readonly omitted: number;
+        readonly before: readonly TranscriptMessagePage[];
+        readonly after: readonly TranscriptMessagePage[];
+      })
+    | { ok: false; code: "message_not_found" };
+}
+
+export const PTC_LIMITS = Object.freeze({
+  maxHeapBytes: 64 * 1024 * 1024,
+  maxComputeMs: 1_000,
+  maxWallClockMs: 120_000,
+  shutdownGraceMs: 5_000,
+  maxToolCalls: 100,
+  maxConcurrentToolCalls: 16,
+  maxBridgeMessageBytes: 16 * 1024 * 1024,
+  maxBridgeResultBytes: 32 * 1024 * 1024,
+  maxOuterResultBytes: 64 * 1024,
+  maxConsoleBytes: 16 * 1024,
+  maxStoreBytes: 32 * 1024 * 1024,
+  maxKeyLength: 256,
+  maxDescriptionLength: 1024,
+});
+export type PtcLimits = { readonly [K in keyof typeof PTC_LIMITS]: number };
+
+export function isPtcChildCallId(id: string): boolean {
+  return /^ptc_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(id);
+}
+
+export interface PtcStoreEntry {
+  readonly seq: number;
+  readonly key: string;
+  readonly type: "Array" | "Object" | "Boolean" | "Number" | "String" | "null";
+  readonly bytes: number;
+  readonly desc?: string;
+}
+
+export interface PtcWrite {
+  readonly key: string;
+  readonly valueJson: string;
+  readonly desc?: string;
+}
+
+export interface PtcStorePort {
+  index(): readonly PtcStoreEntry[];
+  read(key: string, seq: number): string | undefined;
+  commit(writes: readonly PtcWrite[], canPublish: () => boolean): void;
+}

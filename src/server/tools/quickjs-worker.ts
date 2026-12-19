@@ -8,7 +8,8 @@ import {
   type QuickJSRuntime,
   RELEASE_SYNC,
 } from "quickjs-emscripten";
-import type { PtcError, PtcInbound, PtcOutbound, PtcStart, PtcWrite } from "./contracts.js";
+import type { PtcWrite } from "../../shared/session-protocol.js";
+import type { PtcError, PtcInbound, PtcOutbound, PtcStart } from "./run-code.js";
 
 // Node exposes WebAssembly, but the server deliberately excludes lib.dom.
 declare const WebAssembly: {
@@ -150,11 +151,6 @@ function guestError(message: string): PtcError {
 class HeapLimitError extends Error {}
 
 async function run() {
-  // In 0.31.0 executePendingJobs holds a typed-array view across a WASM
-  // call. Growing linear memory in a resumed job (e.g. synchronous load)
-  // detaches that view and can leak an extra JSContext during teardown.
-  // Reserve pages for the QuickJS heap plus transient copies in Emscripten.
-  // The separate QuickJS allocation limit below still applies to the guest.
   const pagesPerMiB = 16;
   const wasmMemory = new WebAssembly.Memory({
     initial: 128 * pagesPerMiB,
@@ -248,7 +244,6 @@ async function run() {
     if (finished) return;
     try {
       const state = clock.measure(() => {
-        // A chain of tiny jobs need not encounter a QuickJS interrupt point.
         while (runtime.hasPendingJob() && !exceeded() && !Atomics.load(stopFlag, 0)) {
           const jobs = runtime.executePendingJobs(64);
           if (jobs.error) unwrap({ error: jobs.error });
@@ -281,8 +276,6 @@ async function run() {
     }
   }
 
-  // The captured intrinsic cannot run user code. Always enter it directly
-  // from the host, outside the compute clock, for both replies and load().
   function decode(json: string) {
     const text = context.newString(json);
     try {
@@ -292,8 +285,6 @@ async function run() {
     }
   }
 
-  // Promise assimilation can invoke a guest 'then' getter, so only settle
-  // from a microtask after the native bridge callback has returned.
   function deliver(id: number, json: string) {
     if (finished) return;
     const deferred = pending.get(id) ?? refusals.get(id);
@@ -367,7 +358,6 @@ async function run() {
         const code =
           id > limits.maxToolCalls ? "PTC_TOOL_CALL_LIMIT_EXCEEDED" : "PTC_ARGUMENTS_TOO_LARGE";
         refusals.set(id, deferred);
-        // Resolve after the native callback unwinds, including the refusal path.
         queueMicrotask(() =>
           deliver(
             id,

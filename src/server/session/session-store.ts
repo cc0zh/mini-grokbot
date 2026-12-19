@@ -21,6 +21,9 @@ import {
   type Message,
   type MessageSenderKind,
   messageSchema,
+  PTC_LIMITS,
+  type PtcStoreEntry,
+  type PtcStorePort,
   type RawLlmUsage,
   RUN_FAILURES,
   RUN_OWNER_KINDS,
@@ -66,19 +69,20 @@ import {
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
-import { PTC_LIMITS, type PtcStoreEntry, type PtcStorePort } from "../tools/ptc/contracts.js";
-import type { SegmentMedia } from "./compaction-protocol.js";
-import { createConsolidationSource } from "./consolidation-source.js";
-import { prepareTranscriptIndex, TRANSCRIPT_INDEX_DDL } from "./conversation-index.js";
-import { bindTranscript } from "./conversation-paging.js";
+import {
+  bindTranscript,
+  prepareTranscriptIndex,
+  TRANSCRIPT_INDEX_DDL,
+} from "./conversation-paging.js";
+import type { SegmentMedia } from "./session-compaction.js";
 import { createReceiptStore } from "./session-receipts.js";
 import type { AttentionPayloadMap, InheritedFileReadBaseline } from "./session-types.js";
-import { renderWorkingStateHeader } from "./working-state.js";
 import {
   createWorkingStateProjection,
   migrateWorkingState,
+  renderWorkingStateHeader,
   WORKING_STATE_DDL,
-} from "./working-state-store.js";
+} from "./working-state.js";
 
 const MAILBOX_SIGNAL_KINDS = [
   "human_turn",
@@ -2998,7 +3002,6 @@ export function createSessionStore(
     tasks,
     sessions,
     rewind,
-    consolidation: createConsolidationSource(db),
     ptc,
     workingState,
     receipts,

@@ -13,6 +13,7 @@ import type { MemoryItem } from "../../shared/memory-protocol.js";
 import {
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
+  isPtcChildCallId,
   type Message,
 } from "../../shared/session-protocol.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
@@ -26,7 +27,6 @@ import {
   type MemorySummaryItem,
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
-import { isPtcChildCallId } from "../tools/ptc/contracts.js";
 import type { ToolDescriptor } from "../tools/tool-core.js";
 import {
   type DiscoveredSkillMeta,

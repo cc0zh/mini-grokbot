@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { agentTypeSchema, capabilityPackIdSchema } from "../../shared/agent-primitives.js";
-import { TodoPolicy } from "../../shared/session-protocol.js";
+import {
+  conversationReadSchema,
+  conversationSearchSchema,
+  TodoPolicy,
+  workingStateToolSchema,
+} from "../../shared/session-protocol.js";
 import { activateSkillInputSchema } from "../../shared/skill-protocol.js";
 import {
   canonicalizeExecArgv,
@@ -18,9 +23,6 @@ import {
   type TodoWriteResult,
   type ToolDescriptor,
 } from "./tool-core.js";
-import { conversationReadSchema, conversationSearchSchema } from "./transcript-paging.js";
-
-import { workingStateToolSchema } from "./working-state-port.js";
 
 const UNAVAILABLE_OK = { ok: false, code: "unavailable" } as const;
 const UNAVAILABLE_ACCEPTED = { accepted: false, code: "unavailable" } as const;

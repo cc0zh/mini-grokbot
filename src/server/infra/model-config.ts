@@ -1,12 +1,29 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs, parseEnv } from "node:util";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
 import { ImagePolicy } from "./image-policy.js";
 
 const positiveTokenCount = z.int().positive();
 export const DEFAULT_MAX_TOKENS = 16_384;
 export const DEFAULT_CONTEXT_WINDOW = 273_000;
+export const REASONING_EFFORTS: readonly ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function reasoningEffort(
+  value: string | undefined,
+  fallback: ThinkingLevel = "off",
+): ThinkingLevel {
+  return REASONING_EFFORTS.find((e) => e === value?.trim()) ?? fallback;
+}
 
 interface CachedDotEnvState {
   mtimeMs: number;

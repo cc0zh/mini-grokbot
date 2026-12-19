@@ -11,7 +11,14 @@ import {
 } from "../../shared/agent-primitives.js";
 import type { approvalDispatchPayloadSchema } from "../../shared/attention-protocol.js";
 import type { ScheduleKind } from "../../shared/schedule-protocol.js";
-import type { SessionKind, TaskLifecycleMode, TaskTodo } from "../../shared/session-protocol.js";
+import type {
+  PtcStorePort,
+  SessionKind,
+  TaskLifecycleMode,
+  TaskTodo,
+  TranscriptPagingPort,
+  WorkingStatePort,
+} from "../../shared/session-protocol.js";
 import type { ActivateSkillInput } from "../../shared/skill-protocol.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
 import { CAPABILITY_PACK_CATALOG, MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
@@ -22,10 +29,6 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
 } from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
-import type { PtcHostPort } from "./ptc/contracts.js";
-import { ptcCatalog } from "./ptc/tool-sdk.js";
-import type { TranscriptPagingPort } from "./transcript-paging.js";
-import type { WorkingStatePort } from "./working-state-port.js";
 
 export interface TodoWriteInput {
   todos: Array<{
@@ -597,9 +600,32 @@ export function truncateToolOutputText(
   };
 }
 
+export interface PtcChildCall {
+  readonly childToolCallId: string;
+  readonly parentToolCallId: string;
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+  readonly signal: AbortSignal;
+  waitForApproval<T>(approval: Promise<T>): Promise<T>;
+}
+
+export interface PtcChildResult {
+  readonly status: "succeeded" | "failed";
+  readonly isError: boolean;
+  readonly output?: string;
+  readonly data?: unknown;
+  readonly truncation?: { truncated: boolean | "unknown" };
+  readonly error?: { code: string; message: string; toolCallId: string; raw: unknown };
+}
+
+export interface PtcHostPort {
+  readonly store?: PtcStorePort;
+  child?(id: string): PtcChildCall | undefined;
+  dispatch(call: PtcChildCall): Promise<PtcChildResult>;
+}
+
 export interface ToolContext {
   ptc?: PtcHostPort;
-  program?: { parentToolCallId: string; catalog: ReturnType<typeof ptcCatalog> };
   transcript?: TranscriptPagingPort;
   workingState?: WorkingStatePort;
   topicId?: string | null;
@@ -646,6 +672,13 @@ export interface DefinedTool<TSchema extends z.ZodType = z.ZodType> {
   readonly schema: TSchema;
   readonly parameters: AgentTool["parameters"];
   readonly prepareArguments?: ((args: unknown) => unknown) | undefined;
+  readonly bindForWorker?:
+    | ((
+        allTools: readonly DefinedTool[],
+        allowedIds: ReadonlySet<string>,
+        context: ToolContext,
+      ) => AgentTool)
+    | undefined;
   execute(
     context: ToolContext,
     args: unknown,
@@ -793,34 +826,16 @@ async function executeWithWriteTimeBounds(
   return modified ? { ...result, content: boundedContent } : result;
 }
 
-function instantiateTool(
-  tool: DefinedTool,
-  context: ToolContext,
-  catalog?: ReturnType<typeof ptcCatalog>,
-): AgentTool {
+function instantiateTool(tool: DefinedTool, context: ToolContext): AgentTool {
   const { descriptor } = tool;
   return {
     name: descriptor.id,
     label: descriptor.label,
-    description: catalog ? `${tool.description}\n\n${catalog.sdk}` : tool.description,
+    description: tool.description,
     parameters: structuredClone(tool.parameters),
     ...(descriptor.executionMode ? { executionMode: descriptor.executionMode } : {}),
     ...(tool.prepareArguments ? { prepareArguments: tool.prepareArguments } : {}),
     async execute(callId, args, signal) {
-      if (catalog) {
-        const owner =
-          signal && context.signal
-            ? AbortSignal.any([signal, context.signal])
-            : (signal ?? context.signal);
-        return tool.execute(
-          {
-            ...context,
-            ...(owner ? { signal: owner } : {}),
-            program: { parentToolCallId: callId, catalog },
-          },
-          args,
-        );
-      }
       const child = context.ptc?.child?.(callId);
       if (child && child.name === descriptor.id && signal === child.signal) {
         // Both paths are behind the same gate. Only the guest receives the
@@ -863,17 +878,16 @@ export function bindWorkerToolsForTopic(
   const allowed = [...registry.resolveAllowedWorkerTools(topicId, options)]
     .filter((id) => byId.has(id))
     .sort((a, b) => a.localeCompare(b));
+  const allowedSet = new Set(allowed);
   return allowed.map((id) => {
     const tool = byId.get(id);
     if (!tool) throw new Error(`Unknown tool binding requested: ${id}`);
     if (tool.descriptor.controlPlaneGroup === "control") {
       throw new Error(`Data-plane role (coworker) cannot bind secretary control tool: ${id}`);
     }
-    return instantiateTool(
-      tool,
-      context,
-      id === "run_code" ? ptcCatalog(tools, new Set(allowed)) : undefined,
-    );
+    return tool.bindForWorker
+      ? tool.bindForWorker(tools, allowedSet, context)
+      : instantiateTool(tool, context);
   });
 }
 

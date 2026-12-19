@@ -5,6 +5,9 @@
   },
   "references": [
     {
+      "path": "../../tsconfig.shared.json"
+    },
+    {
       "path": "./workflow.json"
     },
     {

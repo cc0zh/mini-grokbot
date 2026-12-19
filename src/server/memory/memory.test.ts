@@ -5,13 +5,12 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { MemoryKind, MemoryScope } from "../../shared/memory-protocol.js";
-import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
+import { checkpointText, modelTransport, sseText } from "../http/openai-stream-fixture.js";
 import { createTurnProject, createTurnTempDir } from "../http/turn-service-fixture.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
-import { checkpointText } from "../session/checkpoint-fixture.js";
 import {
   buildWorkerUserPrompt,
   PromptSegments,
