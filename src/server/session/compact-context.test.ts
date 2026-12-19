@@ -95,8 +95,8 @@ it("projects corrections and closes on a second roll with persistent source refe
   const final = await fx.perform("handoff_session", { threadId });
   expect(text(requests[1])).toContain(constraintId);
   expect(text(requests[1])).toContain(questionId);
-  expect(final.handoffSummary).toContain(`[msg:${second}] [msg:${third}]`);
-  expect(final.handoffSummary).not.toContain("888");
+  // A stable message ID can contain the digits of the invalid ordinal.
+  expect(final.handoffSummary).toContain(`[msg:${second}] [msg:${third}] 已核对， 不存在。`);
   expect(final.handoffSummary).not.toContain("pending question");
   expect(final.handoffSummary).toContain(`new policy [msg:${second}]`);
   expect(ledger()).toMatchObject([

@@ -1,6 +1,13 @@
 import { expect, it } from "vitest";
 import { parseSegmentCheckpoint, resolveMessageReferences } from "./compaction-protocol.js";
 
+it("drops an out-of-range ordinal even when its digits occur in a valid message ID", () => {
+  const id = "f01ae687-da14-4e71-8885-027dcea48411";
+  expect(resolveMessageReferences("消息 1 已核对，消息 888 不存在。", [id])).toBe(
+    `[msg:${id}] 已核对， 不存在。`,
+  );
+});
+
 it("resolves only this index across summary, text and close notes while preserving original correction wording and operation slots", () => {
   const ids = Array.from({ length: 12 }, (_, i) => `row-${i + 1}`);
   const summary = "消息 3–5、9 #12 message 7, #999 [msg:previous] #r_receipt";
