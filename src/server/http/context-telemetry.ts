@@ -24,6 +24,7 @@ import type {
   RawSessionContextData,
   RawWorkerContextData,
 } from "../session/session-types.js";
+import { ptcCatalog } from "../tools/ptc/tool-sdk.js";
 import type { TopicCapabilityRegistry } from "../tools/tool-core.js";
 import { type DefinedTool, getToolSchemaMeta } from "../tools/tool-core.js";
 
@@ -84,7 +85,11 @@ function buildToolBreakdown(
           description: "",
           parameters: { type: "object", properties: {} },
         };
-    const payload = { name: meta.name, description: meta.description, parameters: meta.parameters };
+    const description =
+      id === "run_code" && defined
+        ? `${meta.description}\n\n${ptcCatalog([...toolById.values()], new Set(toolIds)).sdk}`
+        : meta.description;
+    const payload = { name: meta.name, description, parameters: meta.parameters };
     toolPayloads.push(payload);
     const tokens = estimateTextTokens(JSON.stringify(payload));
     const isControl = isWorker

@@ -3,6 +3,7 @@ import type { Message } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { isFileTargetTool, isTreeHashExecTool } from "../infra/exec-argv.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
+import { isPtcChildCallId } from "../tools/ptc/contracts.js";
 import type { SegmentCheckpoint } from "./compaction-protocol.js";
 import { coveredReceipts, type SegmentHistory } from "./segment-checks.js";
 import { CompactionPolicy } from "./session-policies.js";
@@ -58,6 +59,7 @@ export function retentionCut(history: SegmentHistory, count: number, keepRecentT
   const messages = history.messages.slice(0, count);
   const costs = new Map<string, number>();
   for (const receipt of coveredReceipts(history, count)) {
+    if (isPtcChildCallId(receipt.toolCallId)) continue;
     const key = receipt.inputMessageId ?? receipt.runId;
     costs.set(
       key,

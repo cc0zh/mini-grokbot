@@ -65,6 +65,7 @@ import {
 } from "../infra/sql-primitives.js";
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
+import { PTC_LIMITS, type PtcStoreEntry, type PtcStorePort } from "../tools/ptc/contracts.js";
 import { bindTranscript } from "./conversation-paging.js";
 import { createReceiptStore } from "./session-receipts.js";
 import type { AttentionPayloadMap, InheritedFileReadBaseline } from "./session-types.js";
@@ -258,6 +259,34 @@ const SESSION_SCHEMA_DDL = `
       SELECT 1 FROM json_each(t.meta_json, '$.rewoundMessageGroups') g,
                     json_each(g.value, '$.excludedMessageIds') x
       WHERE x.value = m.id
+    );
+
+  CREATE TABLE IF NOT EXISTS ptc_store_versions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    run_id TEXT NOT NULL,
+    key TEXT NOT NULL CHECK (json_type(key)='text'),
+    value_type TEXT NOT NULL CHECK (value_type IN ('Array','Object','Number','Boolean','String','null')),
+    value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+    bytes INTEGER NOT NULL CHECK (bytes BETWEEN 1 AND ${PTC_LIMITS.maxBridgeMessageBytes}
+      AND bytes=length(CAST(value_json AS BLOB))),
+    desc TEXT CHECK (desc IS NULL OR json_type(desc)='text'),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id,id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS ptc_versions_by_key ON ptc_store_versions(thread_id,key,seq DESC);
+  CREATE INDEX IF NOT EXISTS ptc_versions_by_run ON ptc_store_versions(thread_id,run_id);
+
+  -- Rewind changes the transcript and the MVCC view in the same transaction.
+  -- A branch restored from a backup checkpoint can see its old versions again.
+  CREATE VIEW IF NOT EXISTS ptc_live_versions AS
+    SELECT v.* FROM ptc_store_versions v
+    JOIN runs r ON r.thread_id=v.thread_id AND r.id=v.run_id
+    JOIN session_live_messages m ON m.thread_id=r.thread_id AND m.id=r.input_message_id
+    WHERE NOT EXISTS (
+      SELECT 1 FROM messages a WHERE a.thread_id=r.thread_id AND a.run_id=r.id
+      AND NOT EXISTS (SELECT 1 FROM session_live_messages live
+        WHERE live.thread_id=a.thread_id AND live.id=a.id)
     );
 
   CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='unicode61');
@@ -839,6 +868,104 @@ export function createSessionStore(
 ) {
   const executor = getSqliteExecutor(db);
   executor.ensureModuleDdl("sessions", SESSION_SCHEMA_DDL);
+
+  function ptcIndex(threadId: string): PtcStoreEntry[] {
+    // Only project metadata. Read value_json lazily by the pinned version number.
+    return stmt(
+      db,
+      `SELECT seq,key,value_type,bytes,desc FROM ptc_store_versions
+      WHERE seq IN (SELECT max(seq) FROM ptc_live_versions WHERE thread_id=? GROUP BY key)
+      ORDER BY seq DESC`,
+    )
+      .all(threadId)
+      .map((row) => ({
+        seq: Number(row.seq),
+        key: decodeText(row.key),
+        type: row.value_type as PtcStoreEntry["type"],
+        bytes: Number(row.bytes),
+        ...(row.desc === null ? {} : { desc: decodeText(row.desc) }),
+      }));
+  }
+
+  function bindPtcStore(threadId: string, runId: string, epoch: number): PtcStorePort {
+    const live = () =>
+      Boolean(
+        stmt(
+          db,
+          `SELECT 1 FROM threads t
+      JOIN runs r ON r.thread_id=t.id
+      JOIN session_live_messages m ON m.thread_id=t.id AND m.id=r.input_message_id
+      WHERE t.id=? AND t.run_epoch=? AND r.id=? AND r.status='running'`,
+        ).get(threadId, epoch, runId),
+      );
+    return {
+      index: () => (live() ? ptcIndex(threadId) : []),
+      read(key, seq) {
+        if (!live()) return undefined;
+        const row = stmt(
+          db,
+          `SELECT value_json FROM ptc_live_versions
+          WHERE thread_id=? AND key=? AND seq=?`,
+        ).get(threadId, encodeText(key), seq);
+        return row ? String(row.value_json) : undefined;
+      },
+      commit(writes, canPublish) {
+        executor.transaction(() => {
+          if (!canPublish() || !live()) throw new Error("PTC stale or cancelled run");
+          const previous = new Map(ptcIndex(threadId).map((entry) => [entry.key, entry]));
+          const latest = new Map(writes.map((write) => [write.key, write]));
+          const insert = stmt(
+            db,
+            `INSERT INTO ptc_store_versions
+            (thread_id,run_id,key,value_type,value_json,bytes,desc,created_at)
+            VALUES (?,?,?,?,?,?,?,?)`,
+          );
+          let total = 0;
+          for (const row of previous.values()) if (!latest.has(row.key)) total += row.bytes;
+          const created = nowIso();
+          for (const { key, valueJson, desc } of latest.values()) {
+            if (typeof key !== "string" || !key.length || key.length > PTC_LIMITS.maxKeyLength)
+              throw new TypeError("PTC store key must contain 1..256 characters");
+            if (typeof valueJson !== "string" || (desc !== undefined && typeof desc !== "string"))
+              throw new TypeError("Invalid PTC store entry");
+            const bytes = Buffer.byteLength(valueJson);
+            if (bytes > PTC_LIMITS.maxBridgeMessageBytes)
+              throw new RangeError("PTC stored value exceeds 16 MiB");
+            total += bytes;
+            if (total > PTC_LIMITS.maxStoreBytes)
+              throw new RangeError("PTC session quota exceeds 32 MiB");
+            const value: unknown = JSON.parse(valueJson);
+            const type: PtcStoreEntry["type"] =
+              value === null
+                ? "null"
+                : Array.isArray(value)
+                  ? "Array"
+                  : typeof value === "object"
+                    ? "Object"
+                    : typeof value === "number"
+                      ? "Number"
+                      : typeof value === "boolean"
+                        ? "Boolean"
+                        : "String";
+            const label =
+              desc?.slice(0, PTC_LIMITS.maxDescriptionLength) ?? previous.get(key)?.desc;
+            insert.run(
+              threadId,
+              runId,
+              encodeText(key),
+              type,
+              valueJson,
+              bytes,
+              label === undefined ? null : encodeText(label),
+              created,
+            );
+          }
+          if (!canPublish() || !live()) throw new Error("PTC publication cancelled");
+        });
+      },
+    };
+  }
+  const ptc = Object.freeze({ index: ptcIndex, forRun: bindPtcStore });
 
   // Only the projection is mutable. Both live application and replay use this transition,
   // including the target of a correction (one operation, one event).
@@ -2904,6 +3031,7 @@ export function createSessionStore(
     mailbox,
     tasks,
     sessions,
+    ptc,
     workingState,
     receipts,
     executor,

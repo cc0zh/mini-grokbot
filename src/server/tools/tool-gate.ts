@@ -585,7 +585,19 @@ export function wrapToolsWithGate<TArgs, TPartial, T extends GateableTool<TArgs,
               isError: true,
             };
           }
-          const result = await tool.execute(toolCallId, args, signal, onUpdate);
+          let result: GateableToolResult;
+          try {
+            result = await tool.execute(toolCallId, args, signal, onUpdate);
+          } catch (error) {
+            if (!signal?.aborted)
+              gate.recordFailure?.(
+                tool.name,
+                risk,
+                decision.idempotencyKey,
+                computeToolErrorFingerprint(error instanceof Error ? error.message : String(error)),
+              );
+            throw error;
+          }
           const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
           if (!result.isError && accepted !== false) {
             gate.recordSuccess(tool.name, risk, decision.idempotencyKey);

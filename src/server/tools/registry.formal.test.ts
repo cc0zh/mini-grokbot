@@ -14,7 +14,7 @@ import { createToolGate } from "./tool-gate.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
-const EXPECTED_34_TOOL_IDS = [
+const EXPECTED_35_TOOL_IDS = [
   "create_topic",
   "dispatch_worker",
   "dispatch_workflow",
@@ -45,6 +45,7 @@ const EXPECTED_34_TOOL_IDS = [
   "grep_project_files",
   "find_project_files",
   "run_project_script",
+  "run_code",
   "ask",
   "spawn_subagent",
   "activate_skill",
@@ -104,10 +105,10 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     }
   });
 
-  it("1. locks exact 34 tool definitions, 17 secretary tools, and retired tool absence", () => {
-    expect(ALL_DEFINED_TOOLS).toHaveLength(34);
-    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_34_TOOL_IDS]);
-    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(34);
+  it("1. locks exact 35 tool definitions, 17 secretary tools, and retired tool absence", () => {
+    expect(ALL_DEFINED_TOOLS).toHaveLength(35);
+    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_35_TOOL_IDS]);
+    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(35);
     expect([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]).toEqual([...EXPECTED_17_SECRETARY_TOOLS]);
     expect(ALL_TOOL_POLICY_VIEW.secretaryControlToolIds).toHaveLength(15);
 
@@ -134,7 +135,7 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     }
   });
 
-  it("2. enforces strict readonly role write prohibition across all 34 production tools (even in cow_isolated sandbox)", () => {
+  it("2. enforces strict readonly role write prohibition across all 35 production tools (even in cow_isolated sandbox)", () => {
     const fullRegistry = createTopicCapabilityRegistry(
       () => [...CAPABILITY_PACK_IDS],
       ALL_TOOL_POLICY_VIEW,

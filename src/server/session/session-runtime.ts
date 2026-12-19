@@ -1234,6 +1234,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
       };
 
       const rawHooks: DataTurnRuntimeHooks = {
+        ptcStore: store.ptc.forRun(worker.id, turn.runId, turn.epoch),
         transcript: store.sessions.transcript(worker.id),
         onExecStart,
         onExecEnd,
