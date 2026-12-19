@@ -1,6 +1,7 @@
 import { CONTROL_TOOLS } from "./control-tools.js";
 import { PROJECT_EXEC_TOOLS } from "./project-exec.js";
 import { PROJECT_FILE_TOOLS } from "./project-file-tools.js";
+import { runCodeTool } from "./ptc/run-code-tool.js";
 import { type DefinedTool, defineToolSet } from "./tool-core.js";
 import { WEB_TOOLS } from "./web-tools.js";
 import { WORKER_SESSION_TOOLS } from "./worker-session-tools.js";
@@ -36,6 +37,7 @@ const CANONICAL_TOOL_ORDER = [
   "grep_project_files",
   "find_project_files",
   "run_project_script",
+  "run_code",
   "ask",
   "spawn_subagent",
   "activate_skill",
@@ -71,5 +73,6 @@ export const { tools: ALL_DEFINED_TOOLS, policyView: ALL_TOOL_POLICY_VIEW } = de
     ...WEB_TOOLS,
     ...PROJECT_FILE_TOOLS,
     ...PROJECT_EXEC_TOOLS,
+    runCodeTool,
   ]),
 );

@@ -22,6 +22,8 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
 } from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
+import type { PtcHostPort } from "./ptc/contracts.js";
+import { ptcCatalog } from "./ptc/tool-sdk.js";
 import type { TranscriptPagingPort } from "./transcript-paging.js";
 
 export interface TodoWriteInput {
@@ -595,6 +597,8 @@ export function truncateToolOutputText(
 }
 
 export interface ToolContext {
+  ptc?: PtcHostPort;
+  program?: { parentToolCallId: string; catalog: ReturnType<typeof ptcCatalog> };
   transcript?: TranscriptPagingPort;
   topicId?: string | null;
   workspacePath?: string | null;
@@ -694,6 +698,7 @@ export function defineTool<TSchema extends z.ZodType, Capabilities>(spec: {
     ...(prepareArgs ? { prepareArguments: prepareArgs } : {}),
     async execute(context: ToolContext, args: unknown) {
       await context.beforeToolExecution?.(descriptor.id);
+      context.signal?.throwIfAborted();
       const parsed = spec.schema.parse(args === undefined ? {} : args);
       return spec.execute(spec.select(context), parsed);
     },
@@ -786,16 +791,52 @@ async function executeWithWriteTimeBounds(
   return modified ? { ...result, content: boundedContent } : result;
 }
 
-function instantiateTool(tool: DefinedTool, context: ToolContext): AgentTool {
+function instantiateTool(
+  tool: DefinedTool,
+  context: ToolContext,
+  catalog?: ReturnType<typeof ptcCatalog>,
+): AgentTool {
   const { descriptor } = tool;
   return {
     name: descriptor.id,
     label: descriptor.label,
-    description: tool.description,
+    description: catalog ? `${tool.description}\n\n${catalog.sdk}` : tool.description,
     parameters: structuredClone(tool.parameters),
     ...(descriptor.executionMode ? { executionMode: descriptor.executionMode } : {}),
     ...(tool.prepareArguments ? { prepareArguments: tool.prepareArguments } : {}),
-    execute: (_callId, args) => executeWithWriteTimeBounds(tool, context, args),
+    async execute(callId, args, signal) {
+      if (catalog) {
+        const owner =
+          signal && context.signal
+            ? AbortSignal.any([signal, context.signal])
+            : (signal ?? context.signal);
+        return tool.execute(
+          {
+            ...context,
+            ...(owner ? { signal: owner } : {}),
+            program: { parentToolCallId: callId, catalog },
+          },
+          args,
+        );
+      }
+      const child = context.ptc?.child?.(callId);
+      if (child && child.name === descriptor.id && signal === child.signal) {
+        // Both paths are behind the same gate. Only the guest receives the
+        // complete payload, with bridge limits in place of model display caps.
+        const admission = context.beforeToolExecution;
+        return tool.execute(
+          {
+            ...context,
+            signal: child.signal,
+            ...(admission
+              ? { beforeToolExecution: (name: string) => child.waitForApproval(admission(name)) }
+              : {}),
+          },
+          args,
+        );
+      }
+      return executeWithWriteTimeBounds(tool, context, args);
+    },
   };
 }
 
@@ -826,7 +867,11 @@ export function bindWorkerToolsForTopic(
     if (tool.descriptor.controlPlaneGroup === "control") {
       throw new Error(`Data-plane role (coworker) cannot bind secretary control tool: ${id}`);
     }
-    return instantiateTool(tool, context);
+    return instantiateTool(
+      tool,
+      context,
+      id === "run_code" ? ptcCatalog(tools, new Set(allowed)) : undefined,
+    );
   });
 }
 

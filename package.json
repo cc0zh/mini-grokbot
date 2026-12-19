@@ -37,6 +37,7 @@
     "hono": "^4.13.23",
     "ignore": "7.0.8",
     "image-size": "2.4.0",
+    "quickjs-emscripten": "0.31.0",
     "react": "^19",
     "react-dom": "^19",
     "react-markdown": "10",

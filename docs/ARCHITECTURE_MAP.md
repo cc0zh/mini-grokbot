@@ -35,6 +35,15 @@ Biome 的目录规则同时检查依赖方向和生产代码对测试资产的�
 - 同模型且未降低推理努力度时，压缩请求复用主请求前缀，仅追加一条协议指令。工具调用、空输出和输入溢出会触发同候选单次隔离重发。异构或低努力度模型直接使用独立系统提示词和空工具集。常规回合读取冻结前缀和已提交的交接头，规则与目录更新追加在尾部。
 - `working_state_events` 按批次和操作下标去重。回退时按仍存活的来源事件重建 `working_state_entries`，恢复被撤销的关闭和替代关系。`tools/` 定义 `TranscriptPagingPort`，由 `session/` 绑定线程。`conversation_search` 使用 `messages_fts`，`conversation_read` 按 Unicode 码点分页。二者所有查询均通过 `session_live_messages` 排除已回退分支。
 
+### Worker 程序与会话存储
+
+`run_code` 在一次性 Node Worker 线程中启动 QuickJS WASM。每次执行有 64 MiB 堆和 1 秒计算预算。计算时钟在宿主 I/O 和工具结果解码期间暂停，恢复 Promise 时重新计时。墙钟默认 120 秒，`timeout_ms` 最高可设为一小时，人工审批耗时单独扣除。超时或取消后，宿主终止排队任务并通知运行中的子调用，给线程 5 秒退出，随后强制终止。
+
+- `tools/ptc/` 从角色已挂载的工具生成固定 TypeScript 声明。会话层注入本回合经 `ToolGate` 包装的工具和只属于当前线程、运行及纪元的存储接口。队首的只读调用最多并行 16 个，写入、命令和未声明并发策略的调用等待此前操作完成并独占执行。
+- 每个子调用有独立回执，沿用顶层工具的文件基线、写入配额和检查点。工具失败由 `isError` 表示。程序异常时，先查看 `completedBeforeFailure` 和 `outcome_unknown` 再决定是否重试。程序退出不会自动撤销已完成的工具操作。
+- `store` 暂存纯 JSON，`load` 优先读取暂存值，历史值按固定版本号同步读取。正常结束或普通脚本异常后，宿主在同一事务中复核取消信号和运行纪元，写入 `ptc_store_versions`。超时、取消、崩溃或遗漏等待的子调用都会丢弃暂存值。单值最多 16 MiB，会话当前值合计最多 32 MiB。
+- `ptc_live_versions` 通过 `session_live_messages` 跟踪回退后仍有效的运行，每个键读取最大 `seq`。回退上下文会在同一事务中恢复旧值，仅回退文件则保留键值。键目录只进入提示词的动态尾部。
+
 ## 3. 验证边界
 
 `pnpm test`、`pnpm test:unit` 和 `pnpm test:changed` 直接执行源码。单个服务使用独立的 SQLite 内存库、临时工作区与模型传输。事故回放显式推进该服务的时钟。常规套件探索小界限，`pnpm run verify:ci` 用 `FORMAL_FULL=1` 扩展搜索范围并构建和审计。真实服务监听、静态文件、鉴权缓存头和 Chromium 交互由 `pnpm run verify:e2e` 在构建后验证。

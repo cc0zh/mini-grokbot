@@ -33,6 +33,7 @@ import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionDistillResult,
 } from "../memory/memory-compaction.js";
+import type { PtcStorePort } from "../tools/ptc/contracts.js";
 import type { TypedToolHandlerMap } from "../tools/tool-core.js";
 import type { TranscriptPagingPort } from "../tools/transcript-paging.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
@@ -342,6 +343,7 @@ export interface DeskSituationSnapshot {
 }
 
 export interface DataTurnRuntimeHooks {
+  readonly ptcStore?: PtcStorePort;
   readonly transcript?: TranscriptPagingPort;
   listSnapshotFiles?(snapshotId: string): unknown;
   readSnapshotFile?(input: {

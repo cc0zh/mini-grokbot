@@ -63,6 +63,7 @@ const listProjectFilesSchema = z.strictObject({
 const listProjectFilesTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "list_project_files",
+    executionMode: "parallel",
     label: "列出项目文件",
     risk: "read",
     progressPhrase: "正在扫描项目文件夹",
@@ -92,6 +93,7 @@ const listProjectFilesTool = defineTool({
 const readProjectFileTool = defineTool({
   descriptor: projectFsDescriptor({
     id: "read_project_file",
+    executionMode: "parallel",
     label: "读取项目文件",
     risk: "read",
     progressPhrase: "正在读取项目文件",

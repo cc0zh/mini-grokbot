@@ -27,6 +27,7 @@ import {
   type MemorySummaryItem,
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
+import { isPtcChildCallId } from "../tools/ptc/contracts.js";
 import type { ToolDescriptor } from "../tools/tool-core.js";
 import { CompactionPolicy } from "./session-policies.js";
 import {
@@ -521,6 +522,9 @@ function indexReplayReceipts(
   const byAssistantRun = new Map<string, ToolReceiptReplayRow[]>();
   const orphanByInputMsg = new Map<string, ToolReceiptReplayRow[]>();
   for (const r of replayReceipts) {
+    // Child receipts back file baselines and inspection. Only their parent
+    // was a model tool call, so never inject private child payloads into history.
+    if (isPtcChildCallId(r.toolCallId)) continue;
     if (claimedRunIds.has(r.runId)) {
       const list = byAssistantRun.get(r.runId) ?? [];
       list.push(r);
@@ -1051,6 +1055,7 @@ export function buildSecretaryUserPrompt(input: {
 }
 
 export function buildWorkerUserPrompt(input: {
+  ptcReminder?: string;
   history: readonly Message[];
   replayReceipts?: readonly ToolReceiptReplayRow[];
   staleReads?: readonly StaleReadNotice[];
@@ -1130,6 +1135,7 @@ export function buildWorkerUserPrompt(input: {
     roleLabels: { user: "user", assistant: "worker" },
     tailBlocks: [
       checkpointsXml,
+      input.ptcReminder ?? "",
       staleReadsXml,
       workerContextXml,
       deltaSkillsXml,

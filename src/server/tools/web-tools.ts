@@ -885,6 +885,7 @@ export function createWebCapabilityProvider(
 const webSearchTool = defineTool({
   descriptor: {
     id: "web_search",
+    executionMode: "parallel",
     label: "联网搜索",
     risk: "read",
     progressPhrase: "正在联网搜索",
@@ -908,6 +909,7 @@ const webSearchTool = defineTool({
 const webFetchTool = defineTool({
   descriptor: {
     id: "web_fetch",
+    executionMode: "parallel",
     label: "读取网页",
     risk: "read",
     progressPhrase: "正在读取网页",

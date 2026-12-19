@@ -68,6 +68,7 @@ import {
 } from "../tools/web-tools.js";
 import { reasoningEffort } from "./compact-context.js";
 import { resolveCompactionBudget } from "./context-footprint.js";
+import { createPtcDispatcher, type PtcEvents, ptcStoredValuesBlock } from "./ptc-dispatch.js";
 import type { CompactionFrame, SessionCompaction } from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,
@@ -521,6 +522,7 @@ async function runTappedProjectScript(
 type SessionLoopStatus = "completed" | "truncated" | "aborted" | "error";
 
 interface RunSessionLoopInput {
+  ptcEvents?: PtcEvents | undefined;
   thinkingLevel?: ThinkingLevel;
   prepareMessages?: ReturnType<SessionCompaction["beginTurn"]>["prepare"] | undefined;
   clock: Clock;
@@ -715,9 +717,12 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     return true;
   });
 
-  const onToolStart = (event: { toolName: string; toolCallId: string; args: unknown }) => {
+  const onToolStart = (
+    event: { toolName: string; toolCallId: string; args: unknown },
+    child = false,
+  ) => {
     const desc = input.policyView?.get(event.toolName);
-    if (!boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
+    if (!child && !boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
       const decision = input.gate.evaluate(event.toolName, desc?.risk ?? "write", event.args);
       if (!decision.allowed) {
         blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
@@ -725,7 +730,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       }
     }
     input.onActivity?.({
-      kind: "tool_execution_start",
+      kind: child ? "tool_execution_update" : "tool_execution_start",
       cause: "tool",
       toolName: event.toolName,
       at: input.clock.nowMs(),
@@ -751,12 +756,15 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     });
   };
 
-  const onToolEnd = (event: {
-    toolName: string;
-    toolCallId: string;
-    isError: boolean;
-    result: unknown;
-  }) => {
+  const onToolEnd = (
+    event: {
+      toolName: string;
+      toolCallId: string;
+      isError: boolean;
+      result: unknown;
+    },
+    child = false,
+  ) => {
     if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
       const denialCode = extractToolGateDenialCode(event.result);
       if (denialCode) {
@@ -778,8 +786,8 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       .digest("hex")
       .slice(0, 24);
     input.onActivity?.({
-      kind: "tool_execution_end",
-      cause: "model",
+      kind: child ? "tool_execution_update" : "tool_execution_end",
+      cause: child ? "tool" : "model",
       toolName: event.toolName,
       toolCallId: event.toolCallId,
       isError: Boolean(event.isError),
@@ -810,6 +818,12 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     });
   };
 
+  // Child calls are work inside one model tool step. Share receipt sequencing,
+  // baselines and activity, without counting each child as another model step.
+  if (input.ptcEvents) {
+    input.ptcEvents.start = (event) => onToolStart(event, true);
+    input.ptcEvents.end = (event) => onToolEnd(event, true);
+  }
   const unsubscribe = agent.subscribe((event) => {
     if (event.type === "turn_start") {
       llmTurnCount += 1;
@@ -875,6 +889,10 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     steerOpen = false;
     input.setSteerHandler?.(undefined);
     input.signal.removeEventListener("abort", onAbort);
+    if (input.ptcEvents) {
+      delete input.ptcEvents.start;
+      delete input.ptcEvents.end;
+    }
     unsubscribe();
   }
 
@@ -1029,6 +1047,7 @@ function bindGatedTurnTools(params: {
   tools: AgentTool[];
   gate: ToolGate;
   allowedToolNames?: ReadonlySet<string>;
+  ptcEvents?: PtcEvents;
 } {
   const {
     request,
@@ -1105,7 +1124,9 @@ function bindGatedTurnTools(params: {
         }
       : null;
   };
+  const ptc = createPtcDispatcher(definedTools, gate, toolSpec.ptcStore, isTurnStale);
   const dataContext: ToolContext = {
+    ptc: ptc.host,
     ...(toolSpec.transcript ? { transcript: toolSpec.transcript } : {}),
     topicId: toolSpec.topic.id,
     workspacePath: toolSpec.topic.workspacePath,
@@ -1160,7 +1181,9 @@ function bindGatedTurnTools(params: {
     dataContext,
     toolOptions,
   );
-  return { tools: wrapToolsWithGate(bound, gate, riskOf), gate };
+  const tools = wrapToolsWithGate(bound, gate, riskOf);
+  ptc.bind(tools);
+  return { tools, gate, ptcEvents: ptc.events };
 }
 
 function assembleEnvelopeForSpec(params: {
@@ -1204,6 +1227,9 @@ function assembleEnvelopeForSpec(params: {
 
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const assembled = buildWorkerUserPrompt({
+    ptcReminder: ptcStoredValuesBlock(
+      request.toolSpec.plane === "data" ? (request.toolSpec.ptcStore?.index() ?? []) : [],
+    ),
     stablePrefix: params.stablePrefix,
     history: request.history,
     ...(request.replayReceipts ? { replayReceipts: request.replayReceipts } : {}),
@@ -1508,7 +1534,7 @@ export function createAgentTurnDriver({
         supportsVision,
         ...(attachmentCas ? { attachmentCas } : {}),
       };
-      const { tools, gate, allowedToolNames } = bindGatedTurnTools({
+      const { tools, gate, allowedToolNames, ptcEvents } = bindGatedTurnTools({
         request,
         toolSpec: request.toolSpec,
         definedTools,
@@ -1561,6 +1587,7 @@ export function createAgentTurnDriver({
       });
 
       const loopResult = await runSessionLoop({
+        ptcEvents,
         prepareMessages: window?.prepare,
         thinkingLevel: frame.route.mainEffort,
         clock,

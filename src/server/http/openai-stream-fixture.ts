@@ -12,6 +12,7 @@ export interface WireReq {
     name?: string;
     function?: {
       name?: string;
+      description?: string;
       parameters?: { properties?: Record<string, unknown> };
     };
   }>;
