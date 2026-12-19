@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,4 +21,18 @@ export default async function verifyTraceCliSmoke() {
     encoding: "utf8",
   });
   assert(inspectOut.includes("=== Trace Inspect: worker-file-edit.trace.json ==="));
+
+  const missingName = spawnSync(
+    process.execPath,
+    [cliPath, "--", "promote", sampleTrace, "--name"],
+    {
+      cwd: ROOT_DIR,
+      encoding: "utf8",
+    },
+  );
+  assert.equal(missingName.status, 1);
+  assert.equal(
+    missingName.stderr.trim(),
+    "trace error: Provide --name <case-slug> (alphanumeric, hyphens, underscores)",
+  );
 }

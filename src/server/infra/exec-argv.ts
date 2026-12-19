@@ -19,8 +19,8 @@ export const isTreeHashExecTool = (toolName: string): boolean =>
   toolName === DEFAULT_TREE_HASH_EXEC_TOOL_ID;
 export const isScriptExecTool = isTreeHashExecTool;
 
-export const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
-export const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
+const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
+const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
 const SHELL_META_OUTSIDE_QUOTES_RE = /[|&;<>`\r\n]/;
 
 const FORBIDDEN_SHELL_BINARIES: ReadonlySet<string> = new Set([
@@ -46,7 +46,7 @@ function extractBaseBinaryName(rawBin: string): string {
   return base.toLowerCase();
 }
 
-export function isForbiddenShellBinary(rawBin: string): boolean {
+function isForbiddenShellBinary(rawBin: string): boolean {
   return FORBIDDEN_SHELL_BINARIES.has(extractBaseBinaryName(rawBin));
 }
 
@@ -132,14 +132,14 @@ function normalizeNodeScriptArg(arg: string): string {
   return arg;
 }
 
-/**
- * Validates and canonicalizes `(command, args?)` into a deterministic shell-free `argv`
- * used by both static blueprint verification and `VerifyGate` receipt cache-hit matching.
- */
-export function canonicalizeExecArgv(
+/** Split once, keeping explicit arguments literal and validating the original paths before aliasing. */
+export function resolveExecArgv(
   rawCommand: string,
   explicitArgs?: readonly string[],
-): { ok: true; argv: string[] } | { ok: false; code: ExecArgvErrorCode; message: string } {
+  checkPath?: (token: string) => ExecArgvErrorCode | null,
+):
+  | { ok: true; rawBin: string; argList: string[] }
+  | { ok: false; code: ExecArgvErrorCode; message: string } {
   const trimmedCmd = rawCommand.trim();
   const hasExplicitArgs = explicitArgs !== undefined && explicitArgs.length > 0;
   let rawBin = trimmedCmd;
@@ -167,7 +167,7 @@ export function canonicalizeExecArgv(
     argList = parsed.argv.slice(1);
   }
 
-  const binViolation = validateBasicExecToken(rawBin);
+  const binViolation = validateBasicExecToken(rawBin) ?? checkPath?.(rawBin);
   if (binViolation) {
     return {
       ok: false,
@@ -185,7 +185,7 @@ export function canonicalizeExecArgv(
   }
 
   for (const arg of argList) {
-    const argViolation = validateBasicExecToken(arg);
+    const argViolation = validateBasicExecToken(arg) ?? checkPath?.(arg);
     if (argViolation) {
       return {
         ok: false,
@@ -195,6 +195,17 @@ export function canonicalizeExecArgv(
     }
   }
 
+  return { ok: true, rawBin, argList };
+}
+
+/** Normalize aliases for blueprint checks, receipt matching and verification classification. */
+export function canonicalizeExecArgv(
+  rawCommand: string,
+  explicitArgs?: readonly string[],
+): { ok: true; argv: string[] } | { ok: false; code: ExecArgvErrorCode; message: string } {
+  const parsed = resolveExecArgv(rawCommand, explicitArgs);
+  if (!parsed.ok) return parsed;
+  const { rawBin, argList } = parsed;
   if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
     const norm = normalizeWorkspaceRelPath(rawBin);
     if (!norm.ok) {

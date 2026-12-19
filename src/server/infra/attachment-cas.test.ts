@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -77,7 +77,17 @@ describe("attachment-cas in-memory and disk content-addressed storage", () => {
       expect(putMeta.sha256).toBe(expectedSha);
       expect(existsSync(path.join(tmpDir, "cas", `${expectedSha}.png`))).toBe(true);
 
-      // Reopen fresh CAS instance with empty in-memory metaIndex to verify cold disk read + IHDR parsing
+      const webp = Buffer.from(
+        "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoCAAIAAUAmJaQAA3AA/v89WAAAAA==",
+        "base64",
+      );
+      const webpMeta = store1.putVerifiedImage({
+        bytes: webp,
+        mimeType: "image/webp",
+        width: 2,
+        height: 2,
+      });
+      // The new store has no in-memory dimensions for these blobs.
       const store2 = createAttachmentCasStore({ dbPath, env: {} });
       expect(store2.has(expectedSha)).toBe(true);
       const cold = store2.get(expectedSha);
@@ -86,6 +96,16 @@ describe("attachment-cas in-memory and disk content-addressed storage", () => {
       expect(cold?.height).toBe(18);
       expect(cold?.mimeType).toBe("image/png");
       expect(Buffer.from(cold?.bytes ?? []).equals(png)).toBe(true);
+      expect(store2.get(webpMeta.sha256)).toMatchObject({
+        mimeType: "image/webp",
+        width: 2,
+        height: 2,
+      });
+      const misplaced = path.join(tmpDir, "cas", `${webpMeta.sha256}.gif`);
+      renameSync(path.join(tmpDir, "cas", `${webpMeta.sha256}.webp`), misplaced);
+      expect(store2.get(webpMeta.sha256)).toBeNull();
+      writeFileSync(path.join(tmpDir, "cas", `${expectedSha}.png`), png.subarray(0, 20));
+      expect(store2.get(expectedSha)).toBeNull();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

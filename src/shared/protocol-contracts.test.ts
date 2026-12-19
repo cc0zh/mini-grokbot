@@ -49,6 +49,14 @@ describe("shared wire protocol invariants", () => {
   });
 
   it("estimates text tokens monotonically across scripts", () => {
+    for (const latin of ["", "ASCII", "éñØa", "x".repeat(33)]) {
+      for (const other of ["", "中", "🚀", "αβ", "\uD800", "\uDC00", "文🌐\u0301"]) {
+        const weight = [...latin].length / 3.3 + [...other].length * 1.25;
+        expect(estimateTextTokens(latin + other)).toBe(
+          Math.min(Math.ceil(weight), byteLen(latin + other)),
+        );
+      }
+    }
     const t1 = estimateTextTokens("const x = 42;");
     const t2 = estimateTextTokens("const x = 42; // 中文注释增加长度");
     expect(t1).toBeGreaterThan(0);

@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parsePatch } from "diff";
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
@@ -39,6 +40,122 @@ import {
 const sha256 = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
 
 describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, STRICT DDL & VerifyGate predicates", () => {
+  it("renders bounded, redacted snapshot previews with round-trippable hunks and line counts", () => {
+    const root = mkdtempSync(join(tmpdir(), "snapshot-preview-"));
+    const db = openDatabase(":memory:");
+    try {
+      const ws = join(root, "project");
+      const sandbox = join(root, "branch");
+      mkdirSync(ws);
+      mkdirSync(sandbox);
+      const topic = createSessionStore(db).createTopic({
+        title: "Diff preview",
+        workspacePath: ws,
+        capabilityPackIds: ["project_fs"],
+        autoDispatch: true,
+      });
+      const snapshots = getSnapshotStore(db);
+      const snap = snapshots.forkSnapshot({
+        topicId: topic.id,
+        branchKey: "test",
+        sandboxMode: "cow_isolated",
+        baseManifest: {},
+        sandboxRelDir: sandbox,
+      });
+      const preview = (relPath: string, before: string | null, after: string | null) => {
+        if (before !== null) writeFileSync(join(ws, relPath), before);
+        if (after !== null) writeFileSync(join(sandbox, relPath), after);
+        const result = snapshots.readFileDiff({
+          topicId: topic.id,
+          workspacePath: ws,
+          snapshotId: snap.id,
+          relPath,
+          against: "live",
+        });
+        if (!result.ok) throw new Error(result.code);
+        return result.diff;
+      };
+
+      const same = "same\n".repeat(12);
+      const changed = preview(
+        "two hunks.txt",
+        `-- path ${ws}\n${same}end\n`,
+        `++ path ${sandbox}\n${same}tail\nextra\n`,
+      );
+      expect(changed).toMatchObject({ linesAdded: 3, linesDeleted: 2, change: "modified" });
+      expect(changed.unifiedDiff).toMatch(/^--- a\/two hunks.txt\n\+\+\+ b\/two hunks.txt\n/);
+      expect(JSON.stringify(changed)).not.toContain("snapshot-preview-");
+      const hunks = parsePatch(changed.unifiedDiff)[0]?.hunks;
+      expect(hunks).toHaveLength(2);
+      expect(hunks?.[0]?.lines.slice(0, 2)).toEqual(["--- path <workspace>", "+++ path <sandbox>"]);
+      expect(hunks?.[1]).toMatchObject({ oldStart: 11, newStart: 11, oldLines: 4, newLines: 5 });
+      expect(preview("crlf", "a\r\nb\r\n", "a\nb")).toMatchObject({
+        linesAdded: 0,
+        linesDeleted: 0,
+        unifiedDiff: "",
+      });
+      expect(preview("binary", "text", "\0bin")).toMatchObject({
+        isBinary: true,
+        unifiedDiff: "",
+        baseText: null,
+        branchText: null,
+        linesAdded: 0,
+        linesDeleted: 0,
+      });
+      const added = preview("added", null, "new\n".repeat(1500));
+      expect(added).toMatchObject({ change: "added", linesAdded: 1500, linesDeleted: 0 });
+      expect(parsePatch(added.unifiedDiff)[0]?.hunks[0]).toMatchObject({
+        oldLines: 0,
+        newLines: 1500,
+      });
+      const removed = preview("removed", "old\n".repeat(1500), null);
+      expect(removed).toMatchObject({ change: "deleted", linesAdded: 0, linesDeleted: 1500 });
+      expect(parsePatch(removed.unifiedDiff)[0]?.hunks[0]).toMatchObject({
+        oldLines: 1500,
+        newLines: 0,
+      });
+
+      const large = preview(
+        "large",
+        same + "old\n".repeat(900) + same,
+        same + "new\n".repeat(1200) + same,
+      );
+      expect(large).toMatchObject({ linesAdded: 1200, linesDeleted: 900 });
+      const replacement = parsePatch(large.unifiedDiff)[0]?.hunks;
+      expect(replacement).toHaveLength(1);
+      expect(replacement?.[0]).toMatchObject({ oldStart: 10, newStart: 10 });
+      expect(replacement?.[0]?.lines.slice(0, 4)).toEqual([" same", " same", " same", "-old"]);
+      const bounded = preview("huge", "", `${"x".repeat(256 * 1024)}hidden`);
+      expect(bounded.branchText).toContain("(truncated at 256 KB)");
+      expect(bounded.unifiedDiff).not.toContain("hidden");
+
+      const log = `${ws}\n${sandbox}\n${"x".repeat(8192)}hidden`;
+      const outputBlobId = sha256(log);
+      mkdirSync(join(ws, ".desk", "blobs"), { recursive: true });
+      writeFileSync(join(ws, ".desk", "blobs", outputBlobId), log);
+      snapshots.updateHeadAndSets(snap.id, { verifyReceiptId: "receipt" });
+      const verified = snapshots.readFileDiff({
+        topicId: topic.id,
+        workspacePath: ws,
+        snapshotId: snap.id,
+        relPath: "huge",
+        verifyReceipt: {
+          receiptId: "receipt",
+          toolName: "run_project_script",
+          ok: true,
+          outputBlobId,
+        },
+      });
+      if (!verified.ok) throw new Error(verified.code);
+      expect(verified.diff.verifyReceiptExcerpt?.content).toMatch(
+        /^<workspace>\n<sandbox>\nx+\n\.\.\. \(truncated at 8 KB\)$/,
+      );
+    } finally {
+      db.close();
+      removePathWithRetry(root);
+    }
+  });
+
   it("only closes verified live passthroughs, never branch outputs or damaged CAS", () => {
     const root = mkdtempSync(join(tmpdir(), "promotion-cas-"));
     try {

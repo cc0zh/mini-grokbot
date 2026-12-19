@@ -21,6 +21,60 @@ const buildScoutYaml = (title: string) =>
   ].join("\n");
 
 describe("workflow-kernel presets, YAML/disk precedence, exec-argv & DAG invariants", () => {
+  it("accepts a single YAML document with aliases and rejects extra, malformed or expanding documents", () => {
+    const resolve = (rawText: string) =>
+      WORKFLOW_PRESETS.resolve({
+        presetId: "sample",
+        externalPreset: { presetSource: "project", rawText },
+        args: { goal: "A: B # text", promote: false },
+      });
+    const source = buildScoutYaml("Audit")
+      .replace('title: "Audit"', "title: &title Audit")
+      .replace("title: 第一步", "title: *title")
+      .replace(
+        'promptTemplate: "只读调研 {{goal}}"',
+        `promptTemplate: >-\n      Review {{goal}}\n      \${scope|today}`,
+      );
+    expect(resolve(`\uFEFF---\n${source}\n...\n`)).toMatchObject({
+      ok: true,
+      blueprint: { nodes: [{ title: "Audit", promptTemplate: "Review A: B # text today" }] },
+    });
+    const json = JSON.stringify({
+      title: "JSON",
+      entryNodeId: "step",
+      autoPromoteOnVerify: "{{promote}}",
+      nodes: [
+        {
+          kind: "task",
+          nodeId: "step",
+          title: "Step",
+          agentType: "scout",
+          sandboxMode: "readonly_shared",
+          promptTemplate: "{{goal}}",
+        },
+      ],
+      edges: [],
+    });
+    expect(resolve(json)).toMatchObject({
+      ok: true,
+      blueprint: { autoPromoteOnVerify: false, nodes: [{ promptTemplate: "A: B # text" }] },
+    });
+    for (const invalid of [
+      `${source}\n---\n${source}`,
+      `${source}\ntitle: duplicate`,
+      `${source}\ninvalid: [`,
+      source.replace("title: *title", "title: *missing"),
+      source.replace("edges: []", "edges: &cycle [*cycle]"),
+      source.replace("edges: []", `edges: [${Array(128).fill("*title").join(",")}]`),
+    ]) {
+      expect(resolve(invalid)).toMatchObject({
+        ok: false,
+        code: "invalid_blueprint",
+        errors: [{ code: "invalid_blueprint_syntax" }],
+      });
+    }
+  });
+
   it("parses critic verdicts fail-closed and rejects shell metacharacters, interpreters, traversal, and .desk in exec-argv", () => {
     expect(WORKFLOW_PRESETS.parseCriticVerdict("ok\n<verdict>PASS</verdict>")).toEqual({
       verdict: "PASS",

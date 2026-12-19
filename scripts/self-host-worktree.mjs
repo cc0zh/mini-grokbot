@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { createParser } from "eventsource-parser";
 import {
   DEFAULT_MAX_EFFECTIVE_TOKENS,
   DEFAULT_MAX_REQUESTS,
@@ -360,7 +361,6 @@ async function connectDeskSseStream(origin, accessToken, parentSignal) {
     throw new Error(`SSE /api/v1/desk/events returned HTTP ${res.status}`);
   }
 
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   const events = [];
   let seq = 0;
   const waiters = new Set();
@@ -371,74 +371,39 @@ async function connectDeskSseStream(origin, accessToken, parentSignal) {
     waiters.clear();
   };
 
-  let connectedResolved = false;
-  let resolveConnected;
-  const connectedPromise = new Promise((resolve) => {
-    resolveConnected = resolve;
+  const connected = Promise.withResolvers();
+  let reset = false;
+  const parser = createParser({
+    onComment(comment) {
+      connected.resolve();
+      if (comment.trim() === "event_cursor_reset") reset = true;
+    },
+    onEvent({ id, event, data }) {
+      connected.resolve();
+      if (reset || !event) return;
+      try {
+        events.push({ id: id ?? "", event, data: JSON.parse(data), atMs: Date.now() });
+      } catch {
+        // A malformed notification still wakes the authoritative snapshot poll.
+      }
+      notify();
+    },
   });
 
   void (async () => {
-    let buffer = "";
-    let eventName = "";
-    let eventId = "";
-    let dataLines = [];
     try {
-      while (!combinedSignal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!connectedResolved) {
-          connectedResolved = true;
-          resolveConnected();
-        }
-        buffer += value;
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          if (line.startsWith(":")) {
-            if (!connectedResolved) {
-              connectedResolved = true;
-              resolveConnected();
-            }
-            continue;
-          }
-          if (line === "") {
-            if (eventName && dataLines.length > 0) {
-              try {
-                events.push({
-                  id: eventId,
-                  event: eventName,
-                  data: JSON.parse(dataLines.join("\n")),
-                  atMs: Date.now(),
-                });
-              } catch {
-                // Ignore malformed frame
-              }
-              notify();
-            }
-            eventName = "";
-            eventId = "";
-            dataLines = [];
-          } else if (line.startsWith("event:")) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith("id:")) {
-            eventId = line.slice(3).trim();
-          } else if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).trim());
-          }
-        }
+      for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+        parser.feed(chunk);
+        if (reset) break;
       }
     } catch {
-      // Aborted on shutdown
+      // The snapshot poll also covers disconnects and shutdown.
     } finally {
-      if (!connectedResolved) {
-        connectedResolved = true;
-        resolveConnected();
-      }
+      connected.resolve();
       notify();
     }
   })();
-
-  await connectedPromise;
+  await connected.promise;
 
   function waitForNextEventOrTimeout(waitMs) {
     if (combinedSignal.aborted) return Promise.resolve();

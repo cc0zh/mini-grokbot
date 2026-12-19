@@ -252,6 +252,7 @@ describe("src/web/stores/desk-stores & desk-api SSE/StoreCell/isolation invarian
     const c2 = connectSse(delta(1, "1") + delta(2, "2"), (_, stop) => stop());
     await vi.advanceTimersByTimeAsync(0);
     expect(c2.applied).toEqual(["1"]);
+    expect(c2.cursor()?.eventCursor).toBe(0);
     expect(c2.cancelled()).toBe(1);
 
     const c3 = connectSse(delta(1, "ok") + delta(2, "retry"), (text) => {
@@ -270,6 +271,79 @@ describe("src/web/stores/desk-stores & desk-api SSE/StoreCell/isolation invarian
       expect(c4.applied).toEqual([]);
       expect(c4.resets()).toBe(1);
       expect(c4.headers).toEqual(["e:0", "new:7"]);
+    }
+  });
+
+  it("orders reset comments with data and resumes only after an async consumer acknowledges a valid frame", async () => {
+    const reset = connectSse(
+      `${delta(1, "before")}: event_cursor_reset\r\n\r\n${delta(2, "after")}`,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reset.applied).toEqual(["before"]);
+    expect(reset.headers).toEqual(["e:0", "new:7"]);
+    expect(reset.resets()).toBe(1);
+    reset.stop();
+
+    let cursor: DeskSseCursor | null = { eventEpoch: "e", eventCursor: 0 };
+    const headers: Array<string | null> = [];
+    const received: string[] = [];
+    const acknowledged: number[] = [];
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const multiline = delta(1, "中文🧭").replace(',"role"', ',\r\ndata: "role"');
+    const wires = [
+      `\uFEFF: connected\r\n\r\n${multiline}${delta(2, "fail")}${delta(3, "stale")}`,
+      delta(1, "duplicate") +
+        "id: e:99\nevent: unknown\ndata: {}\n\n" +
+        delta(2, "replay").replaceAll("\r\n", "\r") +
+        delta(3, "partial").trimEnd(),
+    ];
+    const api = createDeskApi(async (_, init) => {
+      headers.push(new Headers(init?.headers).get("last-event-id"));
+      const wire = wires.shift();
+      if (!wire) return new Response(null, { status: 401 });
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const byte of new TextEncoder().encode(wire))
+              controller.enqueue(Uint8Array.of(byte));
+            controller.close();
+          },
+        }),
+      );
+    }, "test");
+    const stop = api.subscribeEvents({
+      getCursor: () => cursor,
+      setCursor(next) {
+        cursor = next;
+        if (next) acknowledged.push(next.eventCursor);
+      },
+      async onEvent(frame) {
+        if (frame.event !== "desk.text_delta") throw new Error("unexpected frame");
+        received.push(frame.data.delta);
+        if (frame.data.delta === "fail") {
+          await gate;
+          throw new Error("async consumer failed");
+        }
+      },
+      onResyncRequired() {
+        throw new Error("unexpected resync");
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(received).toEqual(["中文🧭", "fail"]);
+      expect(acknowledged).toEqual([1]);
+      release();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(headers).toEqual(["e:0", "e:1", "e:2"]);
+      expect(received).toEqual(["中文🧭", "fail", "replay"]);
+      expect(acknowledged).toEqual([1, 2]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
     }
   });
 

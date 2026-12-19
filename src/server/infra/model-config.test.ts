@@ -113,13 +113,15 @@ describe("model-config live validation & credential redaction", () => {
         "# comment",
         "export OPENAI_MODEL='model-from-file'",
         'OPENAI_BASE_URL="https://api.example.org/v1"',
-        "OPENAI_API_KEY=file-key",
+        "OPENAI_API_KEY=file-key # inline comment",
+        'MULTILINE="one\ntwo#three"',
       ].join("\n"),
     );
     expect(parsed).toEqual({
       OPENAI_MODEL: "model-from-file",
       OPENAI_BASE_URL: "https://api.example.org/v1",
       OPENAI_API_KEY: "file-key",
+      MULTILINE: "one\ntwo#three",
     });
 
     const dir = mkdtempSync(path.join(os.tmpdir(), "mgb-model-cfg-"));
@@ -137,6 +139,17 @@ describe("model-config live validation & credential redaction", () => {
         OPENAI_MODEL: "explicit-model",
       });
       expect(explicitWins.modelId).toBe("explicit-model");
+      writeFileSync(envFile, 'export OPENAI_MODEL="hot#reload" # changed\n');
+      const { OPENAI_MODEL: _model, ...withoutModel } = valid;
+      const hot = await resolveModelConfig(
+        { ...withoutModel, DESK_ENV_FILE: path.join(dir, "unused") },
+        { envFilePath: envFile },
+      );
+      expect(hot.modelId).toBe("hot#reload");
+      writeFileSync(envFile, "\uFEFFOPENAI_MODEL=invalid");
+      await expect(resolveModelConfig(valid, { envFilePath: envFile })).rejects.toThrow(
+        /UTF-8 BOM/,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

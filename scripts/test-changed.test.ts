@@ -212,6 +212,17 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       encoding: "utf8",
     });
     expect(bad.status).toBe(1);
+    expect(bad.stderr.trim()).toBe("[test:changed] Missing git ref after --base");
+    for (const args of [["--unknown"], ["--base", "--dry"], ["--base="], ["--dry", "extra"]]) {
+      const invalid = spawnSync(process.execPath, [TEST_CHANGED_SCRIPT, ...args], {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+      });
+      expect(invalid.status, args.join(" ")).toBe(1);
+      expect(invalid.stderr).toMatch(
+        /\[test:changed\].*(Unknown option|Missing git ref|Unexpected argument)/,
+      );
+    }
 
     const dry = spawnSync(process.execPath, [TEST_CHANGED_SCRIPT, "--dry", "--base", "HEAD"], {
       cwd: REPO_ROOT,

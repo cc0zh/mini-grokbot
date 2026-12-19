@@ -1,3 +1,4 @@
+import { createParser, type EventSourceMessage } from "eventsource-parser";
 import type { z } from "zod";
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import type { RasterImageMimeType } from "../../shared/attachment-schemas.js";
@@ -50,7 +51,7 @@ export type DeskUpdateTopicPatch = {
 type DeskEventStreamHandlers = {
   getCursor: () => DeskSseCursor | null;
   setCursor: (cursor: DeskSseCursor | null) => void;
-  onEvent: (frame: DeskSsePayload) => void;
+  onEvent: (frame: DeskSsePayload) => Promise<void> | void;
   onResyncRequired: () => Promise<void> | void;
 };
 
@@ -92,66 +93,46 @@ function extractErrorCode(errJson: unknown, fallback: string): string {
 }
 
 async function consumeSseResponse(
-  body: ReadableStream<Uint8Array>,
+  body: NonNullable<Response["body"]>,
   signal: AbortSignal,
   handlers: DeskEventStreamHandlers,
 ): Promise<"eof" | "cursor_reset"> {
-  const reader = body.getReader();
-  const cancel = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal.addEventListener("abort", cancel, { once: true });
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let eventName = "message";
-  let frameId: string | null = null;
-  let dataLines: string[] = [];
-
-  function applyFrame(): boolean {
-    if (!dataLines.length) return true;
-    const check = evaluateSseCursorFrame(handlers.getCursor(), frameId);
-    if (!check.accept) return true;
-    if (Object.hasOwn(deskSseEvents, eventName)) {
-      let frame: DeskSsePayload;
-      try {
-        frame = parseDeskSsePayload(
-          eventName as DeskSseEventName,
-          JSON.parse(dataLines.join("\n")),
-        );
-      } catch {
-        return false;
-      }
-      handlers.onEvent(frame);
-    }
-    if (!signal.aborted) handlers.setCursor(check.nextApplied);
-    return true;
-  }
-
+  const reader = body.pipeThrough(new TextDecoderStream(), { signal }).getReader();
+  // Parser callbacks are synchronous. Apply each chunk's complete events and
+  // reset notifications in wire order, waiting for the consumer before acking.
+  const pending: Array<EventSourceMessage | "cursor_reset"> = [];
+  const parser = createParser({
+    onEvent: (message) => pending.push(message),
+    onComment(comment) {
+      if (comment.trim() === "event_cursor_reset") pending.push("cursor_reset");
+    },
+  });
   try {
     while (!signal.aborted) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
+      parser.feed(value);
+      for (const message of pending) {
         if (signal.aborted) return "eof";
-        if (line === "") {
-          if (!applyFrame()) return "cursor_reset";
-          eventName = "message";
-          frameId = null;
-          dataLines = [];
-        } else if (line.startsWith(":")) {
-          if (line.includes("event_cursor_reset")) return "cursor_reset";
-        } else if (line.startsWith("id:")) frameId = line.slice(3).trim();
-        else if (line.startsWith("event:")) eventName = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        if (message === "cursor_reset") return message;
+        const { id, event, data } = message;
+        if (!event || !Object.hasOwn(deskSseEvents, event)) continue;
+        const check = evaluateSseCursorFrame(handlers.getCursor(), id ?? null);
+        if (!check.accept) continue;
+        let frame: DeskSsePayload;
+        try {
+          frame = parseDeskSsePayload(event as DeskSseEventName, JSON.parse(data));
+        } catch {
+          return "cursor_reset";
+        }
+        await handlers.onEvent(frame);
+        if (!signal.aborted) handlers.setCursor(check.nextApplied);
       }
+      pending.length = 0;
     }
     return "eof";
   } finally {
-    signal.removeEventListener("abort", cancel);
-    if (!signal.aborted) cancel();
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

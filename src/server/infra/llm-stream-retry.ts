@@ -4,6 +4,8 @@ import {
   type AssistantMessage,
   type AssistantMessageEventStream,
   createAssistantMessageEventStream,
+  isContextOverflow,
+  isRetryableAssistantError,
   type Model,
 } from "@earendil-works/pi-ai";
 import { startUnrefTimer } from "./timers.js";
@@ -22,21 +24,33 @@ export interface LlmStreamRetryPolicy {
   readonly random?: (() => number) | undefined;
 }
 
-const PERMANENT_LLM_ERROR_RE =
-  /(?:^(?:error:\s*)?(?:400|401|403|404|422)\b|\b(?:http[\s/]*|status(?:\s*code)?\s*[:=]?\s*)(?:400|401|403|404|422)\b|\b(?:400|401|403|404|422)\s+(?:status\s+code|bad\s+request|unauthorized|forbidden|not\s+found|unprocessable|circuit)|circuit[_\s-]*breaker|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication|model[_\s-]*not[_\s-]*found|endpoint[_\s-]*not[_\s-]*found|unprocessable|context[_\s-]*(?:length|window|limit|overflow)|maximum context|too many tokens|prompt is too long|request too large|insufficient_quota|billing[_\s-]*hard[_\s-]*limit|\baborted\b|\babort_err\b|user[_\s-]*cancell?ed)/i;
+export function classifyLlmError(error: AssistantMessage | string) {
+  const message =
+    typeof error === "string" ? synthesizeErrorAssistantMessage(null, error, false) : error;
+  const text = message.errorMessage?.trim();
+  if (message.stopReason !== "error" || !text) return "permanent";
+  if (isContextOverflow(message) || text === "context_overflow") return "context_overflow";
 
-const TRANSIENT_LLM_STREAM_ERROR_RE =
-  /(?:TRANSIENT_|^(?:error:\s*)?(?:408|429|500|502|503|504|52[0-9])\b|\b(?:http[\s/]*|status(?:\s*code)?\s*[:=]?\s*)(?:408|429|500|502|503|504|52[0-9])\b|\b(?:408|429|500|502|503|504|52[0-9])\s+(?:status\s+code|too\s+many|internal|bad\s+gateway|service\s+unavailable|gateway\s+timeout)|unexpected[_\s-]*eof|\beof\b|premature close|stream ended without|stream (?:disconnected|was interrupted|closed)|other side closed|\bterminated\b|socket hang up|connection (?:closed|reset|terminated|timed out|aborted)|econnreset|econnrefused|etimedout|epipe|enotfound|fetch failed|network error|bad gateway|service unavailable|gateway timeout|internal server error|temporarily unavailable|overloaded|rate[_\s-]*limit|too many requests|you can retry your request|try your request again|please retry your request)/i;
+  // A local breaker returns 429/504 too. Replaying that request cannot reopen it.
+  if (/circuit[_ -]breaker|\b(?:aborted|abort_err|user[_ -]cancell?ed)\b/i.test(text))
+    return "permanent";
+  if (/^(?:error:\s*)?(?:http\s+)?4(?!08|29)\d\d\b/i.test(text)) return "permanent";
+  if (isRetryableAssistantError(message)) return "transient";
+
+  // Desk transport signals that Pi does not receive as typed provider errors.
+  return /^(?:TRANSIENT_|(?:unexpected[ _-])?EOF\b|premature close\b|(?:HTTP\s+)?(?:408|52\d)\b)/i.test(
+    text,
+  )
+    ? "transient"
+    : "permanent";
+}
 
 export function isTransientLlmStreamError(
-  rawError: string | null | undefined,
+  error: AssistantMessage | string | null | undefined,
   stopReason?: string | null,
 ): boolean {
-  if (stopReason === "aborted") return false;
-  const cleaned = (rawError ?? "").trim();
-  if (!cleaned) return false;
-  if (PERMANENT_LLM_ERROR_RE.test(cleaned)) return false;
-  return TRANSIENT_LLM_STREAM_ERROR_RE.test(cleaned);
+  if (stopReason === "aborted" || !error) return false;
+  return classifyLlmError(error) === "transient";
 }
 
 function resolveEnvInt(raw: string | undefined): number | undefined {
@@ -95,16 +109,16 @@ function sleepAbortable(delayMs: number, signal: AbortSignal): Promise<"ok" | "a
 }
 
 function synthesizeErrorAssistantMessage(
-  model: Model<Api>,
+  model: Model<Api> | null,
   errorMessage: string,
   aborted: boolean,
 ): AssistantMessage {
   return {
     role: "assistant",
     content: [],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
+    api: model?.api ?? "openai-completions",
+    provider: model?.provider ?? "unknown",
+    model: model?.id ?? "unknown",
     usage: {
       input: 0,
       output: 0,
@@ -233,9 +247,8 @@ export function wrapStreamFnWithTransientRetry(
         const errText = res.error.errorMessage ?? "";
         const canRetry =
           attempt < maxRetries &&
-          res.reason !== "aborted" &&
           !isAbortedOrDead() &&
-          isTransientLlmStreamError(errText, res.error.stopReason);
+          isTransientLlmStreamError(res.error, res.reason);
         if (!canRetry) {
           const finalReason = isAbortedOrDead() || res.reason === "aborted" ? "aborted" : "error";
           const finalErr =

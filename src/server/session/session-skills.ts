@@ -10,6 +10,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { YAMLParseError } from "yaml";
 import {
   MAX_NODE_SKILLS,
   type PublicSkillMeta,
@@ -19,6 +20,7 @@ import {
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
+import { parseYamlDocument } from "../infra/yaml-document.js";
 
 const DEFAULT_SKILL_CATALOG_BUDGET_TOKENS = 1_500;
 const MAX_SKILL_DESCRIPTION_CHARS = 240;
@@ -113,222 +115,29 @@ const EMPTY_SKILL_CATALOG: FrozenSkillCatalog = Object.freeze({
 
 const FRONTMATTER_OPEN_RE = /^---[ \t]*$/;
 const FRONTMATTER_CLOSE_RE = /^(?:---|\.\.\.)[ \t]*$/;
-const BLANK_OR_COMMENT_RE = /^[ \t]*(?:#.*)?$/;
-const BLANK_LINE_RE = /^[ \t]*$/;
-const KEY_LINE_RE = /^(?:([A-Za-z0-9_.-]+)|"([^"]+)"|'([^']+)'):(?:[ \t]+(.*)|[ \t]*)$/;
-const BLOCK_SCALAR_HEADER_RE = /^([|>])([+-])?(?:[ \t]+#.*|[ \t]*)?$/;
-const DOUBLE_QUOTE_ESCAPES = new Map<string, string>([
-  ["n", "\n"],
-  ["r", "\r"],
-  ["t", "\t"],
-  ['"', '"'],
-  ["\\", "\\"],
-  ["/", "/"],
-]);
-
 const normalizeRawSkillText = (raw: string) => raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 
 function findFrontmatterClosingLine(lines: readonly string[]): number {
-  for (let i = 1; i < lines.length; i += 1) {
-    if (FRONTMATTER_CLOSE_RE.test(lines[i] as string)) return i;
-  }
-  return -1;
+  return lines.findIndex((line, i) => i > 0 && FRONTMATTER_CLOSE_RE.test(line));
 }
 
-function countLeadingSpaces(line: string): number {
-  let count = 0;
-  while (count < line.length && line[count] === " ") count += 1;
-  return count;
-}
-
-const stripInlineComment = (raw: string) => raw.replace(/(?:^|[ \t])#.*$/, "").trimEnd();
-
-function parseQuotedScalar(
-  raw: string,
-  quote: '"' | "'",
-):
-  | { readonly ok: true; readonly value: string }
-  | { readonly ok: false; readonly message: string } {
-  let out = "";
-  for (let i = 1; i < raw.length; i += 1) {
-    const ch = raw[i] as string;
-    if (quote === '"' && ch === "\\") {
-      if (i + 1 >= raw.length) {
-        return { ok: false, message: "Unterminated escape in double-quoted YAML scalar" };
-      }
-      const next = raw[i + 1] as string;
-      out += DOUBLE_QUOTE_ESCAPES.get(next) ?? next;
-      i += 1;
-      continue;
-    }
-    if (ch === quote) {
-      if (quote === "'" && raw[i + 1] === "'") {
-        out += "'";
-        i += 1;
-        continue;
-      }
-      if (!BLANK_OR_COMMENT_RE.test(raw.slice(i + 1))) {
-        return {
-          ok: false,
-          message: `Unexpected trailing characters after ${quote}-quoted scalar`,
-        };
-      }
-      return { ok: true, value: out };
-    }
-    out += ch;
-  }
-  return { ok: false, message: `Unterminated ${quote}-quoted YAML scalar` };
-}
-
-function foldBlockLines(
-  items: readonly { readonly blank: boolean; readonly text: string }[],
-): string {
-  let out = "";
-  let prevWasText = false;
-  for (const item of items) {
-    if (item.blank) {
-      out += "\n";
-      prevWasText = false;
-    } else {
-      out += prevWasText ? ` ${item.text}` : item.text;
-      prevWasText = true;
-    }
-  }
-  return out;
-}
-
-function formatBlockScalar(
-  collected: readonly { readonly blank: boolean; readonly text: string }[],
-  style: "|" | ">",
-  chomp: "" | "-" | "+",
-): string {
-  let end = collected.length;
-  while (end > 0 && collected[end - 1]?.blank) end -= 1;
-  const coreLines = collected.slice(0, end);
-  const trailingCount = collected.length - end;
-  const core =
-    style === "|"
-      ? coreLines.map((item) => (item.blank ? "" : item.text)).join("\n")
-      : foldBlockLines(coreLines);
-  if (chomp === "-") return core;
-  if (chomp === "+") {
-    return `${core}${"\n".repeat(trailingCount + (coreLines.length > 0 ? 1 : 0))}`;
-  }
-  return coreLines.length > 0 ? `${core}\n` : "";
-}
-
-function parseBlockScalar(
-  lines: readonly string[],
-  startIdx: number,
-  style: "|" | ">",
-  chomp: "" | "-" | "+",
-):
-  | { readonly ok: true; readonly value: string; readonly nextIdx: number }
-  | { readonly ok: false; readonly message: string } {
-  const collected: Array<{ readonly blank: boolean; readonly text: string }> = [];
-  let blockIndent: number | null = null;
-  let idx = startIdx;
-  while (idx < lines.length) {
-    const line = lines[idx] as string;
-    if (BLANK_LINE_RE.test(line)) {
-      collected.push({ blank: true, text: "" });
-      idx += 1;
-      continue;
-    }
-    if (line[0] === "\t") {
-      return { ok: false, message: "Tab indentation is not allowed in YAML block scalars" };
-    }
-    const indent = countLeadingSpaces(line);
-    if (indent === 0) break;
-    if (blockIndent === null) blockIndent = indent;
-    else if (indent < blockIndent) {
-      return { ok: false, message: "Invalid indentation inside YAML block scalar" };
-    }
-    collected.push({ blank: false, text: line.slice(blockIndent) });
-    idx += 1;
-  }
-  return { ok: true, value: formatBlockScalar(collected, style, chomp), nextIdx: idx };
-}
-
-function hasIndentedContinuationAhead(lines: readonly string[], startIdx: number): boolean {
-  for (let i = startIdx; i < lines.length; i += 1) {
-    const line = lines[i] as string;
-    if (BLANK_LINE_RE.test(line)) continue;
-    return line[0] === " ";
-  }
-  return false;
-}
-
-function parsePlainContinuation(
-  lines: readonly string[],
-  startIdx: number,
-  initial: string,
-): { readonly value: string; readonly nextIdx: number } {
-  const items: Array<{ readonly blank: boolean; readonly text: string }> = initial
-    ? [{ blank: false, text: initial }]
-    : [];
-  let idx = startIdx;
-  while (idx < lines.length) {
-    const line = lines[idx] as string;
-    if (BLANK_LINE_RE.test(line)) {
-      if (!hasIndentedContinuationAhead(lines, idx + 1)) break;
-      items.push({ blank: true, text: "" });
-      idx += 1;
-      continue;
-    }
-    if (line[0] !== " ") break;
-    const text = stripInlineComment(line.trim());
-    if (text) items.push({ blank: false, text });
-    idx += 1;
-  }
-  return { value: foldBlockLines(items), nextIdx: idx };
-}
-
-function skipIndentedChildren(lines: readonly string[], startIdx: number): number {
-  let idx = startIdx;
-  while (idx < lines.length) {
-    const line = lines[idx] as string;
-    if (BLANK_LINE_RE.test(line)) {
-      if (!hasIndentedContinuationAhead(lines, idx + 1)) break;
-      idx += 1;
-      continue;
-    }
-    if (line[0] !== " " && line[0] !== "\t") break;
-    idx += 1;
-  }
-  return idx;
-}
-
-function parseFrontmatterValue(
-  lines: readonly string[],
-  nextIdx: number,
-  key: string,
-  rest: string,
-):
-  | { readonly ok: true; readonly value: string; readonly nextIdx: number }
-  | { readonly ok: false; readonly message: string } {
-  const blockMatch = BLOCK_SCALAR_HEADER_RE.exec(rest);
-  if (blockMatch) {
-    return parseBlockScalar(
-      lines,
-      nextIdx,
-      blockMatch[1] as "|" | ">",
-      (blockMatch[2] ?? "") as "" | "-" | "+",
+function readSkillMetadata(source: string): unknown {
+  try {
+    // Metadata scalars (including numeric directory names) historically remain text.
+    return parseYamlDocument(source, "failsafe");
+  } catch (error) {
+    if (!(error instanceof YAMLParseError) || error.code !== "BLOCK_AS_IMPLICIT_KEY") throw error;
+    // Legacy SKILL.md files used unquoted descriptions like "Step 1: check: ok".
+    const quoted = source.replace(
+      /^((?:description|"description"|'description'):[ \t]+)([^\s"'[\]{}|>!&*#][^\n]*)$/m,
+      (raw, key: string, value: string, start: number) =>
+        start + key.length === error.pos[0]
+          ? key + JSON.stringify(value.replace(/[ \t]#.*/, "").trimEnd())
+          : raw,
     );
+    if (quoted === source) throw error;
+    return parseYamlDocument(quoted, "failsafe");
   }
-  if (rest.startsWith('"') || rest.startsWith("'")) {
-    const parsed = parseQuotedScalar(rest, rest[0] as '"' | "'");
-    return parsed.ok ? { ok: true, value: parsed.value, nextIdx } : parsed;
-  }
-  if (BLANK_OR_COMMENT_RE.test(rest)) {
-    if (key !== "name" && key !== "description") {
-      return { ok: true, value: "", nextIdx: skipIndentedChildren(lines, nextIdx) };
-    }
-    const plain = parsePlainContinuation(lines, nextIdx, "");
-    return { ok: true, value: plain.value, nextIdx: plain.nextIdx };
-  }
-  const plain = parsePlainContinuation(lines, nextIdx, stripInlineComment(rest));
-  return { ok: true, value: plain.value, nextIdx: plain.nextIdx };
 }
 
 function parseSkillFrontmatter(
@@ -352,37 +161,19 @@ function parseSkillFrontmatter(
       message: "Skill frontmatter is missing closing '---' or '...' delimiter",
     };
   }
-  const fields: Record<string, string> = {};
-  const fmLines = lines.slice(1, closeIdx);
-  let idx = 0;
-  while (idx < fmLines.length) {
-    const line = fmLines[idx] as string;
-    if (BLANK_OR_COMMENT_RE.test(line)) {
-      idx += 1;
-      continue;
+  let fields: Record<string, unknown>;
+  try {
+    const parsed = readSkillMetadata(lines.slice(1, closeIdx).join("\n")) ?? {};
+    if (typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Skill frontmatter must be a YAML mapping");
     }
-    if (line[0] === " " || line[0] === "\t") {
-      return {
-        ok: false,
-        code: "malformed_frontmatter",
-        message: "Unexpected top-level indentation in YAML frontmatter",
-      };
-    }
-    const match = KEY_LINE_RE.exec(line);
-    const key = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
-    if (!match || !key) {
-      return {
-        ok: false,
-        code: "malformed_frontmatter",
-        message: `Malformed YAML frontmatter line: ${line.trim()}`,
-      };
-    }
-    const parsedVal = parseFrontmatterValue(fmLines, idx + 1, key, (match[4] ?? "").trim());
-    if (!parsedVal.ok) {
-      return { ok: false, code: "malformed_frontmatter", message: parsedVal.message };
-    }
-    fields[key] = parsedVal.value;
-    idx = parsedVal.nextIdx;
+    fields = parsed as Record<string, unknown>;
+  } catch (error) {
+    return {
+      ok: false,
+      code: "malformed_frontmatter",
+      message: error instanceof Error ? error.message : String(error),
+    };
   }
 
   const rawName = Object.hasOwn(fields, "name") ? (fields.name ?? "") : fallbackName;
@@ -394,7 +185,10 @@ function parseSkillFrontmatter(
       message: validName.error.issues[0]?.message ?? "Invalid skill name",
     };
   }
-  const description = (fields.description ?? "").trim();
+  if (fields.description != null && typeof fields.description !== "string") {
+    return { ok: false, code: "malformed_frontmatter", message: "Skill description must be text" };
+  }
+  const description = fields.description?.trim();
   if (!description) {
     return {
       ok: false,
@@ -402,7 +196,10 @@ function parseSkillFrontmatter(
       message: "Skill frontmatter must include a non-empty description",
     };
   }
-  const manualOnly = (fields["disable-model-invocation"] ?? "").trim().toLowerCase() === "true";
+  const invocation = fields["disable-model-invocation"];
+  const manualOnly =
+    invocation === true ||
+    (typeof invocation === "string" && invocation.trim().toLowerCase() === "true");
   return {
     ok: true,
     name: validName.data,

@@ -26,6 +26,12 @@ describe("llm-stream-retry & agent turn driver stream recovery", () => {
     expect(isTransientLlmStreamError("429 Too Many Requests")).toBe(true);
     expect(isTransientLlmStreamError("unexpected EOF while reading stream")).toBe(true);
     expect(isTransientLlmStreamError("fetch failed: ECONNRESET")).toBe(true);
+    expect(isTransientLlmStreamError("model is at capacity")).toBe(true);
+    expect(isTransientLlmStreamError("Throttling error: too many tokens")).toBe(true);
+    expect(isTransientLlmStreamError("429 Monthly usage limit reached")).toBe(false);
+    expect(isTransientLlmStreamError("429 circuit_breaker_max_requests_exceeded")).toBe(false);
+    expect(isTransientLlmStreamError("503 prompt exceeds max length")).toBe(false);
+    expect(isTransientLlmStreamError("503 token limit exceeded")).toBe(false);
 
     expect(isTransientLlmStreamError("401 Unauthorized: invalid_api_key")).toBe(false);
     expect(isTransientLlmStreamError("HTTP 403 Forbidden")).toBe(false);
@@ -35,6 +41,12 @@ describe("llm-stream-retry & agent turn driver stream recovery", () => {
     expect(isTransientLlmStreamError("HTTP 502 Bad Gateway", "aborted")).toBe(false);
 
     expect(computeLlmStreamRetryDelayMs(0, { baseDelayMs: 0 })).toBe(0);
+    expect(
+      computeLlmStreamRetryDelayMs(1, { baseDelayMs: 400, jitterRatio: 0.15, random: () => 0 }),
+    ).toBe(850);
+    expect(
+      computeLlmStreamRetryDelayMs(1, { baseDelayMs: 400, jitterRatio: 0.15, random: () => 1 }),
+    ).toBe(1150);
     expect(
       computeLlmStreamRetryDelayMs(0, { baseDelayMs: 400, maxDelayMs: 4000, jitterRatio: 0 }),
     ).toBe(400);

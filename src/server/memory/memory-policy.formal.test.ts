@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
+import { isTransientLlmStreamError } from "../infra/llm-stream-retry.js";
 import { MemoryCompactionPrompt } from "./memory-compaction.js";
 
 const IS_FORMAL_FULL =
@@ -98,8 +99,8 @@ function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
   ]);
 
   // 3. Transient network 429/503 — backoff without touching parseRetryCount or deadLetterCount
-  assert.equal(MemoryCompactionPrompt.isTransientError("429 Too Many Requests"), true);
-  assert.equal(MemoryCompactionPrompt.isTransientError("503 Service Unavailable"), true);
+  assert.equal(isTransientLlmStreamError("429 Too Many Requests"), true);
+  assert.equal(isTransientLlmStreamError("503 Service Unavailable"), true);
   const parseBeforeTransient = w.parseRetryCount;
   if (w.transientRetryCount < 2) {
     out.push([
@@ -125,7 +126,7 @@ function compSuccessors(w: CompactionWorld): Array<[string, CompactionWorld]> {
   const badJson = MemoryCompactionPrompt.parseReply("{not valid json");
   const badSchema = MemoryCompactionPrompt.parseReply('{"unexpected": 1}');
   assert(!badJson.ok && !badSchema.ok);
-  assert.equal(MemoryCompactionPrompt.isTransientError(badJson.errorMessage), false);
+  assert.equal(isTransientLlmStreamError(badJson.errorMessage), false);
   if (w.parseRetryCount < 2) {
     const nextWatermark = w.watermarkRowid;
     out.push([

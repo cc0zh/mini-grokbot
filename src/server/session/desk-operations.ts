@@ -38,13 +38,16 @@ import type {
   WorkerSession,
 } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import { type Checkpoint, checkpointSchema } from "../../shared/workspace-protocol.js";
+import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import { decodeText, stmt } from "../infra/sql-primitives.js";
 import type { MemoryStore } from "../memory/memory.js";
-import { listRecentCheckpointSummariesForRelay } from "../workspace/checkpoints.js";
+import {
+  listRecentCheckpointSummariesForRelay,
+  listTaskCheckpoints,
+} from "../workspace/checkpoints.js";
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
 import { AttentionPolicy, CompactionPolicy, DispatchPolicy } from "./session-policies.js";
@@ -530,25 +533,6 @@ function resolveAttentionItemOp(
   return result;
 }
 
-type Row = Record<string, unknown>;
-
-function checkpointFromRow(row: Row): Checkpoint {
-  return checkpointSchema.parse({
-    id: row.id,
-    topicId: row.topic_id,
-    taskId: row.task_id ?? null,
-    parentSessionId: row.parent_session_id ?? null,
-    originMessageId: row.origin_message_id ?? null,
-    stage: row.stage ?? null,
-    kind: row.kind,
-    intentSummary: String(decodeText(row.intent_summary as SQLOutputValue | undefined)),
-    decisionNotes: String(decodeText(row.decision_notes as SQLOutputValue | undefined)),
-    files: JSON.parse(String(row.files_json ?? "[]")),
-    transcriptRelPath: row.transcript_rel_path ?? null,
-    createdAt: row.created_at,
-  });
-}
-
 function hasWorkflowRunIdInPayloadJson(rawJson: SQLOutputValue | undefined): boolean {
   if (!rawJson) return false;
   try {
@@ -559,17 +543,13 @@ function hasWorkflowRunIdInPayloadJson(rawJson: SQLOutputValue | undefined): boo
   }
 }
 
-function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
-  return Boolean(
-    stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName),
-  );
-}
-
 function indexStageLoopLookups(
   db: DatabaseSync,
-  queryRows: (allSql: string, scopedSql: string) => Row[],
+  topicId: string | undefined,
   topicById: Map<string, Topic>,
 ) {
+  const queryRows = (allSql: string, scopedSql: string) =>
+    topicId === undefined ? stmt(db, allSql).all() : stmt(db, scopedSql).all(topicId);
   const openBlockingTaskIds = new Set<string>();
   const openReviewByTaskId = new Map<string, string>();
   const openRows = queryRows(
@@ -580,8 +560,7 @@ function indexStageLoopLookups(
     const wid = String(r.worker_session_id);
     if (String(r.type) === "READY_FOR_REVIEW") {
       if (!openReviewByTaskId.has(wid)) openReviewByTaskId.set(wid, String(r.id));
-      if (hasWorkflowRunIdInPayloadJson(r.payload_json as SQLOutputValue | undefined))
-        openBlockingTaskIds.add(wid);
+      if (hasWorkflowRunIdInPayloadJson(r.payload_json)) openBlockingTaskIds.add(wid);
     } else {
       openBlockingTaskIds.add(wid);
     }
@@ -598,14 +577,7 @@ function indexStageLoopLookups(
   }
 
   const checkpointsByTaskId = new Map<string, Checkpoint[]>();
-  const cpRows = hasSqliteTable(db, "checkpoints")
-    ? queryRows(
-        "SELECT * FROM checkpoints ORDER BY created_at ASC, rowid ASC",
-        "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
-      )
-    : [];
-  for (const row of cpRows) {
-    const cp = checkpointFromRow(row);
+  for (const cp of listTaskCheckpoints(db, topicId)) {
     if (!cp.taskId || !topicById.has(cp.topicId)) continue;
     const list = checkpointsByTaskId.get(cp.taskId);
     if (list) list.push(cp);
@@ -760,7 +732,8 @@ function resolveSubagentMode(
     return configuredMode;
   }
   if (child.agentType === "scout" || child.agentType === "reviewer") return "scout";
-  if (!hasSqliteTable(db, "snapshots")) return "scout";
+  if (!stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'snapshots'").get())
+    return "scout";
   if (child.activeSnapshotId) {
     const snap = stmt(db, "SELECT sandbox_mode FROM snapshots WHERE id = ?").get(
       child.activeSnapshotId,
@@ -904,9 +877,6 @@ function buildStageLoopView(
     : [singleTopic as Topic];
   const topicById = new Map(topics.map((t) => [t.id, t]));
   const combinedStages: string[] = [];
-  const queryRows = (allSql: string, scopedSql: string) =>
-    isGlobal ? stmt(db, allSql).all() : stmt(db, scopedSql).all(topicId);
-
   const allWorkers = store
     .listWorkerSessions(isGlobal ? undefined : topicId, { includeSubagents: true })
     .filter((w) => topicById.has(w.topicId));
@@ -922,7 +892,7 @@ function buildStageLoopView(
     .sort((a, b) => a.w.createdAt.localeCompare(b.w.createdAt) || a.idx - b.idx)
     .map(({ w }) => w);
 
-  const lookups = indexStageLoopLookups(db, queryRows, topicById);
+  const lookups = indexStageLoopLookups(db, isGlobal ? undefined : topicId, topicById);
   const stageCounts: Record<string, number> = {};
   const counts: StageLoopCounts = {
     waitingUser: 0,

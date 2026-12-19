@@ -7,6 +7,7 @@ import {
 } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
+import { classifyLlmError } from "../infra/llm-stream-retry.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 import {
@@ -417,9 +418,6 @@ interface FailureClassification {
   shouldTriggerCompaction: boolean;
 }
 
-const CONTEXT_OVERFLOW_RE =
-  /context[_\s-]*(?:length|window|limit)|maximum context|max[_\s-]*tokens.*exceed|token limit|prompt is too long|too many tokens|request too large|context_overflow|context_length_exceeded|input.*too long|\b(?:http\s*400|status(?:\s*code)?\s*[:=]?\s*400|400\s+bad\s+request)\b/i;
-
 const MODEL_TRUNCATED_RE =
   /model_output_truncated|output_truncated|max_output_tokens|finish_reason[=:\s"']*length/i;
 
@@ -427,9 +425,6 @@ const MODEL_CONFIG_RE =
   /\b(?:401|403|404|422|circuit[_\s-]*breaker|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication|model[_\s-]*not[_\s-]*found|endpoint[_\s-]*not[_\s-]*found|missing[_\s-]*(?:api[_\s-]*key|base[_\s-]*url)|OPENAI_(?:API_KEY|BASE_URL|MODEL|CONTEXT_WINDOW)|AI_MODE)\b/i;
 
 const INTERRUPTED_RE = /\b(?:aborted|interrupted|worker_aborted|cancelled|canceled)\b/i;
-
-const TRANSIENT_ERROR_RE =
-  /(?:TRANSIENT_|\b(?:408|429|502|503|504|52[0-9])\b|\b(?:http[\s/]*500|status(?:\s*code)?\s*[:=]?\s*500|500\s+(?:status\s+code|internal\s+server\s+error))\b|internal server error|origin is unreachable|web server is down|connection timed out|connection (?:closed|reset|terminated)|unexpected[_\s-]*eof|premature close|stream ended without|stream (?:disconnected|was interrupted)|other side closed|\bterminated\b|you can retry your request|try your request again|please retry your request|rate[_\s-]*limit|too many requests|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error|timeout|timed out|temporarily unavailable|overloaded|service unavailable|bad gateway|gateway timeout)/i;
 
 const TIMEOUT_REASON_RE = /\b(?:timeout|timed out|etimedout|504)\b/i;
 
@@ -494,6 +489,15 @@ function classifyExecutionFailure(
   }
 
   const { hasModelPrefix, body } = stripModelErrorPrefix(rawError);
+  const failure = classifyLlmError(body);
+  // Internal exceptions can mention counts such as "Processed 500 items".
+  const ambiguousCount =
+    !hasModelPrefix &&
+    stopReason !== "error" &&
+    /\b500\b/.test(body) &&
+    !/\b(?:http[\s/]*500|status(?:\s*code)?\s*[:=]?\s*500|500\s+(?:status\s+code|internal\s+server\s+error))\b/i.test(
+      body,
+    );
 
   const retrySlot = Number(usedRetries < maxRetries);
   const rules: ReadonlyArray<{
@@ -505,7 +509,7 @@ function classifyExecutionFailure(
     readonly shouldTriggerCompaction: boolean;
   }> = [
     {
-      match: CONTEXT_OVERFLOW_RE.test(body),
+      match: failure === "context_overflow",
       failReason: "context_overflow",
       isRetryable: true,
       retryBudget: retrySlot,
@@ -537,7 +541,7 @@ function classifyExecutionFailure(
       shouldTriggerCompaction: false,
     },
     {
-      match: TRANSIENT_ERROR_RE.test(body),
+      match: failure === "transient" && !ambiguousCount,
       failReason: TIMEOUT_REASON_RE.test(body) ? "timeout" : "model_error",
       isRetryable: true,
       retryBudget: retrySlot,

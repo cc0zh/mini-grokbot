@@ -11,6 +11,8 @@ import {
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { parseEnv } from "node:util";
+import { SseDecoder } from "@earendil-works/pi-ai/utils/sse";
 
 export const DEFAULT_MAX_REQUESTS = 45;
 export const DEFAULT_MAX_EFFECTIVE_TOKENS = 250_000;
@@ -68,25 +70,7 @@ export function parseDotEnvText(rawText) {
   if (rawText.startsWith("\uFEFF")) {
     throw new Error("UTF-8 BOM detected in .env; save .env as UTF-8 without BOM.");
   }
-  const parsed = {};
-  for (const rawLine of rawText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const body = line.startsWith("export ") ? line.slice(7).trim() : line;
-    const eqIdx = body.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const key = body.slice(0, eqIdx).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    let val = body.slice(eqIdx + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
-      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
-    ) {
-      val = val.slice(1, -1);
-    }
-    parsed[key] = val;
-  }
-  return parsed;
+  return parseEnv(rawText);
 }
 
 export function inspectEnvFileKeys({ repoRoot, envFilePath } = {}) {
@@ -592,24 +576,6 @@ export async function startMeteredLlmProxy({
     }
   }
 
-  function parseSseDataLine(line, currentUsage, reqIndex) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("data:")) return currentUsage;
-    const payloadText = trimmed.slice(5).trim();
-    if (!payloadText || payloadText === "[DONE]") return currentUsage;
-    try {
-      const parsed = JSON.parse(payloadText);
-      const extracted = extractUsageFromParsedPayload(parsed);
-      if (extracted) {
-        applyRequestUsageDelta(currentUsage, extracted, reqIndex);
-        return extracted;
-      }
-    } catch {
-      // Ignore malformed/partial non-JSON SSE data frame.
-    }
-    return currentUsage;
-  }
-
   const server = createServer(async (req, res) => {
     const reqStartedMs = Date.now();
     const reqStartedIso = new Date(reqStartedMs).toISOString();
@@ -705,6 +671,21 @@ export async function startMeteredLlmProxy({
     let sanitizedResHeaders = {};
     const responseTextParts = [];
 
+    function recordUsage(payload) {
+      if (!payload || payload === "[DONE]") return;
+      let parsed;
+      try {
+        parsed = JSON.parse(payload);
+      } catch {
+        return; // Non-JSON or truncated payload.
+      }
+      const extracted = extractUsageFromParsedPayload(parsed);
+      if (extracted) {
+        applyRequestUsageDelta(reqUsage, extracted, reqIndex);
+        reqUsage = extracted;
+      }
+    }
+
     try {
       const outboundHeaders = { "accept-encoding": "identity" };
       for (const [k, v] of Object.entries(req.headers)) {
@@ -737,52 +718,21 @@ export async function startMeteredLlmProxy({
       res.writeHead(statusCode, passHeaders);
 
       const contentType = (upstreamRes.headers.get("content-type") ?? "").toLowerCase();
-      const isEventStream = contentType.includes("text/event-stream");
-
+      const sse = contentType.includes("text/event-stream") ? new SseDecoder() : null;
       if (upstreamRes.body) {
-        const decoder = new TextDecoder("utf8");
-        let sseLineBuf = "";
-        const reader = upstreamRes.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            const decoded = decoder.decode(value, { stream: true });
-            responseTextParts.push(decoded);
-            if (isEventStream) {
-              sseLineBuf += decoded;
-              const lines = sseLineBuf.split(/\r?\n/);
-              sseLineBuf = lines.pop() ?? "";
-              for (const line of lines) {
-                reqUsage = parseSseDataLine(line, reqUsage, reqIndex);
-              }
-            }
-            if (!res.writableEnded && !res.destroyed) {
-              res.write(Buffer.from(value));
-            }
+        const decoder = new TextDecoder();
+        for await (const chunk of upstreamRes.body) {
+          responseTextParts.push(decoder.decode(chunk, { stream: true }));
+          if (sse) {
+            for (const frame of sse.push(chunk)) recordUsage(frame.data);
           }
+          if (!res.writableEnded && !res.destroyed) res.write(chunk);
         }
-        const tailText = decoder.decode();
-        if (tailText) {
-          responseTextParts.push(tailText);
-          sseLineBuf += tailText;
-        }
-        if (isEventStream && sseLineBuf.trim().length > 0) {
-          reqUsage = parseSseDataLine(sseLineBuf, reqUsage, reqIndex);
-        }
-      }
-
-      const fullResponseText = responseTextParts.join("");
-      if (!isEventStream && fullResponseText.trim().startsWith("{")) {
-        try {
-          const parsedJson = JSON.parse(fullResponseText);
-          const extracted = extractUsageFromParsedPayload(parsedJson);
-          if (extracted) {
-            applyRequestUsageDelta(reqUsage, extracted, reqIndex);
-            reqUsage = extracted;
-          }
-        } catch {
-          // Non-JSON or truncated payload.
+        responseTextParts.push(decoder.decode());
+        if (sse) {
+          for (const frame of sse.end()) recordUsage(frame.data);
+        } else {
+          recordUsage(responseTextParts.join(""));
         }
       }
 

@@ -251,6 +251,22 @@ export function listProjectCheckpoints(
     .map(rowToCheckpoint);
 }
 
+/** Stage history needs every task checkpoint in insertion order for equal timestamps. */
+export function listTaskCheckpoints(db: DatabaseSync, topicId?: string): Checkpoint[] {
+  ensureCheckpointsDdl(db);
+  const rows =
+    topicId === undefined
+      ? stmt(
+          db,
+          "SELECT * FROM checkpoints WHERE task_id IS NOT NULL ORDER BY created_at, rowid",
+        ).all()
+      : stmt(
+          db,
+          "SELECT * FROM checkpoints WHERE topic_id = ? AND task_id IS NOT NULL ORDER BY created_at, rowid",
+        ).all(topicId);
+  return rows.map(rowToCheckpoint);
+}
+
 export function listRecentCheckpointSummariesForRelay(
   db: DatabaseSync,
   topicId: string,

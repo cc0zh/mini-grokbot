@@ -1,25 +1,14 @@
 import type { ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
-  BLOCKED_DESK_PATTERN,
-  isForbiddenShellBinary,
+  type ExecArgvErrorCode,
   isPathInsideActivatedSkillScripts,
-  parseShellFreeArgv,
+  resolveExecArgv,
   spawnSafeChild,
   TOOL_OUTPUT_SPILL_MAX_BYTES,
-  TOOL_OUTPUT_SPILL_REL_DIR,
-  TRAVERSAL_PATTERN,
 } from "../infra/exec-argv.js";
 import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
@@ -33,14 +22,11 @@ import {
   type DefinedTool,
   defineTool,
   formatJsonToolResult,
+  spillOversizedToolText,
   truncateToolOutputText,
 } from "./tool-core.js";
 
-type ProjectExecErrorCode =
-  | "workspace_not_bound"
-  | "invalid_command"
-  | "desk_meta_forbidden"
-  | "invalid_path";
+type ProjectExecErrorCode = "workspace_not_bound" | ExecArgvErrorCode;
 
 const MIN_EXEC_TIMEOUT_MS = 1_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
@@ -152,12 +138,6 @@ function buildSanitizedExecEnv(baseEnv: NodeJS.ProcessEnv, projectRoot: string):
   return sanitized;
 }
 
-function validateCommandPreCheck(rawCmd: string): ProjectExecErrorCode | null {
-  if (!rawCmd || rawCmd.includes("\0")) return "invalid_command";
-  if (BLOCKED_DESK_PATTERN.test(rawCmd)) return "desk_meta_forbidden";
-  return TRAVERSAL_PATTERN.test(rawCmd) ? "invalid_path" : null;
-}
-
 function isTokenRelativeSafe(
   token: string,
   rootDir: string,
@@ -173,15 +153,13 @@ function isTokenRelativeSafe(
   return isPathInsideExecRoot(rootDir, cur, readonlyMounts);
 }
 
-function validateTokenSafety(
+function validateTokenPath(
   token: string,
   rootDir: string,
   execCwd: string,
   activatedGlobalSkillDirs?: readonly string[],
   readonlyMounts?: readonly CowReadonlyMount[],
-): ProjectExecErrorCode | null {
-  const pre = validateCommandPreCheck(token);
-  if (pre) return pre;
+): ExecArgvErrorCode | null {
   if (path.isAbsolute(token)) {
     return isPathInsideExecRoot(rootDir, token, readonlyMounts) ||
       isPathInsideActivatedSkillScripts(token, activatedGlobalSkillDirs)
@@ -577,38 +555,25 @@ function shouldRejectUnresolvedWindowsBatch(
   return false;
 }
 
-function appendBoundedStreamChunk(chunks: Buffer[], totalBytes: number, chunk: Buffer): number {
-  if (totalBytes >= TOOL_OUTPUT_SPILL_MAX_BYTES) return totalBytes;
-  const remaining = TOOL_OUTPUT_SPILL_MAX_BYTES - totalBytes;
-  if (chunk.length <= remaining) {
-    chunks.push(chunk);
-    return totalBytes + chunk.length;
-  }
-  chunks.push(chunk.subarray(0, remaining));
-  return TOOL_OUTPUT_SPILL_MAX_BYTES;
-}
-
-function decodeBoundedUtf8Buffer(chunks: readonly Buffer[], captureTruncated: boolean): string {
-  const buf = Buffer.concat(chunks);
-  if (!captureTruncated || buf.length === 0) return buf.toString("utf8");
-  let end = buf.length;
-  let contBytes = 0;
-  while (end > 0 && contBytes < 3 && ((buf[end - 1] ?? 0) & 0xc0) === 0x80) {
-    end -= 1;
-    contBytes += 1;
-  }
-  if (end > 0 && contBytes > 0) {
-    const lead = buf[end - 1] ?? 0;
-    const expectedLen =
-      (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
-    if (buf.length - (end - 1) < expectedLen) return buf.subarray(0, end - 1).toString("utf8");
-  } else if (end > 0) {
-    const last = buf[end - 1] ?? 0;
-    if ((last & 0xe0) === 0xc0 || (last & 0xf0) === 0xe0 || (last & 0xf8) === 0xf0) {
-      return buf.subarray(0, end - 1).toString("utf8");
-    }
-  }
-  return buf.toString("utf8");
+function createOutputCapture() {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const parts: string[] = [];
+  let remaining = TOOL_OUTPUT_SPILL_MAX_BYTES;
+  let truncated = false;
+  return {
+    push(chunk: Buffer) {
+      if (chunk.length > remaining) truncated = true;
+      if (!remaining) return;
+      const captured = chunk.subarray(0, remaining);
+      remaining -= captured.length;
+      parts.push(decoder.decode(captured, { stream: true }));
+    },
+    finish() {
+      // Only a genuine EOF should flush an incomplete UTF-8 sequence as a replacement character.
+      if (!truncated) parts.push(decoder.decode());
+      return { text: parts.join(""), truncated };
+    },
+  };
 }
 
 function finalizeBoundedExecOutputs(
@@ -640,21 +605,11 @@ function finalizeBoundedExecOutputs(
     };
   }
 
-  let spillRel: string | undefined;
-  try {
-    const fileName = `exec-${Date.now()}-${randomUUID().slice(0, 8)}.log`;
-    const spillAbs = path.join(rootDir, TOOL_OUTPUT_SPILL_REL_DIR, fileName);
-    mkdirSync(path.dirname(spillAbs), { recursive: true });
-    const body =
-      stdoutRaw && stderrRaw
-        ? `=== STDOUT ===\n${stdoutRaw}\n=== STDERR ===\n${stderrRaw}\n`
-        : stdoutRaw || stderrRaw;
-    writeFileSync(spillAbs, body, "utf8");
-    spillRel = `${TOOL_OUTPUT_SPILL_REL_DIR}/${fileName}`;
-  } catch {
-    spillRel = undefined;
-  }
-
+  const body =
+    stdoutRaw && stderrRaw
+      ? `=== STDOUT ===\n${stdoutRaw}\n=== STDERR ===\n${stderrRaw}\n`
+      : stdoutRaw || stderrRaw;
+  const spillRel = spillOversizedToolText("exec", rootDir, body);
   const spillFailed = !spillRel;
   const outputIncomplete = captureTruncated || spillFailed;
   const stderrLineBudget = stderrRaw
@@ -735,61 +690,12 @@ function resolveSafeInvocation(
 ):
   | { ok: true; execBin: string; execArgs: string[]; extraNodePath?: string }
   | { ok: false; code: ProjectExecErrorCode; message: string } {
-  const trimmedCmd = rawCommand.trim();
-  const hasExplicitArgs = explicitArgs !== undefined && explicitArgs.length > 0;
-  let rawBin = trimmedCmd;
-  let argList: string[] = hasExplicitArgs ? [...explicitArgs] : [];
-
-  if (!hasExplicitArgs) {
-    const preCheck = validateCommandPreCheck(trimmedCmd);
-    if (preCheck) {
-      return { ok: false, code: preCheck, message: `Blocked script command: ${preCheck}` };
-    }
-    const parsed = parseShellFreeArgv(trimmedCmd);
-    if (!parsed.ok) {
-      return {
-        ok: false,
-        code: parsed.code,
-        message:
-          'Shell metacharacters (|, &, ;, <, >, $(), backticks) or malformed quotes are forbidden (shell: false direct argv only). Rewrite examples: use { command: "npm", args: ["test"], cwd: "packages/app" } instead of "cd packages/app && npm test", or make separate run_project_script calls.',
-      };
-    }
-    rawBin = parsed.argv[0] ?? "";
-    argList = parsed.argv.slice(1);
-  }
-
-  const binViolation = validateTokenSafety(
-    rawBin,
-    rootDir,
-    execCwd,
-    activatedGlobalSkillDirs,
-    readonlyMounts,
+  const parsed = resolveExecArgv(rawCommand, explicitArgs, (token) =>
+    validateTokenPath(token, rootDir, execCwd, activatedGlobalSkillDirs, readonlyMounts),
   );
-  if (binViolation) {
-    return { ok: false, code: binViolation, message: `Blocked script command: ${binViolation}` };
-  }
+  if (!parsed.ok) return parsed;
+  const { rawBin, argList } = parsed;
   const baseBinName = path.basename(rawBin).toLowerCase();
-  if (isForbiddenShellBinary(rawBin)) {
-    return {
-      ok: false,
-      code: "invalid_command",
-      message: `Direct shell interpreter "${baseBinName}" is forbidden (shell: false direct argv only). Example: call { command: "node", args: ["script.mjs"] } or { command: "npm", args: ["test"], cwd: "subdir" } instead of invoking "${baseBinName}".`,
-    };
-  }
-
-  for (const arg of argList) {
-    const argViolation = validateTokenSafety(
-      arg,
-      rootDir,
-      execCwd,
-      activatedGlobalSkillDirs,
-      readonlyMounts,
-    );
-    if (argViolation) {
-      return { ok: false, code: argViolation, message: `Blocked script argument: ${argViolation}` };
-    }
-  }
-
   if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
     return resolveJsScriptInvocation(
       rawBin,
@@ -916,12 +822,8 @@ export async function runProjectScript(input: {
       return;
     }
 
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutCapturedBytes = 0;
-    let stderrCapturedBytes = 0;
-    let stdoutReceivedBytes = 0;
-    let stderrReceivedBytes = 0;
+    const stdout = createOutputCapture();
+    const stderr = createOutputCapture();
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -944,15 +846,13 @@ export async function runProjectScript(input: {
       stderrOverride?: string,
       isTimedOut = timedOut,
     ): ProjectExecResult => {
-      const stdoutCaptureTruncated = stdoutReceivedBytes > stdoutCapturedBytes;
-      const stderrCaptureTruncated =
-        stderrOverride === undefined && stderrReceivedBytes > stderrCapturedBytes;
-      const bounded = finalizeBoundedExecOutputs(
-        rootDir,
-        decodeBoundedUtf8Buffer(stdoutChunks, stdoutCaptureTruncated),
-        stderrOverride ?? decodeBoundedUtf8Buffer(stderrChunks, stderrCaptureTruncated),
-        { stdoutCaptureTruncated, stderrCaptureTruncated },
-      );
+      const out = stdout.finish();
+      const err =
+        stderrOverride === undefined ? stderr.finish() : { text: stderrOverride, truncated: false };
+      const bounded = finalizeBoundedExecOutputs(rootDir, out.text, err.text, {
+        stdoutCaptureTruncated: out.truncated,
+        stderrCaptureTruncated: err.truncated,
+      });
       return {
         ok,
         exitCode,
@@ -1017,13 +917,11 @@ export async function runProjectScript(input: {
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdoutReceivedBytes += chunk.length;
-      stdoutCapturedBytes = appendBoundedStreamChunk(stdoutChunks, stdoutCapturedBytes, chunk);
+      stdout.push(chunk);
       if (childExited && !timedOut && !aborted) armExitGraceTimer();
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderrReceivedBytes += chunk.length;
-      stderrCapturedBytes = appendBoundedStreamChunk(stderrChunks, stderrCapturedBytes, chunk);
+      stderr.push(chunk);
       if (childExited && !timedOut && !aborted) armExitGraceTimer();
     });
 

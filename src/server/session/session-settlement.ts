@@ -20,7 +20,7 @@ import {
 } from "../../shared/session-protocol.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
-import { isFileWriteTool, isTreeHashExecTool } from "../infra/exec-argv.js";
+import { canonicalizeExecArgv, isFileWriteTool, isTreeHashExecTool } from "../infra/exec-argv.js";
 import type { DeskQueuedUpdate, DeskQueuedUpdateKind } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
@@ -233,22 +233,7 @@ function normalizeBaseCmd(rawCommand: string): string {
   return base.replace(/\.(?:exe|cmd|bat|sh)$/i, "");
 }
 
-function splitCmdAndArgs(
-  command: string,
-  args: readonly string[] = [],
-): { base: string; argv: string[] } {
-  if (args.length > 0) {
-    return {
-      base: normalizeBaseCmd(command),
-      argv: args.map((a) => a.trim()).filter(Boolean),
-    };
-  }
-  const parts = command.trim().split(/\s+/).filter(Boolean);
-  return { base: normalizeBaseCmd(parts[0] ?? ""), argv: parts.slice(1) };
-}
-
-function isSubstantiveVerificationCommand(command: string, args: readonly string[] = []): boolean {
-  const { base, argv } = splitCmdAndArgs(command, args);
+function isSubstantiveInvocation(base: string, argv: readonly string[]): boolean {
   if (!base || TRIVIAL_PROBE_COMMANDS.has(base)) return false;
   if (argv.length > 0 && argv.every((a) => VERSION_HELP_TOKENS.has(a.toLowerCase()))) {
     return false;
@@ -332,8 +317,11 @@ function classifyVerificationCommand(
   command: string,
   args: readonly string[] = [],
 ): VerificationCommandClassification {
-  if (!isSubstantiveVerificationCommand(command, args)) return NONE_CLASSIFICATION;
-  const { base, argv } = splitCmdAndArgs(command, args);
+  const parsed = canonicalizeExecArgv(command, args);
+  if (!parsed.ok) return NONE_CLASSIFICATION;
+  const [bin = "", ...argv] = parsed.argv;
+  const base = normalizeBaseCmd(bin);
+  if (!isSubstantiveInvocation(base, argv)) return NONE_CLASSIFICATION;
   if (PACKAGE_EXECUTORS.has(base)) {
     const pmTokens = extractPmTargetTokens(argv);
     const head = pmTokens[0];
@@ -616,8 +604,8 @@ function resolveVerificationOutcome(input: {
     const verification = formatVerificationDigestFromNotes(
       input.scriptRuns.map(formatObservedScriptNote),
     );
-    const substantive = input.scriptRuns.filter((r) =>
-      isSubstantiveVerificationCommand(r.command, r.args),
+    const substantive = input.scriptRuns.filter(
+      (r) => classifyVerificationCommand(r.command, r.args).isSubstantive,
     );
     const hasCodeChanges = hasExecutableOrConfigChanges(input.changedFiles);
     if (substantive.length === 0) {
@@ -672,7 +660,7 @@ function resolveVerificationOutcome(input: {
   }
   const verification = formatVerificationDigestFromNotes(notes);
   const latestSub = notes
-    .filter((note) => isSubstantiveVerificationCommand(parseNoteParts(note).cmd))
+    .filter((note) => classifyVerificationCommand(parseNoteParts(note).cmd).isSubstantive)
     .at(-1);
   if (!latestSub) {
     return withOptionalVerification(
@@ -862,7 +850,6 @@ export const SettlementPolicy = Object.freeze({
   MAX_VERIFICATION_RETRY_BUDGET,
   isProseOnlyPath,
   hasExecutableOrConfigChanges,
-  isSubstantiveVerificationCommand,
   classifyVerificationCommand,
   resolveVerificationOutcome,
   resolveFailureVerificationFields,

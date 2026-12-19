@@ -18,6 +18,13 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import {
+  FILE_HEADERS_ONLY,
+  formatPatch,
+  lineDiff,
+  type StructuredPatch,
+  structuredPatch,
+} from "diff";
 import { z } from "zod";
 import {
   type CapabilityPackId,
@@ -82,6 +89,7 @@ import {
   ensureWorkspaceDeskDirs,
   hashFileCached,
   pruneEmptyParents,
+  readFilePrefix,
   removePathWithRetry,
   resolveSafeWorkspacePath,
   resolveVerifiedCowSandboxMounts,
@@ -1142,7 +1150,7 @@ function resolveSnapshotLineageOrigin(
 
 const MAX_DIFF_TEXT_BYTES = 256 * 1024;
 const MAX_RECEIPT_EXCERPT_BYTES = 8 * 1024;
-const MAX_LCS_CELLS = 200_000;
+const MAX_DIFF_EDIT_LENGTH = 512;
 const DIFF_CONTEXT_LINES = 3;
 
 type VerifyReceiptValue = {
@@ -1184,152 +1192,77 @@ type BoundedFileRead = {
   readonly text: string | null;
 };
 
-type DiffOp = { readonly kind: "ctx" | "del" | "add"; readonly line: string };
-
 function readBoundedFile(absPath: string): BoundedFileRead {
   const st = statSync(absPath, { throwIfNoEntry: false });
   if (!st?.isFile()) return { exists: false, isBinary: false, text: null };
-  const buf = readFileSync(absPath);
-  const truncated = buf.length > MAX_DIFF_TEXT_BYTES;
-  const slice = truncated ? buf.subarray(0, MAX_DIFF_TEXT_BYTES) : buf;
+  const slice = readFilePrefix(absPath, Math.min(st.size, MAX_DIFF_TEXT_BYTES));
   if (slice.includes(0)) return { exists: true, isBinary: true, text: null };
-  const raw = slice.toString("utf8").replaceAll("\0", "");
-  const text = truncated ? `${raw}\n... (truncated at 256 KB)` : raw;
+  const raw = slice.toString("utf8");
+  const text = st.size > MAX_DIFF_TEXT_BYTES ? `${raw}\n... (truncated at 256 KB)` : raw;
   return { exists: true, isBinary: false, text };
 }
 
-function splitLinesForDiff(text: string | null): string[] {
-  if (!text) return [];
-  const norm = text.replace(/\r\n/g, "\n");
-  const trimmed = norm.endsWith("\n") ? norm.slice(0, -1) : norm;
-  return trimmed.length === 0 ? [] : trimmed.split("\n");
+function normalizeDiffText(text: string | null): string {
+  // Snapshot stats ignore CRLF and a single final line terminator.
+  const body = (text ?? "").replaceAll("\r\n", "\n").replace(/\n$/, "");
+  return body ? `${body}\n` : "";
 }
 
-function buildLinearFallbackOps(
-  baseLines: readonly string[],
-  branchLines: readonly string[],
-): DiffOp[] {
-  let prefix = 0;
-  const minLen = Math.min(baseLines.length, branchLines.length);
-  while (prefix < minLen && baseLines[prefix] === branchLines[prefix]) prefix += 1;
-  let suffix = 0;
-  while (
-    suffix < minLen - prefix &&
-    baseLines[baseLines.length - 1 - suffix] === branchLines[branchLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
+function linearReplacement(
+  oldName: string,
+  newName: string,
+  before: string,
+  after: string,
+): StructuredPatch {
+  const left = lineDiff.tokenize(before, {});
+  const right = lineDiff.tokenize(after, {});
+  let common = 0;
+  while (common < left.length && left[common] === right[common]) common++;
+  while (left.length > common && right.length > common && left.at(-1) === right.at(-1)) {
+    left.pop();
+    right.pop();
   }
-  const ops: DiffOp[] = [];
-  for (let i = 0; i < prefix; i += 1) ops.push({ kind: "ctx", line: baseLines[i] as string });
-  for (let i = prefix; i < baseLines.length - suffix; i += 1) {
-    ops.push({ kind: "del", line: baseLines[i] as string });
+  const prefix = left.slice(0, common).join("");
+
+  // Each pass has just one edit direction after the shared prefix. jsdiff
+  // builds the ranges and the context without searching for interior matches.
+  const tailPatch = (from: string, to: string) =>
+    structuredPatch(oldName, newName, from, to, undefined, undefined, {
+      context: DIFF_CONTEXT_LINES,
+    });
+  const removals = tailPatch(left.join(""), prefix);
+  const additions = tailPatch(prefix, right.join(""));
+  const removed = removals.hunks[0];
+  const added = additions.hunks[0];
+  if (!removed) return additions;
+  if (added) {
+    removed.newLines = added.newLines;
+    removed.lines = removed.lines.concat(added.lines.filter((line) => line.startsWith("+")));
   }
-  for (let i = prefix; i < branchLines.length - suffix; i += 1) {
-    ops.push({ kind: "add", line: branchLines[i] as string });
-  }
-  for (let i = baseLines.length - suffix; i < baseLines.length; i += 1) {
-    ops.push({ kind: "ctx", line: baseLines[i] as string });
-  }
-  return ops;
+  return removals;
 }
 
-function computeLineDiffOps(
-  baseLines: readonly string[],
-  branchLines: readonly string[],
-): DiffOp[] {
-  const m = baseLines.length;
-  const n = branchLines.length;
-  if (m === 0 && n === 0) return [];
-  if (m * n > MAX_LCS_CELLS) return buildLinearFallbackOps(baseLines, branchLines);
+function snapshotDiffStats(relPath: string, base: string | null, branch: string | null) {
+  const before = normalizeDiffText(base);
+  const after = normalizeDiffText(branch);
+  if (before === after) return { unifiedDiff: "", linesAdded: 0, linesDeleted: 0 };
 
-  const dp = new Int32Array((m + 1) * (n + 1));
-  const stride = n + 1;
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      dp[i * stride + j] =
-        baseLines[i] === branchLines[j]
-          ? (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1
-          : Math.max(dp[(i + 1) * stride + j] ?? 0, dp[i * stride + (j + 1)] ?? 0);
-    }
-  }
-  const ops: DiffOp[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (baseLines[i] === branchLines[j]) {
-      ops.push({ kind: "ctx", line: baseLines[i] as string });
-      i += 1;
-      j += 1;
-    } else if ((dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)) {
-      ops.push({ kind: "del", line: baseLines[i] as string });
-      i += 1;
-    } else {
-      ops.push({ kind: "add", line: branchLines[j] as string });
-      j += 1;
-    }
-  }
-  while (i < m) ops.push({ kind: "del", line: baseLines[i++] as string });
-  while (j < n) ops.push({ kind: "add", line: branchLines[j++] as string });
-  return ops;
-}
-
-function formatUnifiedDiff(
-  relPath: string,
-  ops: readonly DiffOp[],
-): { unifiedDiff: string; linesAdded: number; linesDeleted: number } {
+  const oldName = `a/${relPath}`;
+  const newName = `b/${relPath}`;
+  const patch =
+    structuredPatch(oldName, newName, before, after, undefined, undefined, {
+      context: DIFF_CONTEXT_LINES,
+      maxEditLength: MAX_DIFF_EDIT_LENGTH,
+    }) ?? linearReplacement(oldName, newName, before, after);
   let linesAdded = 0;
   let linesDeleted = 0;
-  const changedIndices: number[] = [];
-  for (let idx = 0; idx < ops.length; idx += 1) {
-    const op = ops[idx] as DiffOp;
-    if (op.kind === "add") {
-      linesAdded += 1;
-      changedIndices.push(idx);
-    } else if (op.kind === "del") {
-      linesDeleted += 1;
-      changedIndices.push(idx);
+  for (const hunk of patch.hunks) {
+    for (const line of hunk.lines) {
+      if (line.startsWith("+")) linesAdded++;
+      if (line.startsWith("-")) linesDeleted++;
     }
   }
-  if (changedIndices.length === 0) return { unifiedDiff: "", linesAdded: 0, linesDeleted: 0 };
-
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const idx of changedIndices) {
-    const start = Math.max(0, idx - DIFF_CONTEXT_LINES);
-    const end = Math.min(ops.length - 1, idx + DIFF_CONTEXT_LINES);
-    const prev = ranges[ranges.length - 1];
-    if (prev && start <= prev.end + 1) prev.end = Math.max(prev.end, end);
-    else ranges.push({ start, end });
-  }
-
-  const out: string[] = [`--- a/${relPath}`, `+++ b/${relPath}`];
-  for (const range of ranges) {
-    let oldLine = 1;
-    let newLine = 1;
-    for (let k = 0; k < range.start; k += 1) {
-      const op = ops[k] as DiffOp;
-      if (op.kind !== "add") oldLine += 1;
-      if (op.kind !== "del") newLine += 1;
-    }
-    let oldCount = 0;
-    let newCount = 0;
-    const hunkBody: string[] = [];
-    for (let k = range.start; k <= range.end; k += 1) {
-      const op = ops[k] as DiffOp;
-      if (op.kind === "ctx") {
-        oldCount += 1;
-        newCount += 1;
-        hunkBody.push(` ${op.line}`);
-      } else if (op.kind === "del") {
-        oldCount += 1;
-        hunkBody.push(`-${op.line}`);
-      } else {
-        newCount += 1;
-        hunkBody.push(`+${op.line}`);
-      }
-    }
-    out.push(`@@ -${oldLine},${oldCount} +${newLine},${newCount} @@`, ...hunkBody);
-  }
-  return { unifiedDiff: out.join("\n"), linesAdded, linesDeleted };
+  return { unifiedDiff: formatPatch(patch, FILE_HEADERS_ONLY), linesAdded, linesDeleted };
 }
 
 function collectPathLeakTokens(dirPath: string | null): string[] {
@@ -1410,7 +1343,7 @@ function readVerifyReceiptExcerpt(
       : null;
   let content = "";
   if (blobPath) {
-    const buf = readFileSync(blobPath);
+    const buf = readFilePrefix(blobPath, MAX_RECEIPT_EXCERPT_BYTES + 1);
     const truncated = buf.length > MAX_RECEIPT_EXCERPT_BYTES;
     const raw = (truncated ? buf.subarray(0, MAX_RECEIPT_EXCERPT_BYTES) : buf).toString("utf8");
     content = sanitizePathLeaks(
@@ -1468,7 +1401,7 @@ function readSnapshotFileDiff(
     baseFile = safeLive.ok
       ? readBoundedFile(safeLive.absPath)
       : { exists: false, isBinary: false, text: null };
-    baseSha = safeLive.ok && baseFile.exists ? hashFileCached(safeLive.absPath) : undefined;
+    baseSha = safeLive.ok && baseFile.isBinary ? hashFileCached(safeLive.absPath) : undefined;
   } else {
     const { origin } = resolveSnapshotLineageOrigin(db, snap.id);
     const baseEntry = (origin ?? snap).baseManifest[relPath];
@@ -1486,12 +1419,15 @@ function readSnapshotFileDiff(
     baseSha,
     snap.headManifest[relPath]?.sha256,
   );
-  const diffStats = isBinary
-    ? { unifiedDiff: "", linesAdded: 0, linesDeleted: 0 }
-    : formatUnifiedDiff(
-        relPath,
-        computeLineDiffOps(splitLinesForDiff(baseFile.text), splitLinesForDiff(branchFile.text)),
-      );
+  const baseText =
+    isBinary || baseFile.text === null
+      ? null
+      : sanitizePathLeaks(baseFile.text, resolvedSandboxDir, input.workspacePath);
+  const branchText =
+    isBinary || branchFile.text === null
+      ? null
+      : sanitizePathLeaks(branchFile.text, resolvedSandboxDir, input.workspacePath);
+  const diffStats = snapshotDiffStats(relPath, baseText, branchText);
   const verifyReceiptExcerpt = readVerifyReceiptExcerpt(
     snap,
     input.verifyReceipt,
@@ -1506,8 +1442,8 @@ function readSnapshotFileDiff(
     branchKey: snap.branchKey,
     path: relPath,
     change,
-    baseText: isBinary ? null : baseFile.text,
-    branchText: isBinary ? null : branchFile.text,
+    baseText,
+    branchText,
     unifiedDiff: diffStats.unifiedDiff,
     linesAdded: diffStats.linesAdded,
     linesDeleted: diffStats.linesDeleted,

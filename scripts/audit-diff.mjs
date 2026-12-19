@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { auditGitSourceTestCoverage } from "./lib/source-test-coverage-guard.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -287,23 +288,30 @@ function runSelfTest() {
 }
 
 function runCli() {
-  if (process.argv.includes("--self-test")) {
-    runSelfTest();
-    return;
-  }
-  const args = process.argv.slice(2);
-  let base = "origin/main";
-  let prBodyFile = "";
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--pr-body-file" && args[i + 1]) {
-      prBodyFile = args[i + 1];
-      i += 1;
-    } else if (!args[i].startsWith("--")) {
-      base = args[i];
-    }
-  }
-  const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
   try {
+    const rawArgs = process.argv.slice(2);
+    const { values, positionals } = parseArgs({
+      args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
+      options: {
+        "self-test": { type: "boolean" },
+        "pr-body-file": { type: "string" },
+      },
+      strict: true,
+      allowPositionals: true,
+    });
+    const prBodyFile = values["pr-body-file"];
+    if (prBodyFile !== undefined && !prBodyFile.trim())
+      throw new Error("Missing path after --pr-body-file");
+    if (values["self-test"]) {
+      if (positionals.length || prBodyFile)
+        throw new Error("--self-test cannot be combined with a base or --pr-body-file");
+      runSelfTest();
+      return;
+    }
+    const base = positionals[0] ?? "origin/main";
+    if (!base.trim() || base.startsWith("-") || positionals.length > 1)
+      throw new Error("Expected one git base ref");
+    const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
     const currentRepo = detectCurrentRepo();
     const baseSha = resolveMergeBase(base);
     const violations = [

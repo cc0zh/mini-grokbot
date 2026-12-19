@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
@@ -732,23 +732,22 @@ export function defineHandlerTool<K extends keyof ToolHandlerInputMap, T>(
   return defineTool({ ...spec, select, execute: invoke });
 }
 
-function spillOversizedToolText(
+export function spillOversizedToolText(
   toolName: string,
   executionRootDir: string | null | undefined,
   text: string,
 ): string | undefined {
-  if (
-    !executionRootDir ||
-    !existsSync(executionRootDir) ||
-    !statSync(executionRootDir).isDirectory()
-  ) {
-    return undefined;
-  }
   try {
+    if (
+      !executionRootDir ||
+      !statSync(executionRootDir, { throwIfNoEntry: false })?.isDirectory()
+    ) {
+      return undefined;
+    }
     const fileName = `${toolName}-${Date.now()}-${randomUUID().slice(0, 8)}.log`;
     const spillAbs = path.join(executionRootDir, TOOL_OUTPUT_SPILL_REL_DIR, fileName);
     mkdirSync(path.dirname(spillAbs), { recursive: true });
-    writeFileSync(spillAbs, text, "utf8");
+    writeFileSync(spillAbs, text, { encoding: "utf8", flag: "wx" });
     return `${TOOL_OUTPUT_SPILL_REL_DIR}/${fileName}`;
   } catch {
     return undefined;

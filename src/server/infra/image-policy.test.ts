@@ -204,6 +204,75 @@ describe("governance/image-policy magic bytes, dimension caps & explicit vision 
     }
   });
 
+  it("rejects incomplete probes, invalid signatures and detectable but unlisted formats", () => {
+    const png = makePngHeaderBytes(21, 12);
+    const jpeg = makeJpegSofBytes(21, 12);
+    const lossy = makeWebpBytes(21, 12, "VP8 ");
+    const lossless = makeWebpBytes(21, 12, "VP8L");
+    const damaged = [
+      png.subarray(0, 23),
+      png.with(0, 0),
+      png.with(11, 12),
+      jpeg.subarray(0, 8),
+      jpeg.with(2, 0),
+      Buffer.from("ffd8ffc000000800010001", "hex"),
+      Buffer.from("ffd8ffe00002ffc000060800010001", "hex"),
+      Buffer.from("ffd8ffda0002ffc0000b0800010001", "hex"),
+      Buffer.from("ffd8ffd90002ffc0000b0800010001", "hex"),
+      makeGifBytes(21, 12).subarray(0, 9),
+      lossy.subarray(0, 29),
+      lossy.with(20, 1),
+      lossy.with(23, 0),
+      lossless.subarray(0, 24),
+      lossless.with(20, 0),
+      makeWebpBytes(21, 12, "VP8X").subarray(0, 29),
+      Buffer.from("P6\n21 12\n255\n"),
+    ];
+    for (const bytes of damaged) {
+      expect(ImagePolicy.inspectRasterImage(bytes)).toMatchObject({
+        ok: false,
+        code: "unsupported_image_format",
+        matchedRasterHeader: false,
+      });
+    }
+    const original = jpeg.slice();
+    expect(ImagePolicy.inspectRasterImage(jpeg)).toMatchObject({
+      ok: true,
+      width: 21,
+      height: 12,
+      mimeType: "image/jpeg",
+    });
+    expect(jpeg).toEqual(original);
+    const padded = Buffer.concat([Buffer.alloc(7), png, Buffer.alloc(2)]);
+    expect(ImagePolicy.inspectRasterImage(padded.subarray(7, 7 + png.length))).toMatchObject({
+      ok: true,
+      width: 21,
+      height: 12,
+      mimeType: "image/png",
+    });
+  });
+
+  it("requires complete standard Base64 groups with canonical padding", () => {
+    for (const invalid of [
+      "",
+      "   ",
+      "AAAA!",
+      "A",
+      "AA",
+      "A===",
+      "AA=A",
+      "-_==",
+      "AB==",
+      "AAF=",
+      "data:image/png,AAAA",
+    ]) {
+      expect(ImagePolicy.decodeBase64Payload(invalid), invalid).toBeNull();
+    }
+    expect(ImagePolicy.decodeBase64Payload("data:image/png;base64,\r\nAQI=")).toEqual(
+      Buffer.from([1, 2]),
+    );
+  });
+
   it("gates vision strictly on OPENAI_SUPPORTS_VISION and filters/composes CAS attachment tags up to 4", () => {
     expect(ImagePolicy.resolveVisionSupport({})).toBe(false);
     expect(ImagePolicy.resolveVisionSupport({ OPENAI_SUPPORTS_VISION: "false" })).toBe(false);

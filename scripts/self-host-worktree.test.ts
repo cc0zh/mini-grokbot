@@ -373,7 +373,7 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
         "AI_MODE=live",
         "OPENAI_BASE_URL=https://api.openai.com/v1",
         "OPENAI_API_KEY=sk-test-never-call-external-123456",
-        "OPENAI_MODEL=gpt-test",
+        'export OPENAI_MODEL="gpt#test" # inline comment',
         "UNLISTED_HOST_SECRET=top-secret-should-not-copy",
       ].join("\n"),
       "utf8",
@@ -392,9 +392,44 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
       requireLoopbackUpstream: true,
     });
     expect(loadedLoopback.upstreamBaseUrl).toBe("http://127.0.0.1:19999/v1");
+    expect(loadedLoopback.modelId).toBe("gpt#test");
     expect(loadedLoopback.allowlistedKeysPresent).not.toContain("UNLISTED_HOST_SECRET");
     expect(loadedLoopback.passthroughEnv).not.toHaveProperty("OPENAI_API_KEY");
     expect(loadedLoopback.passthroughEnv).not.toHaveProperty("UNLISTED_HOST_SECRET");
+    writeFileSync(envPath, "\uFEFFOPENAI_MODEL=invalid");
+    expect(() => loadAllowlistedModelEnv({ envFilePath: envPath })).toThrow(/UTF-8 BOM/);
+  });
+
+  it("forwards SSE bytes unchanged and meters multiline usage through an unterminated last event", async () => {
+    const wire = Buffer.from(
+      ': keepalive\r\ndata: broken\r\n\r\ndata: {"usage":{"prompt_tokens":2}}\r\r' +
+        'data: {"label":"用量","usage":\r\ndata: {"prompt_tokens":17,"completion_tokens":3}}',
+    );
+    const upstream = await startLoopbackFakeUpstream(async ({ res }) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const cut = wire.indexOf("用") + 1;
+      res.write(wire.subarray(0, cut));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      res.end(wire.subarray(cut));
+    });
+    const proxy = await startMeteredLlmProxy({
+      upstreamBaseUrl: upstream.baseUrl,
+      upstreamApiKey: "unit-loopback",
+      requireLoopbackUpstream: true,
+      artifactsDir: makeTempRoot("mgb-proxy-frames-"),
+    });
+    try {
+      const response = await fetch(`${proxy.baseUrl}/chat/completions`, { method: "POST" });
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(wire);
+      expect(proxy.getMetrics()).toMatchObject({
+        promptTokens: 17,
+        completionTokens: 3,
+        effectiveTokens: 20,
+      });
+    } finally {
+      await proxy.close();
+      await upstream.close();
+    }
   });
 
   it("trips hard circuit breaker immediately when request count exceeds maxRequests", async () => {
@@ -610,23 +645,29 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
 
   it("strips Authorization/API-key headers and host absolute paths from persisted proxy traces", async () => {
     const tempDir = makeTempRoot("mgb-proxy-sanitize-");
+    const sourceRepoRoot = path.join(tempDir, "source");
+    mkdirSync(sourceRepoRoot);
     const artifactsDir = path.join(tempDir, "traces-out");
     const upstreamSecret = "sk-upstream-ultra-secret-credential-987654321";
     const callerHeaderSecret = "sk-caller-header-secret-123456789";
 
     const upstream = await startLoopbackFakeUpstream(({ res, index }) => {
-      writeSseReply(res, `Processed file inside ${os.homedir()} and ${REPO_ROOT} (#${index})`, {
-        prompt_tokens: 40,
-        completion_tokens: 20,
-        total_tokens: 60,
-      });
+      writeSseReply(
+        res,
+        `Processed file inside ${os.homedir()} and ${sourceRepoRoot} (#${index})`,
+        {
+          prompt_tokens: 40,
+          completion_tokens: 20,
+          total_tokens: 60,
+        },
+      );
     });
 
     const proxy = await startMeteredLlmProxy({
       upstreamBaseUrl: upstream.baseUrl,
       upstreamApiKey: upstreamSecret,
       artifactsDir,
-      sourceRepoRoot: REPO_ROOT,
+      sourceRepoRoot,
       targetWorktreeDir: path.join(tempDir, "worktree"),
       runRootDir: tempDir,
       requireLoopbackUpstream: true,
@@ -647,7 +688,7 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
           messages: [
             {
               role: "user",
-              content: `Inspect ${os.homedir()}/notes.md and C:\\Users\\secretuser\\app.ts in ${REPO_ROOT}`,
+              content: `Inspect ${os.homedir()}/notes.md and C:\\Users\\secretuser\\app.ts in ${sourceRepoRoot}`,
             },
           ],
         }),
@@ -671,6 +712,7 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
       expect(persisted).not.toContain("C:\\\\Users\\\\secretuser");
       expect(persisted.toLowerCase()).not.toContain(os.homedir().toLowerCase());
       expect(persisted.toLowerCase()).not.toContain(REPO_ROOT.toLowerCase());
+      expect(persisted.toLowerCase()).not.toContain(sourceRepoRoot.toLowerCase());
     }
 
     const record = JSON.parse(tracesRaw.trim().split("\n")[0] ?? "{}") as {
@@ -1010,6 +1052,10 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
 
       expect(passRun.ok).toBe(true);
       expect(passRun.exitCode).toBe(0);
+      const summary = JSON.parse(
+        readFileSync(path.join(artifactsPassDir, "run-summary.json"), "utf8"),
+      );
+      expect(summary.sseEventCount).toBeGreaterThan(0);
       expect(passRun.settlement?.treeVerified).toBe(true);
       expect(passRun.settlement?.verifiedTreeSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(passRun.hostVerification?.treeShaMatched).toBe(true);

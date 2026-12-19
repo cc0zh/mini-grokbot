@@ -10,7 +10,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { spawnSafeChild } from "../infra/exec-argv.js";
+import { spawnSafeChild, TOOL_OUTPUT_SPILL_MAX_BYTES } from "../infra/exec-argv.js";
 import { PROJECT_EXEC_TOOLS, runProjectScript } from "./project-exec.js";
 import type { ToolContext } from "./tool-core.js";
 
@@ -189,6 +189,34 @@ describe("project-exec", () => {
     });
     expect(mountedRes.ok).toBe(true);
     expect(mountedRes.stdout).toContain("COW_MOUNT_OK");
+  });
+
+  it("preserves quoted argv and drops only incomplete UTF-8 tails at each channel's byte limit", async () => {
+    const ws = makeTempDir("mgb-exec-utf8-");
+    writeFileSync(
+      path.join(ws, "two words.mjs"),
+      [
+        "const limit = Number(process.argv[2]);",
+        'process.stdout.write("\\uFEFF" + "x".repeat(limit - 6) + "🚀");',
+        'process.stderr.write("y".repeat(limit - 3) + "测");',
+      ].join("\n"),
+    );
+    const result = await runProjectScript({
+      rootDir: ws,
+      command: `node "two words.mjs" ${TOOL_OUTPUT_SPILL_MAX_BYTES}`,
+    });
+    expect(result).toMatchObject({ ok: true, captureTruncated: true, outputIncomplete: true });
+    expect(result.spilledOutputPath).toMatch(/^\.mgb-tmp\/tool-outputs\/exec-.*\.log$/);
+    const saved = readFileSync(path.join(ws, result.spilledOutputPath ?? ""), "utf8");
+    expect(saved.startsWith("=== STDOUT ===\n\uFEFFx")).toBe(true);
+    expect(saved.endsWith("y测\n")).toBe(true);
+    expect(saved).not.toContain("\uFFFD");
+    expect(saved).not.toContain("🚀");
+    expect(Buffer.byteLength(saved)).toBe(
+      2 * TOOL_OUTPUT_SPILL_MAX_BYTES -
+        3 +
+        Buffer.byteLength("=== STDOUT ===\n\n=== STDERR ===\n\n"),
+    );
   });
 
   it("spills >50KB script output to .mgb-tmp/tool-outputs, allows activated skill scripts, and enforces bounded concurrency permits", async () => {

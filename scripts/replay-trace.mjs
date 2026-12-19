@@ -2,10 +2,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { listTraceFilesInDir, replayTraceBundle } from "./verify/trace-replay-engine.mjs";
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_INLINE_BLOB_BYTES = 128 * 1024;
+const CASE_NAME_ERROR = "Provide --name <case-slug> (alphanumeric, hyphens, underscores)";
 
 function resolveDefaultTraceDir(cliDir) {
   if (cliDir) return path.resolve(cliDir);
@@ -150,9 +152,6 @@ async function cmdReplay(filePath, flags) {
 }
 
 function cmdPromote(filePath, caseSlug) {
-  if (!caseSlug || !/^[a-z0-9][a-z0-9-_]*$/i.test(caseSlug)) {
-    throw new Error("Provide --name <case-slug> (alphanumeric, hyphens, underscores)");
-  }
   const bundle = JSON.parse(readFileSync(filePath, "utf8"));
   const manifest = bundle.seedState?.baselineManifest ?? {};
   const sourceBlobsDir = bundle.seedState?.sourceBlobsDir ?? null;
@@ -187,52 +186,50 @@ function cmdPromote(filePath, caseSlug) {
   );
 }
 
-function parseCliArgs(argv) {
-  const args = argv[0] === "--" ? argv.slice(1) : argv;
-  const sub = args[0];
-  const rest = args.slice(1);
-  const flags = {
-    dir: undefined,
-    name: undefined,
-    realTiming: false,
-    realExec: false,
-  };
-  const positional = [];
-  for (let i = 0; i < rest.length; i += 1) {
-    const tok = rest[i];
-    if (tok === "--dir") {
-      flags.dir = rest[++i];
-    } else if (tok === "--name") {
-      flags.name = rest[++i];
-    } else if (tok === "--real-timing") {
-      flags.realTiming = true;
-    } else if (tok === "--real-exec") {
-      flags.realExec = true;
-    } else {
-      positional.push(tok);
-    }
-  }
-  return { sub, positional, flags };
-}
-
 async function main() {
-  const { sub, positional, flags } = parseCliArgs(process.argv.slice(2));
-  const traceDir = resolveDefaultTraceDir(flags.dir);
+  const argv = process.argv.slice(2);
+  const args = argv[0] === "--" ? argv.slice(1) : argv;
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      dir: { type: "string" },
+      name: { type: "string" },
+      "real-timing": { type: "boolean" },
+      "real-exec": { type: "boolean" },
+    },
+    strict: true,
+    allowPositionals: true,
+  });
+  const [sub, trace] = positionals;
+  if (positionals.length > (sub === "list" ? 1 : 2))
+    throw new Error("Unexpected extra trace argument");
+  if (values.dir !== undefined && !values.dir.trim()) throw new Error("Missing path after --dir");
+  if (values.name !== undefined && sub !== "promote") throw new Error("--name requires promote");
+  if (sub === "promote" && !/^[a-z0-9][a-z0-9-_]*$/i.test(values.name ?? "")) {
+    throw new Error(CASE_NAME_ERROR);
+  }
+  if ((values["real-timing"] || values["real-exec"]) && sub !== "replay") {
+    throw new Error("--real-timing and --real-exec require replay");
+  }
+  const traceDir = resolveDefaultTraceDir(values.dir);
 
   if (sub === "list") {
     cmdList(traceDir);
     return;
   }
-  if (sub === "inspect" && positional[0]) {
-    cmdInspect(resolveTraceInput(positional[0], traceDir));
+  if (sub === "inspect" && trace) {
+    cmdInspect(resolveTraceInput(trace, traceDir));
     return;
   }
-  if (sub === "replay" && positional[0]) {
-    await cmdReplay(resolveTraceInput(positional[0], traceDir), flags);
+  if (sub === "replay" && trace) {
+    await cmdReplay(resolveTraceInput(trace, traceDir), {
+      realTiming: values["real-timing"] ?? false,
+      realExec: values["real-exec"] ?? false,
+    });
     return;
   }
-  if (sub === "promote" && positional[0]) {
-    cmdPromote(resolveTraceInput(positional[0], traceDir), flags.name);
+  if (sub === "promote" && trace) {
+    cmdPromote(resolveTraceInput(trace, traceDir), values.name);
     return;
   }
 
@@ -241,10 +238,12 @@ async function main() {
   pnpm trace inspect <runIdOrFile> [--dir <traceDir>]
   pnpm trace replay <runIdOrFile> [--dir <traceDir>] [--real-timing] [--real-exec]
   pnpm trace promote <runIdOrFile> --name <case-slug> [--dir <traceDir>]`);
-  process.exitCode = sub ? 1 : 0;
+  process.exitCode = args.length ? 1 : 0;
 }
 
 main().catch((err) => {
-  console.error("trace error:", err instanceof Error ? err.message : err);
+  const missingName =
+    err.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" && err.message.includes("--name");
+  console.error("trace error:", missingName ? CASE_NAME_ERROR : err.message);
   process.exitCode = 1;
 });

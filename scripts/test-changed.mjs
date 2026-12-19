@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -233,15 +234,26 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
 }
 
 export function parseCliArgs(rawArgv) {
-  const argv = rawArgv[0] === "--" ? rawArgv.slice(1) : rawArgv;
-  const dry = argv.includes("--dry");
-  const baseIdx = argv.indexOf("--base");
-  if (baseIdx < 0) return { ok: true, dry, baseRef: undefined };
-  const baseRef = argv[baseIdx + 1];
-  if (!baseRef || baseRef.startsWith("-")) {
-    return { ok: false, error: "[test:changed] Missing git ref after --base" };
+  const missingBase = "[test:changed] Missing git ref after --base";
+  try {
+    const { values } = parseArgs({
+      args: rawArgv[0] === "--" ? rawArgv.slice(1) : rawArgv,
+      options: { dry: { type: "boolean" }, base: { type: "string", multiple: true } },
+      strict: true,
+    });
+    if (values.base?.length > 1)
+      return { ok: false, error: "[test:changed] --base can only be specified once" };
+    const baseRef = values.base?.[0];
+    if (baseRef !== undefined && (!baseRef.trim() || baseRef.startsWith("-"))) {
+      return { ok: false, error: missingBase };
+    }
+    return { ok: true, dry: values.dry === true, baseRef };
+  } catch (error) {
+    if (error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" && error.message.includes("--base")) {
+      return { ok: false, error: missingBase };
+    }
+    return { ok: false, error: `[test:changed] ${error.message}` };
   }
-  return { ok: true, dry, baseRef };
 }
 
 const hasAnyPlannedWork = (plan) => plan.vitestMode !== "none" || plan.gateChecks.length > 0;

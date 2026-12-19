@@ -3,9 +3,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import {
   type DeskAttachmentMeta,
+  deskAttachmentMetaSchema,
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
+import { ImagePolicy } from "./image-policy.js";
 
 type AttachmentCasRecord = {
   readonly sha256: string;
@@ -27,49 +29,11 @@ export interface AttachmentCasStore {
   has(sha256: string): boolean;
 }
 
-const EXT_TO_MIME: ReadonlyArray<readonly [string, RasterImageMimeType]> = [
-  ["png", "image/png"],
-  ["jpg", "image/jpeg"],
-  ["webp", "image/webp"],
-  ["gif", "image/gif"],
-];
-
-function extForMime(mimeType: RasterImageMimeType): string {
-  if (mimeType === "image/png") return "png";
-  if (mimeType === "image/jpeg") return "jpg";
-  if (mimeType === "image/webp") return "webp";
-  return "gif";
-}
-
 function resolveAttachmentCasDir(dbPath: string, env: NodeJS.ProcessEnv): string | null {
   const custom = env.DESK_ATTACHMENTS_DIR?.trim();
   if (custom) return path.resolve(custom);
   if (dbPath === ":memory:") return null;
   return path.join(path.dirname(path.resolve(dbPath)), "cas");
-}
-
-function readColdDiskDimensions(
-  mimeType: RasterImageMimeType,
-  buf: Uint8Array,
-): {
-  readonly width: number;
-  readonly height: number;
-} {
-  if (mimeType === "image/png" && buf.byteLength >= 24) {
-    const width =
-      (buf[16] ?? 0) * 0x1000000 +
-      (((buf[17] ?? 0) << 16) | ((buf[18] ?? 0) << 8) | (buf[19] ?? 0));
-    const height =
-      (buf[20] ?? 0) * 0x1000000 +
-      (((buf[21] ?? 0) << 16) | ((buf[22] ?? 0) << 8) | (buf[23] ?? 0));
-    return { width: Math.max(1, width), height: Math.max(1, height) };
-  }
-  if (mimeType === "image/gif" && buf.byteLength >= 10) {
-    const width = (buf[6] ?? 0) | ((buf[7] ?? 0) << 8);
-    const height = (buf[8] ?? 0) | ((buf[9] ?? 0) << 8);
-    return { width: Math.max(1, width), height: Math.max(1, height) };
-  }
-  return { width: 1, height: 1 };
 }
 
 export function createAttachmentCasStore({
@@ -87,7 +51,8 @@ export function createAttachmentCasStore({
     sha256: string,
   ): { filePath: string; mimeType: RasterImageMimeType } | null => {
     if (!casDir) return null;
-    for (const [ext, mimeType] of EXT_TO_MIME) {
+    for (const mimeType of deskAttachmentMetaSchema.shape.mimeType.options) {
+      const ext = ImagePolicy.mimeToExtension(mimeType);
       const candidate = path.join(casDir, `${sha256}.${ext}`);
       if (existsSync(candidate)) return { filePath: candidate, mimeType };
     }
@@ -120,7 +85,7 @@ export function createAttachmentCasStore({
       }
 
       mkdirSync(casDir, { recursive: true });
-      const targetPath = path.join(casDir, `${sha256}.${extForMime(mimeType)}`);
+      const targetPath = path.join(casDir, `${sha256}.${ImagePolicy.mimeToExtension(mimeType)}`);
       if (!existsSync(targetPath)) {
         const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
         writeFileSync(tmpPath, copy);
@@ -154,9 +119,9 @@ export function createAttachmentCasStore({
 
       const disk = findDiskFile(sha256);
       if (!disk) return null;
-      const buf = new Uint8Array(readFileSync(disk.filePath));
-      const cached = metaIndex.get(sha256);
-      const dims = cached ?? readColdDiskDimensions(disk.mimeType, buf);
+      const buf = readFileSync(disk.filePath);
+      const dims = metaIndex.get(sha256) ?? ImagePolicy.inspectRasterImage(buf);
+      if (("ok" in dims && !dims.ok) || dims.mimeType !== disk.mimeType) return null;
       return {
         sha256,
         mimeType: disk.mimeType,
