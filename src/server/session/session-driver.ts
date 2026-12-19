@@ -1459,10 +1459,11 @@ export function createAgentTurnDriver({
       request: MemoryCompactionDistillRequest,
     ): Promise<MemoryCompactionDistillResult> {
       try {
-        const compactionSessionId = `desk:compaction:${request.topicId}`;
+        const bucket = request.topicId ?? "secretary";
+        const compactionSessionId = `desk:compaction:${bucket}`;
         const magpieHeaders = {
           "X-Magpie-Session": compactionSessionId,
-          "X-Magpie-Subagent": `mem-compact-${request.topicId}`,
+          "X-Magpie-Subagent": `mem-compact-${bucket}`,
         };
         const { liveModel: model, liveStreamFn } = await resolveLiveModel({
           useBackgroundModel: true,
@@ -1476,7 +1477,7 @@ export function createAgentTurnDriver({
           extraHeaders: magpieHeaders,
         });
         const gate = createToolGate({
-          runId: `mem-compact-${request.topicId}`,
+          runId: `mem-compact-${bucket}`,
           threadId: compactionSessionId,
           trustLevel: "delegated",
           sessionKind: "coworker",

@@ -223,12 +223,18 @@ it("uses background compaction headers on each attempt and classifies exhausted 
   const input = {
     topicId: "t1",
     topicTitle: "Magpie",
+    stage: "lint" as const,
+    ledger: [],
     existingExperiences: [],
     dirtyFiles: [],
     turns: [
       {
         turnIndex: 1,
+        steers: [],
         threadId: "w1",
+        role: "coworker" as const,
+        human: true,
+        inputMessageId: "input",
         originMessageId: null,
         userText: "测试背景模型蒸馏",
         assistantText: "已记录架构规则。",

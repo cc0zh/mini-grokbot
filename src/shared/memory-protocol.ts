@@ -10,6 +10,20 @@ export const MAX_MEMORY_DETAIL_CHARS = 8_000;
 export const memoryScopeSchema = z.enum(["global", "topic"]);
 export const memoryKindSchema = z.enum(["rule", "experience"]);
 export const memorySourceSchema = z.enum(["owner", "agent_inferred"]);
+export const memoryConsolidationStatusSchema = z.enum([
+  "completed",
+  "foreground_activity",
+  "distill_failed",
+  "coordinator_closed",
+  "consolidation_running",
+  "already_linted",
+  "model_backoff",
+]);
+export type MemoryConsolidationStatus = z.infer<typeof memoryConsolidationStatusSchema>;
+export const memoryCategorySchema = z.enum(["profile", "preference", "practice", "location"]);
+export const memoryBasisSchema = z.enum(["user_verbatim", "user_confirmed", "ai_inferred"]);
+export type MemoryCategory = z.infer<typeof memoryCategorySchema>;
+export type MemoryBasis = z.infer<typeof memoryBasisSchema>;
 export const memoryStatusSchema = z.enum(["active", "staged", "superseded", "dropped"]);
 export const mainlineMemoryStatusSchema = z.enum(["active", "superseded"]);
 const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
@@ -37,6 +51,8 @@ export const memoryItemSchema = z
     summary: memorySummaryTextSchema,
     detail: memoryDetailTextSchema,
     source: memorySourceSchema,
+    category: memoryCategorySchema.optional(),
+    basis: memoryBasisSchema.optional(),
     originMessageId: id.nullable(),
     status: memoryStatusSchema,
     supersededBy: id.nullable(),

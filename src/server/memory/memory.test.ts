@@ -224,6 +224,8 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
         accepted: [
           {
             summary: "新连接池上限动态按 CPU 核数缩放",
+            category: "practice",
+            basis: "ai_inferred",
             detail: "替换固定 4 连接上限。",
             keywords: "连接池 动态 缩放",
             relPath: "src/db.ts",

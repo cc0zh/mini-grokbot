@@ -30,7 +30,6 @@ import {
 import { getScheduleStore } from "../schedule/schedule-runner.js";
 import { SessionCompaction } from "../session/session-compaction.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
-import { sessionEnvironment } from "../session/session-policies.js";
 import { SkillSessionManager } from "../session/session-skills.js";
 import { createSessionStore } from "../session/session-store.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
@@ -110,7 +109,6 @@ export function createService(opts: CreateServiceOptions) {
 
   try {
     opts.onSeedDatabase?.(db);
-    const cleanEnv = sessionEnvironment(env);
     const events = new DeskEventBus();
     const { emitUpdate } = events;
     const baseDir = dbPath === ":memory:" ? null : path.dirname(dbPath);
@@ -185,8 +183,7 @@ export function createService(opts: CreateServiceOptions) {
       {
         store,
         events,
-        workflows: { listSummariesByTopic: workflows.listSummariesByTopic.bind(workflows) },
-        env: cleanEnv,
+        otherInferenceRunning: () => compaction.generatingCheckpoint || workflows.hasRunning(),
         globalMemoryDir,
         memory,
         isClosed,
@@ -195,16 +192,32 @@ export function createService(opts: CreateServiceOptions) {
       },
       {
         clock: opts.clock,
-        idleDebounceMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
-        pollIntervalMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_POLL_MS) ?? 30_000,
+        idleMs: parsePositiveIntEnv(env.DESK_MEMORY_IDLE_MS),
       },
     );
+    compaction.observeGeneration(memoryCompactor.notifyInferenceChange);
     if (env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") scheduleRunner.start();
     if (env.DESK_DISABLE_MEMORY_COMPACTION !== "1") memoryCompactor.start();
 
     const actionHandlers: {
       [K in DeskActionName]: (act: DeskActionOf<K>) => ActionReply | Promise<ActionReply>;
     } = {
+      consolidate_memory: async ({ force }) => {
+        const result = await memoryCompactor.runConsolidationNow({ force });
+        const batches = [...result.lint, ...result.afterLint];
+        return {
+          status: 200,
+          body: {
+            status: result.status,
+            lint: result.lint.length,
+            afterLint: result.afterLint.length,
+            created: batches.reduce((n, b) => n + (b.executed ? b.createdItems.length : 0), 0),
+            deadLetters: batches.filter(
+              (b) => !b.executed && b.reason === "poison_pill_dead_lettered",
+            ).length,
+          },
+        };
+      },
       resolve_attention: ({ action: _, ...input }) => toReply(desk.resolveAttentionItem(input)),
       stop_worker: (act) =>
         workerReply(desk.stopWorker({ workerId: act.workerId, allowPreemptHuman: true })),
@@ -436,6 +449,7 @@ export function createService(opts: CreateServiceOptions) {
     const service = {
       app,
       desk,
+      runConsolidationNow: memoryCompactor.runConsolidationNow,
       close() {
         if (shutdown.signal.aborted) return;
         shutdown.abort();

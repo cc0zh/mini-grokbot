@@ -15,6 +15,7 @@ import {
   deskOpenMemoryMirrorBodySchema,
   deskOpenMemoryMirrorResponseSchema,
   deskUpdateMemoryBodySchema,
+  memoryConsolidationStatusSchema,
   memoryItemSchema,
 } from "./memory-protocol.js";
 import {
@@ -506,6 +507,19 @@ const deskDiscardForkActionSchema = z.strictObject({
 });
 
 export const deskActions = {
+  consolidate_memory: {
+    requestSchema: z.strictObject({
+      action: z.literal("consolidate_memory"),
+      force: z.boolean().optional(),
+    }),
+    responseSchema: z.strictObject({
+      status: memoryConsolidationStatusSchema,
+      lint: z.int().nonnegative(),
+      afterLint: z.int().nonnegative(),
+      created: z.int().nonnegative(),
+      deadLetters: z.int().nonnegative(),
+    }),
+  },
   resolve_attention: {
     requestSchema: z.strictObject({
       action: z.literal("resolve_attention"),
@@ -638,6 +652,7 @@ export type DeskActionResult<A extends DeskActionName> = z.output<
 >;
 
 const deskActionBodySchema = z.union([
+  deskActions.consolidate_memory.requestSchema,
   deskActions.resolve_attention.requestSchema,
   deskActions.stop_worker.requestSchema,
   deskActions.dismiss_coworker.requestSchema,

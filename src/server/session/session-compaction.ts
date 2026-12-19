@@ -141,6 +141,27 @@ export class SessionCompaction {
   private readonly unsubscribe: () => void;
   private readonly shutdown = new AbortController();
   private generation = 0;
+  private generating = 0;
+  private onGenerationChange?: () => void;
+
+  observeGeneration(listener: () => void) {
+    this.onGenerationChange = listener;
+  }
+
+  get generatingCheckpoint() {
+    return this.generating > 0;
+  }
+
+  private async trackGeneration<T>(generate: () => Promise<T>) {
+    this.generating++;
+    try {
+      this.onGenerationChange?.();
+      return await generate();
+    } finally {
+      this.generating--;
+      if (!this.shutdown.signal.aborted) this.onGenerationChange?.();
+    }
+  }
 
   constructor(
     private readonly store: SessionStore,
@@ -495,7 +516,7 @@ export class SessionCompaction {
       this.defer(threadId, "generation_failed");
       this.scheduleRetry({ ...frame, runEpoch: job.epoch }, trigger);
     };
-    job.promise = generateSegment(input)
+    job.promise = this.trackGeneration(() => generateSegment(input))
       .then((answer) => {
         if (job.controller.signal.aborted || this.jobs.get(threadId) !== job) return;
         if (answer.kind === "success") {
@@ -776,9 +797,11 @@ export class SessionCompaction {
     const { threadId } = frame;
     const history = this.history(threadId);
     const estimatedTokens = estimateProjected(projectHistory(frame, history));
-    const result = await this.foreground(frame, history, [], null, this.shutdown.signal, {
-      reason,
-    });
+    const result = await this.trackGeneration(() =>
+      this.foreground(frame, history, [], null, this.shutdown.signal, {
+        reason,
+      }),
+    );
     return {
       rolled: result.kind === "committed",
       previousSessionId: threadId,

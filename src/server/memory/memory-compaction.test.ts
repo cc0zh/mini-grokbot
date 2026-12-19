@@ -19,7 +19,16 @@ import { createMemoryCompactionRunner } from "./memory-compaction.js";
 const agreement = "已核对商务条款和技术细节，所有项目均应长期遵循最新审批口径与参数边界。";
 const noop = () => sseText('{"noop":true,"candidates":[]}');
 const candidates = (items: unknown[]) =>
-  sseText(JSON.stringify({ noop: false, candidates: items }));
+  sseText(
+    JSON.stringify({
+      noop: false,
+      candidates: items.map((item) => ({
+        category: "practice",
+        basis: "ai_inferred",
+        ...Object(item),
+      })),
+    }),
+  );
 
 async function setup(automatic = false) {
   const clock = createDeterministicVirtualClock(0);
@@ -41,9 +50,6 @@ async function setup(automatic = false) {
     OPENAI_BASE_URL: "https://model.invalid/v1",
     OPENAI_API_KEY: "offline",
     DESK_LLM_STREAM_MAX_RETRIES: "0",
-    DESK_MEMORY_COMPACTION_TURNS: "2",
-    DESK_MEMORY_COMPACTION_IDLE_MS: "20",
-    DESK_COMPACTION_TRANSIENT_BACKOFF_MS: "50",
     DESK_DISABLE_MEMORY_COMPACTION: automatic ? "0" : "1",
   };
   const fx = await createTurnProject(llmFetch, {
@@ -93,16 +99,24 @@ async function manual() {
     {
       store,
       events,
-      env,
       driver,
       runGuarded: desk.runGuarded,
       isClosed: desk.isClosed,
       globalMemoryDir: null,
     },
-    { clock, idleDebounceMs: 20, pollIntervalMs: 60000 },
+    { clock },
   );
   onTestFinished(compactor.stop);
-  const compact = () => compactor.compactTopic(topicId, { force: true });
+  const compact = async () => {
+    const result = await compactor.runConsolidationNow({ topicId, force: true });
+    return (
+      result.lint[0] ??
+      result.afterLint[0] ?? {
+        executed: false as const,
+        reason: result.status === "completed" ? "no_new_input" : result.status,
+      }
+    );
+  };
   function hold() {
     let release!: (reply: Response) => void;
     scenario.replies.push(
@@ -135,7 +149,7 @@ it("debounces idle turns, ignores chit-chat and strips echoed rules and skills b
   expect(watermark()).toMatchObject({ settledSeq: 0, unmergedTurns: 0 });
   replies.push(candidates(terms));
   await send("请梳理政企大客户年度订阅定制报价的折扣底线与双签审批边界，供后续商务方案复用。");
-  expect(watermark().settledSeq).toBe(1);
+  expect(watermark().settledSeq).toBe(0);
   await send(
     [
       '<hard-rules count="1">ECHO_ROM_SECRET_MARKER</hard-rules>',
@@ -146,7 +160,7 @@ it("debounces idle turns, ignores chit-chat and strips echoed rules and skills b
       "补充确认政企商务合同的付款账期上限与逾期滞纳金违约金标准条款口径。",
     ].join("\n"),
   );
-  clock.advanceByMs(19);
+  clock.advanceByMs(1_799_999);
   expect(prompts).toHaveLength(0);
   clock.advanceByMs(1);
   await fx.wait(() => watermark().compactedSeq === 2);
@@ -271,7 +285,7 @@ it("rejects unsafe or duplicate proposals before storage, caps new items and ato
   if (!gatesOutcome.executed) return;
   expect(gatesOutcome.createdItems).toHaveLength(1);
   const gateReasons = gatesOutcome.rejected.map((r) => r.reason);
-  expect(gateReasons.filter((r) => r === "rom_rule_immutable")).toHaveLength(2);
+  expect(gateReasons.filter((r) => r === "owner_rule_immutable")).toHaveLength(2);
   expect(gateReasons).toContain("prompt_injection");
   expect(gateReasons).toContain("secret_blocked");
   expect(gateReasons).toContain("ephemeral_progress_log");
@@ -433,6 +447,7 @@ it.each(["success", "noop", "dlq"])(
     const {
       root,
       fx,
+      workerId,
       store,
       topicId,
       memory,
@@ -449,45 +464,58 @@ it.each(["success", "noop", "dlq"])(
     const checkpoints = fx.desk.listCheckpoints(topicId);
     const anchor = checkpoints.status === 200 && checkpoints.data.checkpoints[0]?.id;
     expect(anchor).toBeTruthy();
-    const atAnchor = memory.reconcileTopicWatermark(topicId).watermark;
+    const atAnchor = memory.reconcileWatermark(topicId, fx.store.consolidation).watermark;
     await send("即将被回退的误导方案 STALE_REWOUND，禁止用作长期经验。");
-    expect(memory.reconcileTopicWatermark(topicId).watermark.settledSeq).toBe(
+    expect(memory.reconcileWatermark(topicId, fx.store.consolidation).watermark.settledSeq).toBe(
       atAnchor.settledSeq + 1,
     );
     const other = path.join(root, "other");
     mkdirSync(other);
-    for (const reason of ["watermark_shifted", "workspace_changed", "topic_archived"]) {
+    for (const reason of [
+      "foreground_activity",
+      "watermark_shifted",
+      "workspace_changed",
+      "topic_archived",
+    ]) {
       const before = watermark();
       const release = hold();
       const running = compact();
       await nextTurn();
       await expect(compact()).resolves.toEqual({
         executed: false,
-        reason: "topic_compaction_locked",
+        reason: "consolidation_running",
       });
-      if (reason === "watermark_shifted") {
+      const group = store.tasks.get(workerId)?.rewoundMessageGroups.at(-1);
+      if (reason === "foreground_activity") {
         const response = await fx.action({
           action: "rewind_checkpoint",
           checkpointId: anchor,
           mode: "files_and_context",
         });
         expect(response.status).toBe(200);
-        expect(memory.reconcileTopicWatermark(topicId).watermark.settledSeq).toBe(
-          atAnchor.settledSeq,
-        );
+        expect(
+          memory.reconcileWatermark(topicId, fx.store.consolidation).watermark.settledSeq,
+        ).toBe(atAnchor.settledSeq);
         await send("回退后新主线回合 POST_REWIND_VALID，严格校验双因子鉴权边界。");
-        expect(memory.reconcileTopicWatermark(topicId).watermark.lastMessageRowid).toBeGreaterThan(
-          before.lastMessageRowid,
-        );
+        expect(
+          memory.reconcileWatermark(topicId, fx.store.consolidation).watermark.lastMessageRowid,
+        ).toBeGreaterThan(before.lastMessageRowid);
+      } else if (reason === "watermark_shifted") {
+        // A separate store operation can change the live branch without publishing a Desk event.
+        if (!group) throw new Error("Missing cut");
+        store.tasks.update([], workerId, { restoreMessageIds: group.excludedMessageIds });
       } else {
         store.updateTopic(
           topicId,
           reason === "workspace_changed" ? { workspacePath: other } : { archived: true },
         );
       }
-      if (mode === "dlq") replies.push(sseText("{invalid2"), sseText("{invalid3"));
+      if (mode === "dlq" && reason !== "foreground_activity")
+        replies.push(sseText("{invalid2"), sseText("{invalid3"));
       release(mode === "dlq" ? sseText("{invalid") : mode === "noop" ? noop() : candidates(terms));
       expect(await running).toEqual({ executed: false, reason });
+      if (reason === "watermark_shifted" && group)
+        store.tasks.update([], workerId, { addRewoundGroup: group });
       expect(watermark().compactedMessageRowid).toBe(before.compactedMessageRowid);
       expect(items()).toEqual([]);
       expect(compactor.listDeadLetters(topicId)).toHaveLength(0);
@@ -504,23 +532,26 @@ function transient(status: 429 | 503) {
   );
 }
 
-it("defers the whole batch on transient exhaustion, then retries it with a fresh parse budget", async () => {
-  const { topicId, send, clock, compact, compactor, prompts, replies, watermark, items, memory } =
-    await manual();
+it("persists backoff on unavailable models without charging the parse or evidence watermark", async () => {
+  const {
+    fx,
+    topicId,
+    send,
+    clock,
+    compact,
+    compactor,
+    prompts,
+    replies,
+    watermark,
+    items,
+    memory,
+  } = await manual();
   await send("核实本年度订阅报价审批边界 RETRY_SAME_BATCH，供后续项目使用。");
-  const before = memory.reconcileTopicWatermark(topicId).watermark;
+  const before = memory.reconcileWatermark(topicId, fx.store.consolidation).watermark;
   expect(before).toMatchObject({ compactedSeq: 0, unmergedTurns: 1 });
-  replies.push(sseText("{invalid"), transient(429), transient(503), transient(429));
-  const pending = compact();
-  for (const delay of [50, 100]) {
-    await nextTurn();
-    expect(clock.nextDelayMs()).toBe(delay);
-    expect(watermark()).toMatchObject({ compactedMessageRowid: 0, unmergedTurns: 1 });
-    expect(compactor.listDeadLetters(topicId)).toEqual([]);
-    clock.advanceByMs(delay);
-  }
-  await expect(pending).resolves.toMatchObject({ executed: false, reason: "distill_failed" });
-  expect(prompts).toHaveLength(4);
+  replies.push(sseText("{invalid"), transient(429));
+  await expect(compact()).resolves.toMatchObject({ executed: false, reason: "distill_failed" });
+  expect(prompts).toHaveLength(2);
   expect(compactor.listDeadLetters(topicId)).toEqual([]);
   expect(watermark()).toMatchObject({
     compactedSeq: 0,
@@ -528,11 +559,12 @@ it("defers the whole batch on transient exhaustion, then retries it with a fresh
     unmergedTurns: 1,
   });
   expect(items()).toEqual([]);
-
+  expect((await compactor.runConsolidationNow()).status).toBe("model_backoff");
+  clock.advanceByMs(60_000);
   replies.push(sseText("{bad"), sseText('{"unexpected":1}'), candidates(terms));
   await expect(compact()).resolves.toMatchObject({ executed: true, noop: false });
-  expect(prompts).toHaveLength(7);
-  expect(prompts[4]).not.toContain("<previous-output-error>");
+  expect(prompts).toHaveLength(5);
+  expect(prompts[2]).not.toContain("<previous-output-error>");
   for (const prompt of prompts) expect(prompt).toContain("RETRY_SAME_BATCH");
   expect(compactor.listDeadLetters(topicId)).toEqual([]);
   expect(items()).toHaveLength(2);
@@ -543,13 +575,12 @@ it("defers the whole batch on transient exhaustion, then retries it with a fresh
   });
 });
 
-it("keeps retry budgets separate and advances exactly past the poison batch once", async () => {
+it("yields to foreground before dead-lettering, then advances exactly past the poison batch once", async () => {
   const {
     fx,
     workerId,
     topicId,
     send,
-    clock,
     compact,
     compactor,
     prompts,
@@ -559,41 +590,33 @@ it("keeps retry budgets separate and advances exactly past the poison batch once
     hold,
   } = await manual();
   await fx.send(workerId, { text: "明确业务合同的审批条件与技术验收边界，后续项目均以此为准。" });
-  await expect(compact()).resolves.toEqual({ executed: false, reason: "topic_busy" });
+  await expect(compact()).resolves.toEqual({ executed: false, reason: "foreground_activity" });
   await fx.wait(() => !fx.store.getActiveRunId(workerId));
   await send("进一步确定合同付款周期、续约条件和交付要求 POISON_BATCH。");
-  const before = memory.reconcileTopicWatermark(topicId).watermark;
+  const before = memory.reconcileWatermark(topicId, fx.store.consolidation).watermark;
   expect(before).toMatchObject({ settledSeq: 2, compactedSeq: 0, unmergedTurns: 2 });
-  replies.push(transient(429), sseText("{bad1"), sseText('{"unexpected":1}'));
+  replies.push(sseText("{bad1"), sseText('{"unexpected":1}'));
   const release = hold();
-  const result = compact();
+  const pending = compact();
   await nextTurn();
-  expect(clock.nextDelayMs()).toBe(50);
-  clock.advanceByMs(50);
-  await nextTurn();
-  expect(prompts).toHaveLength(4);
   expect(prompts.map((text) => text.includes("<previous-output-error>"))).toEqual([
-    false,
     false,
     true,
     true,
   ]);
-  expect(compactor.listDeadLetters(topicId)).toEqual([]);
-  expect(watermark()).toMatchObject({
-    compactedSeq: 0,
-    compactedMessageRowid: 0,
-    unmergedTurns: 2,
-  });
-  // A turn that settles while the third response is in flight belongs to the next batch.
-  await send("新的批次 NEXT_BATCH 只需确认新的合同细则，没有新增长期约定。");
+  await send("新的前台活动必须阻止后台提交失效结果。");
   release(sseText("{bad3"));
-  const outcome = await result;
+  expect(await pending).toMatchObject({ executed: false, reason: "foreground_activity" });
+  expect(compactor.listDeadLetters(topicId)).toEqual([]);
+  expect(watermark().compactedMessageRowid).toBe(0);
+  replies.push(sseText("{bad1"), sseText("{bad2"), sseText("{bad3"));
+  const outcome = await compact();
   const letters = compactor.listDeadLetters(topicId);
   expect(letters).toMatchObject([
     {
       topicId,
       fromRowid: 0,
-      toRowid: before.lastMessageRowid,
+      toRowid: watermark().lastMessageRowid,
       attempts: 3,
       rawOutputSha256: createHash("sha256").update("{bad3").digest("hex"),
     },
@@ -603,26 +626,20 @@ it("keeps retry budgets separate and advances exactly past the poison batch once
     reason: "poison_pill_dead_lettered",
     deadLetterId: letters[0]?.id,
   });
-  expect(watermark()).toMatchObject({
-    settledSeq: 3,
-    compactedSeq: 2,
-    compactedMessageRowid: before.lastMessageRowid,
-    unmergedTurns: 1,
-  });
-  expect(watermark().lastMessageRowid).toBeGreaterThan(before.lastMessageRowid);
+  expect(watermark()).toMatchObject({ settledSeq: 3, compactedSeq: 3, unmergedTurns: 0 });
+  await expect(compact()).resolves.toEqual({ executed: false, reason: "no_new_input" });
+  await send("新的批次 NEXT_BATCH 只需确认新的合同细则，没有新增长期约定。");
   replies.push(noop());
   await expect(compact()).resolves.toMatchObject({ executed: true, noop: true, batch: null });
-  await expect(compact()).resolves.toEqual({ executed: false, reason: "below_watermark" });
-  expect(prompts).toHaveLength(5);
   expect(prompts.at(-1)).toContain("NEXT_BATCH");
-  expect(prompts.at(-1)).not.toMatch(/POISON_BATCH|previous-output-error/);
+  expect(prompts.at(-1)).not.toMatch(/POISON_BATCH|previous-output-error/u);
   expect(compactor.listDeadLetters(topicId)).toEqual(letters);
-  expect(watermark()).toMatchObject({ compactedSeq: 3, unmergedTurns: 0 });
   expect(watermark().compactedMessageRowid).toBe(watermark().lastMessageRowid);
 });
 
-it("retains a previously committed watermark on permanent failure and shutdown during backoff", async () => {
-  const { topicId, send, compact, compactor, replies, clock, prompts, watermark } = await manual();
+it("retains the committed watermark on permanent failure and shutdown", async () => {
+  const { topicId, send, compact, compactor, replies, clock, prompts, watermark, hold } =
+    await manual();
   await send("第一批确认年度报价约束，后续项目均需遵守。");
   replies.push(noop());
   await expect(compact()).resolves.toMatchObject({ executed: true, noop: true });
@@ -633,13 +650,12 @@ it("retains a previously committed watermark on permanent failure and shutdown d
   await expect(compact()).resolves.toMatchObject({ executed: false, reason: "distill_failed" });
   expect(prompts).toHaveLength(2);
   expect(clock.pendingDelays()).toEqual([]);
-
-  replies.push(transient(503));
+  const release = hold();
   const pending = compact();
   await nextTurn();
-  expect(clock.nextDelayMs()).toBe(50);
   compactor.stop();
-  await expect(pending).resolves.toEqual({ executed: false, reason: "coordinator_closed" });
+  release(noop());
+  await expect(pending).resolves.toMatchObject({ executed: false });
   expect(clock.pendingDelays()).toEqual([]);
   expect(prompts).toHaveLength(3);
   expect(compactor.listDeadLetters(topicId)).toEqual([]);

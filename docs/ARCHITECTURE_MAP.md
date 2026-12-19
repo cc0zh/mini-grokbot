@@ -38,6 +38,13 @@ Biome 的目录规则同时检查依赖方向和生产代码对测试资产的�
 - Desk 的 `contextTelemetry.footprint` 记录最近一次有效物理请求的用量来源与输入，模型、工具、纪元或历史变化后按完整投影重新度量。`compaction` 显示相同的软硬线、上限和后台状态。分项按本地估算权重分配到实际总量。
 - 鉴权后向 `POST /api/v1/desk/actions` 发送 `reset_session_context` 和 `threadId` 即可零模型调用重置，保留原文与未回复消息预览。`rewind_session` 仅接受 `threadId="secretary"` 和已提交的用户 `fromMessageId`。`dryRun=true` 返回含目标在内的删除计划，提交时可传 `planId` 拒绝过期计划。回退在同一事务内重建账本与清理状态，提交后取消过期任务。
 
+### 深度空闲时整理长期记忆
+
+- `memory/` 持有一个服务级定时器，`session/` 通过 `MemoryConsolidationSource` 只读提供主线证据和前台忙闲状态。秘书或同事开始回合时立即取消在途请求，回合结束后重新计算空闲截止时间。正常交互期间没有按回合数触发的模型请求。默认等待 30 分钟，`DESK_MEMORY_IDLE_MS` 可覆盖，最小调度间隔为 5 秒。`DESK_DISABLE_MEMORY_COMPACTION=1` 关闭自动运行。
+- SQLite 的 `memory_consolidation_state` 持久化最近活动、上次成功时间、连续失败次数和下次重试时间。自动整理至少间隔 24 小时。空批次不占用当天额度。服务重启时恢复截止时间，模型不可用时从 1 分钟开始指数退避，最长 1 小时。鉴权后向 `POST /api/v1/desk/actions` 发送 `{"action":"consolidate_memory"}` 可跳过空闲等待。显式 `force:true` 还可跳过每日限制和退避，仍须等前台空闲，且不能并发运行。
+- `lint` 先读取秘书已结算的人类对话，再按主题顺序提炼同事主线。每批最多 24 个回合。`session_live_messages` 排除已回退消息，未结算回合、分叉和子代理不参与。独立保存各作用域的消息与账本水位，晚到的约束和纠正可以单独处理。`correction.replaces` 在提示词中明确标记为已否定，落库前再次核验。模型只能生成 `experience`，不能替换主人规则。`category` 分类，`basis` 区分用户原话、用户确认和推断。凭据、进度日志、已删除记忆和不可信来源均经过写前检查。
+- 所有新证据提交后才串行运行 `afterLint`。重复经验、被推翻的经验和已删除文件在本地处理，文件发生变化时按需调用模型复核。写入前在事务中核对工作区、消息、账本和现有记忆。格式错误最多修复两次，仍失败则将错误分类及原始输出摘要与对应水位原子提交至死信表。前台抢占不消耗重试次数，已提交批次可保留。新同事从全局和当前主题经验构造 `<memory-index>`，老同事重启后仍读取冻结的 L1。
+
 ### Worker 程序与会话存储
 
 `run_code` 在一次性 Node Worker 线程中启动 QuickJS WASM。每次执行有 64 MiB 堆和 1 秒计算预算。计算时钟在宿主 I/O 和工具结果解码期间暂停，恢复 Promise 时重新计时。墙钟默认 120 秒，`timeout_ms` 最高可设为一小时，人工审批耗时单独扣除。超时或取消后，宿主终止排队任务并通知运行中的子调用，给线程 5 秒退出，随后强制终止。
@@ -61,7 +68,7 @@ await fx.sendAndWait(await fx.coworker(), "检查项目");
 
 只需要服务时用 `createTurnService(llmFetch)`。两种夹具都在所属用例结束时关闭服务，项目夹具随后删除临时目录。并发测试通过 `AsyncLocalStorage` 绑定用例上下文。全局探针在夹具清理完成后回收并报告遗漏的服务和未捕获异常。测试使用显式注入的传输和 `createDeterministicVirtualClock()`，全局 `fetch` 已锁定。Web、工作流和 HTTP 测试通过公开协议准备状态，底层 Schema 损坏与拒绝测试集中在 `db-evolution.test.ts`。
 
-形式化用例负责枚举输入、调度交错和核对不变量，业务状态由生产内核或运行时推进。记忆压缩的重试、死信和水位线事务由 `memory-compaction.test.ts` 通过真实回合与 SQLite 验证。
+形式化用例负责枚举输入、调度交错和核对不变量，业务状态由生产内核或运行时推进。长期记忆的定时、抢占、重试、死信和水位线事务由 `idle-consolidation.test.ts` 和 `memory-compaction.test.ts` 通过真实回合与 SQLite 验证。
 
 ## 4. 开源上游归属（Upstream Attribution）
 
