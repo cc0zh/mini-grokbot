@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export type SqliteDatabase = DatabaseSync;
-export const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 1;
 
 const RETIRED_TABLES = [
   "bots",
@@ -42,10 +42,8 @@ function markRegisteredDdlsApplied(db: DatabaseSync, moduleIds?: Iterable<string
 
 function parseSchemaDdlTables(ddl: string): {
   readonly strictTables: ReadonlyMap<string, readonly string[]>;
-  readonly virtualTables: ReadonlySet<string>;
 } {
   const strictTables = new Map<string, readonly string[]>();
-  const virtualTables = new Set<string>();
   const headerRe =
     /CREATE\s+(VIRTUAL\s+)?TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z0-9_]+)(?:\s+USING\s+[a-z0-9_]+)?\s*\(/gi;
   for (let m = headerRe.exec(ddl); m !== null; m = headerRe.exec(ddl)) {
@@ -71,10 +69,7 @@ function parseSchemaDdlTables(ddl: string): {
         itemStart = idx + 1;
       }
     }
-    if (m[1]) {
-      virtualTables.add(tableName);
-      continue;
-    }
+    if (m[1]) continue;
     const cols = items
       .map((raw) => raw.trim())
       .filter((s) => s && !/^(?:PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|CONSTRAINT)\b/i.test(s))
@@ -82,17 +77,8 @@ function parseSchemaDdlTables(ddl: string): {
       .filter((c): c is string => Boolean(c));
     strictTables.set(tableName, Object.freeze(cols));
   }
-  return { strictTables, virtualTables };
+  return { strictTables };
 }
-
-export const EXPECTED_SCHEMA_TABLES = {
-  get strictTables() {
-    return parseSchemaDdlTables(getRegisteredSchemaDdl()).strictTables;
-  },
-  get virtualTables() {
-    return parseSchemaDdlTables(getRegisteredSchemaDdl()).virtualTables;
-  },
-};
 
 function hasIncompatibleExistingTables(
   db: DatabaseSync,

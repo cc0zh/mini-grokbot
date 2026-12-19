@@ -261,77 +261,75 @@ function evaluateWorkerToolPolicy(
   return { allowed: true };
 }
 
-export const RoleToolPolicy = Object.freeze({
-  evaluate(
-    input: SharedToolPolicyOptions & {
-      sessionKind: SessionKind;
-      toolName: string;
-      args: unknown;
-      risk?: ToolRisk | undefined;
-    },
-  ): { allowed: true } | { allowed: false; code: ToolGateDenialCode; detail?: string } {
-    const actorTopicId = input.actorTopicId || null;
-    const policyView = input.policyView ?? input.capabilityRegistry?.policyView;
-    const meta = policyView?.get(input.toolName);
-    const baseDecision =
-      input.sessionKind === "secretary"
-        ? meta?.controlPlaneGroup !== undefined
-          ? ({ allowed: true } as const)
-          : ({ allowed: false, code: "secretary_tool_forbidden" } as const)
-        : evaluateWorkerToolPolicy(
-            input.toolName,
-            meta,
-            input.args,
-            actorTopicId,
-            input.capabilityRegistry,
-            input.resolveTargetTopicId,
-            input.allowedPacks,
-          );
-    if (!baseDecision.allowed) return baseDecision;
-    if (input.sessionKind !== "secretary") {
-      if (meta?.coworkerOnly === true && input.sessionKind !== "coworker") {
-        return {
-          allowed: false,
-          code: "coworker_only_tool_forbidden",
-          detail: `sessionKind=${input.sessionKind}`,
-        };
-      }
-      const roleDecision = evaluateAgentTypeAndWorkflowPolicy(
-        meta,
-        input.args,
-        input.agentType,
-        input.workflowRunId,
-        input.writeScope,
-      );
-      if (!roleDecision.allowed) return roleDecision;
-    }
-    if (input.callerDepth !== undefined) {
-      const depthOk = policyView
-        ? policyView.isAllowedAtDepth(input.toolName, input.callerDepth)
-        : Number.isInteger(input.callerDepth) &&
-          input.callerDepth >= 0 &&
-          input.callerDepth <= MAX_CALLER_DEPTH;
-      if (!depthOk) {
-        return {
-          allowed: false,
-          code: "caller_depth_forbidden",
-          detail: `depth=${input.callerDepth}`,
-        };
-      }
-    }
-    if (input.sandboxMode === "readonly_shared" && (meta?.risk ?? input.risk) === "write") {
+function evaluateRoleToolPolicy(
+  input: SharedToolPolicyOptions & {
+    sessionKind: SessionKind;
+    toolName: string;
+    args: unknown;
+    risk?: ToolRisk | undefined;
+  },
+): { allowed: true } | { allowed: false; code: ToolGateDenialCode; detail?: string } {
+  const actorTopicId = input.actorTopicId || null;
+  const policyView = input.policyView ?? input.capabilityRegistry?.policyView;
+  const meta = policyView?.get(input.toolName);
+  const baseDecision =
+    input.sessionKind === "secretary"
+      ? meta?.controlPlaneGroup !== undefined
+        ? ({ allowed: true } as const)
+        : ({ allowed: false, code: "secretary_tool_forbidden" } as const)
+      : evaluateWorkerToolPolicy(
+          input.toolName,
+          meta,
+          input.args,
+          actorTopicId,
+          input.capabilityRegistry,
+          input.resolveTargetTopicId,
+          input.allowedPacks,
+        );
+  if (!baseDecision.allowed) return baseDecision;
+  if (input.sessionKind !== "secretary") {
+    if (meta?.coworkerOnly === true && input.sessionKind !== "coworker") {
       return {
         allowed: false,
-        code: "readonly_sandbox_write_forbidden",
-        detail: "readonly_shared",
+        code: "coworker_only_tool_forbidden",
+        detail: `sessionKind=${input.sessionKind}`,
       };
     }
-    if (input.trustLevel === "delegated") {
-      return evaluateDelegatedTrustPolicy(input.sessionKind, meta, input.args, actorTopicId);
+    const roleDecision = evaluateAgentTypeAndWorkflowPolicy(
+      meta,
+      input.args,
+      input.agentType,
+      input.workflowRunId,
+      input.writeScope,
+    );
+    if (!roleDecision.allowed) return roleDecision;
+  }
+  if (input.callerDepth !== undefined) {
+    const depthOk = policyView
+      ? policyView.isAllowedAtDepth(input.toolName, input.callerDepth)
+      : Number.isInteger(input.callerDepth) &&
+        input.callerDepth >= 0 &&
+        input.callerDepth <= MAX_CALLER_DEPTH;
+    if (!depthOk) {
+      return {
+        allowed: false,
+        code: "caller_depth_forbidden",
+        detail: `depth=${input.callerDepth}`,
+      };
     }
-    return baseDecision;
-  },
-});
+  }
+  if (input.sandboxMode === "readonly_shared" && (meta?.risk ?? input.risk) === "write") {
+    return {
+      allowed: false,
+      code: "readonly_sandbox_write_forbidden",
+      detail: "readonly_shared",
+    };
+  }
+  if (input.trustLevel === "delegated") {
+    return evaluateDelegatedTrustPolicy(input.sessionKind, meta, input.args, actorTopicId);
+  }
+  return baseDecision;
+}
 
 export interface ToolGate {
   readonly trustLevel: "human" | "delegated";
@@ -473,7 +471,7 @@ export function createToolGate(
       const idempotencyKey = `${context.runId}:${toolName}:${digest}`;
 
       const meta = policyView?.get(toolName);
-      const policyDecision = RoleToolPolicy.evaluate({
+      const policyDecision = evaluateRoleToolPolicy({
         sessionKind,
         toolName,
         args,

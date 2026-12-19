@@ -195,11 +195,11 @@ const UNIFIED_STATIC_SCRIPTS = new Set(["check", "check:all", "static-check"]);
 const TYPECHECK_TOKEN_RE = /^(?:tsc|typecheck(?::.+)?)$/i;
 const LINT_ARCH_TOKEN_RE = /^(?:biome|eslint|oxlint|lint(?::.+)?|arch:check)$/i;
 const TEST_TOKEN_RE =
-  /^(?:test|t|test:.+|verify:desk|verify:formal|verify:pbt|verify:e2e(?::.+)?|vitest|jest|mocha|ava|pytest)$/i;
+  /^(?:test|t|test:.+|verify:formal|verify:pbt|verify:e2e(?::.+)?|vitest|jest|mocha|ava|pytest)$/i;
 const NODE_LINT_ARCH_SCRIPT_RE = /(?:arch-check\.mjs$|@biomejs\/biome)/i;
 const NODE_TYPECHECK_SCRIPT_RE = /typescript\/bin\/tsc/i;
 const NODE_TEST_FILE_RE =
-  /(?:test-changed|verify-desk|verify-formal|verify-pbt)\.mjs$|\.(?:test|spec|formal)\.[cm]?[jt]sx?$/i;
+  /(?:test-changed|run-vitest|verify-e2e|verify-formal|verify-pbt)\.mjs$|\.(?:test|spec|formal)\.[cm]?[jt]sx?$/i;
 const NODE_ASSERTIVE_RE = /\b(?:assert|test|expect|require|import|throw|exitCode|exit)\b/i;
 const NATIVE_LANG_TOOLS = new Set(["cargo", "go"]);
 const NATIVE_STATIC_SUBS = new Set(["check", "clippy", "vet"]);
@@ -845,19 +845,6 @@ function shouldForceVerificationFailureError(input: {
   return !input.isWorkflowNode && input.agentType !== "tester";
 }
 
-export const SettlementPolicy = Object.freeze({
-  DEFAULT_VERIFICATION_RETRY_BUDGET,
-  MAX_VERIFICATION_RETRY_BUDGET,
-  isProseOnlyPath,
-  hasExecutableOrConfigChanges,
-  classifyVerificationCommand,
-  resolveVerificationOutcome,
-  resolveFailureVerificationFields,
-  evaluateEmpiricalFollowUp,
-  computeCompletionRetryBudget,
-  shouldForceVerificationFailureError,
-});
-
 function resolveVerificationRetryLimitFromEnv(env: {
   readonly DESK_VERIFICATION_RETRY_BUDGET?: string | undefined;
 }): number {
@@ -1251,7 +1238,7 @@ type ActiveAskState = {
   readonly status: "pending_secretary" | "pending_human_settle" | "escalated_human";
 };
 
-export interface AskRelayState {
+interface AskRelayState {
   readonly workerPhase: AskRelayWorkerPhase;
   readonly activeAsk: ActiveAskState | null;
   readonly epoch: number;
@@ -1291,19 +1278,7 @@ type AskRelayTransitionResult =
   | { readonly accepted: true; readonly next: AskRelayState }
   | { readonly accepted: false; readonly reason: string; readonly next: AskRelayState };
 
-export function createInitialAskRelayState(): AskRelayState {
-  return {
-    workerPhase: "running",
-    activeAsk: null,
-    epoch: 1,
-    mailboxPending: false,
-    openAttention: false,
-    resumeCount: 0,
-    lastResolution: "none",
-  };
-}
-
-export function decideAskRoute(input: {
+function decideAskRoute(input: {
   mustAskHuman: boolean;
   hasSecretaryOwner: boolean;
 }): "secretary_relay" | "human_attention" {
@@ -2210,7 +2185,7 @@ function synthesizeWorkerReceiptFromEvidence(input: {
 }): SynthesizedWorkerTurnOutcome {
   const changedFiles = [...input.evidence.changedFiles].slice(0, 32);
   const allNotes = [...input.evidence.verificationNotes, ...(input.extraVerificationNotes ?? [])];
-  const outcome = SettlementPolicy.resolveVerificationOutcome({
+  const outcome = resolveVerificationOutcome({
     scriptRuns: input.evidence.scriptRuns,
     verificationNotes: allNotes,
     changedFiles,
@@ -2938,7 +2913,7 @@ function synthesizeFailureReceipt(
   const status: WorkerReceipt["status"] =
     failReason === "timeout" ? "stalled" : failReason === "interrupted" ? "interrupted" : "error";
   const nextWorkerState: WorkerState = failReason === "interrupted" ? "paused" : "stalled";
-  const verifFields = SettlementPolicy.resolveFailureVerificationFields(evidence);
+  const verifFields = resolveFailureVerificationFields(evidence);
   return {
     receipt: omitEmptyFields({
       status,
@@ -3153,12 +3128,8 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
 }
 
 export const TurnKernel = Object.freeze({
-  computeSignalFingerprint,
   decideNoticeCoalescing,
   decideHumanAdmission,
-  mapReceiptToWorkerState,
-  mapReceiptToNoticeKind,
-  mapReceiptToSseFinishStatus,
   reduceTurnCompletion,
   reduceTurnFailure,
 });

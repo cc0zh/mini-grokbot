@@ -46,8 +46,7 @@ import { ImagePolicy } from "../infra/image-policy.js";
 import { LiveHandleRegistry, type ScopedLiveHandles } from "../infra/live-handles.js";
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
-import type { SqliteDatabase } from "../infra/sqlite-executor.js";
-import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
+import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { TraceStore } from "../infra/trace-store.js";
 import {
   type CowReadonlyMount,
@@ -91,17 +90,12 @@ import {
   sessionStatsOp,
 } from "./session-settlement.js";
 import {
-  createInMemorySkillAssignmentTracker,
   type FrozenSkillCatalog,
-  type SkillAssignmentTracker,
   SkillPolicy,
+  type SkillSessionManager,
 } from "./session-skills.js";
 import { getSnapshotFileDiffOp } from "./session-snapshots.js";
-import {
-  createSessionStore,
-  isMessageExcludedByRewind,
-  type SessionStore,
-} from "./session-store.js";
+import { isMessageExcludedByRewind, type SessionStore } from "./session-store.js";
 import {
   bindRoleSpec,
   createSessionTurnEngine,
@@ -145,7 +139,7 @@ import {
 const DEFAULT_POLL_MS = 15_000;
 const DEFAULT_STALL_MS = 120_000;
 
-export class TaskWatchdog {
+class TaskWatchdog {
   private timer: UnrefTimer | null = null;
   private closed = false;
   private running = false;
@@ -159,19 +153,18 @@ export class TaskWatchdog {
       drainMailbox(targetThreadId?: string): void;
     },
     private readonly options?: { pollIntervalMs?: number; stallThresholdMs?: number },
+    private readonly clock: Clock = systemClock,
   ) {}
 
   start(): void {
     if (this.closed || this.timer) return;
     const pollMs = Math.max(500, this.options?.pollIntervalMs ?? DEFAULT_POLL_MS);
-    this.timer = startUnrefInterval(this.tick.bind(this), pollMs);
+    this.timer = this.clock.interval(this.tick.bind(this), pollMs);
   }
 
-  tick(nowMs = Date.now()): { recoveredUndelivered: number; recoveredStalled: number } {
-    if (this.closed || this.running) return { recoveredUndelivered: 0, recoveredStalled: 0 };
+  private tick(nowMs = this.clock.nowMs()): void {
+    if (this.closed || this.running) return;
     this.running = true;
-    let recoveredUndelivered = 0;
-    let recoveredStalled = 0;
     try {
       const { store, liveHandles, emitUpdate } = this.deps;
       const staleBeforeIso = new Date(
@@ -204,7 +197,6 @@ export class TaskWatchdog {
           timestamp: new Date(nowMs).toISOString(),
         });
         store.transaction(() => store.tasks.setUndeliveredCompletion(item.taskId, false));
-        recoveredUndelivered += 1;
       }
 
       for (const candidate of store.transaction(
@@ -260,9 +252,7 @@ export class TaskWatchdog {
             attentionItemId,
           });
         });
-        recoveredStalled += 1;
       }
-      return { recoveredUndelivered, recoveredStalled };
     } finally {
       this.running = false;
     }
@@ -852,11 +842,12 @@ function buildDataTurnToolSpec(
 }
 
 type SessionRoleFactoryOptions = {
+  readonly clock?: Clock | undefined;
+  readonly defer?: ((task: () => void) => void) | undefined;
   readonly store: SessionStore;
-  readonly events?: DeskEventBus | undefined;
+  readonly events: DeskEventBus;
   readonly env?: SessionEnvironment | NodeJS.ProcessEnv | undefined;
-  readonly liveHandles?: LiveHandleRegistry | undefined;
-  readonly emitUpdate?: DeskEventBus["emitUpdate"] | undefined;
+  readonly liveHandles: LiveHandleRegistry;
   readonly globalMemoryDir?: string | null | undefined;
   readonly defaultWorkspacesDir?: string | null | undefined;
   readonly snapshots?: SnapshotStore | undefined;
@@ -871,17 +862,23 @@ type SessionRoleFactoryOptions = {
     | undefined;
   readonly memory?: MemoryStore | undefined;
   readonly schedules?: SessionScheduleStoreView | undefined;
-  readonly skillSessions?: SkillAssignmentTracker | undefined;
+  readonly skillSessions: SkillSessionManager;
   readonly hasAttachment?: ((sha256: string) => boolean) | undefined;
 };
 
-function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
-  const { store, memory, workflows, schedules, hasAttachment, createWorkflowController } = options;
+function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
+  const {
+    store,
+    memory,
+    workflows,
+    schedules,
+    hasAttachment,
+    createWorkflowController,
+    defer = setImmediate,
+    clock = systemClock,
+  } = options;
   const cleanEnv = sessionEnvironment((options.env ?? {}) as NodeJS.ProcessEnv);
-  const events = options.events ?? new DeskEventBus();
-  const liveHandles = options.liveHandles ?? new LiveHandleRegistry();
-  const fallbackEmitUpdate: DeskEventBus["emitUpdate"] = options.emitUpdate ?? events.emitUpdate;
-  const skillSessions = options.skillSessions ?? createInMemorySkillAssignmentTracker();
+  const { events, liveHandles, skillSessions } = options;
   const snapshots = options.snapshots;
   const globalMemoryDir = options.globalMemoryDir ?? null;
   const defaultWorkspacesDir = options.defaultWorkspacesDir ?? null;
@@ -889,10 +886,10 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
   let boundDeskOps: ReturnType<typeof createDeskOperations> | null = null;
   let boundCheckpointOps: ReturnType<typeof createSessionCheckpointOperations> | null = null;
   let boundWorkflowRunner: SessionWorkflowController | null = null;
-  let boundSettleTurn: ((threadId: string, status: string) => Promise<boolean>) | null = null;
+  let boundSettleTurn: ((threadId: string, status: string) => Promise<void>) | null = null;
 
   function createRoles(hooks: SessionTurnEngineHooks): Readonly<Record<SessionKind, RoleSpec>> {
-    const emitUpdate = hooks.emitUpdate ?? fallbackEmitUpdate;
+    const { emitUpdate } = hooks;
     const memDeps = { store, globalMemoryDir, emitUpdate };
     const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
     const manageSchedule = bindScheduleTool(store, schedules, emitUpdate);
@@ -907,6 +904,7 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
         })
       : NOOP_WORKFLOW_CONTROLLER;
     const subagents = createSubagentOperations({
+      defer,
       store,
       env: cleanEnv,
       liveHandles,
@@ -955,10 +953,9 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
     boundWorkflowRunner = workflowRunner;
     boundSettleTurn = async (threadId, status) => {
       const handledBySubagent = await subagents.settleSubagentTurn(threadId, status);
-      if (handledBySubagent) return true;
+      if (handledBySubagent) return;
       if (snapshots) settleForkedCoworkerTurnOp({ store, snapshots }, threadId);
       await workflowRunner.handleWorkerTurnSettled(threadId, status);
-      return false;
     };
 
     const createControlTools = (
@@ -1047,7 +1044,7 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
               const res = dispatchWorker(store, built.input, {
                 activeRunThreadIds: store.listActiveRunThreadIds(),
                 activeHumanTurnWorkerIds: store.listActiveHumanWorkerIds(),
-                focusLeaseActive: leaseExp !== null && Date.now() < leaseExp,
+                focusLeaseActive: leaseExp !== null && clock.nowMs() < leaseExp,
                 snapshots,
                 ...(cbGate.mode === "retry" && allowedCallbackWorkerIds !== null
                   ? { allowedCallbackWorkerIds }
@@ -1080,7 +1077,7 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
                 if (built.mergedSkills.length > 0)
                   skillSessions.assignSkills(workerSessionId, built.mergedSkills);
                 const dispatchedPrompt = res.dispatchedPrompt ?? built.effectivePrompt;
-                setImmediate(() =>
+                defer(() =>
                   hooks.runGuarded("spawn_delegated_turn", () =>
                     hooks.spawnDelegatedTurn(workerSessionId, dispatchedPrompt, "secretary"),
                   ),
@@ -1366,14 +1363,12 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
             input: args,
           }),
         activate_skill: (args) =>
-          skillSessions.activateSkill
-            ? skillSessions.activateSkill({
-                ...(skillCatalog ? { catalog: skillCatalog } : {}),
-                name: args.name,
-                ...(args.resourcePath !== undefined ? { resourcePath: args.resourcePath } : {}),
-                ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
-              })
-            : { ok: false, code: "skill_not_found", message: "Skill runtime unavailable." },
+          skillSessions.activateSkill({
+            ...(skillCatalog ? { catalog: skillCatalog } : {}),
+            name: args.name,
+            ...(args.resourcePath !== undefined ? { resourcePath: args.resourcePath } : {}),
+            ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
+          }),
         ask: (args) => {
           const res = handleWorkerAskOp(store, {
             worker,
@@ -1470,11 +1465,10 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
             ? store.transaction(() => store.mailbox.claimSilentParentNotices(turn.threadId))
             : [];
           const situation = deskOps.buildSituationSnapshot();
-          const controlSkillFields =
-            skillSessions.prepareControlTurn?.({
-              threadId: turn.threadId,
-              workspaceRoots: loaded.workspaceRoots,
-            }) ?? {};
+          const controlSkillFields = skillSessions.prepareControlTurn({
+            threadId: turn.threadId,
+            workspaceRoots: loaded.workspaceRoots,
+          });
           const allowDispatch =
             !isUpdatesTurn ||
             Boolean(turn.allowNoticeRetryDispatch) ||
@@ -1746,17 +1740,12 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
             if (turnLeadingSkills.length > 0)
               skillSessions.assignSkills(loaded.worker.id, turnLeadingSkills);
           }
-          const fallbackActivatedDirs = new Set<string>();
-          const dataSkills = skillSessions.prepareDataTurn?.({
+          const dataSkills = skillSessions.prepareDataTurn({
             threadId: loaded.worker.id,
             executionRootDir: loaded.executionRootDir,
             topicWorkspacePath: loaded.topic.workspacePath,
             explicitSkills: loaded.workflowSkills,
-          }) ?? {
-            skillCatalog: undefined,
-            activatedGlobalSkillDirs: fallbackActivatedDirs,
-            promptFields: { activatedGlobalSkillDirs: fallbackActivatedDirs },
-          };
+          });
           const dataTools = createDataTools(
             turn,
             {
@@ -2090,24 +2079,16 @@ function createBoundSessionRoles(options: SessionRoleFactoryOptions) {
       if (!boundWorkflowRunner) throw new Error("Session roles have not been bound to engine");
       return boundWorkflowRunner;
     },
-    settleTurn: async (threadId: string, status: string): Promise<boolean> =>
-      boundSettleTurn ? boundSettleTurn(threadId, status) : false,
+    settleTurn: (threadId: string, status: string) => boundSettleTurn?.(threadId, status),
   };
 }
 
-export function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
-  return createBoundSessionRoles(options).createRoles;
-}
-
-type CreateSessionRuntimeOptions = Omit<SessionRoleFactoryOptions, "store"> & {
-  readonly db?: SqliteDatabase | undefined;
-  readonly store?: SessionStore | undefined;
+type CreateSessionRuntimeOptions = Omit<SessionRoleFactoryOptions, "events" | "liveHandles"> & {
+  readonly events?: DeskEventBus;
+  readonly liveHandles?: LiveHandleRegistry;
   readonly driver: AgentTurnDriver;
   readonly traces?: TraceStore | undefined;
   readonly isClosed?: (() => boolean) | undefined;
-  readonly runGuarded?: ((label: string, fn: () => Promise<unknown>) => void) | undefined;
-  readonly onTurnSettled?: ((threadId: string, status: string) => Promise<void> | void) | undefined;
-  readonly skipStartupReconcile?: boolean | undefined;
 };
 
 export interface SessionRuntime {
@@ -2115,7 +2096,6 @@ export interface SessionRuntime {
   readonly events: DeskEventBus;
   isClosed(): boolean;
   runGuarded(label: string, fn: () => Promise<unknown>): void;
-  touchTopicFocusLease(topicId: string, nowMs?: number): number;
   readonly drainMailbox: SessionTurnEngine["drainMailbox"];
   readonly spawnDelegatedTurn: SessionTurnEngine["spawnDelegatedTurn"];
   readonly executeTurn: SessionTurnEngine["executeTurn"];
@@ -2263,10 +2243,6 @@ export interface SessionRuntime {
   dismissCoworker(input: {
     readonly workerId: string;
   }): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" };
-  steerWorker(input: {
-    readonly workerId: string;
-    readonly text: string;
-  }): ReturnType<typeof steerWorkerOp>;
   handoffSession(input: {
     readonly threadId: string;
     readonly reason?: string | undefined;
@@ -2274,7 +2250,6 @@ export interface SessionRuntime {
     | { status: 200; data: SessionHandoffResult }
     | { status: 404; code: "thread_not_found" }
     | { status: 409; code: "handoff_not_supported" };
-  reconcileOrphansOnStartup(): void;
   shutdown(): void;
 }
 
@@ -2289,34 +2264,27 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     options.defaultWorkspacesDir !== undefined
       ? options.defaultWorkspacesDir
       : rawEnv.DESK_WORKSPACES_DIR?.trim() || null;
-  const store =
-    options.store ??
-    (() => {
-      if (!options.db) throw new Error("createSessionRuntime requires either store or db");
-      return createSessionStore(options.db, options.traces?.getTraceDir(), rawEnv);
-    })();
+  const { store, skillSessions } = options;
   const events = options.events ?? new DeskEventBus();
   const emitUpdate = events.emitUpdate;
   const liveHandles = options.liveHandles ?? new LiveHandleRegistry();
-  const skillSessions = options.skillSessions ?? createInMemorySkillAssignmentTracker();
   const snapshots = options.snapshots;
   let closed = false;
   const isClosed = () => closed || (options.isClosed?.() ?? false);
-  const runGuarded =
-    options.runGuarded ??
-    ((label: string, fn: () => Promise<unknown>): void => {
-      fn().catch((error: unknown) => {
-        const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
-        console.error(JSON.stringify({ type: "desk_background_error", label, message }));
-      });
+  const runGuarded = (label: string, fn: () => Promise<unknown>): void => {
+    fn().catch((error: unknown) => {
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+      console.error(JSON.stringify({ type: "desk_background_error", label, message }));
     });
+  };
 
-  const boundRoles = createBoundSessionRoles({
+  const boundRoles = createSessionRoleFactory({
+    clock: options.clock,
+    defer: options.defer,
     store,
     events,
     env: rawEnv,
     liveHandles,
-    emitUpdate,
     globalMemoryDir,
     defaultWorkspacesDir,
     snapshots,
@@ -2328,14 +2296,9 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     hasAttachment: options.hasAttachment,
   });
 
-  const onTurnSettled = async (threadId: string, status: string): Promise<void> => {
-    const handledBySubagent = await boundRoles.settleTurn(threadId, status);
-    if (!handledBySubagent && options.onTurnSettled) {
-      await options.onTurnSettled(threadId, status);
-    }
-  };
-
   const engine = createSessionTurnEngine({
+    clock: options.clock,
+    defer: options.defer,
     store,
     driver: options.driver,
     createRoles: boundRoles.createRoles,
@@ -2346,7 +2309,16 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     hasAttachment: options.hasAttachment,
     admitHuman: (threadId, effectiveBody) =>
       admitHumanMessage(
-        { store, env: rawEnv, liveHandles, emitUpdate, snapshots, skillSessions },
+        {
+          store,
+          env: rawEnv,
+          liveHandles,
+          emitUpdate,
+          snapshots,
+          skillSessions,
+          touchTopicFocusLease: (topicId) =>
+            touchTopicFocusLease(store, rawEnv, topicId, options.clock?.nowMs()),
+        },
         threadId,
         effectiveBody,
       ),
@@ -2368,40 +2340,31 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
       ),
     isClosed,
     runGuarded,
-    onTurnSettled,
+    onTurnSettled: boundRoles.settleTurn,
   });
 
   const deskOps = boundRoles.getDeskOps();
   const checkpointOps = boundRoles.getCheckpointOps();
   const workflowRunner = boundRoles.getWorkflowRunner();
   const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
-  const reconcileOrphansOnStartup = () =>
-    reconcileOrphansOnStartupOp({
-      store,
-      workflowRunner,
-      snapshots,
-    });
-
   const taskWatchdog = new TaskWatchdog(
     { store, liveHandles, emitUpdate, isClosed, drainMailbox: engine.drainMailbox },
     {
       pollIntervalMs: parsePositiveIntEnv(rawEnv.DESK_WATCHDOG_POLL_MS) ?? DEFAULT_POLL_MS,
       stallThresholdMs: parsePositiveIntEnv(rawEnv.DESK_TASK_STALL_MS) ?? DEFAULT_STALL_MS,
     },
+    options.clock,
   );
 
-  if (!options.skipStartupReconcile) {
-    reconcileOrphansOnStartup();
-    if (rawEnv.DESK_DISABLE_WATCHDOG !== "1") taskWatchdog.start();
-    engine.drainMailbox();
-  }
+  reconcileOrphansOnStartupOp({ store, workflowRunner, snapshots });
+  if (rawEnv.DESK_DISABLE_WATCHDOG !== "1") taskWatchdog.start();
+  engine.drainMailbox();
 
   return {
     store,
     events,
     isClosed,
     runGuarded,
-    touchTopicFocusLease: (topicId, nowMs) => touchTopicFocusLease(store, rawEnv, topicId, nowMs),
     drainMailbox: engine.drainMailbox,
     spawnDelegatedTurn: engine.spawnDelegatedTurn,
     executeTurn: engine.executeTurn,
@@ -2431,10 +2394,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
           : undefined,
       ),
     dismissCoworker: (input) => dismissCoworkerOp(lifecycleDeps, input.workerId),
-    steerWorker: (input) =>
-      steerWorkerOp({ store, liveHandles, emitUpdate }, input.workerId, input.text),
     handoffSession: deskOps.handoffSession,
-    reconcileOrphansOnStartup,
     shutdown: () => {
       closed = true;
       taskWatchdog.stop();

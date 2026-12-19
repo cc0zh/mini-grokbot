@@ -4,18 +4,14 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const VITEST_CLI = path.join(ROOT, "node_modules", "vitest", "vitest.mjs");
-const VITEST_PROJECT_ARGS = ["--project", "unit", "--project", "web", "--project", "isolated"];
 const WIN_MAX_RELATED_ARG_CHARS = 20_000;
 
 const FULL_SUITE_RE =
-  /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json|biome\.json|vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
+  /^(?:package\.json|pnpm-lock\.yaml|tsconfig(?:[^/]*|\/server\/[^/]+)\.json|biome\.json|vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const AMBIENT_DTS_RE = /\.d\.[cm]?ts$/;
-const SELF_HOST_TEST_REL = "scripts/self-host-worktree.test.ts";
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
 
 export function normalizeRepoRelPath(rawPath) {
@@ -148,25 +144,11 @@ function collectGateScriptChecks(normalizedChanged, isExistingFile) {
   if (changedSet.has("scripts/audit-agents.mjs") && isExistingFile("scripts/audit-agents.mjs")) {
     checks.push({ label: "audit-agents", script: "scripts/audit-agents.mjs", args: [] });
   }
-  if (
-    (changedSet.has("scripts/audit-diff.mjs") ||
-      changedSet.has("scripts/lib/source-test-coverage-guard.mjs")) &&
-    isExistingFile("scripts/audit-diff.mjs")
-  ) {
+  if (changedSet.has("scripts/audit-diff.mjs") && isExistingFile("scripts/audit-diff.mjs")) {
     checks.push({
       label: "audit-diff --self-test",
       script: "scripts/audit-diff.mjs",
       args: ["--self-test"],
-    });
-  }
-  if (
-    (changedSet.has("scripts/self-host-worktree.mjs") || changedSet.has(SELF_HOST_TEST_REL)) &&
-    isExistingFile(SELF_HOST_TEST_REL)
-  ) {
-    checks.push({
-      label: "test:self-host",
-      script: "scripts/run-vitest.mjs",
-      args: ["--project", "self-host"],
     });
   }
   return checks;
@@ -196,24 +178,29 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
   const relatedFiles = [];
   const deletedCodeFiles = [];
   for (const file of normalizedChanged) {
+    if (file.startsWith("scripts/verify/traces/") && file.endsWith(".trace.json")) {
+      relatedFiles.push("scripts/verify/trace-replay-engine.test.mjs");
+      continue;
+    }
+    if (file === "scripts/replay-trace.mjs") {
+      relatedFiles.push(
+        "scripts/cli-options.test.mjs",
+        "scripts/verify/trace-replay-engine.test.mjs",
+      );
+      continue;
+    }
     if (!CODE_OR_TEST_RE.test(file)) continue;
     if (!isExistingFile(file)) {
       deletedCodeFiles.push(file);
-    } else if (!AMBIENT_DTS_RE.test(file) && file !== SELF_HOST_TEST_REL) {
+    } else if (!AMBIENT_DTS_RE.test(file)) {
       relatedFiles.push(file);
     }
   }
 
-  const hasSelfHostSurvivor =
-    normalizedChanged.includes(SELF_HOST_TEST_REL) && isExistingFile(SELF_HOST_TEST_REL);
   const allChangesDeleted =
     normalizedChanged.length > 0 && normalizedChanged.every((file) => !isExistingFile(file));
 
-  if (
-    relatedFiles.length === 0 &&
-    !hasSelfHostSurvivor &&
-    (deletedCodeFiles.length > 0 || allChangesDeleted)
-  ) {
+  if (relatedFiles.length === 0 && (deletedCodeFiles.length > 0 || allChangesDeleted)) {
     const deletedTarget = deletedCodeFiles[0] ?? normalizedChanged[0];
     return {
       normalizedChanged,
@@ -228,7 +215,7 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     normalizedChanged,
     fullSuiteReason: null,
     vitestMode: relatedFiles.length > 0 ? "related" : "none",
-    relatedFiles,
+    relatedFiles: [...new Set(relatedFiles)],
     gateChecks,
   };
 }
@@ -268,35 +255,21 @@ function runNodeScript(relScript, args = []) {
   return res.status ?? 1;
 }
 
-async function runVitestRelated(relatedFiles) {
+function runVitestRelated(relatedFiles) {
   if (relatedFiles.join(" ").length > WIN_MAX_RELATED_ARG_CHARS) {
-    return runNodeScript("scripts/run-vitest.mjs");
+    return runNodeScript("node_modules/vitest/vitest.mjs", ["run"]);
   }
-  return withFullTestLock("vitest:full", () => {
-    const res = spawnSync(
-      process.execPath,
-      [
-        VITEST_CLI,
-        "related",
-        "--run",
-        "--passWithNoTests",
-        "--root",
-        ROOT,
-        ...VITEST_PROJECT_ARGS,
-        ...relatedFiles,
-      ],
-      {
-        cwd: ROOT,
-        stdio: "inherit",
-        env: process.env,
-      },
-    );
-    if (res.error) throw res.error;
-    return res.status ?? 1;
-  });
+  return runNodeScript("node_modules/vitest/vitest.mjs", [
+    "related",
+    "--run",
+    "--passWithNoTests",
+    "--root",
+    ROOT,
+    ...relatedFiles,
+  ]);
 }
 
-async function runCli() {
+function runCli() {
   const parsed = parseCliArgs(process.argv.slice(2));
   if (!parsed.ok) {
     console.error(parsed.error);
@@ -350,10 +323,10 @@ async function runCli() {
   }
 
   if (plan.vitestMode === "all") {
-    const status = runNodeScript("scripts/run-vitest.mjs");
+    const status = runNodeScript("node_modules/vitest/vitest.mjs", ["run"]);
     if (status !== 0) process.exit(status);
   } else if (plan.vitestMode === "related") {
-    const status = await runVitestRelated(plan.relatedFiles);
+    const status = runVitestRelated(plan.relatedFiles);
     if (status !== 0) process.exit(status);
   }
   process.exit(0);
@@ -364,5 +337,5 @@ const isDirectCli =
   path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
 
 if (isDirectCli) {
-  await runCli();
+  runCli();
 }

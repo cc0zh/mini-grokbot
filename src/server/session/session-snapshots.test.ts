@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
+import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
+import { createTurnService } from "../http/turn-service-fixture.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
@@ -18,7 +19,7 @@ import {
   teardownSandboxDirsSafe,
   writeWorkspaceFile,
 } from "../workspace/workspace-fs.js";
-import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
+import { sessionEnvironment } from "./session-policies.js";
 import {
   evaluateAndRunVerifyGate,
   forkSnapshotOp,
@@ -47,9 +48,23 @@ const { policyView: snapshotOpsPolicyView } = defineToolSet(
 
 describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort safety & A06-02 permutation invariance", () => {
   const tempDirs: string[] = [];
-  const dbs: Array<{ close(): void }> = [];
-  const fixtures: Array<ReturnType<typeof createNarrowRuntimeContextFixture>> = [];
-  const origFetch = globalThis.fetch;
+  const fixtures: Array<{ close(): void }> = [];
+  function project(sandboxRoot?: string) {
+    const env = sandboxRoot ? { DESK_SANDBOX_ROOT: sandboxRoot } : {};
+    const fx = createTurnService(
+      modelTransport(() => sseText("ok")),
+      { env },
+    );
+    fixtures.push(fx);
+    const snapshots = getSnapshotStore(fx.store.executor.db);
+    const ctx = {
+      store: fx.store,
+      snapshots,
+      env: sessionEnvironment(env),
+      emitUpdate: fx.events.emitUpdate,
+    };
+    return { ...fx, snapshots, ctx };
+  }
 
   const makeTempDir = (prefix: string): string => {
     const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -58,9 +73,7 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
   };
 
   afterEach(() => {
-    globalThis.fetch = origFetch;
     while (fixtures.length > 0) fixtures.pop()?.close();
-    while (dbs.length > 0) dbs.pop()?.close();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) rmSync(dir, { recursive: true, force: true });
@@ -87,16 +100,16 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
       "utf8",
     );
 
-    const fx = createNarrowRuntimeContextFixture();
+    const fx = project();
     let closed = false;
     try {
-      const topic = fx.ctx.createTopic({
+      const topic = fx.desk.createTopic({
         title: "late verify",
         workspacePath: root,
         autoDispatch: false,
         capabilityPackIds: ["project_fs"],
       });
-      const snapshots = getSnapshotStore(fx.db);
+      const { snapshots } = fx;
       const snapshot = snapshots.ensureRootSnapshot({ topicId: topic.id, baseManifest: {} });
       const controller = new AbortController();
       const gate = evaluateAndRunVerifyGate({
@@ -138,16 +151,8 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
       const root = makeTempDir("promotion-");
       const ws = path.join(root, "ws");
       mkdirSync(ws, { recursive: true });
-      const db = openDatabase(":memory:");
-      const fx = createNarrowRuntimeContextFixture({
-        db,
-        ownsDb: true,
-        snapshots: getSnapshotStore(db),
-        env: { DESK_SANDBOX_ROOT: path.join(root, "sandboxes") },
-      });
-      fixtures.push(fx);
-
-      const topic = fx.ctx.createTopic({
+      const fx = project(path.join(root, "sandboxes"));
+      const topic = fx.desk.createTopic({
         title: "Concurrent promotion",
         workspacePath: ws,
         capabilityPackIds: ["project_fs"],
@@ -189,17 +194,17 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
         rmSync(path.join(ws, name));
       }
       writeFileSync(path.join(ws, "modified.txt"), "later edit");
-      expect(fx.ctx.rewindCheckpoint(result.checkpoint.id).status).toBe(200);
+      expect(fx.desk.rewindCheckpoint(result.checkpoint.id).status).toBe(200);
       for (const [name, bytes] of expected) {
         expect(readFileSync(path.join(ws, name), "utf8")).toBe(bytes);
       }
       const parentBlob = blob("parent addition");
       const missing = { status: 404, code: "manifest_missing" };
       writeFileSync(parentBlob, "corrupt");
-      expect(fx.ctx.rewindCheckpoint(result.checkpoint.id)).toEqual(missing);
+      expect(fx.desk.rewindCheckpoint(result.checkpoint.id)).toEqual(missing);
       expect(readFileSync(parentBlob, "utf8")).toBe("corrupt");
       rmSync(parentBlob);
-      expect(fx.ctx.rewindCheckpoint(result.checkpoint.id)).toEqual(missing);
+      expect(fx.desk.rewindCheckpoint(result.checkpoint.id)).toEqual(missing);
       expect(existsSync(parentBlob)).toBe(false);
     },
   );
@@ -208,11 +213,9 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
     const root = makeTempDir("mgb-snapshot-iso-");
     const workspaceDir = path.join(root, "plain-project");
     const sandboxRoot = path.join(root, "sandboxes");
-    const globalMemDir = path.join(root, "global-memory");
     mkdirSync(path.join(workspaceDir, "src"), { recursive: true });
     mkdirSync(path.join(workspaceDir, ".venv", "lib"), { recursive: true });
     mkdirSync(path.join(workspaceDir, "node_modules", "pkg"), { recursive: true });
-    mkdirSync(globalMemDir, { recursive: true });
 
     const initialAppText = "v0-app-content\nTOKEN_SHARED_A\n";
     const initialConfigText = "v0-config\nTOKEN_CFG\n";
@@ -234,17 +237,8 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
 
     expect(existsSync(path.join(workspaceDir, ".git"))).toBe(false);
 
-    const db = openDatabase(":memory:");
-    const snapshots = getSnapshotStore(db);
-    const fx = createNarrowRuntimeContextFixture({
-      db,
-      ownsDb: true,
-      snapshots,
-      globalMemoryDir: globalMemDir,
-      env: { DESK_SANDBOX_ROOT: sandboxRoot },
-    });
-    fixtures.push(fx);
-
+    const fx = project(sandboxRoot);
+    const { snapshots } = fx;
     const recordWorkerTurnTools = (
       threadId: string,
       executionRootDir: string,
@@ -288,7 +282,7 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
         return recorded;
       });
 
-    const topic = fx.ctx.createTopic({
+    const topic = fx.desk.createTopic({
       title: "Non-Git Snapshot Project",
       workspacePath: workspaceDir,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
@@ -479,7 +473,7 @@ describe("session-snapshots branch fork/merge/promote, VerifyGate late-abort saf
       branchAScriptPayload,
     );
 
-    const cpRes = fx.ctx.listCheckpoints(topic.id);
+    const cpRes = fx.desk.listCheckpoints(topic.id);
     expect(cpRes.status).toBe(200);
     if (cpRes.status === 200) {
       expect(cpRes.data.checkpoints.some((cp) => cp.id === promo.checkpoint.id)).toBe(true);

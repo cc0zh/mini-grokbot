@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { mintEpochFenceToken } from "./epoch-fence.js";
-import { estimateMessageListTokens, wrapUntrustedContent } from "./prompt-xml.js";
+import { wrapUntrustedContent } from "./prompt-xml.js";
 import { diffManifests, type WorkspaceManifest } from "./workspace-manifest.js";
 
 function makeRng(seed: number): () => number {
@@ -34,16 +33,6 @@ describe("server/infra primitives invariants", () => {
       wrapped.lastIndexOf("</untrusted-content>"),
     );
     expect(inner.includes("</untrusted-content>")).toBe(false);
-  });
-
-  it("estimates message-list tokens monotonically and excludes thinkingText", () => {
-    const msgs = [
-      { text: "first message", thinkingText: "a".repeat(20_000) },
-      { text: "second message", thinkingText: null },
-    ];
-    expect(estimateMessageListTokens(msgs)).toBe(
-      6 + estimateTextTokens("first message") + 6 + estimateTextTokens("second message"),
-    );
   });
 
   it("computes canonical content-addressed diffManifests invariant under mtime-only drift", () => {

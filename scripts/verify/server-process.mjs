@@ -5,13 +5,6 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../../", import.meta.url);
 
-export const TEST_LIVE_ENV = Object.freeze({
-  AI_MODE: "live",
-  OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
-  OPENAI_API_KEY: "local-test-key",
-  OPENAI_MODEL: "local-test-model",
-});
-
 export async function startChild(dbPath, accessToken, isolatedModelEnv) {
   // Explicit model fixtures supply AI_MODE=live and OPENAI_* independently of local SDK settings or .env.
   const inherited = isolatedModelEnv

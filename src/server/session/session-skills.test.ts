@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -13,40 +13,24 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
+import {
+  extractLastUserDecoded,
+  modelTransport,
+  readWireMsgText as readMsgText,
+  sseText,
+  sseTools,
+  type WireReq,
+} from "../http/openai-stream-fixture.js";
+import { createTurnService } from "../http/turn-service-fixture.js";
 import { isPathInsideActivatedSkillScripts } from "../infra/exec-argv.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
-import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver } from "./session-driver.js";
 import {
   type DiscoveredSkillMeta,
   expandLeadingSkillsForPrompt,
   SkillPolicy,
   SkillSessionManager,
 } from "./session-skills.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
-
-const SKILL_TEST_TOOL_IDS = new Set([
-  "dispatch_worker",
-  "spawn_subagent",
-  "activate_skill",
-  "todo_write",
-]);
-const { tools, policyView } = defineToolSet(
-  ALL_DEFINED_TOOLS.filter((t) => SKILL_TEST_TOOL_IDS.has(t.descriptor.id)),
-);
-
-import {
-  extractLastUserDecoded,
-  extractLastUserRaw,
-  getCurrentTurnToolMessages,
-  readWireMsgText as readMsgText,
-  sseText,
-  sseTools,
-  type WireReq,
-} from "./driver-test-fixture.js";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -87,9 +71,8 @@ function writeSkillFile(
 }
 
 describe("session-skills subsystem (frontmatter, catalog budget, path isolation & session lifecycle)", () => {
-  const origFetch = globalThis.fetch;
   const tempDirs: string[] = [];
-  const fixtures: Array<ReturnType<typeof createNarrowRuntimeContextFixture>> = [];
+  const fixtures: Array<ReturnType<typeof createTurnService>> = [];
 
   const makeTempDir = (prefix: string): string => {
     const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -98,7 +81,6 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
   };
 
   afterEach(() => {
-    globalThis.fetch = origFetch;
     while (fixtures.length > 0) fixtures.pop()?.close();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
@@ -513,49 +495,6 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     writeSkillFile(repoSkillsDir, "skill-a", "First chained repo skill", "SKILL_A_SECRET_BODY");
     writeSkillFile(repoSkillsDir, "skill-b", "Second chained repo skill", "SKILL_B_SECRET_BODY");
 
-    const skillSessions = new SkillSessionManager({ globalSkillsDir });
-
-    expect(policyView.secretaryToolIds.includes("activate_skill")).toBe(false);
-    expect(policyView.secretaryToolIds.includes("todo_write")).toBe(false);
-
-    const controlPublicSkills = skillSessions.listSessionSkills({
-      plane: "control",
-      workspaceRoot: null,
-    });
-    expect(controlPublicSkills.some((s) => s.name === "global-only" && s.origin === "global")).toBe(
-      true,
-    );
-    expect(
-      controlPublicSkills.some(
-        (s) => s.name === "in-your-own-words" && s.origin === "builtin" && s.manualOnly === true,
-      ),
-    ).toBe(true);
-    expect(
-      controlPublicSkills.some(
-        (s) => s.name === "daily-brief" && s.origin === "builtin" && s.manualOnly === false,
-      ),
-    ).toBe(true);
-    expect(controlPublicSkills.some((s) => s.name === "repo-only")).toBe(false);
-    const controlJson = JSON.stringify(controlPublicSkills);
-    expect(controlJson).not.toContain("skillDir");
-    expect(controlJson).not.toContain("skillFilePath");
-    expect(controlJson).not.toContain(globalSkillsDir);
-
-    const dataPublicSkills = skillSessions.listSessionSkills({
-      plane: "data",
-      workspaceRoot: wsMain,
-    });
-    expect(dataPublicSkills.some((s) => s.name === "repo-only" && s.origin === "repo")).toBe(true);
-    expect(dataPublicSkills.some((s) => s.name === "global-only" && s.origin === "global")).toBe(
-      true,
-    );
-    expect(
-      dataPublicSkills.some(
-        (s) => s.name === "skill-creator" && s.origin === "builtin" && s.manualOnly === true,
-      ),
-    ).toBe(true);
-    expect(JSON.stringify(dataPublicSkills)).not.toContain("skillFilePath");
-
     let secretaryWireTools: string[] = [];
     let secretarySlashTail = "";
     let coworkerWireTools: string[] = [];
@@ -582,263 +521,201 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     let reusedWorkerId = "";
     let todoWorkerId = "";
 
-    const host = "skill-sessions-openai.local";
-    const env: NodeJS.ProcessEnv = {
-      AI_MODE: "live",
-      OPENAI_BASE_URL: `http://${host}/v1`,
-      OPENAI_API_KEY: "skill-key",
-      OPENAI_MODEL: "skill-sessions-model",
-      DESK_SANDBOX_ROOT: path.join(root, "sandboxes"),
-      DESK_LLM_STREAM_MAX_RETRIES: "0",
-      DESK_LLM_RETRY_BASE_MS: "0",
-    };
+    const llmFetch = modelTransport(
+      ({ body: req, messages: msgs, secretary, results: toolMsgs, user: lastRaw }) => {
+        const fullWireText = msgs.map(readMsgText).join("\n");
+        const lastDecoded = extractLastUserDecoded(msgs);
+        const pos2Xml = readMsgText(msgs[1]);
 
-    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
-
-    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
-      const rawUrl =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (new URL(rawUrl).hostname !== host) return origFetch(input, init);
-
-      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : {}));
-      const sessionHdr = headers.get("x-magpie-session") ?? "";
-      const bodyStr =
-        typeof init?.body === "string"
-          ? init.body
-          : init?.body instanceof Uint8Array
-            ? new TextDecoder().decode(init.body)
-            : input instanceof Request
-              ? await input.clone().text()
-              : "";
-      const req = (bodyStr ? JSON.parse(bodyStr) : {}) as WireReq;
-      const msgs = req.messages ?? [];
-      const fullWireText = msgs.map(readMsgText).join("\n");
-      const toolMsgs = getCurrentTurnToolMessages(msgs);
-      const lastRaw = extractLastUserRaw(msgs);
-      const lastDecoded = extractLastUserDecoded(msgs);
-      const pos2Xml = readMsgText(msgs[1]);
-
-      if (sessionHdr === "desk:secretary") {
-        secretaryWireTools = getToolNames(req);
-        if (lastDecoded.includes("SEC_DISPATCH_WITH_SKILLS")) {
-          secretarySlashTail = lastRaw;
-          return toolMsgs.length === 0
-            ? sseTools([
-                {
-                  name: "dispatch_worker",
-                  args: {
-                    topicId: scopingTopicId,
-                    brief: "带技能派发专员",
-                    prompt: "WORKER_DISPATCHED_GLOBAL_SCOPING",
-                    skills: ["global-extra"],
+        if (secretary) {
+          secretaryWireTools = getToolNames(req);
+          if (lastDecoded.includes("SEC_DISPATCH_WITH_SKILLS")) {
+            secretarySlashTail = lastRaw;
+            return toolMsgs.length === 0
+              ? sseTools([
+                  {
+                    name: "dispatch_worker",
+                    args: {
+                      topicId: scopingTopicId,
+                      brief: "带技能派发专员",
+                      prompt: "WORKER_DISPATCHED_GLOBAL_SCOPING",
+                      skills: ["global-extra"],
+                    },
                   },
-                },
-              ])
-            : sseText("已派发带技能组合的驻场同事。");
-        }
-        if (lastDecoded.includes("SEC_REUSE_WORKER_ADD_GLOBAL")) {
-          return toolMsgs.length === 0
-            ? sseTools([
-                {
-                  name: "dispatch_worker",
-                  args: {
-                    topicId: mainTopicId,
-                    workerSessionId: reusedWorkerId,
-                    brief: "复用同事增量挂载技能",
-                    prompt: "REUSED_TURN_2_ACTIVATE_DAG_A",
-                    skills: ["global-dag-a"],
+                ])
+              : sseText("已派发带技能组合的驻场同事。");
+          }
+          if (lastDecoded.includes("SEC_REUSE_WORKER_ADD_GLOBAL")) {
+            return toolMsgs.length === 0
+              ? sseTools([
+                  {
+                    name: "dispatch_worker",
+                    args: {
+                      topicId: mainTopicId,
+                      workerSessionId: reusedWorkerId,
+                      brief: "复用同事增量挂载技能",
+                      prompt: "REUSED_TURN_2_ACTIVATE_DAG_A",
+                      skills: ["global-dag-a"],
+                    },
                   },
-                },
-              ])
-            : sseText("已向原驻场同事增量授权 global-dag-a。");
+                ])
+              : sseText("已向原驻场同事增量授权 global-dag-a。");
+          }
+          return sseText("秘书收到回传动态。");
         }
-        return sseText("秘书收到回传动态。");
-      }
 
-      if (lastDecoded.includes("FREEZE_TURN_1")) {
-        coworkerWireTools = getToolNames(req);
-        freezePos2Hashes.push(sha256Hex(pos2Xml));
-        return sseText("首轮前缀已冻结。");
-      }
-      if (lastDecoded.includes("执行热加载核查")) {
-        freezePos2Hashes.push(sha256Hex(pos2Xml));
-        hotSlashTurnTail = lastRaw;
-        return sseText("热新增技能已在尾部展开。");
-      }
-      if (lastDecoded.includes("请完成双技能核查")) {
-        chainedTurnPos2 = pos2Xml;
-        chainedTurnTail = lastRaw;
-        return sseText("双技能瞬态展开完毕。");
-      }
-      if (lastDecoded.includes("FOLLOWUP_AFTER_CHAINED")) {
-        postChainedAllWireText = fullWireText;
-        return sseText("次轮不重放瞬态技能正文。");
-      }
-      if (lastDecoded.includes("WORKER_DISPATCHED_GLOBAL_SCOPING")) {
-        dispatchedGlobalPos2 = pos2Xml;
-        return sseText("已核对派发技能目录范围。");
-      }
-      if (lastDecoded.includes("REUSED_TURN_1_BASE")) {
-        reusePos2Hashes.push(sha256Hex(pos2Xml));
-        return sseText("复用会话第 1 轮完成。");
-      }
-      if (lastDecoded.includes("REUSED_TURN_2_ACTIVATE_DAG_A")) {
-        if (toolMsgs.length === 0) {
+        if (lastDecoded.includes("FREEZE_TURN_1")) {
+          coworkerWireTools = getToolNames(req);
+          freezePos2Hashes.push(sha256Hex(pos2Xml));
+          return sseText("首轮前缀已冻结。");
+        }
+        if (lastDecoded.includes("执行热加载核查")) {
+          freezePos2Hashes.push(sha256Hex(pos2Xml));
+          hotSlashTurnTail = lastRaw;
+          return sseText("热新增技能已在尾部展开。");
+        }
+        if (lastDecoded.includes("请完成双技能核查")) {
+          chainedTurnPos2 = pos2Xml;
+          chainedTurnTail = lastRaw;
+          return sseText("双技能瞬态展开完毕。");
+        }
+        if (lastDecoded.includes("FOLLOWUP_AFTER_CHAINED")) {
+          postChainedAllWireText = fullWireText;
+          return sseText("次轮不重放瞬态技能正文。");
+        }
+        if (lastDecoded.includes("WORKER_DISPATCHED_GLOBAL_SCOPING")) {
+          dispatchedGlobalPos2 = pos2Xml;
+          return sseText("已核对派发技能目录范围。");
+        }
+        if (lastDecoded.includes("REUSED_TURN_1_BASE")) {
           reusePos2Hashes.push(sha256Hex(pos2Xml));
-          reuseTurn2Tail = lastRaw;
-          return sseTools([{ name: "activate_skill", args: { name: "global-dag-a" } }]);
+          return sseText("复用会话第 1 轮完成。");
         }
-        reuseTurn2ActivateRes = JSON.parse(readMsgText(toolMsgs[0])) as Record<string, unknown>;
-        return sseText("复用会话第 2 轮已激活增量技能。");
-      }
-      if (lastDecoded.includes("REUSED_TURN_3_DIRECT_SLASH")) {
-        reusePos2Hashes.push(sha256Hex(pos2Xml));
-        reuseTurn3Tail = lastRaw;
-        return sseText("复用会话第 3 轮尾部斜杠挂载完成。");
-      }
-      if (lastDecoded.includes("REUSED_TURN_4_SPAWN_INHERIT")) {
-        return toolMsgs.length === 0
-          ? sseTools([
-              {
-                name: "spawn_subagent",
-                args: {
-                  agentType: "scout",
-                  brief: "核查子代理继承技能",
-                  prompt: "SUBAGENT_INHERIT_PROBE",
+        if (lastDecoded.includes("REUSED_TURN_2_ACTIVATE_DAG_A")) {
+          if (toolMsgs.length === 0) {
+            reusePos2Hashes.push(sha256Hex(pos2Xml));
+            reuseTurn2Tail = lastRaw;
+            return sseTools([{ name: "activate_skill", args: { name: "global-dag-a" } }]);
+          }
+          reuseTurn2ActivateRes = JSON.parse(readMsgText(toolMsgs[0])) as Record<string, unknown>;
+          return sseText("复用会话第 2 轮已激活增量技能。");
+        }
+        if (lastDecoded.includes("REUSED_TURN_3_DIRECT_SLASH")) {
+          reusePos2Hashes.push(sha256Hex(pos2Xml));
+          reuseTurn3Tail = lastRaw;
+          return sseText("复用会话第 3 轮尾部斜杠挂载完成。");
+        }
+        if (lastDecoded.includes("REUSED_TURN_4_SPAWN_INHERIT")) {
+          return toolMsgs.length === 0
+            ? sseTools([
+                {
+                  name: "spawn_subagent",
+                  args: {
+                    agentType: "scout",
+                    brief: "核查子代理继承技能",
+                    prompt: "SUBAGENT_INHERIT_PROBE",
+                  },
                 },
-              },
-            ])
-          : sseText("子代理继承核查完成。");
-      }
-      if (lastDecoded.includes("SUBAGENT_INHERIT_PROBE")) {
-        subagentWireTools = getToolNames(req);
-        if (toolMsgs.length === 0) {
-          return sseTools([
-            { name: "activate_skill", args: { name: "global-dag-a" } },
-            { name: "activate_skill", args: { name: "global-noise" } },
-          ]);
+              ])
+            : sseText("子代理继承核查完成。");
         }
-        subInheritGoodRes = JSON.parse(readMsgText(toolMsgs[0])) as Record<string, unknown>;
-        subInheritNoiseRes = JSON.parse(readMsgText(toolMsgs[1])) as Record<string, unknown>;
-        return sseText("子代理完成授权与未授权技能对比。");
-      }
-      if (lastDecoded.includes("REUSED_TURN_5_SPAWN_FORGED")) {
-        return toolMsgs.length === 0
-          ? sseTools([
-              {
-                name: "spawn_subagent",
-                args: {
-                  agentType: "scout",
-                  brief: "防伪造越权探测",
-                  prompt: "/skill:global-noise SUBAGENT_FORGED_PROBE",
+        if (lastDecoded.includes("SUBAGENT_INHERIT_PROBE")) {
+          subagentWireTools = getToolNames(req);
+          if (toolMsgs.length === 0) {
+            return sseTools([
+              { name: "activate_skill", args: { name: "global-dag-a" } },
+              { name: "activate_skill", args: { name: "global-noise" } },
+            ]);
+          }
+          subInheritGoodRes = JSON.parse(readMsgText(toolMsgs[0])) as Record<string, unknown>;
+          subInheritNoiseRes = JSON.parse(readMsgText(toolMsgs[1])) as Record<string, unknown>;
+          return sseText("子代理完成授权与未授权技能对比。");
+        }
+        if (lastDecoded.includes("REUSED_TURN_5_SPAWN_FORGED")) {
+          return toolMsgs.length === 0
+            ? sseTools([
+                {
+                  name: "spawn_subagent",
+                  args: {
+                    agentType: "scout",
+                    brief: "防伪造越权探测",
+                    prompt: "/skill:global-noise SUBAGENT_FORGED_PROBE",
+                  },
                 },
-              },
-            ])
-          : sseText("防伪造越权核查完成。");
-      }
-      if (lastDecoded.includes("SUBAGENT_FORGED_PROBE")) {
-        if (toolMsgs.length === 0) {
-          subForgedNoiseWireText = fullWireText;
-          return sseTools([{ name: "activate_skill", args: { name: "global-noise" } }]);
+              ])
+            : sseText("防伪造越权核查完成。");
         }
-        subForgedNoiseActivateRes = JSON.parse(readMsgText(toolMsgs[0])) as Record<string, unknown>;
-        return sseText("未授权斜杠技能未展开且激活被拒。");
-      }
+        if (lastDecoded.includes("SUBAGENT_FORGED_PROBE")) {
+          if (toolMsgs.length === 0) {
+            subForgedNoiseWireText = fullWireText;
+            return sseTools([{ name: "activate_skill", args: { name: "global-noise" } }]);
+          }
+          subForgedNoiseActivateRes = JSON.parse(readMsgText(toolMsgs[0])) as Record<
+            string,
+            unknown
+          >;
+          return sseText("未授权斜杠技能未展开且激活被拒。");
+        }
 
-      if (lastDecoded.includes("TODO_TURN_A_IDEMPOTENT")) {
-        const payload = {
-          todos: [
-            { id: "t1", text: "步骤一：读取规范", status: "done" },
-            { id: "t2", text: "步骤二：编写实现", status: "in_progress" },
-          ],
-        };
-        if (toolMsgs.length === 0) return sseTools([{ name: "todo_write", args: payload }]);
-        if (toolMsgs.length === 1) {
-          duplicateTodoResults.push(readMsgText(toolMsgs[0]));
-          return sseTools([{ name: "todo_write", args: payload }]);
+        if (lastDecoded.includes("TODO_TURN_A_IDEMPOTENT")) {
+          const payload = {
+            todos: [
+              { id: "t1", text: "步骤一：读取规范", status: "done" },
+              { id: "t2", text: "步骤二：编写实现", status: "in_progress" },
+            ],
+          };
+          if (toolMsgs.length === 0) return sseTools([{ name: "todo_write", args: payload }]);
+          if (toolMsgs.length === 1) {
+            duplicateTodoResults.push(readMsgText(toolMsgs[0]));
+            return sseTools([{ name: "todo_write", args: payload }]);
+          }
+          duplicateTodoResults.push(readMsgText(toolMsgs[1]));
+          return sseText("首轮残留进行中待办已保存。");
         }
-        duplicateTodoResults.push(readMsgText(toolMsgs[1]));
-        return sseText("首轮残留进行中待办已保存。");
-      }
-      if (lastDecoded.includes("TODO_TURN_B_ALL_DONE")) {
-        return toolMsgs.length === 0
-          ? sseTools([
+        if (lastDecoded.includes("TODO_TURN_B_ALL_DONE")) {
+          return toolMsgs.length === 0
+            ? sseTools([
+                {
+                  name: "todo_write",
+                  args: {
+                    todos: [
+                      { id: "t1", text: "步骤一：读取规范", status: "done" },
+                      { id: "t2", text: "步骤二：编写实现", status: "completed" },
+                    ],
+                  },
+                },
+              ])
+            : sseText("全部待办已完成。");
+        }
+        if (lastDecoded.includes("TODO_TURN_C_SEED_STALE")) {
+          if (toolMsgs.length === 0) {
+            todosObservedAtTurnCStart = fx.store.tasks.get(todoWorkerId)?.todos ?? [];
+            return sseTools([
               {
                 name: "todo_write",
                 args: {
-                  todos: [
-                    { id: "t1", text: "步骤一：读取规范", status: "done" },
-                    { id: "t2", text: "步骤二：编写实现", status: "completed" },
-                  ],
+                  todos: [{ id: "t1", text: "旧任务残留进行中", status: "in_progress" }],
                 },
               },
-            ])
-          : sseText("全部待办已完成。");
-      }
-      if (lastDecoded.includes("TODO_TURN_C_SEED_STALE")) {
-        if (toolMsgs.length === 0) {
-          todosObservedAtTurnCStart = fx.store.tasks.get(todoWorkerId)?.todos ?? [];
-          return sseTools([
-            {
-              name: "todo_write",
-              args: {
-                todos: [{ id: "t1", text: "旧任务残留进行中", status: "in_progress" }],
-              },
-            },
-          ]);
+            ]);
+          }
+          return sseText("写下待清理残留待办。");
         }
-        return sseText("写下待清理残留待办。");
-      }
-      if (lastDecoded.includes("TODO_TURN_D_NO_TODO_CALL")) {
-        return sseText("本轮未调用 todo_write 正常完结。");
-      }
-      return sseText("ok");
-    };
-
-    const driver = createAgentTurnDriver({
-      env,
-      capabilityRegistry: createTopicCapabilityRegistry(
-        (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        policyView,
-      ),
-      tools,
-    });
-    fx = createNarrowRuntimeContextFixture({
-      driver,
-      env,
-      skillSessions,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
-        engine.spawnDelegatedTurn(wid, task, owner, opts),
-      onTurnSettled: async (threadId, status) => {
-        await fx.ctx.settleSubagentTurn(threadId, status);
+        if (lastDecoded.includes("TODO_TURN_D_NO_TODO_CALL")) {
+          return sseText("本轮未调用 todo_write 正常完结。");
+        }
+        return sseText("ok");
       },
+    );
+    const fx = createTurnService(llmFetch, {
+      globalSkillsDir,
+      builtinSkillsDir: path.resolve("skills"),
+      env: { DESK_SANDBOX_ROOT: path.join(root, "sandboxes") },
     });
     fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
+    const waitThreadIdle = (threadId: string) => fx.wait(() => !fx.store.getActiveRunId(threadId));
 
-    const waitForPredicate = async (predicate: () => boolean): Promise<void> => {
-      if (predicate()) return;
-      const ac = new AbortController();
-      const cursor = fx.events.cursor();
-      try {
-        for await (const _evt of fx.events.follow(cursor, ac.signal)) {
-          if (predicate()) {
-            ac.abort();
-            return;
-          }
-        }
-      } finally {
-        ac.abort();
-      }
-    };
-    const waitThreadIdle = (threadId: string) =>
-      waitForPredicate(() =>
-        fx.store.transaction(() => fx.store.getActiveRunId(threadId) === null, "BEGIN"),
-      );
-
-    const mainTopic = fx.ctx.createTopic({
+    const mainTopic = fx.desk.createTopic({
       title: "Skills & Todo Topic",
       workspacePath: wsMain,
       autoDispatch: true,
@@ -851,8 +728,39 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       topicId: mainTopic.id,
       name: "FreezeWorker",
     });
-    await engine.sendMessage(freezeWorker.id, {
-      submissionId: randomUUID(),
+    const controlPublicSkills = (await fx.session("secretary")).availableSkills;
+    expect(controlPublicSkills.some((s) => s.name === "global-only" && s.origin === "global")).toBe(
+      true,
+    );
+    expect(
+      controlPublicSkills.some(
+        (s) => s.name === "in-your-own-words" && s.origin === "builtin" && s.manualOnly === true,
+      ),
+    ).toBe(true);
+    expect(
+      controlPublicSkills.some(
+        (s) => s.name === "daily-brief" && s.origin === "builtin" && s.manualOnly === false,
+      ),
+    ).toBe(true);
+    expect(controlPublicSkills.some((s) => s.name === "repo-only")).toBe(false);
+    const controlJson = JSON.stringify(controlPublicSkills);
+    expect(controlJson).not.toContain("skillDir");
+    expect(controlJson).not.toContain("skillFilePath");
+    expect(controlJson).not.toContain(globalSkillsDir);
+
+    const dataPublicSkills = (await fx.session(freezeWorker.id)).availableSkills;
+    expect(dataPublicSkills.some((s) => s.name === "repo-only" && s.origin === "repo")).toBe(true);
+    expect(dataPublicSkills.some((s) => s.name === "global-only" && s.origin === "global")).toBe(
+      true,
+    );
+    expect(
+      dataPublicSkills.some(
+        (s) => s.name === "skill-creator" && s.origin === "builtin" && s.manualOnly === true,
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(dataPublicSkills)).not.toContain("skillFilePath");
+
+    await fx.send(freezeWorker.id, {
       text: "FREEZE_TURN_1",
     });
     await waitThreadIdle(freezeWorker.id);
@@ -868,13 +776,10 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     utimesSync(repoSkillsDir, future, future);
 
     expect(
-      skillSessions
-        .listSessionSkills({ plane: "data", workspaceRoot: wsMain })
-        .some((s) => s.name === "hot-added-skill"),
+      (await fx.session(freezeWorker.id)).availableSkills.some((s) => s.name === "hot-added-skill"),
     ).toBe(true);
 
-    await engine.sendMessage(freezeWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(freezeWorker.id, {
       text: "/skill:hot-added-skill 执行热加载核查",
     });
     await waitThreadIdle(freezeWorker.id);
@@ -889,8 +794,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       name: "ChainWorker",
     });
     const rawChainInput = "/skill:skill-a /skill:skill-b 请完成双技能核查";
-    await engine.sendMessage(chainWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(chainWorker.id, {
       text: rawChainInput,
     });
     await waitThreadIdle(chainWorker.id);
@@ -913,8 +817,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       rawChainInput,
     );
 
-    await engine.sendMessage(chainWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(chainWorker.id, {
       text: "FOLLOWUP_AFTER_CHAINED",
     });
     await waitThreadIdle(chainWorker.id);
@@ -922,19 +825,18 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     expect(postChainedAllWireText).not.toContain("SKILL_B_SECRET_BODY");
 
     // Secretary /skill:global-only + dispatch_worker(skills: ["global-extra"]) scoping
-    const scopingTopic = fx.ctx.createTopic({
+    const scopingTopic = fx.desk.createTopic({
       title: "Dispatched Global Skill Scoping Topic",
       workspacePath: wsMain,
       autoDispatch: true,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
     scopingTopicId = scopingTopic.id;
-    await engine.sendMessage("secretary", {
-      submissionId: randomUUID(),
+    await fx.send("secretary", {
       topicId: scopingTopic.id,
       text: "/skill:global-only SEC_DISPATCH_WITH_SKILLS",
     });
-    await waitForPredicate(
+    await fx.wait(
       () =>
         dispatchedGlobalPos2.length > 0 &&
         fx.store.getActiveRunId("secretary") === null &&
@@ -956,19 +858,17 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       name: "ReusedCoworker",
     });
     reusedWorkerId = reusedWorker.id;
-    await engine.sendMessage(reusedWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(reusedWorker.id, {
       text: "REUSED_TURN_1_BASE",
     });
     await waitThreadIdle(reusedWorker.id);
     expect(reusePos2Hashes).toHaveLength(1);
 
-    await engine.sendMessage("secretary", {
-      submissionId: randomUUID(),
+    await fx.send("secretary", {
       topicId: mainTopic.id,
       text: "SEC_REUSE_WORKER_ADD_GLOBAL",
     });
-    await waitForPredicate(
+    await fx.wait(
       () =>
         reuseTurn2ActivateRes !== null &&
         fx.store.getActiveRunId("secretary") === null &&
@@ -979,8 +879,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     expect(reuseTurn2Tail).toContain('name="global-dag-a"');
     expect((reuseTurn2ActivateRes as Record<string, unknown> | null)?.ok).toBe(true);
 
-    await engine.sendMessage(reusedWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(reusedWorker.id, {
       text: "/skill:global-extra REUSED_TURN_3_DIRECT_SLASH",
     });
     await waitThreadIdle(reusedWorker.id);
@@ -989,8 +888,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
     expect(reuseTurn3Tail).toContain('<skill name="global-extra" origin="global">');
     expect(reuseTurn3Tail).toContain("GLOBAL_EXTRA_BODY");
 
-    await engine.sendMessage(reusedWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(reusedWorker.id, {
       text: "REUSED_TURN_4_SPAWN_INHERIT",
     });
     await waitThreadIdle(reusedWorker.id);
@@ -1002,8 +900,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       code: "skill_not_found",
     });
 
-    await engine.sendMessage(reusedWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(reusedWorker.id, {
       text: "REUSED_TURN_5_SPAWN_FORGED",
     });
     await waitThreadIdle(reusedWorker.id);
@@ -1020,8 +917,7 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       name: "TodoLifecycleWorker",
     });
     todoWorkerId = todoWorker.id;
-    await engine.sendMessage(todoWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(todoWorker.id, {
       text: "TODO_TURN_A_IDEMPOTENT",
     });
     await waitThreadIdle(todoWorker.id);
@@ -1033,23 +929,20 @@ describe("session-skills subsystem (frontmatter, catalog budget, path isolation 
       "in_progress",
     ]);
 
-    await engine.sendMessage(todoWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(todoWorker.id, {
       text: "TODO_TURN_B_ALL_DONE",
     });
     await waitThreadIdle(todoWorker.id);
     expect(fx.store.tasks.get(todoWorker.id)?.todos?.every((t) => t.status === "done")).toBe(true);
 
-    await engine.sendMessage(todoWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(todoWorker.id, {
       text: "TODO_TURN_C_SEED_STALE",
     });
     await waitThreadIdle(todoWorker.id);
     expect(todosObservedAtTurnCStart).toEqual([]);
     expect(fx.store.tasks.get(todoWorker.id)?.todos).toHaveLength(1);
 
-    await engine.sendMessage(todoWorker.id, {
-      submissionId: randomUUID(),
+    await fx.send(todoWorker.id, {
       text: "TODO_TURN_D_NO_TODO_CALL",
     });
     await waitThreadIdle(todoWorker.id);

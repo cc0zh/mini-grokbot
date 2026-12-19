@@ -19,7 +19,7 @@ import {
 } from "../infra/sql-primitives.js";
 import type { SqliteExecutorTarget } from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
-import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
+import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import {
   inspectWorkspaceMemoryFileState,
@@ -1335,15 +1335,10 @@ function advanceWatermarkPastBatch(
 type MemoryCompactionRunner = {
   start(): void;
   stop(): void;
-  onMainlineTurnFinishedSync(threadId: string): void;
-  scheduleTopicIdleCheck(topicId: string, delayMs?: number): void;
-  sweepEligibleTopics(): void;
-  drainInFlight(): Promise<void>;
   compactTopic(
     topicId: string,
     options?: {
       readonly force?: boolean;
-      readonly candidates?: readonly MemoryCompactionCandidateInput[];
     },
   ): Promise<TopicCompactionOutcome>;
   rollbackBatch(batchId: string): RollbackCompactionBatchResult;
@@ -1377,6 +1372,7 @@ export function createMemoryCompactionRunner(
   },
   options: {
     readonly idleDebounceMs: number;
+    readonly clock?: Clock | undefined;
     readonly pollIntervalMs: number;
   },
 ): MemoryCompactionRunner {
@@ -1385,37 +1381,14 @@ export function createMemoryCompactionRunner(
   const db = memory.executor.db;
   const mirrorDeps = { store, globalMemoryDir };
 
+  const clock = options.clock ?? systemClock;
   let pollTimer: UnrefTimer | null = null;
   let unsubscribeEvents: (() => void) | null = null;
   const idleTimers = new Map<string, UnrefTimer>();
-  const activeTopicLocks = new Map<
-    string,
-    {
-      readonly controller: AbortController;
-      readonly promise: Promise<TopicCompactionOutcome>;
-    }
-  >();
+  const activeTopicLocks = new Map<string, AbortController>();
   let closed = false;
 
   const isStopped = () => closed || isClosed();
-
-  const sleepBackoff = (ms: number, signal: AbortSignal): Promise<boolean> => {
-    if (isStopped() || signal.aborted) return Promise.resolve(false);
-    return new Promise<boolean>((resolve) => {
-      const onAbort = () => {
-        timer.clear();
-        resolve(false);
-      };
-      const timer = startUnrefTimer(
-        () => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(!isStopped() && !signal.aborted);
-        },
-        Math.max(1, ms),
-      );
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-  };
 
   const prepareCompactionInput = (
     topicId: string,
@@ -1514,7 +1487,6 @@ export function createMemoryCompactionRunner(
   const resolveRawCandidates = async (
     prepared: PreparedTopicCompaction,
     signal: AbortSignal,
-    overrideCandidates?: readonly MemoryCompactionCandidateInput[],
   ): Promise<
     | {
         readonly kind: "ok";
@@ -1528,9 +1500,6 @@ export function createMemoryCompactionRunner(
       }
     | { readonly kind: "abort"; readonly outcome: TopicCompactionOutcome }
   > => {
-    if (overrideCandidates !== undefined) {
-      return { kind: "ok", candidates: overrideCandidates };
-    }
     if (prepared.turns.length === 0 && prepared.dirtyFiles.every((df) => !df.exists)) {
       return { kind: "ok", candidates: [] };
     }
@@ -1570,8 +1539,8 @@ export function createMemoryCompactionRunner(
           };
         }
         transientRetries += 1;
-        const okWait = await sleepBackoff(baseBackoffMs * 2 ** (transientRetries - 1), signal);
-        if (!okWait) {
+        const ms = Math.max(1, baseBackoffMs * 2 ** (transientRetries - 1));
+        if (isStopped() || !(await clock.sleep(ms, signal)) || isStopped()) {
           return {
             kind: "abort",
             outcome: { executed: false, reason: "coordinator_closed" },
@@ -1640,7 +1609,6 @@ export function createMemoryCompactionRunner(
     signal: AbortSignal,
     compactOpts?: {
       readonly force?: boolean;
-      readonly candidates?: readonly MemoryCompactionCandidateInput[];
     },
   ): Promise<TopicCompactionOutcome> => {
     const prep = prepareCompactionInput(topicId, Boolean(compactOpts?.force));
@@ -1649,7 +1617,7 @@ export function createMemoryCompactionRunner(
       return { executed: false, reason: "coordinator_closed" };
     }
 
-    const distilled = await resolveRawCandidates(prep.prepared, signal, compactOpts?.candidates);
+    const distilled = await resolveRawCandidates(prep.prepared, signal);
     if (distilled.kind === "abort") return distilled.outcome;
     if (isStopped() || signal.aborted) {
       return { executed: false, reason: "coordinator_closed" };
@@ -1765,18 +1733,18 @@ export function createMemoryCompactionRunner(
     const controller = new AbortController();
     const promise = executeLockedCompaction(topicId, controller.signal, compactOpts).finally(() => {
       const cur = activeTopicLocks.get(topicId);
-      if (cur?.controller === controller) {
+      if (cur === controller) {
         activeTopicLocks.delete(topicId);
       }
     });
-    activeTopicLocks.set(topicId, { controller, promise });
+    activeTopicLocks.set(topicId, controller);
     return promise;
   };
 
   const scheduleTopicIdleCheck = (topicId: string, delayMs = options.idleDebounceMs): void => {
     if (isStopped()) return;
     idleTimers.get(topicId)?.clear();
-    const handle = startUnrefTimer(
+    const handle = clock.timer(
       () => {
         idleTimers.delete(topicId);
         if (isStopped()) return;
@@ -1843,7 +1811,7 @@ export function createMemoryCompactionRunner(
           onMainlineTurnFinishedSync(frame.data.threadId);
         }
       });
-      pollTimer = startUnrefInterval(sweepEligibleTopics, options.pollIntervalMs);
+      pollTimer = clock.interval(sweepEligibleTopics, options.pollIntervalMs);
     },
     stop() {
       closed = true;
@@ -1859,19 +1827,10 @@ export function createMemoryCompactionRunner(
         timer.clear();
       }
       idleTimers.clear();
-      for (const { controller } of activeTopicLocks.values()) {
+      for (const controller of activeTopicLocks.values()) {
         controller.abort(new Error("memory_compactor_stopped"));
       }
       activeTopicLocks.clear();
-    },
-    onMainlineTurnFinishedSync,
-    scheduleTopicIdleCheck,
-    sweepEligibleTopics,
-    async drainInFlight() {
-      const pending = [...activeTopicLocks.values()].map((entry) => entry.promise);
-      if (pending.length > 0) {
-        await Promise.allSettled(pending);
-      }
     },
     compactTopic,
     rollbackBatch(batchId: string): RollbackCompactionBatchResult {

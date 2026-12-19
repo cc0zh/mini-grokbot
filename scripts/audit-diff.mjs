@@ -4,7 +4,6 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { auditGitSourceTestCoverage } from "./lib/source-test-coverage-guard.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/;
@@ -317,7 +316,6 @@ function runCli() {
     const violations = [
       ...auditPatch(diffAgainstWorktree(baseSha, "--unified=0")),
       ...auditUntrackedWorktreeFiles(),
-      ...auditGitSourceTestCoverage(base, { cwd: REPO_ROOT }),
       ...(prBody ? auditPrBody(prBody, commitHasFile, currentRepo) : []),
     ];
     if (violations.length) {

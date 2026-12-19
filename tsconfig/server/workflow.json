@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.server.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "../../.mgb-tmp/tsconfig.server.workflow.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./session.json"
+    }
+  ],
+  "include": ["../../src/server/workflow/**/*.ts"]
+}

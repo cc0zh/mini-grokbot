@@ -1,12 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { deskActions } from "../../shared/http.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
+import { createTurnService } from "../http/turn-service-fixture.js";
 import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import {
   bindSecretaryTools,
@@ -14,13 +15,6 @@ import {
   createTopicCapabilityRegistry,
   defineToolSet,
 } from "../tools/tool-core.js";
-import { getSnapshotStore } from "../workspace/snapshots.js";
-import { makeCompletedTurnResult } from "./driver-test-fixture.js";
-import {
-  createNarrowRuntimeContextFixture as createBaseFixture,
-  type NarrowRuntimeFixtureOptions,
-} from "./narrow-runtime-fixture.js";
-import { createAgentTurnDriver } from "./session-driver.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -30,8 +24,7 @@ import {
   SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./session-prompts.js";
-import { createSessionTurnEngine } from "./session-turn-engine.js";
-import type { AgentTurnDriver, DeskSituationSnapshot } from "./session-types.js";
+import type { DeskSituationSnapshot } from "./session-types.js";
 
 function pickPromptTools(ids: readonly string[]) {
   const idSet = new Set(ids);
@@ -55,35 +48,13 @@ const { tools: promptTools, policyView: promptPolicyView } = defineToolSet(
   ]),
 );
 
-const { tools: replayTools, policyView: replayPolicyView } = defineToolSet(
-  pickPromptTools([
-    "dispatch_worker",
-    "inspect_receipt",
-    "list_topics",
-    "read_project_file",
-    "write_project_file",
-    "run_project_script",
-  ]),
-);
-
-function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
-  const ownsDb = options.ownsDb ?? !options.db;
-  const db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
-  return createBaseFixture({
-    ...options,
-    db,
-    ownsDb,
-    snapshots: options.snapshots ?? getSnapshotStore(db),
-  });
-}
-
 import {
+  modelTransport,
   readWireMsgText as readMsgText,
   sseText as sseTextResponse,
   sseTools as sseToolCallsResponse,
-  type WireReq as WireBody,
-  type WireMsg as WireMessage,
-} from "./driver-test-fixture.js";
+  type WireMessage,
+} from "../http/openai-stream-fixture.js";
 
 function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string): void {
   let prev: string | null = null;
@@ -117,34 +88,9 @@ function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string):
   expect(wireMsgs.at(-1)?.role, `${label}: initial turn request must end on user`).toBe("user");
 }
 
-async function waitForThreadIdle(
-  fx: ReturnType<typeof createNarrowRuntimeContextFixture>,
-  threadId: string,
-): Promise<void> {
-  const isIdle = () =>
-    fx.store.transaction(() => {
-      const activeRun = fx.store.getActiveRunId(threadId);
-      const worker = fx.store.getWorkerSession(threadId);
-      return activeRun === null && worker?.workerState !== "running";
-    }, "BEGIN");
-  if (isIdle()) return;
-  const ac = new AbortController();
-  const cursor = fx.events.cursor();
-  try {
-    for await (const _evt of fx.events.follow(cursor, ac.signal)) {
-      if (isIdle()) {
-        ac.abort();
-        return;
-      }
-    }
-  } finally {
-    ac.abort();
-  }
-}
-
 describe("session-prompts prefix immutability, telemetry, orphan receipt replay & rolling handoff", () => {
   const tempDirs: string[] = [];
-  const fixtures: Array<ReturnType<typeof createNarrowRuntimeContextFixture>> = [];
+  const fixtures: Array<ReturnType<typeof createTurnService>> = [];
 
   afterEach(() => {
     while (fixtures.length > 0) fixtures.pop()?.close();
@@ -444,16 +390,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       "utf8",
     );
 
-    const host = "w4-inproc-openai.local";
-    const env: NodeJS.ProcessEnv = {
-      AI_MODE: "live",
-      OPENAI_BASE_URL: `http://${host}/v1`,
-      OPENAI_API_KEY: "w4-fixture-key",
-      OPENAI_MODEL: "w4-replay-model",
-      DESK_LLM_STREAM_MAX_RETRIES: "0",
-      DESK_LLM_RETRY_BASE_MS: "0",
-    };
-
     const workerSystemPromptHashes = new Set<string>();
     const w4State = {
       rateLimitAttempt: 0,
@@ -463,224 +399,169 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       inspectedContent: "",
     };
 
-    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
-    let engine!: ReturnType<typeof createSessionTurnEngine>;
-    const capabilityRegistry = createTopicCapabilityRegistry(
-      (tid) => fx.store.getTopicCapabilityPackIds(tid),
-      replayPolicyView,
-    );
-    const driver = createAgentTurnDriver({
-      env,
-      capabilityRegistry,
-      tools: replayTools,
-    });
-    fx = createNarrowRuntimeContextFixture({
-      driver,
-      env,
-      onDrainMailbox: (target) => engine.drainMailbox(target),
-      onSpawnDelegatedTurn: (workerSessionId, task, ownerKind, options) =>
-        engine.spawnDelegatedTurn(workerSessionId, task, ownerKind, options),
-    });
-    fixtures.push(fx);
-    engine = createSessionTurnEngine(fx.ctx);
-
-    const waitForSettled = async (predicate: () => boolean): Promise<void> => {
-      if (predicate()) return;
-      const ac = new AbortController();
-      const cursor = fx.events.cursor();
-      try {
-        for await (const _evt of fx.events.follow(cursor, ac.signal)) {
-          if (predicate()) {
-            ac.abort();
-            return;
+    const llmFetch = modelTransport(
+      ({ messages: msgs, user: lastUserText, secretary: isSecretary, results }) => {
+        const lastMsg = msgs.at(-1);
+        const allText = msgs.map(readMsgText).join("\n");
+        const toolResultCount = results.length;
+        if (!isSecretary) {
+          const sysMsg = msgs.find((m) => m.role === "system");
+          if (sysMsg) {
+            workerSystemPromptHashes.add(
+              createHash("sha256").update(readMsgText(sysMsg)).digest("hex"),
+            );
           }
         }
-      } finally {
-        ac.abort();
-      }
-    };
 
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
-      const rawUrl =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const url = new URL(rawUrl);
-      if (url.hostname !== host) return origFetch(input, init);
-      const bodyText =
-        typeof init?.body === "string"
-          ? init.body
-          : init?.body instanceof Uint8Array
-            ? new TextDecoder().decode(init.body)
-            : input instanceof Request
-              ? await input.clone().text()
-              : "";
-      const body = (bodyText ? JSON.parse(bodyText) : {}) as WireBody;
-      const msgs = body.messages ?? [];
-      const lastMsg = msgs.at(-1);
-      const lastUserIdx = msgs.findLastIndex((m) => m.role === "user");
-      const lastUserText = lastUserIdx >= 0 ? readMsgText(msgs[lastUserIdx]) : "";
-      const allText = msgs.map(readMsgText).join("\n");
-      const toolNames = (body.tools ?? []).map((t) =>
-        t?.type === "function" ? t.function?.name : t?.name,
-      );
-      const isSecretary =
-        toolNames.includes("dispatch_worker") || toolNames.includes("list_topics");
-      const currentTurnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
-      const toolResultCount = currentTurnMsgs.filter((m) => m.role === "tool").length;
-
-      if (!isSecretary) {
-        const sysMsg = msgs.find((m) => m.role === "system");
-        if (sysMsg) {
-          workerSystemPromptHashes.add(
-            createHash("sha256").update(readMsgText(sysMsg)).digest("hex"),
-          );
-        }
-      }
-
-      if (!isSecretary && lastUserText.includes("TASK_W4_SAME_TEXT_429")) {
-        if (toolResultCount === 0) {
-          w4State.rateLimitAttempt += 1;
-          if (w4State.rateLimitAttempt >= 2) {
-            w4State.rateLimitRetryWireMsgs = msgs;
+        if (!isSecretary && lastUserText.includes("TASK_W4_SAME_TEXT_429")) {
+          if (toolResultCount === 0) {
+            w4State.rateLimitAttempt += 1;
+            if (w4State.rateLimitAttempt >= 2) {
+              w4State.rateLimitRetryWireMsgs = msgs;
+            }
+          }
+          if (w4State.rateLimitAttempt === 1 && toolResultCount >= 3) {
+            return new Response(
+              JSON.stringify({
+                error: { message: "429 rate limit exceeded mid-turn", type: "rate_limit_error" },
+              }),
+              {
+                status: 429,
+                headers: { "Content-Type": "application/json", "Retry-After": "0" },
+              },
+            );
           }
         }
-        if (w4State.rateLimitAttempt === 1 && toolResultCount >= 3) {
+
+        if (
+          !isSecretary &&
+          lastUserText.includes("TASK_W4_DIRTY_BRANCH_FAIL") &&
+          toolResultCount >= 1
+        ) {
           return new Response(
             JSON.stringify({
-              error: { message: "429 rate limit exceeded mid-turn", type: "rate_limit_error" },
+              error: { message: "bad parameter in downstream call", type: "invalid_request_error" },
             }),
-            {
-              status: 429,
-              headers: { "Content-Type": "application/json", "Retry-After": "0" },
-            },
+            { status: 400, headers: { "Content-Type": "application/json" } },
           );
         }
-      }
 
-      if (
-        !isSecretary &&
-        lastUserText.includes("TASK_W4_DIRTY_BRANCH_FAIL") &&
-        toolResultCount >= 1
-      ) {
-        return new Response(
-          JSON.stringify({
-            error: { message: "bad parameter in downstream call", type: "invalid_request_error" },
-          }),
-          { status: 400, headers: { "Content-Type": "application/json" } },
-        );
-      }
-
-      if (isSecretary) {
-        if (lastMsg?.role === "tool") {
-          return sseTextResponse("已记录后台状态。");
-        }
-        if (lastUserText.includes("<desk-updates")) {
-          if (
-            lastUserText.includes('kind="worker_error"') &&
-            lastUserText.includes('retryBudget="1"')
-          ) {
-            const topicMatch = /topicId="([^"]+)"/.exec(lastUserText);
-            const workerMatch = /workerSessionId="([^"]+)"/.exec(lastUserText);
+        if (isSecretary) {
+          if (lastMsg?.role === "tool") {
+            return sseTextResponse("已记录后台状态。");
+          }
+          if (lastUserText.includes("<desk-updates")) {
+            if (
+              lastUserText.includes('kind="worker_error"') &&
+              lastUserText.includes('retryBudget="1"')
+            ) {
+              const topicMatch = /topicId="([^"]+)"/.exec(lastUserText);
+              const workerMatch = /workerSessionId="([^"]+)"/.exec(lastUserText);
+              return sseToolCallsResponse([
+                {
+                  name: "dispatch_worker",
+                  args: {
+                    topicId: topicMatch?.[1] ?? "",
+                    workerSessionId: workerMatch?.[1] ?? "",
+                    brief: "续跑未完成步骤",
+                    prompt: "TASK_W4_SAME_TEXT_429",
+                  },
+                },
+              ]);
+            }
+            return sseTextResponse("任务已完成。");
+          }
+          if (lastUserText.includes("START_W4_429_CONTINUATION")) {
+            const topicMatch = /TOPIC_ID=([\w-]+)/.exec(lastUserText);
+            const workerMatch = /WORKER_ID=([\w-]+)/.exec(lastUserText);
             return sseToolCallsResponse([
               {
                 name: "dispatch_worker",
                 args: {
                   topicId: topicMatch?.[1] ?? "",
-                  workerSessionId: workerMatch?.[1] ?? "",
-                  brief: "续跑未完成步骤",
+                  ...(workerMatch?.[1] ? { workerSessionId: workerMatch[1] } : {}),
+                  brief: "验证 429 同文本续跑回执重放",
                   prompt: "TASK_W4_SAME_TEXT_429",
                 },
               },
             ]);
           }
-          return sseTextResponse("任务已完成。");
+          return sseTextResponse("收到。");
         }
-        if (lastUserText.includes("START_W4_429_CONTINUATION")) {
-          const topicMatch = /TOPIC_ID=([\w-]+)/.exec(lastUserText);
-          const workerMatch = /WORKER_ID=([\w-]+)/.exec(lastUserText);
-          return sseToolCallsResponse([
-            {
-              name: "dispatch_worker",
-              args: {
-                topicId: topicMatch?.[1] ?? "",
-                ...(workerMatch?.[1] ? { workerSessionId: workerMatch[1] } : {}),
-                brief: "验证 429 同文本续跑回执重放",
-                prompt: "TASK_W4_SAME_TEXT_429",
-              },
-            },
-          ]);
-        }
-        return sseTextResponse("收到。");
-      }
 
-      if (lastUserText.includes("TASK_W4_SAME_TEXT_429")) {
-        if (w4State.rateLimitAttempt === 1) {
-          if (toolResultCount === 0) {
+        if (lastUserText.includes("TASK_W4_SAME_TEXT_429")) {
+          if (w4State.rateLimitAttempt === 1) {
+            if (toolResultCount === 0) {
+              return sseToolCallsResponse([
+                { name: "read_project_file", args: { path: "seed.txt" } },
+                {
+                  name: "write_project_file",
+                  args: { path: "partial-429.txt", content: "from-failed-run\n" },
+                },
+              ]);
+            }
+            if (toolResultCount === 2) {
+              return sseToolCallsResponse([
+                {
+                  name: "run_project_script",
+                  args: { command: "node", args: ["emit-w4-log.mjs"] },
+                },
+              ]);
+            }
+          } else if (toolResultCount === 0) {
             return sseToolCallsResponse([
-              { name: "read_project_file", args: { path: "seed.txt" } },
               {
                 name: "write_project_file",
-                args: { path: "partial-429.txt", content: "from-failed-run\n" },
+                args: { path: "phase2-done.txt", content: "done-after-429\n" },
               },
             ]);
           }
-          if (toolResultCount === 2) {
-            return sseToolCallsResponse([
-              { name: "run_project_script", args: { command: "node", args: ["emit-w4-log.mjs"] } },
-            ]);
-          }
-        } else if (toolResultCount === 0) {
+          return sseTextResponse("已复用前序 429 中断回执完成续跑。");
+        }
+
+        if (lastUserText.includes("TASK_W4_DIRTY_BRANCH_FAIL")) {
           return sseToolCallsResponse([
             {
               name: "write_project_file",
-              args: { path: "phase2-done.txt", content: "done-after-429\n" },
+              args: { path: "rewound-dirty.txt", content: "MUST_BE_EXCLUDED_BY_REWIND\n" },
             },
           ]);
         }
-        return sseTextResponse("已复用前序 429 中断回执完成续跑。");
-      }
 
-      if (lastUserText.includes("TASK_W4_DIRTY_BRANCH_FAIL")) {
-        return sseToolCallsResponse([
-          {
-            name: "write_project_file",
-            args: { path: "rewound-dirty.txt", content: "MUST_BE_EXCLUDED_BY_REWIND\n" },
-          },
-        ]);
-      }
-
-      if (lastUserText.includes("TASK_W4_AFTER_REWIND")) {
-        w4State.afterRewindWireMsgs = msgs;
-        return sseTextResponse("回滚后确认脏分支回执已剔除。");
-      }
-
-      if (lastUserText.includes("TASK_W4_POST_HANDOFF_INSPECT")) {
-        if (toolResultCount === 0) {
-          w4State.postHandoffWireMsgs = msgs;
-          const match = allText.match(/#(r_[a-zA-Z0-9]+_3)/);
-          expect(match?.[1]).toBeTruthy();
-          return sseToolCallsResponse([
-            {
-              name: "inspect_receipt",
-              args: { receipt_id: match?.[1] ?? "", grep: "LINE_20_MARKER_8821" },
-            },
-          ]);
+        if (lastUserText.includes("TASK_W4_AFTER_REWIND")) {
+          w4State.afterRewindWireMsgs = msgs;
+          return sseTextResponse("回滚后确认脏分支回执已剔除。");
         }
-        w4State.inspectedContent = readMsgText(lastMsg);
-        return sseTextResponse("已通过 inspect_receipt 无损读取压缩前的失败 Run CAS 回执。");
-      }
 
-      return sseTextResponse("done");
-    };
+        if (lastUserText.includes("TASK_W4_POST_HANDOFF_INSPECT")) {
+          if (toolResultCount === 0) {
+            w4State.postHandoffWireMsgs = msgs;
+            const match = allText.match(/#(r_[a-zA-Z0-9]+_3)/);
+            expect(match?.[1]).toBeTruthy();
+            return sseToolCallsResponse([
+              {
+                name: "inspect_receipt",
+                args: { receipt_id: match?.[1] ?? "", grep: "LINE_20_MARKER_8821" },
+              },
+            ]);
+          }
+          w4State.inspectedContent = readMsgText(lastMsg);
+          return sseTextResponse("已通过 inspect_receipt 无损读取压缩前的失败 Run CAS 回执。");
+        }
 
-    try {
-      const topic4 = fx.ctx.createTopic({
+        return sseTextResponse("done");
+      },
+    );
+    const fx = createTurnService(llmFetch);
+    fixtures.push(fx);
+    {
+      const topic4 = fx.desk.createTopic({
         title: "W4 孤儿回执闭环验证",
         workspacePath: ws4,
         autoDispatch: true,
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
       });
-      const w4Created = fx.ctx.createCoworkerSession({
+      const w4Created = fx.desk.createCoworkerSession({
         topicId: topic4.id,
         name: "W4-专员",
       });
@@ -688,14 +569,13 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       if (w4Created.status !== 201) return;
       const worker4Id = w4Created.data.id;
 
-      const start429 = await engine.sendMessage("secretary", {
-        submissionId: randomUUID(),
+      const start429 = await fx.send("secretary", {
         topicId: topic4.id,
         text: `START_W4_429_CONTINUATION TOPIC_ID=${topic4.id} WORKER_ID=${worker4Id}`,
       });
       expect(start429.status).toBe(200);
 
-      await waitForSettled(() =>
+      await fx.wait(() =>
         fx.store.transaction(() => {
           const w = fx.store.getWorkerSession(worker4Id);
           const secBusy = fx.store.getActiveRunId("secretary") !== null;
@@ -716,19 +596,18 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       expect(/\[receipt #r_[a-zA-Z0-9]+_3\b/.test(retryWireStr)).toBe(false);
       expect(retryWireStr).toContain("[本轮执行中断，以上为已落盘工具回执。]");
 
-      const cpsRes = fx.ctx.listCheckpoints(topic4.id);
+      const cpsRes = fx.desk.listCheckpoints(topic4.id);
       expect(cpsRes.status).toBe(200);
       if (cpsRes.status !== 200) return;
       const cpBeforeDirty = cpsRes.data.checkpoints[0];
       expect(cpBeforeDirty?.id).toBeTruthy();
       if (!cpBeforeDirty) return;
 
-      const dirtySend = await engine.sendMessage(worker4Id, {
-        submissionId: randomUUID(),
+      const dirtySend = await fx.send(worker4Id, {
         text: "TASK_W4_DIRTY_BRANCH_FAIL",
       });
       expect(dirtySend.status).toBe(200);
-      await waitForSettled(() =>
+      await fx.wait(() =>
         fx.store.transaction(() => {
           const active = fx.store.getActiveRunId(worker4Id);
           const w = fx.store.getWorkerSession(worker4Id);
@@ -738,18 +617,19 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       );
       expect(fx.store.transaction(() => fx.store.listMessages(worker4Id), "BEGIN")).toHaveLength(4);
 
-      const rwRes = fx.ctx.rewindCheckpoint(cpBeforeDirty.id, {
+      const rwRes = await fx.action({
+        action: "rewind_checkpoint",
+        checkpointId: cpBeforeDirty.id,
         mode: "files_and_context",
         note: "剔除失败脏分支",
       });
       expect(rwRes.status).toBe(200);
 
-      const afterRewindSend = await engine.sendMessage(worker4Id, {
-        submissionId: randomUUID(),
+      const afterRewindSend = await fx.send(worker4Id, {
         text: "TASK_W4_AFTER_REWIND",
       });
       expect(afterRewindSend.status).toBe(200);
-      await waitForSettled(
+      await fx.wait(
         () =>
           fx.store.transaction(() => fx.store.getActiveRunId(worker4Id) === null, "BEGIN") &&
           w4State.afterRewindWireMsgs !== null,
@@ -761,21 +641,24 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       expect(afterRewindStr).toContain("partial-429.txt");
       expect(afterRewindStr).not.toContain("rewound-dirty.txt");
 
-      const handoffRes = fx.ctx.handoffSession(worker4Id, "验证失败回执锚点归档与边界剔除");
+      const handoffRes = await fx.action({
+        action: "handoff_session",
+        threadId: worker4Id,
+        reason: "验证失败回执锚点归档与边界剔除",
+      });
       expect(handoffRes.status).toBe(200);
-      if (handoffRes.status !== 200) return;
-      expect(handoffRes.data.rolled).toBe(true);
-      const handoffSummary = handoffRes.data.handoffSummary ?? "";
+      const handoff = deskActions.handoff_session.responseSchema.parse(await handoffRes.json());
+      expect(handoff.rolled).toBe(true);
+      const handoffSummary = handoff.handoffSummary ?? "";
       expect(handoffSummary).toContain("partial-429.txt");
       expect(/#r_[a-zA-Z0-9]+_3\b/.test(handoffSummary)).toBe(true);
       expect(handoffSummary).not.toContain("rewound-dirty.txt");
 
-      const postHandoffSend = await engine.sendMessage(worker4Id, {
-        submissionId: randomUUID(),
+      const postHandoffSend = await fx.send(worker4Id, {
         text: "TASK_W4_POST_HANDOFF_INSPECT",
       });
       expect(postHandoffSend.status).toBe(200);
-      await waitForSettled(
+      await fx.wait(
         () =>
           fx.store.transaction(() => fx.store.getActiveRunId(worker4Id) === null, "BEGIN") &&
           w4State.inspectedContent.length > 0,
@@ -786,38 +669,21 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       expect(w4State.postHandoffWireMsgs.filter((m) => m.role === "tool")).toHaveLength(0);
       expect(w4State.inspectedContent).toContain("W4_LONG_LOG_LINE_20_MARKER_8821");
       expect(workerSystemPromptHashes.size).toBe(1);
-    } finally {
-      globalThis.fetch = origFetch;
     }
   });
 
   it("rolls worker session in-place preserving workerSessionId and retains owner hard rules + cumulative archived counts across 3 consecutive threshold rolls", async () => {
-    const echoDriver: AgentTurnDriver = {
-      getPaidLlmCallCount: () => 0,
-      executeTurn: async (req) => {
-        const text = req.promptSpec.inputText;
-        return makeCompletedTurnResult(`已记录会话内容：${text.slice(0, 36)}`);
-      },
-    };
-
-    let drainFn: ((targetThreadId?: string) => void) | undefined;
-    const fx = createNarrowRuntimeContextFixture({
-      driver: echoDriver,
-      env: {
-        SESSION_ROLL_TOKENS: "120",
-      },
-      onDrainMailbox: (targetThreadId) => drainFn?.(targetThreadId),
-    });
+    const fx = createTurnService(
+      modelTransport(({ user }) => sseTextResponse(`已记录会话内容：${user.slice(0, 36)}`)),
+      { env: { SESSION_ROLL_TOKENS: "120" } },
+    );
     fixtures.push(fx);
-    const engine = createSessionTurnEngine(fx.ctx);
-    drainFn = (targetThreadId) => engine.drainMailbox(targetThreadId);
-
-    const topic = fx.ctx.createTopic({
+    const topic = fx.desk.createTopic({
       title: "Rolling Handoff Topic",
       autoDispatch: false,
     });
 
-    const createdA = fx.ctx.createCoworkerSession({
+    const createdA = fx.desk.createCoworkerSession({
       topicId: topic.id,
       name: "原地交接同事",
     });
@@ -825,22 +691,25 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     if (createdA.status !== 201) return;
     const workerAId = createdA.data.id;
 
-    const seedSend = await engine.sendMessage(workerAId, {
-      submissionId: randomUUID(),
+    const seedSend = await fx.send(workerAId, {
       text: "初始化任务上下文并落定阶段锚点",
     });
     expect(seedSend.status).toBe(200);
-    await waitForThreadIdle(fx, workerAId);
+    await fx.wait(() => !fx.store.getActiveRunId(workerAId));
 
-    const handoffRes = fx.ctx.handoffSession(workerAId, "kernel continue-as-new verification");
+    const handoffRes = await fx.action({
+      action: "handoff_session",
+      threadId: workerAId,
+      reason: "kernel continue-as-new verification",
+    });
     expect(handoffRes.status).toBe(200);
-    if (handoffRes.status !== 200) return;
-    expect(handoffRes.data.rolled).toBe(true);
-    expect(handoffRes.data.previousSessionId).toBe(workerAId);
-    expect(handoffRes.data.activeSessionId).toBe(workerAId);
-    expect((handoffRes.data.handoffSummary ?? "").length).toBeGreaterThan(0);
+    const handoff = deskActions.handoff_session.responseSchema.parse(await handoffRes.json());
+    expect(handoff.rolled).toBe(true);
+    expect(handoff.previousSessionId).toBe(workerAId);
+    expect(handoff.activeSessionId).toBe(workerAId);
+    expect((handoff.handoffSummary ?? "").length).toBeGreaterThan(0);
 
-    const createdB = fx.ctx.createCoworkerSession({
+    const createdB = fx.desk.createCoworkerSession({
       topicId: topic.id,
       name: "长会话滚动交接验证",
     });
@@ -851,13 +720,12 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     let prevSummary = createdB.data.handoffSummary ?? null;
 
     const sendAndExpectRoll = async (text: string) => {
-      const res = await engine.sendMessage(sessionId, {
-        submissionId: randomUUID(),
+      const res = await fx.send(sessionId, {
         topicId: topic.id,
         text,
       });
       expect(res.status).toBe(200);
-      await waitForThreadIdle(fx, sessionId);
+      await fx.wait(() => !fx.store.getActiveRunId(sessionId));
       const updated = fx.store.transaction(() => fx.store.getWorkerSession(sessionId), "BEGIN");
       expect(updated?.id).toBe(sessionId);
       expect(updated?.handoffSummary).not.toBeNull();

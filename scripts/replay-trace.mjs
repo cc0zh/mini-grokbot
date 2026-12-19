@@ -1,13 +1,32 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { listTraceFilesInDir, replayTraceBundle } from "./verify/trace-replay-engine.mjs";
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_INLINE_BLOB_BYTES = 128 * 1024;
 const CASE_NAME_ERROR = "Provide --name <case-slug> (alphanumeric, hyphens, underscores)";
+
+function listTraceFilesInDir(traceDir) {
+  const results = [];
+  for (const bucket of ["incidents", "recent"]) {
+    const dir = path.join(traceDir, bucket);
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".trace.json")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const bundle = JSON.parse(readFileSync(fullPath, "utf8"));
+        results.push({ bucket, name, fullPath, bundle });
+      } catch {
+        // skip malformed file
+      }
+    }
+  }
+  return results.sort((a, b) =>
+    (b.bundle.meta?.recordedAt ?? "").localeCompare(a.bundle.meta?.recordedAt ?? ""),
+  );
+}
 
 function resolveDefaultTraceDir(cliDir) {
   if (cliDir) return path.resolve(cliDir);
@@ -113,20 +132,33 @@ function cmdInspect(filePath) {
   }
 }
 
-async function cmdReplay(filePath, flags) {
-  // Compile server TypeScript incrementally so replay always runs latest code
-  const tscBin = path.join(
-    ROOT_DIR,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "tsc.cmd" : "tsc",
+async function replayEngine() {
+  const { runnerImport } = await import("vite");
+  const { module } = await runnerImport(
+    path.join(import.meta.dirname, "verify/trace-replay-engine.mjs"),
+    { configFile: false, envDir: false },
   );
-  execFileSync(tscBin, {
-    cwd: ROOT_DIR,
-    stdio: "inherit",
-    shell: process.platform === "win32",
-  });
+  return module;
+}
 
+async function verifyTraces() {
+  const { listIncidents, verifyTrace } = await replayEngine();
+  const files = listIncidents();
+  for (const name of files) {
+    const diff = await verifyTrace(name);
+    console.log(
+      "PASS",
+      name,
+      diff.replayedStatus,
+      `${diff.virtualElapsedMs}ms virtual`,
+      diff.promptHashMatch ? "" : "(recorded prompt hash differs)",
+    );
+  }
+  console.log("Verified", files.length, "traces");
+}
+
+async function cmdReplay(filePath, flags) {
+  const { replayTraceBundle } = await replayEngine();
   const bundle = JSON.parse(readFileSync(filePath, "utf8"));
   const { diff, replayed } = await replayTraceBundle(bundle, {
     realTiming: flags.realTiming,
@@ -211,6 +243,11 @@ async function main() {
   if ((values["real-timing"] || values["real-exec"]) && sub !== "replay") {
     throw new Error("--real-timing and --real-exec require replay");
   }
+  if (!args.length || sub === "verify") {
+    if (args.length > 1) throw new Error("Unexpected extra trace argument");
+    await verifyTraces();
+    return;
+  }
   const traceDir = resolveDefaultTraceDir(values.dir);
 
   if (sub === "list") {
@@ -234,6 +271,7 @@ async function main() {
   }
 
   console.log(`Usage:
+  pnpm trace [verify]
   pnpm trace list [--dir <traceDir>]
   pnpm trace inspect <runIdOrFile> [--dir <traceDir>]
   pnpm trace replay <runIdOrFile> [--dir <traceDir>] [--real-timing] [--real-exec]

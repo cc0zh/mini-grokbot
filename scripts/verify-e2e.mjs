@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { ensureDistBuilt } from "./verify/ensure-build.mjs";
-import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 import {
   extractLastUserText,
   isSecretaryRequest,
@@ -87,6 +85,59 @@ async function handleSmokeCompletion({ res, body }) {
   await sseText(res, "已完成工作区核对与写入。", { delayMs: 12, chunkSize: 6 });
 }
 
+async function verifyBuiltApp(origin, token) {
+  const { httpEndpoints } = await import("../dist/shared/http.js");
+  const { deskSnapshot, deskListMemory } = httpEndpoints;
+  const request = (url, headers) =>
+    fetch(origin + url, { headers, signal: AbortSignal.timeout(5_000) });
+  const index = await request("/?fixture=timeout");
+  assert.equal(index.status, 200);
+  assert.match(index.headers.get("content-type"), /^text\/html\b/);
+  const html = await index.text();
+  const ui = path.join(rootDir, "dist/web-ui");
+  assert.equal(html, await readFile(path.join(ui, "index.html"), "utf8"));
+  assert(html.includes('<div id="root"></div>'));
+  assert.match(html, /<link\b[^>]*rel=["']icon["'][^>]*data:image\/svg\+xml/i);
+  const entry = html.match(/<script\b[^>]*\bsrc="\/assets\/([^"/]+\.js)"/)?.[1];
+  const assetsDir = path.join(ui, "assets");
+  const assets = await readdir(assetsDir);
+  assert(assets.includes(entry), "HTML must reference a built entry point");
+  const stylesheet = html.match(/<link\b[^>]*\bhref="\/assets\/([^"/]+\.css)"/)?.[1];
+  assert(assets.includes(stylesheet), "HTML must reference a built stylesheet");
+  for (const name of ["LICENSE", "NOTICE"]) {
+    const response = await request(`/${name}`);
+    assert.equal(response.status, 200);
+    const original = await readFile(path.join(rootDir, name));
+    assert.deepEqual(await readFile(path.join(ui, name)), original);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), original);
+  }
+  for (const name of assets.filter((n) => /\.(js|css)$/.test(n))) {
+    const asset = await request(`/assets/${encodeURIComponent(name)}`);
+    assert.equal(asset.status, 200);
+    const mime = name.endsWith(".js") ? /^(text|application)\/javascript\b/ : /^text\/css\b/;
+    assert.match(asset.headers.get("content-type"), mime);
+    const contents = await asset.text();
+    assert.equal(contents, await readFile(path.join(assetsDir, name), "utf8"));
+    assert.doesNotMatch(
+      contents,
+      /weekly-workspace\.fixture\.|https?:\/\/fixture\.local|inproc-openai-compat\.local|https?:\/\/(?:trace|model)\.invalid/,
+    );
+  }
+  for (const headers of [{}, { Authorization: "Bearer wrong-credential" }]) {
+    for (const url of [deskSnapshot.path, `${deskListMemory.path}?scope=global`]) {
+      const response = await request(url, headers);
+      assert.equal(response.status, 401);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await response.json(), { error: { code: "unauthorized" } });
+    }
+  }
+  const snapshot = await request(deskSnapshot.path, { Authorization: `Bearer ${token}` });
+  assert.equal(snapshot.status, 200);
+  assert.equal(snapshot.headers.get("cache-control"), "no-store");
+  assert.deepEqual(deskSnapshot.json[200].parse(await snapshot.json()).topics, []);
+  console.log("PASS built UI assets, authentication and no-store");
+}
+
 async function runBrowserSmoke({ screenshotDir }) {
   const tempDir = await mkdtemp(path.join(tmpdir(), "mini-grokbot-e2e-smoke-"));
   const dbPath = path.join(tempDir, "desk-smoke.sqlite");
@@ -114,6 +165,9 @@ async function runBrowserSmoke({ screenshotDir }) {
       DESK_DISABLE_WATCHDOG: "1",
     });
 
+    const startup = running.stdout() + running.stderr();
+    assert(!startup.includes(token) && !startup.includes(fixture.apiKey));
+    await verifyBuiltApp(running.origin, token);
     const executablePath = resolveChromiumExecutable();
     browser = await chromium.launch({ executablePath, headless: true });
     const page = await (
@@ -240,12 +294,11 @@ try {
   const rawArgs = process.argv.slice(2);
   const { values } = parseArgs({
     args: rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs,
-    options: { screenshots: { type: "string" }, build: { type: "boolean", default: false } },
+    options: { screenshots: { type: "string" } },
   });
   const screenshotDir = values.screenshots ? path.resolve(rootDir, values.screenshots) : null;
 
-  ensureDistBuilt({ rootDir, force: Boolean(values.build) });
-  await withFullTestLock("verify-e2e:full", () => runBrowserSmoke({ screenshotDir }));
+  await runBrowserSmoke({ screenshotDir });
 
   const durationMs = Math.round(performance.now() - startedAt);
   console.log(`PASS verify-e2e headless Chromium main-chain smoke (${durationMs}ms)`);

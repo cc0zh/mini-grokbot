@@ -14,12 +14,13 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../../shared/session-protocol.js";
-import { DeskEventBus } from "../infra/desk-events.js";
+import type { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { ImagePolicy } from "../infra/image-policy.js";
-import { LiveHandleRegistry, type ScopedLiveHandles } from "../infra/live-handles.js";
+import type { LiveHandleRegistry, ScopedLiveHandles } from "../infra/live-handles.js";
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import { type Clock, systemClock } from "../infra/timers.js";
 import type {
   TraceExternalTape,
   TraceLlmFrame,
@@ -44,7 +45,7 @@ import {
   sessionEnvironment,
   unsealRoleKind,
 } from "./session-policies.js";
-import { applySessionCompactionRoll, formatDeskUpdatesEnvelope } from "./session-prompts.js";
+import { formatDeskUpdatesEnvelope } from "./session-prompts.js";
 import { type KernelEffect, TurnKernel } from "./session-settlement.js";
 import type { SessionStore, StoredParentNoticeItem } from "./session-store.js";
 import type {
@@ -61,7 +62,7 @@ import type {
   TurnPromptContextSpec,
   TurnToolBindingSpec,
 } from "./session-types.js";
-import { admitHumanMessage, enqueueParentNotice } from "./worker-lifecycle.js";
+import { type admitHumanMessage, enqueueParentNotice } from "./worker-lifecycle.js";
 
 type RoleBoundSseEventName =
   | "desk.run_started"
@@ -227,30 +228,26 @@ export interface SessionTurnEngineHooks {
 }
 
 type SessionTurnEngineDeps = {
+  readonly clock?: Clock | undefined;
+  readonly defer?: ((task: () => void) => void) | undefined;
   readonly store: SessionStore;
   readonly driver: AgentTurnDriver;
   readonly createRoles: (hooks: SessionTurnEngineHooks) => Readonly<Record<SessionKind, RoleSpec>>;
-  readonly env?: SessionEnvironment | NodeJS.ProcessEnv | undefined;
-  readonly events?: DeskEventBus | undefined;
-  readonly liveHandles?: LiveHandleRegistry | undefined;
+  readonly env: NodeJS.ProcessEnv;
+  readonly events: DeskEventBus;
+  readonly liveHandles: LiveHandleRegistry;
   readonly traces?: Pick<TraceStore, "buildSeedState" | "saveBundle"> | undefined;
   readonly hasAttachment?: ((sha256: string) => boolean) | undefined;
-  readonly admitHuman?:
-    | ((
-        threadId: string,
-        effectiveBody: DeskSendMessageBody,
-      ) => ReturnType<typeof admitHumanMessage>)
-    | undefined;
-  readonly readTraceMemories?: (() => readonly MemoryItem[]) | undefined;
-  readonly onSyncMemoryMirror?:
-    | ((scope: "global" | "topic", topicId: string | null) => void)
-    | undefined;
-  readonly onRollCompaction?:
-    | ((threadId: string, epoch: number, forceOverflow?: boolean) => void)
-    | undefined;
-  readonly isClosed?: (() => boolean) | undefined;
-  readonly runGuarded?: ((label: string, fn: () => Promise<unknown>) => void) | undefined;
-  readonly onTurnSettled?: ((threadId: string, status: string) => Promise<void> | void) | undefined;
+  admitHuman(
+    threadId: string,
+    effectiveBody: DeskSendMessageBody,
+  ): ReturnType<typeof admitHumanMessage>;
+  readTraceMemories(): readonly MemoryItem[];
+  onSyncMemoryMirror(scope: "global" | "topic", topicId: string | null): void;
+  onRollCompaction(threadId: string, epoch: number, forceOverflow?: boolean): void;
+  isClosed(): boolean;
+  runGuarded(label: string, fn: () => Promise<unknown>): void;
+  onTurnSettled(threadId: string, status: string): Promise<void> | void;
 };
 
 export function bindRoleSpec(
@@ -396,9 +393,10 @@ function captureSilentUpdates(prepared: PreparedRoleTurn) {
 }
 
 function createTurnTraceSession(
+  clock: Clock,
   store: SessionStore,
   traces: Pick<TraceStore, "buildSeedState" | "saveBundle"> | undefined,
-  readActiveMemories: (() => readonly MemoryItem[]) | undefined,
+  readActiveMemories: () => readonly MemoryItem[],
   turn: EngineTurnDescriptor,
   prepared: PreparedRoleTurn,
 ): TurnTraceSession {
@@ -410,8 +408,8 @@ function createTurnTraceSession(
     };
   }
 
-  const startedAtMs = performance.now();
-  const recordedAt = new Date().toISOString();
+  const startedAtMs = clock.nowPerfMs();
+  const recordedAt = new Date(clock.nowMs()).toISOString();
   const llmFrames: TraceLlmFrame[] = [];
   const externalTape: TraceExternalTape = {
     webSearches: [],
@@ -424,7 +422,7 @@ function createTurnTraceSession(
   try {
     seedState = traces.buildSeedState({
       thread: store.sessions.getTraceSeedThread(turn.threadId),
-      activeMemories: readActiveMemories?.() ?? [],
+      activeMemories: readActiveMemories(),
       topic: prepared.internalState.topic,
       history: prepared.history,
       handoffSummary: prepared.handoffSummary,
@@ -470,7 +468,7 @@ function createTurnTraceSession(
         ownerKind: turn.ownerKind,
         recordedAt,
         inputText: turn.inputText,
-        durationMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+        durationMs: Math.max(0, Math.round(clock.nowPerfMs() - startedAtMs)),
       },
       recordedOutcome,
       seedState,
@@ -531,6 +529,7 @@ function createTurnTraceSession(
 }
 
 function dispatchSpawnTurnEffect(
+  defer: (task: () => void) => void,
   runGuarded: (label: string, fn: () => Promise<unknown>) => void,
   spawnDelegatedTurn: (
     workerSessionId: string,
@@ -545,7 +544,7 @@ function dispatchSpawnTurnEffect(
     carriedChangedFiles: effect.carriedChangedFiles,
     carriedCheckpointId: effect.carriedCheckpointId,
   };
-  setImmediate(() =>
+  defer(() =>
     runGuarded("spawn_delegated_turn", () =>
       spawnDelegatedTurn(effect.threadId, effect.inputText, effect.ownerKind, followUpOpts),
     ),
@@ -553,15 +552,16 @@ function dispatchSpawnTurnEffect(
 }
 
 function dispatchEmitSseEffect(
+  defer: (task: () => void) => void,
   emitStreamEvent: <Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]) => void,
   runGuarded: (label: string, fn: () => Promise<unknown>) => void,
-  onTurnSettled: ((threadId: string, status: string) => Promise<void> | void) | undefined,
+  onTurnSettled: SessionTurnEngineDeps["onTurnSettled"],
   effect: Extract<KernelEffect, { type: "emit_sse" }>,
 ): void {
   const { threadId, role, status } = effect.data;
   emitStreamEvent(effect.event, effect.data);
-  if ((role === "coworker" || role === "subagent") && onTurnSettled) {
-    setImmediate(() =>
+  if (role === "coworker" || role === "subagent") {
+    defer(() =>
       runGuarded("workflow_turn_settled", () => Promise.resolve(onTurnSettled(threadId, status))),
     );
   }
@@ -593,11 +593,13 @@ function createUniversalTurnMonitor(
   roleSpec: RoleSpec,
   controller: AbortController,
   runtimeLimits: {
+    readonly clock: Clock;
     readonly env: SessionEnvironment;
     readonly watchdogLimits: RunWatchdogLimits | undefined;
     isClosed(): boolean;
   },
 ): TurnLivenessMonitor {
+  const { clock } = runtimeLimits;
   const defaults = roleSpec.capabilities.livenessDefaults;
   const maxLlmTurns =
     parsePositiveIntEnv(runtimeLimits.env.DESK_MAX_LLM_TURNS) ?? defaults.maxLlmTurns;
@@ -606,7 +608,7 @@ function createUniversalTurnMonitor(
 
   let livenessState = roleSpec.createLivenessState({
     threadId: turn.threadId,
-    nowMs: performance.now(),
+    nowMs: clock.nowPerfMs(),
     limits: { ...runtimeLimits.watchdogLimits, maxLlmTurns, maxToolCalls },
   });
   let livenessReason: string | null = null;
@@ -637,6 +639,7 @@ function createUniversalTurnMonitor(
       controller.abort(new Error(livenessReason));
     },
     runtimeLimits.watchdogLimits,
+    clock,
   );
 
   const applyEvent = (evt: Omit<LivenessEvent, "nowMs">) => {
@@ -646,7 +649,7 @@ function createUniversalTurnMonitor(
       model: "idle_model",
     } as const;
     watchdog.setIdle(idleMap[evt.cause ?? "model"]);
-    const nowMs = performance.now();
+    const nowMs = clock.nowPerfMs();
     const prevLeaseDeadline = livenessState.runLeaseDeadlineMs;
     const reduced = LivenessPolicy.reduce(livenessState, {
       ...evt,
@@ -946,23 +949,12 @@ function commitFencedTurnCompletion(
   return { committed: false, checkpointId: null };
 }
 
-function defaultRunGuarded(label: string, fn: () => Promise<unknown>): void {
-  fn().catch((error: unknown) => {
-    const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
-    console.error(JSON.stringify({ type: "desk_background_error", label, message }));
-  });
-}
-
 export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
-  const { store, driver } = deps;
-  const rawEnv = deps.env ?? {};
-  const cleanEnv = sessionEnvironment(rawEnv as NodeJS.ProcessEnv);
-  const events = deps.events ?? new DeskEventBus();
-  const liveHandles = deps.liveHandles ?? new LiveHandleRegistry();
-  let internalClosed = false;
+  const { store, driver, clock = systemClock, defer = setImmediate } = deps;
+  const { env: rawEnv, events, liveHandles, isClosed } = deps;
+  const cleanEnv = sessionEnvironment(rawEnv);
   let drainScheduled = false;
 
-  const isClosed = () => internalClosed || (deps.isClosed?.() ?? false);
   const emitUpdate = events.emitUpdate;
   const emitStreamEvent = <Name extends DeskSseEventName>(
     event: Name,
@@ -970,7 +962,9 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
   ): void => {
     if (!isClosed()) events.publish(event, data);
   };
-  const runGuarded = deps.runGuarded ?? defaultRunGuarded;
+  const runGuarded: SessionTurnEngineHooks["runGuarded"] = (label, task) => {
+    if (!isClosed()) deps.runGuarded(label, task);
+  };
 
   function interpretEffects(effects: readonly KernelEffect[]): void {
     if (isClosed()) return;
@@ -978,7 +972,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
       if (isClosed()) return;
       switch (effect.type) {
         case "spawn_turn": {
-          dispatchSpawnTurnEffect(runGuarded, spawnDelegatedTurn, effect);
+          dispatchSpawnTurnEffect(defer, runGuarded, spawnDelegatedTurn, effect);
           break;
         }
         case "drain_mailbox": {
@@ -986,7 +980,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
           break;
         }
         case "emit_sse": {
-          dispatchEmitSseEffect(emitStreamEvent, runGuarded, deps.onTurnSettled, effect);
+          dispatchEmitSseEffect(defer, emitStreamEvent, runGuarded, deps.onTurnSettled, effect);
           break;
         }
         case "emit_desk_update": {
@@ -994,20 +988,11 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
           break;
         }
         case "sync_memory_mirror": {
-          deps.onSyncMemoryMirror?.(effect.scope, effect.topicId ?? null);
+          deps.onSyncMemoryMirror(effect.scope, effect.topicId ?? null);
           break;
         }
         case "roll_compaction": {
-          if (deps.onRollCompaction) {
-            deps.onRollCompaction(effect.threadId, effect.epoch, effect.forceOverflow);
-          } else {
-            applySessionCompactionRoll(
-              { store, env: cleanEnv, emitUpdate },
-              effect.threadId,
-              effect.epoch,
-              effect.forceOverflow,
-            );
-          }
+          deps.onRollCompaction(effect.threadId, effect.epoch, effect.forceOverflow);
           break;
         }
       }
@@ -1032,6 +1017,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
     const controller = new AbortController();
     const monitor = createUniversalTurnMonitor(store, liveHandles, turn, roleSpec, controller, {
       env: cleanEnv,
+      clock,
       watchdogLimits: LivenessPolicy.resolveWatchdogLimitsFromEnv(rawEnv),
       isClosed,
     });
@@ -1050,6 +1036,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
     try {
       prepared = roleSpec.prepareTurnInput(turn);
       traceSession = createTurnTraceSession(
+        clock,
         store,
         deps.traces,
         deps.readTraceMemories,
@@ -1299,7 +1286,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
       runId: turn.runId,
       topicId: turn.preferredTopicId ?? null,
     });
-    setImmediate(() => runGuarded("engine_turn", () => executeTurn(turn)));
+    defer(() => runGuarded("engine_turn", () => executeTurn(turn)));
   }
 
   function drainMailbox(targetThreadId?: string): void {
@@ -1313,7 +1300,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
     }
     if (drainScheduled) return;
     drainScheduled = true;
-    setImmediate(() => {
+    defer(() => {
       drainScheduled = false;
       if (isClosed()) return;
       const noticeTurn = tryClaimParentNoticeTurn(targetThreadId);
@@ -1369,11 +1356,6 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
     await executeTurn(claimed);
   }
 
-  const admitHuman =
-    deps.admitHuman ??
-    ((threadId: string, effectiveBody: DeskSendMessageBody) =>
-      admitHumanMessage({ store, env: rawEnv, liveHandles, emitUpdate }, threadId, effectiveBody));
-
   async function sendMessage(
     threadId: string,
     body: DeskSendMessageBody,
@@ -1396,7 +1378,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
     } else if (body.text.trim().length === 0) {
       return { status: 400, code: "invalid_request" };
     }
-    const res = admitHuman(threadId, effectiveBody);
+    const res = deps.admitHuman(threadId, effectiveBody);
     if (!res.ok) {
       if (res.status === 404) return { status: 404, code: "thread_not_found" };
       if (res.code === "submission_conflict") return { status: 409, code: res.code };
@@ -1426,14 +1408,13 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
           inputMessageId: admitted.inputMessage.id,
           ...(topicId ? { preferredTopicId: topicId } : {}),
         };
-        setImmediate(() => runGuarded("foreground_turn", () => executeTurn(descriptor)));
+        defer(() => runGuarded("foreground_turn", () => executeTurn(descriptor)));
       });
     }
     return { status: 200, data: res.response };
   }
 
   function stop(): void {
-    internalClosed = true;
     liveHandles.abortAll(new Error("coordinator_stopped"));
   }
 

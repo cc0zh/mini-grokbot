@@ -1,6 +1,3 @@
-import { once } from "node:events";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import type { Schedule } from "../../shared/schedule-protocol.js";
 import type { Topic } from "../../shared/session-protocol.js";
@@ -14,11 +11,6 @@ function createHttpScheduleProbe(options: HttpScheduleProbeOptions = {}): Schedu
   const probe = resolveConfiguredScheduleProbe({}, undefined, options);
   if (!probe) throw new Error("Expected configured HTTP schedule probe");
   return probe;
-}
-
-async function closeServer(srv: Server): Promise<void> {
-  srv.closeAllConnections?.();
-  await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
 function makeTopicAndSchedule(
@@ -63,82 +55,58 @@ describe("schedule-probes HTTP signal probing, Retry-After HTTP-dates, stream ca
     let currentEtag = '"v1"';
     let forceStatus: number | null = null;
 
-    const srv = createServer((req, res) => {
-      req.resume();
-      seenRequests.push({
-        method: req.method ?? "GET",
-        ifNoneMatch: req.headers["if-none-match"],
-      });
-      if (req.method === "HEAD") {
-        res.writeHead(405);
-        res.end();
-        return;
-      }
-      if (forceStatus === 429) {
-        res.writeHead(429, { "Retry-After": "60" });
-        res.end("rate limited");
-        return;
-      }
-      if (req.headers["if-none-match"] === currentEtag) {
-        res.writeHead(304, { ETag: currentEtag });
-        res.end();
-        return;
-      }
-      res.writeHead(200, {
-        ETag: currentEtag,
-        "Content-Type": "application/json",
-      });
-      res.end(JSON.stringify({ version: currentEtag }));
+    const feedUrl = "https://release.example/feed.json?token=secret#frag";
+    const probe = createHttpScheduleProbe({
+      now: () => clockMs,
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async (input, init) => {
+        const { method, headers } = new Request(input, init);
+        const ifNoneMatch = headers.get("if-none-match") ?? undefined;
+        seenRequests.push({ method, ifNoneMatch });
+        if (method === "HEAD") return new Response(null, { status: 405 });
+        if (forceStatus === 429)
+          return new Response("rate limited", { status: 429, headers: { "Retry-After": "60" } });
+        if (ifNoneMatch === currentEtag)
+          return new Response(null, { status: 304, headers: { ETag: currentEtag } });
+        return Response.json({ version: currentEtag }, { headers: { ETag: currentEtag } });
+      },
     });
+    const { topic, schedule } = makeTopicAndSchedule(`Check ${feedUrl}.`);
 
-    await once(srv.listen(0, "127.0.0.1"), "listening");
-    const port = (srv.address() as AddressInfo).port;
-    const feedUrl = `http://127.0.0.1:${port}/feed.json?token=secret#frag`;
+    // Run 1: HEAD -> 405 -> GET 200 (records getOnly=true & ETag="v1", strips raw query secret from digestKey)
+    const d1 = await probe({ schedule, topic });
+    expect(d1).toBeDefined();
+    const keys1 = Object.keys(d1 ?? {});
+    expect(keys1.length).toBe(1);
+    expect(keys1[0]).not.toContain("secret");
+    expect(keys1[0]).toContain("?q=");
+    const fp1 = d1?.[keys1[0] ?? ""];
+    expect(seenRequests.map((r) => r.method)).toEqual(["HEAD", "GET"]);
 
-    try {
-      const probe = createHttpScheduleProbe({
-        now: () => clockMs,
-        allowLoopbackForTesting: true,
-      });
-      const { topic, schedule } = makeTopicAndSchedule(`Check ${feedUrl}.`);
+    // Run 2: Skips HEAD directly to GET with If-None-Match -> 304 preserves identical fingerprint
+    const d2 = await probe({ schedule, topic });
+    expect(d2?.[keys1[0] ?? ""]).toBe(fp1);
+    expect(seenRequests.length).toBe(3);
+    expect(seenRequests[2]).toEqual({ method: "GET", ifNoneMatch: '"v1"' });
 
-      // Run 1: HEAD -> 405 -> GET 200 (records getOnly=true & ETag="v1", strips raw query secret from digestKey)
-      const d1 = await probe({ schedule, topic });
-      expect(d1).toBeDefined();
-      const keys1 = Object.keys(d1 ?? {});
-      expect(keys1.length).toBe(1);
-      expect(keys1[0]).not.toContain("secret");
-      expect(keys1[0]).toContain("?q=");
-      const fp1 = d1?.[keys1[0] ?? ""];
-      expect(seenRequests.map((r) => r.method)).toEqual(["HEAD", "GET"]);
+    // Run 3: Upstream 429 with Retry-After: 60 preserves cached fingerprint and suppresses network during cooldown
+    forceStatus = 429;
+    const d3 = await probe({ schedule, topic });
+    expect(d3?.[keys1[0] ?? ""]).toBe(fp1);
+    expect(seenRequests.length).toBe(4);
 
-      // Run 2: Skips HEAD directly to GET with If-None-Match -> 304 preserves identical fingerprint
-      const d2 = await probe({ schedule, topic });
-      expect(d2?.[keys1[0] ?? ""]).toBe(fp1);
-      expect(seenRequests.length).toBe(3);
-      expect(seenRequests[2]).toEqual({ method: "GET", ifNoneMatch: '"v1"' });
+    clockMs += 30_000;
+    const d4 = await probe({ schedule, topic });
+    expect(d4?.[keys1[0] ?? ""]).toBe(fp1);
+    expect(seenRequests.length).toBe(4);
 
-      // Run 3: Upstream 429 with Retry-After: 60 preserves cached fingerprint and suppresses network during cooldown
-      forceStatus = 429;
-      const d3 = await probe({ schedule, topic });
-      expect(d3?.[keys1[0] ?? ""]).toBe(fp1);
-      expect(seenRequests.length).toBe(4);
-
-      clockMs += 30_000;
-      const d4 = await probe({ schedule, topic });
-      expect(d4?.[keys1[0] ?? ""]).toBe(fp1);
-      expect(seenRequests.length).toBe(4);
-
-      // Advance past 60s cooldown & rotate ETag -> new fingerprint detected
-      clockMs += 31_000;
-      forceStatus = null;
-      currentEtag = '"v2"';
-      const d5 = await probe({ schedule, topic });
-      expect(d5?.[keys1[0] ?? ""]).not.toBe(fp1);
-      expect(seenRequests.length).toBe(5);
-    } finally {
-      await closeServer(srv);
-    }
+    // Advance past 60s cooldown & rotate ETag -> new fingerprint detected
+    clockMs += 31_000;
+    forceStatus = null;
+    currentEtag = '"v2"';
+    const d5 = await probe({ schedule, topic });
+    expect(d5?.[keys1[0] ?? ""]).not.toBe(fp1);
+    expect(seenRequests.length).toBe(5);
   });
 
   it("enforces Retry-After HTTP-dates (IMF-fixdate, RFC 850, ANSI C asctime, invalid Feb 30 rejection, 24h cap) and early stream cancellation on oversized bodies", async () => {
@@ -221,123 +189,84 @@ describe("schedule-probes HTTP signal probing, Retry-After HTTP-dates, stream ca
   it("computes bounded body SHA-256 when headers lack ETag/Last-Modified and rejects oversized bodies, redirects, or unsafe URLs", async () => {
     let payloadMode: "small_v1" | "small_v2" | "oversize" | "redirect" = "small_v1";
 
-    const srv = createServer((req, res) => {
-      req.resume();
-      if (payloadMode === "redirect") {
-        res.writeHead(302, { Location: "http://127.0.0.1:9/internal" });
-        res.end();
-        return;
-      }
-      if (req.method === "HEAD") {
-        res.writeHead(200);
-        res.end();
-        return;
-      }
-      if (payloadMode === "oversize") {
-        res.writeHead(200, { "Content-Type": "text/plain" });
-        res.end("X".repeat(4096));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end(payloadMode === "small_v1" ? "release-1" : "release-2");
+    const options: HttpScheduleProbeOptions = {
+      maxBodyBytes: 1024,
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async (_, init) => {
+        if (payloadMode === "redirect")
+          return Response.redirect("http://127.0.0.1:9/internal", 302);
+        if (init?.method === "HEAD") return new Response();
+        return new Response(payloadMode === "oversize" ? "X".repeat(4096) : payloadMode);
+      },
+    };
+    const probe = createHttpScheduleProbe(options);
+    const ctx = makeTopicAndSchedule("Monitor https://release.example/plain");
+    const d1 = await probe(ctx);
+    payloadMode = "small_v2";
+    const d2 = await probe(ctx);
+    const k = Object.keys(d1 ?? {})[0] ?? "";
+    expect(k.length).toBeGreaterThan(0);
+    expect(d1?.[k]).not.toBe(d2?.[k]);
+
+    payloadMode = "oversize";
+    const freshOversizeProbe = createHttpScheduleProbe(options);
+    await expect(freshOversizeProbe(ctx)).rejects.toThrow("external_probe_body_too_large");
+
+    payloadMode = "redirect";
+    const freshRedirectProbe = createHttpScheduleProbe(options);
+    await expect(freshRedirectProbe(ctx)).rejects.toThrow("external_probe_too_many_redirects");
+
+    const credProbe = createHttpScheduleProbe({
+      urls: ["https://admin:pass@release.example/plain"],
     });
+    await expect(credProbe(makeTopicAndSchedule("no inline url"))).rejects.toThrow(
+      "external_probe_credentials_forbidden",
+    );
 
-    await once(srv.listen(0, "127.0.0.1"), "listening");
-    const port = (srv.address() as AddressInfo).port;
-    const allowedOrigins = new Set([`http://127.0.0.1:${port}`]);
-
-    try {
-      const probe = createHttpScheduleProbe({
-        maxBodyBytes: 1024,
-        allowedLoopbackOriginsForTesting: allowedOrigins,
-      });
-      const ctx = makeTopicAndSchedule(`Monitor http://127.0.0.1:${port}/plain`);
-      const d1 = await probe(ctx);
-      payloadMode = "small_v2";
-      const d2 = await probe(ctx);
-      const k = Object.keys(d1 ?? {})[0] ?? "";
-      expect(k.length).toBeGreaterThan(0);
-      expect(d1?.[k]).not.toBe(d2?.[k]);
-
-      payloadMode = "oversize";
-      const freshOversizeProbe = createHttpScheduleProbe({
-        maxBodyBytes: 1024,
-        allowedLoopbackOriginsForTesting: allowedOrigins,
-      });
-      await expect(freshOversizeProbe(ctx)).rejects.toThrow("external_probe_body_too_large");
-
-      payloadMode = "redirect";
-      const freshRedirectProbe = createHttpScheduleProbe({
-        maxBodyBytes: 1024,
-        allowedLoopbackOriginsForTesting: allowedOrigins,
-      });
-      await expect(freshRedirectProbe(ctx)).rejects.toThrow("external_probe_too_many_redirects");
-
-      const credProbe = createHttpScheduleProbe({
-        urls: [`http://admin:pass@127.0.0.1:${port}/plain`],
-        allowedLoopbackOriginsForTesting: allowedOrigins,
-      });
-      await expect(credProbe(makeTopicAndSchedule("no inline url"))).rejects.toThrow(
-        "external_probe_credentials_forbidden",
-      );
-
-      const ftpProbe = createHttpScheduleProbe({
-        urls: ["ftp://files.example.com/archive.tar.gz"],
-      });
-      await expect(ftpProbe(makeTopicAndSchedule("no inline url"))).rejects.toThrow(
-        "external_probe_unsupported_protocol",
-      );
-    } finally {
-      await closeServer(srv);
-    }
+    const ftpProbe = createHttpScheduleProbe({
+      urls: ["ftp://files.example.com/archive.tar.gz"],
+    });
+    await expect(ftpProbe(makeTopicAndSchedule("no inline url"))).rejects.toThrow(
+      "external_probe_unsupported_protocol",
+    );
   });
 
   it("blocks SSRF probes against loopback, private RFC1918, cloud metadata IPs, and DNS-rebound private addresses by default", async () => {
     let loopbackHits = 0;
-    const trapServer = createServer((req, res) => {
-      loopbackHits += 1;
-      req.resume();
-      res.writeHead(200, { ETag: '"secret"' });
-      res.end("internal-secret");
+    const defaultProbe = createHttpScheduleProbe({
+      fetchImpl: async () => {
+        loopbackHits++;
+        return new Response("unexpected");
+      },
     });
+    await expect(
+      defaultProbe(makeTopicAndSchedule(`Poll http://127.0.0.1/secret`)),
+    ).rejects.toThrow("external_probe_blocked_ip");
 
-    await once(trapServer.listen(0, "127.0.0.1"), "listening");
-    const port = (trapServer.address() as AddressInfo).port;
+    await expect(
+      defaultProbe(makeTopicAndSchedule(`Poll http://localhost/secret`)),
+    ).rejects.toThrow("external_probe_blocked_hostname");
 
-    try {
-      const defaultProbe = createHttpScheduleProbe();
+    await expect(
+      defaultProbe(makeTopicAndSchedule("Poll http://169.254.169.254/latest/meta-data/")),
+    ).rejects.toThrow("external_probe_blocked_ip");
 
-      await expect(
-        defaultProbe(makeTopicAndSchedule(`Poll http://127.0.0.1:${port}/secret`)),
-      ).rejects.toThrow("external_probe_blocked_ip");
+    await expect(
+      defaultProbe(makeTopicAndSchedule("Poll http://10.0.0.1/internal-admin")),
+    ).rejects.toThrow("external_probe_blocked_ip");
 
-      await expect(
-        defaultProbe(makeTopicAndSchedule(`Poll http://localhost:${port}/secret`)),
-      ).rejects.toThrow("external_probe_blocked_hostname");
-
-      await expect(
-        defaultProbe(makeTopicAndSchedule("Poll http://169.254.169.254/latest/meta-data/")),
-      ).rejects.toThrow("external_probe_blocked_ip");
-
-      await expect(
-        defaultProbe(makeTopicAndSchedule("Poll http://10.0.0.1/internal-admin")),
-      ).rejects.toThrow("external_probe_blocked_ip");
-
-      let fetchCalls = 0;
-      const dnsRebindProbe = createHttpScheduleProbe({
-        lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
-        fetchImpl: async () => {
-          fetchCalls += 1;
-          return new Response("unexpected", { status: 200 });
-        },
-      });
-      await expect(
-        dnsRebindProbe(makeTopicAndSchedule("Poll https://rebind.example.com/feed.xml")),
-      ).rejects.toThrow("external_probe_blocked_ip");
-      expect(fetchCalls).toBe(0);
-      expect(loopbackHits).toBe(0);
-    } finally {
-      await closeServer(trapServer);
-    }
+    let fetchCalls = 0;
+    const dnsRebindProbe = createHttpScheduleProbe({
+      lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response("unexpected", { status: 200 });
+      },
+    });
+    await expect(
+      dnsRebindProbe(makeTopicAndSchedule("Poll https://rebind.example.com/feed.xml")),
+    ).rejects.toThrow("external_probe_blocked_ip");
+    expect(fetchCalls).toBe(0);
+    expect(loopbackHits).toBe(0);
   });
 });

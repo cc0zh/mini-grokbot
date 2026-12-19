@@ -121,7 +121,7 @@
         {
           "id": "call_read_spill_1",
           "name": "read_project_file",
-          "rawArguments": "{\"path\":\"{{LAST_SPILLED_OUTPUT_PATH}}\",\"startLine\":1195,\"endLine\":1205}"
+          "rawArguments": "{\"path\":\"{{LAST_SPILLED_OUTPUT_PATH}}\",\"offset\":1195,\"limit\":11}"
         }
       ],
       "stopReason": "toolUse",

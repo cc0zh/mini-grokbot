@@ -32,6 +32,7 @@ import {
   DESK_STEER_OPEN_TAG,
   escapePromptData,
 } from "../infra/prompt-xml.js";
+import { type Clock, systemClock } from "../infra/timers.js";
 import type {
   ExternalTapeResolver,
   TraceRawToolCall,
@@ -90,14 +91,11 @@ import type {
 const DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS = 5_000;
 
 function createKeepaliveTappedFetch(params: {
-  readonly baseFetch?: typeof fetch | undefined;
+  readonly baseFetch: typeof fetch;
   readonly onChunkActivity: () => void;
-  readonly throttleMs?: number | undefined;
-  readonly now?: (() => number) | undefined;
+  readonly now: () => number;
 }): typeof fetch {
-  const baseFetch = params.baseFetch ?? globalThis.fetch;
-  const throttleMs = Math.max(0, params.throttleMs ?? DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS);
-  const nowFn = params.now ?? (() => performance.now());
+  const { baseFetch, now } = params;
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
     const res = await baseFetch(input, init);
     if (!res.ok || !res.body) return res;
@@ -111,8 +109,11 @@ function createKeepaliveTappedFetch(params: {
           return;
         }
         if (value.byteLength > 0) {
-          const currentMs = nowFn();
-          if (lastEmitMs === null || currentMs - lastEmitMs >= throttleMs) {
+          const currentMs = now();
+          if (
+            lastEmitMs === null ||
+            currentMs - lastEmitMs >= DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS
+          ) {
             lastEmitMs = currentMs;
             params.onChunkActivity();
           }
@@ -131,28 +132,27 @@ function createKeepaliveTappedFetch(params: {
   }) as typeof fetch;
 }
 
-function wrapStreamFnWithKeepaliveActivity(
-  baseStreamFn: StreamFn,
-  onActivity: ((evt: SessionActivityEvent) => void) | undefined,
-  throttleMs = DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS,
-): StreamFn {
-  if (!onActivity) return baseStreamFn;
+function withModelTransport({
+  streamFn,
+  llmFetch,
+  clock,
+  onActivity,
+}: RunSessionLoopInput): StreamFn {
   return (model, context, options) => {
-    const tappedFetch = createKeepaliveTappedFetch({
-      baseFetch: options?.fetch,
-      throttleMs,
-      onChunkActivity: () => {
-        onActivity({
-          kind: "stream_keepalive",
-          cause: "model",
-          at: Date.now(),
-        });
-      },
-    });
-    return baseStreamFn(model, context, {
-      ...options,
-      fetch: tappedFetch,
-    });
+    const baseFetch = llmFetch ?? options?.fetch ?? globalThis.fetch;
+    const fetch = onActivity
+      ? createKeepaliveTappedFetch({
+          baseFetch,
+          now: clock.nowPerfMs,
+          onChunkActivity: () =>
+            onActivity({
+              kind: "stream_keepalive",
+              cause: "model",
+              at: clock.nowMs(),
+            }),
+        })
+      : baseFetch;
+    return streamFn(model, context, { ...options, fetch });
   };
 }
 
@@ -334,6 +334,7 @@ function extractFallbackTextChunks(message: AssistantMessage): string[] {
 function wrapStreamFnWithTraceTap(
   baseStreamFn: StreamFn,
   params: {
+    clock: Clock;
     traceCollector: TurnTraceCollector | undefined;
     systemPromptHash: string;
     historyStats: {
@@ -352,7 +353,7 @@ function wrapStreamFnWithTraceTap(
   return (model, context, options) => {
     const currentTurn = turnIndex;
     turnIndex += 1;
-    const startedAt = performance.now();
+    const startedAt = params.clock.nowPerfMs();
     const textChunks: string[] = [];
     const toolCalls = new Map<number, RawToolCallBuilder>();
     let rawChunkUsage: RawLlmUsage | null = null;
@@ -403,7 +404,7 @@ function wrapStreamFnWithTraceTap(
             toolCalls: orderedCalls,
             stopReason: message.stopReason ?? null,
             errorMessage: message.errorMessage ?? null,
-            elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            elapsedMs: Math.max(0, Math.round(params.clock.nowPerfMs() - startedAt)),
             ...(usage ? { usage } : {}),
           });
         })
@@ -417,7 +418,7 @@ function wrapStreamFnWithTraceTap(
             toolCalls: [...toolCalls.values()],
             stopReason: "error",
             errorMessage: err instanceof Error ? err.message : String(err),
-            elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            elapsedMs: Math.max(0, Math.round(params.clock.nowPerfMs() - startedAt)),
             ...(rawChunkUsage ? { usage: rawChunkUsage } : {}),
           });
         });
@@ -512,6 +513,8 @@ async function runTappedProjectScript(
 type SessionLoopStatus = "completed" | "truncated" | "aborted" | "error";
 
 interface RunSessionLoopInput {
+  clock: Clock;
+  llmFetch: typeof fetch | undefined;
   model: Model<Api>;
   streamFn: StreamFn;
   systemPrompt: string;
@@ -601,6 +604,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
   >();
   const toolExecutions: ToolExecutionCapture[] = [];
   const splitter = createTurnThinkSplitter({
+    now: input.clock.nowPerfMs,
     onTextDelta: input.onTextDelta,
     onThinkingDelta: input.onThinkingDelta,
   });
@@ -634,18 +638,16 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     sessionId: input.sessionId,
     steeringMode: input.steeringMode ?? "all",
     toolExecution: input.toolExecution ?? "parallel",
-    streamFn: wrapStreamFnWithTransientRetry(
-      wrapStreamFnWithKeepaliveActivity(input.streamFn, input.onActivity),
-      {
-        signal: input.signal,
-        livenessCheck: input.livenessCheck,
-        policy: input.retryPolicy,
-        onRetryAttemptStart: () => {
-          splitter.resetFailedAttempt();
-          input.onActivity?.({ kind: "stream_keepalive", cause: "model", at: Date.now() });
-        },
+    streamFn: wrapStreamFnWithTransientRetry(withModelTransport(input), {
+      signal: input.signal,
+      livenessCheck: input.livenessCheck,
+      policy: input.retryPolicy,
+      clock: input.clock,
+      onRetryAttemptStart: () => {
+        splitter.resetFailedAttempt();
+        input.onActivity?.({ kind: "stream_keepalive", cause: "model", at: input.clock.nowMs() });
       },
-    ),
+    }),
     prepareRequest: () => {
       checkStale();
     },
@@ -681,7 +683,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     },
   });
 
-  const loopStartedAt = performance.now();
+  const loopStartedAt = input.clock.nowPerfMs();
   let steerOpen = true;
   input.setSteerHandler?.((steerText) => {
     if (!steerOpen || input.signal.aborted) return false;
@@ -690,13 +692,13 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       text: steerText,
       afterToolCalls: toolCallCount,
       afterLlmTurns: llmTurnCount,
-      atOffsetMs: Math.max(0, Math.round(performance.now() - loopStartedAt)),
+      atOffsetMs: Math.max(0, Math.round(input.clock.nowPerfMs() - loopStartedAt)),
     });
     const steerWrapped = `${DESK_STEER_OPEN_TAG}${escapePromptData(steerText)}${DESK_STEER_CLOSE_TAG}`;
     agent.steer({
       role: "user",
       content: hydrateUserMessageContent(steerWrapped, input.vision),
-      timestamp: Date.now(),
+      timestamp: input.clock.nowMs(),
     });
     return true;
   });
@@ -714,7 +716,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       kind: "tool_execution_start",
       cause: "tool",
       toolName: event.toolName,
-      at: Date.now(),
+      at: input.clock.nowMs(),
     });
     const detail = formatToolDetail(event.toolName, event.args, desc);
     execSeq += 1;
@@ -723,7 +725,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
         ? (event.args as Record<string, unknown>)
         : {};
     toolCallsMeta.set(event.toolCallId, {
-      startedAt: performance.now(),
+      startedAt: input.clock.nowPerfMs(),
       detail,
       args: argsObj,
       seq: execSeq,
@@ -757,7 +759,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
         ? meta.args.path
         : `${event.toolName}:${meta?.detail ?? ""}`;
     const durationMs =
-      meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt));
+      meta === undefined ? 0 : Math.max(0, Math.round(input.clock.nowPerfMs() - meta.startedAt));
     const rawOutput = extractRawToolOutput(event.result);
     const observationHash = createHash("sha256")
       .update(`${event.toolName}\0${JSON.stringify(meta?.args ?? {})}\0${rawOutput}`)
@@ -771,7 +773,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       isError: Boolean(event.isError),
       targetKey,
       observationHash,
-      at: Date.now(),
+      at: input.clock.nowMs(),
     });
     const capture: ToolExecutionCapture = {
       seq: meta?.seq ?? toolExecutions.length + 1,
@@ -800,7 +802,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
     if (event.type === "turn_start") {
       llmTurnCount += 1;
       splitter.resetTurn();
-      input.onActivity?.({ kind: "turn_start", cause: "model", at: Date.now() });
+      input.onActivity?.({ kind: "turn_start", cause: "model", at: input.clock.nowMs() });
     } else if (event.type === "turn_end") {
       const assistantMsg = event.message.role === "assistant" ? event.message : null;
       if (assistantMsg) lastAssistantMessage = assistantMsg;
@@ -810,7 +812,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
         if (event.toolResults.length === 0 && assistantMsg?.stopReason === "stop")
           finalTurnText = turnBody;
       }
-      input.onActivity?.({ kind: "turn_end", cause: "model", at: Date.now() });
+      input.onActivity?.({ kind: "turn_end", cause: "model", at: input.clock.nowMs() });
     } else if (event.type === "tool_execution_start") {
       toolCallCount += 1;
       onToolStart(event);
@@ -819,13 +821,13 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
         kind: "tool_execution_update",
         cause: "tool",
         toolName: event.toolName,
-        at: Date.now(),
+        at: input.clock.nowMs(),
       });
     } else if (event.type === "tool_execution_end") {
       onToolEnd(event);
     } else if (event.type === "message_update") {
       const activity = ACTIVITY_EVENT_MAP[event.assistantMessageEvent.type];
-      if (activity) input.onActivity?.({ ...activity, at: Date.now() });
+      if (activity) input.onActivity?.({ ...activity, at: input.clock.nowMs() });
       if (event.assistantMessageEvent.type === "thinking_delta") {
         splitter.pushNativeThinking(event.assistantMessageEvent.delta);
       } else if (event.assistantMessageEvent.type === "text_delta") {
@@ -841,7 +843,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       reason,
       afterToolCalls: toolCallCount,
       afterLlmTurns: llmTurnCount,
-      atOffsetMs: Math.max(0, Math.round(performance.now() - loopStartedAt)),
+      atOffsetMs: Math.max(0, Math.round(input.clock.nowPerfMs() - loopStartedAt)),
     });
     agent.abort();
   };
@@ -852,7 +854,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       await agent.prompt({
         role: "user",
         content: hydrateUserMessageContent(input.promptMessage, input.vision),
-        timestamp: Date.now(),
+        timestamp: input.clock.nowMs(),
       });
     }
   } catch (error) {
@@ -1226,6 +1228,9 @@ function assembleEnvelopeForSpec(params: {
 }
 
 export function createAgentTurnDriver({
+  clock = systemClock,
+  llmFetch,
+  retryRandom,
   env,
   capabilityRegistry,
   tools: definedTools = [],
@@ -1239,6 +1244,9 @@ export function createAgentTurnDriver({
   attachmentCas?: AttachmentCasStore | undefined;
   externalTape?: ExternalTapeResolver;
   webCapabilityOptions?: WebCapabilityProviderOptions;
+  clock?: Clock | undefined;
+  llmFetch?: typeof fetch | undefined;
+  retryRandom?: (() => number) | undefined;
 }): AgentTurnDriver {
   const webProvider = createWebCapabilityProvider(env, webCapabilityOptions);
   let paidLlmCalls = 0;
@@ -1291,8 +1299,6 @@ export function createAgentTurnDriver({
   }
 
   return {
-    getPaidLlmCallCount: () => paidLlmCalls,
-
     async distillTopicMemory(
       request: MemoryCompactionDistillRequest,
     ): Promise<MemoryCompactionDistillResult> {
@@ -1307,6 +1313,7 @@ export function createAgentTurnDriver({
           extraHeaders: magpieHeaders,
         });
         const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
+          clock,
           traceCollector: undefined,
           systemPromptHash: "",
           historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
@@ -1320,6 +1327,8 @@ export function createAgentTurnDriver({
           onDecisionLog: (line) => console.log(line),
         });
         const loopResult = await runSessionLoop({
+          clock,
+          llmFetch,
           model,
           streamFn,
           systemPrompt: MemoryCompactionPrompt.SYSTEM_PROMPT,
@@ -1332,7 +1341,7 @@ export function createAgentTurnDriver({
           signal: request.signal,
           maxLlmTurns: 1,
           maxToolCalls: 0,
-          retryPolicy: resolveLlmStreamRetryPolicyFromEnv(env),
+          retryPolicy: { ...resolveLlmStreamRetryPolicyFromEnv(env), random: retryRandom },
         });
         if (loopResult.status === "aborted" || loopResult.status === "error") {
           const msg = loopResult.errorMessage ?? loopResult.status;
@@ -1409,6 +1418,7 @@ export function createAgentTurnDriver({
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
       const usageAcc = createUsageAccumulator();
       const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
+        clock,
         traceCollector: request.traceCollector,
         systemPromptHash,
         historyStats: {
@@ -1421,6 +1431,8 @@ export function createAgentTurnDriver({
       });
 
       const loopResult = await runSessionLoop({
+        clock,
+        llmFetch,
         model,
         streamFn,
         systemPrompt: assembled.systemPrompt,
@@ -1445,7 +1457,7 @@ export function createAgentTurnDriver({
           ? (cap: ToolExecutionCapture) => request.onToolExecution?.(enrichSingleToolExecution(cap))
           : undefined,
         traceCollector: request.traceCollector,
-        retryPolicy: resolveLlmStreamRetryPolicyFromEnv(env),
+        retryPolicy: { ...resolveLlmStreamRetryPolicyFromEnv(env), random: retryRandom },
       });
 
       const promptSpec = request.promptSpec;

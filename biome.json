@@ -1,23 +1,41 @@
 {
-  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "formatter": { "indentStyle": "space", "lineWidth": 100 },
-  "files": { "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"] },
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  },
+  "files": {
+    "includes": ["**", "!dist", "!pnpm-lock.yaml", "!.agents", "!.mgb-tmp"]
+  },
   "linter": {
     "enabled": true,
     "rules": {
-      "performance": { "noBarrelFile": "error" },
+      "performance": {
+        "noBarrelFile": "error"
+      },
       "suspicious": {
         "noImportCycles": "error",
         "noFocusedTests": "error",
         "noSkippedTests": "error",
         "noTsIgnore": "error"
       },
-      "nursery": { "noFloatingPromises": "error" }
+      "nursery": {
+        "noFloatingPromises": "error"
+      }
     }
   },
   "overrides": [
     {
-      "includes": ["src/**", "!src/**/*.test.*", "!src/**/*.spec.*", "!src/**/*fixture*"],
+      "includes": [
+        "src/shared/**",
+        "!src/shared/**/*.test.*",
+        "!src/shared/**/*.spec.*",
+        "!src/shared/**/*fixture*"
+      ],
       "linter": {
         "rules": {
           "style": {
@@ -28,39 +46,83 @@
                   {
                     "group": [
                       "vitest",
-                      "vitest/*",
-                      "**/*.test*",
-                      "./*.test*",
-                      "**/*.spec*",
-                      "./*.spec*",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
                       "**/*fixture*",
-                      "./*fixture*"
+                      "**/*fixture*/**"
                     ],
-                    "message": "PROD_NO_TEST_IMPORTS"
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["node:*", "node:*/**", "**/server/**", "**/web/**"],
+                    "message": "SHARED_ISOLATION — src/shared/ is platform-neutral. Move Node/server logic to src/server/ and browser logic to src/web/."
                   }
                 ]
               }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "Buffer": "Use Uint8Array in src/shared/ and src/web/.",
+                  "process": "Keep Node environment access in src/server/.",
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                }
+              }
             }
+          },
+          "correctness": {
+            "noNodejsModules": "error"
           }
         }
       }
     },
     {
-      "includes": ["src/shared/**"],
+      "includes": [
+        "src/server/**",
+        "!src/server/**/*.test.*",
+        "!src/server/**/*.spec.*",
+        "!src/server/**/*fixture*"
+      ],
       "linter": {
         "rules": {
           "style": {
             "noRestrictedGlobals": {
               "level": "error",
-              "options": { "deniedGlobals": { "Buffer": "NO_NODE", "process": "NO_NODE" } }
-            },
+              "options": {
+                "deniedGlobals": {
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/**",
+        "!src/server/infra/**",
+        "!src/server/workspace/**",
+        "!src/server/tools/**",
+        "!src/server/memory/**",
+        "!src/server/session/**",
+        "!src/server/workflow/**",
+        "!src/server/schedule/**",
+        "!src/server/http/**"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
             "noRestrictedImports": {
               "level": "error",
               "options": {
                 "patterns": [
                   {
-                    "group": ["node:*", "../server/**", "**/server/**", "../web/**", "**/web/**"],
-                    "message": "SHARED_ISOLATION"
+                    "group": ["**"],
+                    "message": "SERVER_LAYOUT — Keep code inside an assigned src/server/ domain. Put runtime wiring in src/server/http/ and shared contracts in src/shared/."
                   }
                 ]
               }
@@ -70,7 +132,12 @@
       }
     },
     {
-      "includes": ["src/server/infra/**"],
+      "includes": [
+        "src/server/infra/**",
+        "!src/server/infra/**/*.test.*",
+        "!src/server/infra/**/*.spec.*",
+        "!src/server/infra/**/*fixture*"
+      ],
       "linter": {
         "rules": {
           "style": {
@@ -80,15 +147,333 @@
                 "patterns": [
                   {
                     "group": [
-                      "../session/**",
-                      "../workspace/**",
-                      "../workflow/**",
-                      "../memory/**",
-                      "../schedule/**",
-                      "../tools/**",
-                      "../http/**"
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
                     ],
-                    "message": "INFRA_ISOLATION"
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**",
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "INFRA_ISOLATION — src/server/infra/ cannot depend on workspace, tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/workspace/**",
+        "!src/server/workspace/**/*.test.*",
+        "!src/server/workspace/**/*.spec.*",
+        "!src/server/workspace/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "WORKSPACE_ISOLATION — src/server/workspace/ cannot depend on tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/tools/**",
+        "!src/server/tools/**/*.test.*",
+        "!src/server/tools/**/*.spec.*",
+        "!src/server/tools/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "TOOLS_ISOLATION — src/server/tools/ cannot depend on memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/memory/**",
+        "!src/server/memory/**/*.test.*",
+        "!src/server/memory/**/*.spec.*",
+        "!src/server/memory/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/tools/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "MEMORY_ISOLATION — src/server/memory/ cannot depend on tools, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/session/**",
+        "!src/server/session/**/*.test.*",
+        "!src/server/session/**/*.spec.*",
+        "!src/server/session/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": ["**/workflow/**", "**/schedule/**", "**/http/**"],
+                    "message": "SESSION_ISOLATION — src/server/session/ cannot depend on workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/workflow/**",
+        "!src/server/workflow/**/*.test.*",
+        "!src/server/workflow/**/*.spec.*",
+        "!src/server/workflow/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": ["**/schedule/**", "**/http/**"],
+                    "message": "WORKFLOW_ISOLATION — src/server/workflow/ cannot depend on schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/schedule/**",
+        "!src/server/schedule/**/*.test.*",
+        "!src/server/schedule/**/*.spec.*",
+        "!src/server/schedule/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": ["**/workflow/**", "**/http/**"],
+                    "message": "SCHEDULE_ISOLATION — src/server/schedule/ cannot depend on workflow, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/http/**",
+        "!src/server/http/**/*.test.*",
+        "!src/server/http/**/*.spec.*",
+        "!src/server/http/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
                   }
                 ]
               }
@@ -99,28 +484,93 @@
     },
     {
       "includes": ["src/web/**"],
-      "linter": { "rules": { "a11y": { "noSvgWithoutTitle": "off" } } }
+      "linter": {
+        "rules": {
+          "a11y": {
+            "noSvgWithoutTitle": "off"
+          }
+        }
+      }
     },
     {
-      "includes": ["src/web/**", "!src/web/**/*.test.*", "!src/web/**/*.spec.*"],
+      "includes": ["src/web/dom-test-fixture.ts"],
       "linter": {
         "rules": {
           "style": {
-            "noRestrictedGlobals": {
-              "level": "error",
-              "options": { "deniedGlobals": { "Buffer": "NO_NODE", "process": "NO_NODE" } }
-            },
             "noRestrictedImports": {
               "level": "error",
               "options": {
                 "patterns": [
                   {
-                    "group": ["node:*", "../server/**", "../../server/**", "**/server/**"],
-                    "message": "WEB_ISOLATION"
+                    "group": ["node:*", "node:*/**", "**/server/**"],
+                    "message": "WEB_ISOLATION — Browser code cannot load Node or server modules. Use src/shared/ contracts and call HTTP through src/web/stores/."
                   }
                 ]
               }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "Buffer": "Use Uint8Array in src/shared/ and src/web/.",
+                  "process": "Keep Node environment access in src/server/.",
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                }
+              }
             }
+          },
+          "correctness": {
+            "noNodejsModules": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/web/**",
+        "!src/web/**/*.test.*",
+        "!src/web/**/*.spec.*",
+        "!src/web/**/*fixture*"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["node:*", "node:*/**", "**/server/**"],
+                    "message": "WEB_ISOLATION — Browser code cannot load Node or server modules. Use src/shared/ contracts and call HTTP through src/web/stores/."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "Buffer": "Use Uint8Array in src/shared/ and src/web/.",
+                  "process": "Keep Node environment access in src/server/.",
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries."
+                }
+              }
+            }
+          },
+          "correctness": {
+            "noNodejsModules": "error"
           }
         }
       }
@@ -134,16 +584,51 @@
               "level": "error",
               "options": {
                 "entries": [
-                  { "object": "vi", "property": "mock", "message": "NO_MODULE_MOCKING" },
-                  { "object": "vi", "property": "doMock", "message": "NO_MODULE_MOCKING" },
-                  { "object": "vi", "property": "spyOn", "message": "NO_MODULE_MOCKING" },
-                  { "object": "vi", "property": "fn", "message": "NO_MODULE_MOCKING" },
-                  { "object": "vi", "property": "resetModules", "message": "NO_MODULE_MOCKING" },
-                  { "property": "toHaveBeenCalled", "message": "NO_PROCESS_ASSERTION" },
-                  { "property": "toHaveBeenCalledTimes", "message": "NO_PROCESS_ASSERTION" },
-                  { "property": "toHaveBeenCalledWith", "message": "NO_PROCESS_ASSERTION" },
-                  { "property": "skipIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" },
-                  { "property": "runIf", "message": "NO_FOCUSED_OR_SKIPPED_TEST" }
+                  {
+                    "object": "vi",
+                    "property": "mock",
+                    "message": "NO_MODULE_MOCKING"
+                  },
+                  {
+                    "object": "vi",
+                    "property": "doMock",
+                    "message": "NO_MODULE_MOCKING"
+                  },
+                  {
+                    "object": "vi",
+                    "property": "spyOn",
+                    "message": "NO_MODULE_MOCKING"
+                  },
+                  {
+                    "object": "vi",
+                    "property": "fn",
+                    "message": "NO_MODULE_MOCKING"
+                  },
+                  {
+                    "object": "vi",
+                    "property": "resetModules",
+                    "message": "NO_MODULE_MOCKING"
+                  },
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  }
                 ]
               }
             }
@@ -152,7 +637,7 @@
       }
     },
     {
-      "includes": ["scripts/verify/cases/**", "scripts/verify-e2e*"],
+      "includes": ["scripts/verify-e2e.mjs"],
       "linter": {
         "rules": {
           "style": {

@@ -9,7 +9,7 @@ import { estimateTextTokens } from "../../shared/text-tokens.js";
 import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
 import { classifyLlmError } from "../infra/llm-stream-retry.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
-import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
+import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import {
   type ApprovalDispatchPayload,
   type AttentionPayloadMap,
@@ -1295,6 +1295,7 @@ export class RunWatchdog {
     private readonly chainStartedAt: number,
     private readonly onTimeout: (cause: TimeoutCause) => void,
     limits?: RunWatchdogLimits,
+    private readonly clock: Clock = systemClock,
   ) {
     this.idleMs = { ...idleWindowMs, ...limits?.idleWindowMs };
     this.runLeaseMs = limits?.runTimeoutMs ?? RUN_TIMEOUT_MS;
@@ -1315,7 +1316,7 @@ export class RunWatchdog {
     return this.elapsedFrom + this.maxRunTimeoutMs;
   }
 
-  extendLease(nowMs = performance.now()): number {
+  extendLease(nowMs = this.clock.nowPerfMs()): number {
     if (this.disposed) return this.runLeaseDeadline;
     const ceiling = this.hardRunCeilingDeadline();
     const next = Math.min(ceiling, Math.max(this.runLeaseDeadline, nowMs + this.runLeaseMs));
@@ -1331,7 +1332,7 @@ export class RunWatchdog {
     if (this.disposed) return;
     this.idle = cause && {
       cause,
-      deadline: performance.now() + this.idleMs[cause],
+      deadline: this.clock.nowPerfMs() + this.idleMs[cause],
     };
     this.scheduleSeq += 1;
     this.arm();
@@ -1341,19 +1342,19 @@ export class RunWatchdog {
     if (this.disposed) return;
     this.timer?.clear();
     const { deadline } = this.nextTimeout();
-    this.timer = startUnrefTimer(
+    this.timer = this.clock.timer(
       () => {
         // Keep the absolute deadlines even if a timer wakes before the monotonic clock's deadline.
         if (this.check()) this.arm();
       },
-      Math.max(1, Math.ceil(deadline - performance.now())),
+      Math.max(1, Math.ceil(deadline - this.clock.nowPerfMs())),
     );
   }
 
   check(): boolean {
     if (this.disposed) return false;
     const { deadline, cause } = this.nextTimeout();
-    const time = performance.now();
+    const time = this.clock.nowPerfMs();
     if (time < deadline) return true;
     const expired: TimeoutCause =
       time >= this.chainStartedAt + this.chainTimeoutMs
@@ -1366,7 +1367,7 @@ export class RunWatchdog {
     this.timer = undefined;
     this.onTimeout(expired);
     if (this.disposed) return false;
-    if (this.scheduleSeq !== seqBefore && this.nextTimeout().deadline > performance.now()) {
+    if (this.scheduleSeq !== seqBefore && this.nextTimeout().deadline > this.clock.nowPerfMs()) {
       return true;
     }
     this.dispose();

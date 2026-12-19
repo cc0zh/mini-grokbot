@@ -5,7 +5,6 @@ import type {
   MemoryStatus,
 } from "../../shared/memory-protocol.js";
 import type { VerificationStatus } from "../../shared/session-protocol.js";
-import { estimateTextTokens } from "../../shared/text-tokens.js";
 
 export const DESK_UPDATES_OPEN_TAG = "<desk-updates";
 export const DESK_UPDATES_CLOSE_TAG = "</desk-updates>";
@@ -26,14 +25,6 @@ export function wrapUntrustedContent(source: string, content: string): string {
 
 export function utf8ByteLength(text: string): number {
   return Buffer.byteLength(text, "utf8");
-}
-
-export function estimateMessageListTokens(messages: readonly { readonly text: string }[]): number {
-  let total = 0;
-  for (const msg of messages) {
-    total += 6 + estimateTextTokens(msg.text);
-  }
-  return total;
 }
 
 export function extractBrief(prompt: string, maxChars = 30): string {

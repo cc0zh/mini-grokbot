@@ -2,13 +2,8 @@ import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { WORKFLOW_PRESETS } from "../workflow/workflow-kernel.js";
-import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "./tool-core.js";
-import {
-  createToolGate,
-  extractToolGateDenialCode,
-  RoleToolPolicy,
-  wrapToolsWithGate,
-} from "./tool-gate.js";
+import { createTopicCapabilityRegistry } from "./tool-core.js";
+import { createToolGate, extractToolGateDenialCode, wrapToolsWithGate } from "./tool-gate.js";
 
 type GateableTool<TArgs = unknown> = {
   name: string;
@@ -24,100 +19,7 @@ type GateableTool<TArgs = unknown> = {
   }>;
 };
 
-const POLICY_VIEW = createToolPolicyRegistryView([
-  {
-    id: "dispatch_worker",
-    label: "dispatch",
-    progressPhrase: "dispatch",
-    risk: "control",
-    controlPlaneGroup: "control",
-    forbidInWorkflowNode: true,
-  },
-  {
-    id: "manage_schedule",
-    label: "schedule",
-    progressPhrase: "schedule",
-    risk: "control",
-    controlPlaneGroup: "control",
-    delegatedPolicy: "list_action_only",
-    forbidInWorkflowNode: true,
-  },
-  {
-    id: "read_project_file",
-    label: "read",
-    progressPhrase: "read",
-    risk: "read",
-    capabilityPack: "project_fs",
-    fileAccess: "read",
-    detailField: "path",
-  },
-  {
-    id: "write_project_file",
-    label: "write",
-    progressPhrase: "write",
-    risk: "write",
-    capabilityPack: "project_fs",
-    fileAccess: "write",
-    detailField: "path",
-    allowedAgentTypes: ["general", "worker", "tester"],
-    writeScopeGatedForAgentTypes: ["tester"],
-  },
-  {
-    id: "edit_project_file",
-    label: "edit",
-    progressPhrase: "edit",
-    risk: "write",
-    capabilityPack: "project_fs",
-    fileAccess: "write",
-    detailField: "path",
-    allowedAgentTypes: ["general", "worker", "tester"],
-    writeScopeGatedForAgentTypes: ["tester"],
-  },
-  {
-    id: "run_project_script",
-    label: "exec",
-    progressPhrase: "exec",
-    risk: "write",
-    capabilityPack: "project_exec",
-    scriptExecution: true,
-    allowedAgentTypes: ["general", "worker", "tester"],
-  },
-  {
-    id: "web_search",
-    label: "web",
-    progressPhrase: "web",
-    risk: "read",
-    capabilityPack: "web_search_fetch",
-  },
-  {
-    id: "ask",
-    label: "ask",
-    progressPhrase: "ask",
-    risk: "control",
-    workerBuiltIn: true,
-    maxCallerDepth: 1,
-  },
-  {
-    id: "spawn_subagent",
-    label: "spawn",
-    progressPhrase: "spawn",
-    risk: "control",
-    workerBuiltIn: true,
-    maxCallerDepth: 1,
-    allowedAgentTypes: ["general", "worker"],
-    forbidInWorkflowNode: true,
-  },
-  {
-    id: "todo_write",
-    label: "todo",
-    progressPhrase: "todo",
-    risk: "control",
-    workerBuiltIn: true,
-    coworkerOnly: true,
-    idempotentSessionState: true,
-    maxCallerDepth: 1,
-  },
-]);
+import { ALL_TOOL_POLICY_VIEW as POLICY_VIEW } from "./registry.js";
 
 const FULL_REGISTRY = createTopicCapabilityRegistry(
   (topicId) => (topicId === "topic-empty" ? [] : [...CAPABILITY_PACK_IDS]),
@@ -134,125 +36,100 @@ function createMountedRegistry(topicId: string) {
 }
 
 describe("tool-gate & capabilities role/plane invariants", () => {
-  it("enforces plane separation, cross-topic denial, capability pack attenuation, and caller depth limits", () => {
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "secretary",
-        toolName: "write_project_file",
-        args: { path: "src/a.ts", content: "x" },
-      }),
-    ).toEqual({ allowed: false, code: "secretary_tool_forbidden" });
-
-    expect(
-      RoleToolPolicy.evaluate({
+  it("reports denial codes for invalid role, topic, depth, scope and delegated writes", () => {
+    function check(
+      toolName: string,
+      args: unknown,
+      overrides: Partial<Parameters<typeof createToolGate>[0]> = {},
+    ) {
+      const gate = createToolGate({
+        runId: "run",
+        threadId: "worker",
         sessionKind: "coworker",
-        toolName: "dispatch_worker",
-        args: { topicId: "topic-a", prompt: "hi" },
         actorTopicId: "topic-a",
         capabilityRegistry: FULL_REGISTRY,
-      }),
-    ).toEqual({ allowed: false, code: "worker_control_tool_forbidden" });
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "coworker",
-        toolName: "read_project_file",
-        args: { topicId: "topic-b", path: "README.md" },
-        actorTopicId: "topic-a",
-        capabilityRegistry: FULL_REGISTRY,
-      }),
-    ).toMatchObject({ allowed: false, code: "cross_topic_denied" });
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "coworker",
-        toolName: "web_search",
-        args: { query: "sqlite" },
-        actorTopicId: "topic-empty",
-        capabilityRegistry: FULL_REGISTRY,
-      }),
-    ).toMatchObject({ allowed: false, code: "capability_not_mounted" });
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "subagent",
-        toolName: "web_search",
-        args: { query: "sqlite" },
-        actorTopicId: "topic-a",
-        capabilityRegistry: FULL_REGISTRY,
-        allowedPacks: ["project_exec"],
-      }),
-    ).toMatchObject({ allowed: false, code: "capability_not_mounted" });
-
-    for (const forbiddenAtDepth2 of ["spawn_subagent", "ask"]) {
-      expect(
-        RoleToolPolicy.evaluate({
-          sessionKind: "subagent",
-          toolName: forbiddenAtDepth2,
-          args: {},
-          actorTopicId: "topic-a",
-          capabilityRegistry: FULL_REGISTRY,
-          callerDepth: 2,
-        }),
-      ).toMatchObject({ allowed: false, code: "caller_depth_forbidden" });
+        ...overrides,
+      });
+      return gate.evaluate(toolName, riskOf(toolName), args);
+    }
+    const write = { path: "src/a.ts", content: "x" };
+    const cases: Array<[string, unknown, Partial<Parameters<typeof createToolGate>[0]>, string]> = [
+      ["write_project_file", write, { sessionKind: "secretary" }, "secretary_tool_forbidden"],
+      ["dispatch_worker", { topicId: "topic-a" }, {}, "worker_control_tool_forbidden"],
+      ["read_project_file", { topicId: "topic-b", path: "README.md" }, {}, "cross_topic_denied"],
+      [
+        "web_search",
+        { query: "sqlite" },
+        { actorTopicId: "topic-empty" },
+        "capability_not_mounted",
+      ],
+      [
+        "web_search",
+        { query: "sqlite" },
+        { sessionKind: "subagent", allowedPacks: ["project_exec"] },
+        "capability_not_mounted",
+      ],
+      [
+        "todo_write",
+        { todos: [] },
+        { sessionKind: "subagent", callerDepth: 2 },
+        "coworker_only_tool_forbidden",
+      ],
+      [
+        "spawn_subagent",
+        { task: "sub" },
+        { agentType: "worker", workflowRunId: "wf-123" },
+        "workflow_nested_spawn_forbidden",
+      ],
+      [
+        "edit_project_file",
+        write,
+        { agentType: "worker", sandboxMode: "readonly_shared" },
+        "readonly_sandbox_write_forbidden",
+      ],
+      [
+        "manage_schedule",
+        { action: "create", topicId: "topic-a" },
+        { sessionKind: "secretary", trustLevel: "delegated" },
+        "delegated_trust_forbidden",
+      ],
+    ];
+    for (const [tool, args, context, code] of cases)
+      expect(check(tool, args, context), tool).toMatchObject({ allowed: false, code });
+    for (const tool of ["spawn_subagent", "ask"]) {
+      expect(check(tool, {}, { sessionKind: "subagent", callerDepth: 2 })).toMatchObject({
+        allowed: false,
+        code: "caller_depth_forbidden",
+      });
+    }
+    for (const agentType of ["scout", "reviewer"] as const) {
+      for (const tool of ["write_project_file", "spawn_subagent"])
+        expect(check(tool, write, { agentType })).toMatchObject({
+          allowed: false,
+          code: "agent_type_tool_forbidden",
+        });
     }
     expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "subagent",
-        toolName: "todo_write",
-        args: { todos: [] },
-        actorTopicId: "topic-a",
-        capabilityRegistry: FULL_REGISTRY,
-        callerDepth: 2,
-      }),
-    ).toMatchObject({ allowed: false, code: "coworker_only_tool_forbidden" });
-  });
-
-  it("enforces scout/reviewer readonly isolation, tester writeScope, tdd-critic-loop alignment, workflow nested spawn block, and delegated trust limits", () => {
-    for (const roRole of ["scout", "reviewer"] as const) {
-      expect(
-        RoleToolPolicy.evaluate({
-          sessionKind: "coworker",
-          agentType: roRole,
-          toolName: "write_project_file",
-          args: { path: "src/a.ts", content: "x" },
-          actorTopicId: "topic-a",
-          capabilityRegistry: FULL_REGISTRY,
-        }),
-      ).toMatchObject({ allowed: false, code: "agent_type_tool_forbidden" });
-
-      expect(
-        RoleToolPolicy.evaluate({
-          sessionKind: "coworker",
-          agentType: roRole,
-          toolName: "spawn_subagent",
-          args: { task: "nested" },
-          actorTopicId: "topic-a",
-          capabilityRegistry: FULL_REGISTRY,
-        }),
-      ).toMatchObject({ allowed: false, code: "agent_type_tool_forbidden" });
-    }
-
+      check(
+        "manage_schedule",
+        { action: "list" },
+        { sessionKind: "secretary", trustLevel: "delegated" },
+      ).allowed,
+    ).toBe(true);
+    const tester = { sessionKind: "subagent", agentType: "tester" } as const;
     expect(TESTER_DEFAULT_WRITE_SCOPE).toContain("**/*.test.*");
     expect(TESTER_DEFAULT_WRITE_SCOPE).toContain("scripts/verify/**");
 
     for (const allowedPath of [
       "src/state/receipt-read-seeding.test.ts",
-      "src/runtime/web-capabilities.isolated.test.ts",
+      "src/server/tools/web-tools.test.ts",
       "src/governance/ask-relay-kernel.formal.test.ts",
-      "scripts/verify/cases/live-config.mjs",
+      "scripts/verify/ensure-build.mjs",
       "tests/smoke.spec.ts",
     ]) {
       expect(
-        RoleToolPolicy.evaluate({
-          sessionKind: "subagent",
-          agentType: "tester",
-          toolName: "write_project_file",
-          args: { path: allowedPath, content: "export {};\n" },
-          actorTopicId: "topic-a",
-          capabilityRegistry: FULL_REGISTRY,
-        }),
-      ).toEqual({ allowed: true });
+        check("write_project_file", { path: allowedPath, content: "export {};" }, tester).allowed,
+      ).toBe(true);
     }
 
     for (const forbiddenPath of [
@@ -262,14 +139,7 @@ describe("tool-gate & capabilities role/plane invariants", () => {
       "package.json",
     ]) {
       expect(
-        RoleToolPolicy.evaluate({
-          sessionKind: "subagent",
-          agentType: "tester",
-          toolName: "edit_project_file",
-          args: { path: forbiddenPath, oldText: "a", newText: "b" },
-          actorTopicId: "topic-a",
-          capabilityRegistry: FULL_REGISTRY,
-        }),
+        check("edit_project_file", { path: forbiddenPath, oldText: "a", newText: "b" }, tester),
       ).toMatchObject({ allowed: false, code: "write_scope_forbidden" });
     }
 
@@ -286,50 +156,6 @@ describe("tool-gate & capabilities role/plane invariants", () => {
       expect(writeTestsNode.sandboxMode).toBe("cow_isolated");
       expect(writeTestsNode.writeScope).toEqual([...TESTER_DEFAULT_WRITE_SCOPE]);
     }
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "coworker",
-        agentType: "worker",
-        workflowRunId: "wf-123",
-        toolName: "spawn_subagent",
-        args: { task: "sub" },
-        actorTopicId: "topic-a",
-        capabilityRegistry: FULL_REGISTRY,
-      }),
-    ).toMatchObject({ allowed: false, code: "workflow_nested_spawn_forbidden" });
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "coworker",
-        agentType: "worker",
-        sandboxMode: "readonly_shared",
-        toolName: "edit_project_file",
-        args: { path: "src/a.ts", edits: [] },
-        actorTopicId: "topic-a",
-        capabilityRegistry: FULL_REGISTRY,
-      }),
-    ).toMatchObject({ allowed: false, code: "readonly_sandbox_write_forbidden" });
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "secretary",
-        trustLevel: "delegated",
-        toolName: "manage_schedule",
-        args: { action: "create", topicId: "topic-a" },
-        policyView: POLICY_VIEW,
-      }),
-    ).toMatchObject({ allowed: false, code: "delegated_trust_forbidden" });
-
-    expect(
-      RoleToolPolicy.evaluate({
-        sessionKind: "secretary",
-        trustLevel: "delegated",
-        toolName: "manage_schedule",
-        args: { action: "list" },
-        policyView: POLICY_VIEW,
-      }),
-    ).toEqual({ allowed: true });
   });
 
   it("deduplicates canonical JSON control mutations and exempts idempotentSessionState & rejected executions from budget", async () => {

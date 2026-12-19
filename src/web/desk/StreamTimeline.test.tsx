@@ -1,376 +1,109 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import { CommandDeskApp } from "../desk-app.js";
-import {
-  createTestDeskBackend,
-  type DomHarness,
-  makeTestCheckpoint,
-  makeTestSecretary,
-  makeTestTaskMeta,
-  makeTestTopic,
-  makeTestWorker,
-  mountDom,
-} from "../dom-test-fixture.js";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { act } from "react";
+import { describe, expect, it } from "vitest";
+import { createDeskFixture, seedFileTurn } from "../../server/http/desk-service-fixture.js";
+import { seedArena, seedInterruptibleWorkflows } from "../../server/http/desk-workflow-fixture.js";
+import { mountDesk } from "./desk-fixture.js";
 
-const ISO = "2026-12-15T10:00:00.000Z";
-
-function makeArenaWorkflow(overrides?: Partial<WorkflowRunSummary>): WorkflowRunSummary {
-  const blueprint: WorkflowBlueprint = {
-    title: "基于方案B继续衍生",
-    entryNodeId: "prepare",
-    autoPromoteOnVerify: false,
-    nodes: [
-      {
-        kind: "task",
-        nodeId: "prepare",
-        title: "方案拆解",
-        agentType: "scout",
-        promptTemplate: "分析现有切分",
-        sandboxMode: "readonly_shared",
-      },
-      {
-        kind: "task",
-        nodeId: "impl_b1",
-        title: "B1子方案",
-        agentType: "worker",
-        promptTemplate: "实现 B1",
-        sandboxMode: "cow_isolated",
-      },
-      {
-        kind: "task",
-        nodeId: "impl_b2",
-        title: "B2子方案",
-        agentType: "worker",
-        promptTemplate: "实现 B2",
-        sandboxMode: "cow_isolated",
-      },
-      {
-        kind: "task",
-        nodeId: "impl_b3",
-        title: "已清理方案",
-        agentType: "worker",
-        promptTemplate: "实现 B3",
-        sandboxMode: "cow_isolated",
-      },
-      {
-        kind: "join",
-        nodeId: "join_arena",
-        title: "对比裁决",
-        joinMode: "human_compare_pick",
-        waitPolicy: "all_settled",
-      },
-    ],
-    edges: [
-      {
-        kind: "fork",
-        edgeId: "fork_1",
-        fromNodeId: "prepare",
-        branches: [
-          { branchKey: "branch_1", label: "B1子方案", targetNodeId: "impl_b1" },
-          { branchKey: "branch_2", label: "B2子方案", targetNodeId: "impl_b2" },
-          { branchKey: "branch_3", label: "已清理方案", targetNodeId: "impl_b3" },
-        ],
-      },
-      { kind: "next", edgeId: "e1", fromNodeId: "impl_b1", toNodeId: "join_arena" },
-      { kind: "next", edgeId: "e2", fromNodeId: "impl_b2", toNodeId: "join_arena" },
-      { kind: "next", edgeId: "e3", fromNodeId: "impl_b3", toNodeId: "join_arena" },
-      {
-        kind: "loop",
-        edgeId: "loop_1",
-        fromNodeId: "join_arena",
-        toNodeId: "prepare",
-        onCondition: "gate_failed",
-        maxBounces: 2,
-      },
-    ],
-  };
-
-  return {
-    id: "wf-1",
-    topicId: "t-1",
-    rootSnapshotId: "snap-root",
-    derivedFrom: {
-      snapshotId: "snap-parent-b",
-      branchKey: "branch_2",
-      workflowRunId: "wf-parent-1",
-    },
-    presetId: "arena-compare",
-    presetSource: "builtin",
-    triggerSource: "secretary",
-    scheduleId: null,
-    stoppedByUser: false,
-    title: "基于方案B继续衍生",
-    status: "waiting_human",
-    mergedCheckpointId: null,
-    blueprint,
-    nodeStates: {
-      "prepare:main": {
-        nodeId: "prepare",
-        branchKey: "main",
-        status: "passed",
-        workerSessionId: null,
-        snapshotId: null,
-        bounceCount: 1,
-        subagentCount: 0,
-        verifyReceiptId: "rcpt-prep",
-        verifySummary: "拆解通过",
-        verifyStdout: "check ok",
-        verifyStderr: "",
-        errorMessage: null,
-        startedAt: "2026-12-15T10:00:00.000Z",
-        endedAt: "2026-12-15T10:00:02.000Z",
-        updatedAt: "2026-12-15T10:00:02.000Z",
-      },
-    },
-    edgeBounces: { loop_1__main: 1 },
-    branches: [
-      {
-        branchKey: "branch_1",
-        label: "B1子方案",
-        snapshotId: "snap-b1",
-        status: "verified",
-        verifyStatus: "passed",
-        verifyReceiptId: "rcpt-1",
-        verifySummary: "all green",
-        changedFilesCount: 1,
-        linesAdded: 18,
-        linesDeleted: 3,
-        durationMs: 1200,
-        writeSet: [
-          {
-            path: "src/app.ts",
-            change: "modified",
-            beforeHash: "a".repeat(64),
-            afterHash: "b".repeat(64),
-            sizeBytes: 128,
-          },
-        ],
-      },
-      {
-        branchKey: "branch_2",
-        label: "B2子方案",
-        snapshotId: "snap-b2",
-        status: "conflicted",
-        verifyStatus: "passed",
-        verifyReceiptId: "rcpt-2",
-        verifySummary: "all green",
-        changedFilesCount: 1,
-        linesAdded: 10,
-        linesDeleted: 2,
-        durationMs: 1100,
-        writeSet: [
-          {
-            path: "src/app.ts",
-            change: "modified",
-            beforeHash: "a".repeat(64),
-            afterHash: "d".repeat(64),
-            sizeBytes: 120,
-          },
-        ],
-      },
-      {
-        branchKey: "branch_3",
-        label: "已清理方案",
-        snapshotId: "snap-b3",
-        status: "dropped",
-        verifyStatus: "failed",
-        verifyReceiptId: null,
-        verifySummary: "候选快照已失效或已被清理。",
-        changedFilesCount: 1,
-        linesAdded: 0,
-        linesDeleted: 0,
-        durationMs: 900,
-        writeSet: [
-          {
-            path: "gone.md",
-            change: "added",
-            beforeHash: null,
-            afterHash: "e".repeat(64),
-            sizeBytes: 32,
-          },
-        ],
-      },
-    ],
-    createdAt: ISO,
-    updatedAt: ISO,
-    ...overrides,
-  };
-}
-
-describe("src/web/desk/StreamTimeline, InlineChoiceCards & InlineWorkflowBlock zero-mock interactive tests", () => {
-  let dom: DomHarness | null = null;
-
-  afterEach(async () => {
-    if (dom) {
-      await dom.cleanup();
-      dom = null;
-    }
-  });
-
+describe("StreamTimeline with the desk service", () => {
   it("folds/expands execution_unit dispatch+updates, jumps to worker, renders handoff/failure/blocked-tool banners, expands ToolCallCard, previews & executes checkpoint rewind, and toggles rewound branch", async () => {
-    const cp1 = makeTestCheckpoint({
-      id: "cp-1",
-      topicId: "t-1",
-      taskId: "w-1",
-      originMessageId: "m-w-ans",
+    const fx = createDeskFixture();
+    const { store } = fx;
+    const { id: topicId } = fx.seedTopic();
+    const { threadId, runId, reply, checkpoint } = seedFileTurn(fx, topicId);
+    const [receipt] = store.receipts.recordTurnExecutions({
+      threadId,
+      runId,
+      workspacePath: fx.workspace,
+      executions: [
+        {
+          seq: 1,
+          toolCallId: "write-file",
+          toolName: "write_project_file",
+          args: { path: "src/app.ts" },
+          ok: true,
+          durationMs: 25,
+          rawOutput: "wrote src/app.ts",
+        },
+      ],
     });
-    const worker = makeTestWorker({
-      id: "w-1",
-      name: "重构同事",
-      topicId: "t-1",
-      handoffSummary: "上一轮已完成类型检查收敛。",
-      taskMeta: makeTestTaskMeta({
-        taskId: "w-1",
-        rewoundMessageGroups: [
-          {
-            checkpointId: "cp-0",
-            anchorMessageId: null,
-            excludedMessageIds: ["m-w-rewound"],
-          },
-        ],
-      }),
-    });
-    const backend = createTestDeskBackend({
-      secretary: makeTestSecretary({ handoffSummary: "秘书历史摘要：已完成架构探路。" }),
-      topics: [makeTestTopic({ id: "t-1", title: "核心重构", workers: [worker] })],
-      checkpointsByTopic: { "t-1": [cp1] },
-      workspaceFiles: {
-        "src/app.ts": {
-          previewKind: "text",
-          path: "src/app.ts",
-          size: 32,
-          mtimeMs: 1,
-          content: "export const app = 1;\n",
-          truncated: false,
-        },
-      },
-      sessions: {
-        secretary: {
-          messages: [
-            {
-              id: "m-disp",
-              author: "assistant",
-              runId: "r-disp",
-              senderKind: "secretary",
-              thinkingText: "决定派发给重构同事",
-              text: '<desk-dispatch topicId="t-1" topicTitle="核心重构" workerSessionId="w-1" brief="执行深模块合拢">请收敛导出符号</desk-dispatch>',
-              createdAt: "2026-12-15T10:00:01.000Z",
-            },
-            {
-              id: "m-upd",
-              author: "user",
-              senderKind: "secretary",
-              text: '<desk-updates count="1" summary="同事已完成"><update kind="worker_done" topicId="t-1" topicTitle="核心重构" workerSessionId="w-1">全部测试绿灯</update></desk-updates>',
-              createdAt: "2026-12-15T10:00:02.000Z",
-            },
-            {
-              id: "m-u-fail",
-              author: "user",
-              senderKind: "user",
-              text: "测试异常回合",
-              createdAt: "2026-12-15T10:00:03.000Z",
-            },
-          ],
-          runs: [
-            {
-              id: "r-fail",
-              inputMessageId: "m-u-fail",
-              ownerKind: "human",
-              status: "failed",
-              reason: "model_config",
-              detail: "API key missing",
-              startedAt: "2026-12-15T10:00:03.100Z",
-              endedAt: "2026-12-15T10:00:03.500Z",
-            },
-          ],
-          latestRun: {
-            id: "r-fail",
-            inputMessageId: "m-u-fail",
-            ownerKind: "human",
-            status: "failed",
-            reason: "model_config",
-            detail: "API key missing",
-            startedAt: "2026-12-15T10:00:03.100Z",
-            endedAt: "2026-12-15T10:00:03.500Z",
-          },
-        },
-        "w-1": {
-          messages: [
-            {
-              id: "m-w-ans",
-              author: "assistant",
-              runId: "r-w-1",
-              senderKind: "coworker",
-              thinkingText: "检查 src/app.ts",
-              text: "已修改 `src/app.ts#L1` 并生成存档点。",
-              createdAt: "2026-12-15T10:01:00.000Z",
-            },
-            {
-              id: "m-w-rewound",
-              author: "assistant",
-              runId: "r-w-old",
-              senderKind: "coworker",
-              thinkingText: null,
-              text: "已被回退的旧消息内容",
-              createdAt: "2026-12-15T10:02:00.000Z",
-            },
-          ],
-          toolReceipts: [
-            {
-              receiptId: "rc-1",
-              runId: "r-w-1",
-              seq: 1,
-              toolName: "write_project_file",
-              argsSummary: "src/app.ts",
-              argsJson: '{"path":"src/app.ts"}',
-              ok: true,
-              durationMs: 25,
-              byteLen: 21,
-              lineCount: 1,
-              targetPath: "src/app.ts",
-              isReadTool: false,
-              outputPreview: "wrote 21 bytes",
-              createdAt: "2026-12-15T10:00:59.000Z",
-            },
-          ],
-        },
+    if (!receipt) throw new Error("missing write receipt");
+    const old = fx.seedTurn(threadId, "旧请求", "已被回退的旧消息内容");
+    store.tasks.update([], threadId, {
+      addRewoundGroup: {
+        checkpointId: checkpoint.id,
+        anchorMessageId: reply.id,
+        excludedMessageIds: [old.inputMessage.id, old.reply.id],
       },
     });
-
-    dom = await mountDom(<CommandDeskApp request={backend.request} credential="test" />);
-
+    store.sessions.setHandoffBoundary("secretary", "秘书历史摘要：已完成架构探路。", null);
+    store.sessions.setHandoffBoundary(threadId, "上一轮已完成类型检查收敛。", null);
+    const { reply: dispatch } = fx.seedTurn(
+      "secretary",
+      "派发任务",
+      `<desk-dispatch topicId="${topicId}" topicTitle="核心重构" workerSessionId="${threadId}" brief="执行深模块合拢">请收敛导出符号</desk-dispatch>`,
+      "决定派发给重构同事",
+    );
+    const updateId = store.appendUserMessage(
+      "secretary",
+      `<desk-updates count="1" summary="同事已完成"><update kind="worker_done" topicId="${topicId}" topicTitle="核心重构" workerSessionId="${threadId}">全部测试绿灯</update></desk-updates>`,
+      "secretary",
+    );
+    const failed = store.startRun({
+      threadId: "secretary",
+      submissionId: "failed",
+      ownerKind: "human",
+      userText: "测试异常回合",
+    });
+    store.failRun("secretary", failed.runId, "model_config", undefined, "API key missing");
+    const dom = await mountDesk(fx);
     // 1. Handoff divider toggle + RunFailureCard + blocked tool gate banner
     expect(dom.queryByTestId("handoff-summary-content")).toBeNull();
     await dom.click("handoff-divider-toggle");
     expect(dom.getByTestId("handoff-summary-content").textContent).toContain("秘书历史摘要");
     expect(dom.queryByTestId("run-failure-card")).not.toBeNull();
 
-    backend.setNextBlockedAttempts([
-      { toolName: "write_project_file", code: "secretary_tool_forbidden" },
-    ]);
     await dom.inputText("chat-composer-input", "尝试触发拦截横幅");
     await dom.click("chat-send-btn");
+    const latest = store.getLatestRun("secretary");
+    if (!latest) throw new Error("missing secretary run");
+    await act(async () => {
+      fx.events.publish("desk.run_finished", {
+        threadId: "secretary",
+        runId: latest.id,
+        role: "secretary",
+        topicId: null,
+        status: "error",
+        blockedToolAttempts: [{ toolName: "write_project_file", code: "secretary_tool_forbidden" }],
+      });
+    });
+    await dom.flush();
     expect(dom.getByTestId("tool-gate-blocked-banner").textContent).toContain(
       "常驻秘书不可直接执行项目工具",
     );
 
     // 2. Expand execution_unit dispatch+updates detail and jump directly to worker w-1
-    expect(dom.queryByTestId("dispatch-bar-m-disp")).not.toBeNull();
-    expect(dom.queryByTestId("exec-detail-m-upd")).toBeNull();
-    await dom.click("exec-toggle-m-upd");
-    expect(dom.getByTestId("exec-detail-m-upd").textContent).toContain("请收敛导出符号");
-    await dom.click("exec-jump-worker-w-1");
+    expect(dom.queryByTestId(`dispatch-bar-${dispatch.id}`)).not.toBeNull();
+    expect(dom.queryByTestId(`exec-detail-${updateId}`)).toBeNull();
+    await dom.click(`exec-toggle-${updateId}`);
+    expect(dom.getByTestId(`exec-detail-${updateId}`).textContent).toContain("请收敛导出符号");
+    await dom.click(`exec-jump-worker-${threadId}`);
 
     // 3. On worker w-1: expand thinking, expand ToolCallGroup & ToolCallCard, click workspace-path-link
-    await dom.click("thinking-toggle-m-w-ans");
-    expect(dom.getByTestId("thinking-content-m-w-ans").textContent).toContain("检查 src/app.ts");
+    await dom.click(`thinking-toggle-${reply.id}`);
+    expect(dom.getByTestId(`thinking-content-${reply.id}`).textContent).toContain(
+      "检查 src/app.ts",
+    );
 
-    const toolGroupBtn = dom.getByTestId("tool-group-r-w-1").querySelector("button");
+    const toolGroupBtn = dom.getByTestId(`tool-group-${runId}`).querySelector("button");
     if (toolGroupBtn) await dom.click(toolGroupBtn);
-    const receiptCardBtn = dom.getByTestId("tool-receipt-rc-1").querySelector("button");
+    const receiptCardBtn = dom
+      .getByTestId(`tool-receipt-${receipt.receiptId}`)
+      .querySelector("button");
     if (receiptCardBtn) await dom.click(receiptCardBtn);
     const copyPayloadBtn = dom
-      .getByTestId("tool-receipt-rc-1")
+      .getByTestId(`tool-receipt-${receipt.receiptId}`)
       .querySelector("button.ui-tclc__mini-btn");
     if (copyPayloadBtn) await dom.click(copyPayloadBtn);
     expect(dom.clipboardWrites.at(-1)).toContain('"path": "src/app.ts"');
@@ -385,150 +118,105 @@ describe("src/web/desk/StreamTimeline, InlineChoiceCards & InlineWorkflowBlock z
     await dom.click("toggle-rewound-branch-btn");
     expect(dom.getByTestId("rewound-history-branch").textContent).toContain("已被回退的旧消息内容");
 
-    await dom.click("checkpoint-rewind-btn-cp-1");
-    expect(dom.queryByTestId("checkpoint-rewind-panel-cp-1")).not.toBeNull();
-    expect(backend.actions).toContainEqual({
+    writeFileSync(join(fx.workspace, "src/app.ts"), "const drift = true;\n");
+    await dom.click(`checkpoint-rewind-btn-${checkpoint.id}`);
+    expect(dom.queryByTestId(`checkpoint-rewind-panel-${checkpoint.id}`)).not.toBeNull();
+    expect(fx.actions).toContainEqual({
       action: "rewind_checkpoint",
-      checkpointId: "cp-1",
+      checkpointId: checkpoint.id,
       dryRun: true,
       mode: "files_and_context",
     });
-    await dom.click("rewind-mode-files-cp-1");
-    await dom.click("confirm-rewind-btn-cp-1");
-    expect(backend.actions).toContainEqual({
+    await dom.click(`rewind-mode-files-${checkpoint.id}`);
+    await dom.click(`confirm-rewind-btn-${checkpoint.id}`);
+    expect(fx.actions).toContainEqual({
       action: "rewind_checkpoint",
-      checkpointId: "cp-1",
+      checkpointId: checkpoint.id,
       dryRun: false,
       mode: "files_only",
     });
+    expect(readFileSync(join(fx.workspace, "src/app.ts"), "utf8")).toBe(
+      "export const value = 42;\n",
+    );
   });
 
   it("handles NEED_DECISION quick keyboard 1-9 shortcuts with multi-card focus isolation and auto-resolves via DeskComposer direct reply", async () => {
-    const worker = makeTestWorker({ id: "w-1", name: "决策同事", topicId: "t-1" });
-    const backend = createTestDeskBackend({
-      topics: [makeTestTopic({ id: "t-1", title: "核心重构", workers: [worker] })],
-      attentionItems: [
-        {
-          id: "att-1",
-          type: "NEED_DECISION",
-          status: "open",
-          topicId: "t-1",
-          workerSessionId: "w-1",
-          createdAt: "2026-12-15T10:00:00.000Z",
-          updatedAt: "2026-12-15T10:00:00.000Z",
-          resolvedAt: null,
-          payload: {
-            needs_user_input: "存储引擎选型？",
-            options: ["SQLite（推荐）", "PostgreSQL"],
-            suggestedAction: "SQLite（推荐）",
-          },
-        },
-        {
-          id: "att-2",
-          type: "NEED_DECISION",
-          status: "open",
-          topicId: "t-1",
-          workerSessionId: "w-1",
-          createdAt: "2026-12-15T10:01:00.000Z",
-          updatedAt: "2026-12-15T10:01:00.000Z",
-          resolvedAt: null,
-          payload: {
-            needs_user_input: "缓存策略选型？",
-            options: ["LRU", "LFU"],
-          },
-        },
-      ],
+    const fx = createDeskFixture();
+    const { id: topicId } = fx.seedTopic();
+    const { id: workerSessionId } = fx.store.createWorkerSession({
+      id: "w-1",
+      name: "决策同事",
+      topicId,
     });
-
-    dom = await mountDom(<CommandDeskApp request={backend.request} credential="test" />);
+    const second = fx.store.createAttentionItem({
+      type: "NEED_DECISION",
+      topicId,
+      workerSessionId,
+      payload: {
+        needs_user_input: "缓存策略选型？",
+        options: ["LRU", "LFU"],
+      },
+    });
+    const first = fx.store.createAttentionItem({
+      type: "NEED_DECISION",
+      topicId,
+      workerSessionId,
+      payload: {
+        needs_user_input: "存储引擎选型？",
+        options: ["SQLite（推荐）", "PostgreSQL"],
+        suggestedAction: "SQLite（推荐）",
+      },
+    });
+    const dom = await mountDesk(fx);
     await dom.click("nav-worker-w-1");
 
     // Focusing att-2 switches shortcut target away from att-1; pressing "2" resolves ONLY att-2 ("LFU")
-    expect(dom.getByTestId("attention-card-att-1").getAttribute("data-shortcut-target")).toBe(
+    expect(dom.getByTestId(`attention-card-${first.id}`).getAttribute("data-shortcut-target")).toBe(
       "true",
     );
-    await dom.mouseDown("attention-card-att-2");
-    expect(dom.getByTestId("attention-card-att-2").getAttribute("data-shortcut-target")).toBe(
-      "true",
-    );
-    expect(dom.getByTestId("attention-card-att-1").getAttribute("data-shortcut-target")).toBeNull();
+    await dom.mouseDown(`attention-card-${second.id}`);
+    expect(
+      dom.getByTestId(`attention-card-${second.id}`).getAttribute("data-shortcut-target"),
+    ).toBe("true");
+    expect(
+      dom.getByTestId(`attention-card-${first.id}`).getAttribute("data-shortcut-target"),
+    ).toBeNull();
 
     await dom.keyDown(dom.win, "2");
-    expect(backend.actions).toContainEqual({
+    expect(fx.actions).toContainEqual({
       action: "resolve_attention",
-      attentionId: "att-2",
+      attentionId: second.id,
       decision: "resolve",
       note: "LFU",
     });
-    expect(dom.queryByTestId("attention-card-att-2")).toBeNull();
-    expect(dom.queryByTestId("attention-card-att-1")).not.toBeNull();
+    expect(dom.queryByTestId(`attention-card-${second.id}`)).toBeNull();
+    expect(dom.queryByTestId(`attention-card-${first.id}`)).not.toBeNull();
 
     // Non-empty draft in DeskComposer suppresses 1-9 shortcuts, and submitting resolves remaining att-1 directly
     await dom.inputText("chat-composer-input", "采用 SQLite WAL 模式");
     await dom.keyDown(dom.win, "1");
-    expect(dom.queryByTestId("attention-card-att-1")).not.toBeNull();
+    expect(dom.queryByTestId(`attention-card-${first.id}`)).not.toBeNull();
     await dom.click("chat-send-btn");
-    expect(backend.actions).toContainEqual({
+    expect(fx.actions).toContainEqual({
       action: "resolve_attention",
-      attentionId: "att-1",
+      attentionId: first.id,
       decision: "resolve",
       note: "采用 SQLite WAL 模式",
     });
-    expect(backend.sentMessages).toHaveLength(0);
-    expect(dom.queryByTestId("attention-card-att-1")).toBeNull();
+    expect(fx.sentMessages).toHaveLength(0);
+    expect(dom.queryByTestId(`attention-card-${first.id}`)).toBeNull();
   });
 
   it("renders 2D SVG workflow topology (.ui-alpc), node detail tray, DecisionInbox jump, candidate branch states/derivation/promote, and cancel/resume actions", async () => {
-    const waitingWf = makeArenaWorkflow({ id: "wf-arena", status: "waiting_human" });
-    const runningWf = makeArenaWorkflow({
-      id: "wf-run",
-      title: "运行中流水线",
-      status: "running",
-      branches: [],
-      createdAt: "2026-12-15T10:05:00.000Z",
-      updatedAt: "2026-12-15T10:05:00.000Z",
-    });
-    const failedWf = makeArenaWorkflow({
-      id: "wf-fail",
-      title: "失败待续跑流水线",
-      status: "failed",
-      branches: [],
-      createdAt: "2026-12-15T10:06:00.000Z",
-      updatedAt: "2026-12-15T10:06:00.000Z",
-    });
-
-    const topic = makeTestTopic({
-      id: "t-1",
-      title: "核心重构",
-      workflowRuns: [waitingWf, runningWf, failedWf],
-    });
-    const backend = createTestDeskBackend({
-      topics: [topic],
-      workflowsByTopic: { "t-1": [waitingWf, runningWf, failedWf] },
-      attentionItems: [
-        {
-          id: "att-wf-1",
-          type: "NEED_DECISION",
-          status: "open",
-          topicId: "t-1",
-          workerSessionId: null,
-          createdAt: ISO,
-          updatedAt: ISO,
-          resolvedAt: null,
-          payload: {
-            workflowRunId: "wf-arena",
-            workflowTitle: "基于方案B继续衍生",
-            summary: "候选分支已完成门禁验证，请对比裁决。",
-          },
-        },
-      ],
-    });
-
-    dom = await mountDom(<CommandDeskApp request={backend.request} credential="test" />);
-
+    const fx = createDeskFixture();
+    const { id: topicId } = fx.seedTopic();
+    seedFileTurn(fx, topicId);
+    const { decision, candidateId, workflows } = seedArena(fx, topicId);
+    seedInterruptibleWorkflows(fx, topicId);
+    const dom = await mountDesk(fx);
     // 1. DecisionInbox renders workflow decision item and jumps to topic workflow block
-    expect(dom.queryByTestId("decision-inbox-item-att-wf-1")).not.toBeNull();
-    await dom.click("decision-inbox-jump-att-wf-1");
+    expect(dom.queryByTestId(`decision-inbox-item-${decision.id}`)).not.toBeNull();
+    await dom.click(`decision-inbox-jump-${decision.id}`);
 
     // 2. 2D SVG topology (.ui-alpc) renders nodes, edges, loop arc pill, and opens node detail tray on click
     const arenaEl = dom.getByTestId("inline-workflow-wf-arena");
@@ -554,26 +242,33 @@ describe("src/web/desk/StreamTimeline, InlineChoiceCards & InlineWorkflowBlock z
     // 4. Derive from branch_1 injects derivation baseline quote card into secretary composer
     await dom.click("derive-branch-branch_1");
     expect(dom.getByTestId("composer-quote-tray").textContent).toContain("衍生基线 · 方案 A");
-    expect(dom.getByTestId("composer-quote-tray").textContent).toContain("baseSnapshotId=snap-b1");
+    expect(dom.getByTestId("composer-quote-tray").textContent).toContain(
+      `baseSnapshotId=${candidateId}`,
+    );
 
     // 5. Promote branch_1, cancel running workflow, and resume failed workflow
     await dom.click("promote-branch-branch_1");
-    expect(backend.actions).toContainEqual({
+    expect(fx.actions).toContainEqual({
       action: "promote_workflow_branch",
       workflowRunId: "wf-arena",
       branchKey: "branch_1",
     });
 
+    expect(workflows.getById("wf-arena")?.status).toBe("completed");
     await dom.click("cancel-workflow-wf-run");
-    expect(backend.actions).toContainEqual({
+    expect(fx.actions).toContainEqual({
       action: "cancel_workflow",
       workflowRunId: "wf-run",
     });
 
+    expect(workflows.getById("wf-run")?.status).toBe("cancelled");
     await dom.click("resume-workflow-wf-fail");
-    expect(backend.actions).toContainEqual({
+    expect(fx.actions).toContainEqual({
       action: "resume_workflow",
       workflowRunId: "wf-fail",
     });
+    expect(
+      fx.requests.filter((r) => r.url.pathname.endsWith("/actions")).map((r) => r.status),
+    ).toEqual([200, 200, 200]);
   });
 });

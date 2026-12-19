@@ -11,21 +11,14 @@ import {
 } from "../../shared/schedule-protocol.js";
 import type { WorkflowPresetId } from "../../shared/workflow-protocol.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
-import {
-  decodeText,
-  encodeText,
-  nowIso,
-  type Row,
-  sqlEnumList,
-  stmt,
-} from "../infra/sql-primitives.js";
+import { decodeText, encodeText, type Row, sqlEnumList, stmt } from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
-import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
+import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import type { MemoryStore } from "../memory/memory.js";
 import { dispatchWorker } from "../session/desk-operations.js";
@@ -100,7 +93,10 @@ function scheduleFromRow(row: Row): Schedule {
 }
 
 export class ScheduleStore {
-  constructor(readonly executor: SqliteExecutor) {
+  constructor(
+    readonly executor: SqliteExecutor,
+    private readonly now: () => number = Date.now,
+  ) {
     this.executor.ensureModuleDdl("schedules", SCHEDULE_SCHEMA_DDL);
   }
 
@@ -113,7 +109,7 @@ export class ScheduleStore {
       nextRunAt?: string | null;
     },
   ): Schedule {
-    const ts = nowIso();
+    const ts = new Date(this.now()).toISOString();
     const effectivePrompt =
       input.taskPrompt?.trim() ||
       (input.workflowPresetId ? `定时工作流：${input.workflowPresetId}` : "");
@@ -179,7 +175,7 @@ export class ScheduleStore {
   }
 
   updateStatus(id: string, status: ScheduleStatus, nextRunAt?: string | null): Schedule | null {
-    const ts = nowIso();
+    const ts = new Date(this.now()).toISOString();
     const row =
       nextRunAt !== undefined
         ? stmt(
@@ -215,7 +211,7 @@ export class ScheduleStore {
       nextRunAt?: string | null;
     },
   ): Schedule | null {
-    const ts = input.ranAt ?? nowIso();
+    const ts = input.ranAt ?? new Date(this.now()).toISOString();
     const nextStatus = input.markCompleted ? "completed" : "active";
     const nextRun = input.markCompleted ? null : (input.nextRunAt ?? null);
     const row = stmt(
@@ -226,7 +222,7 @@ export class ScheduleStore {
   }
 
   bindWorkerSession(id: string, workerSessionId: string): Schedule | null {
-    const ts = nowIso();
+    const ts = new Date(this.now()).toISOString();
     const row = stmt(
       this.db,
       "UPDATE schedules SET worker_session_id = ?, updated_at = ? WHERE id = ? RETURNING *",
@@ -255,7 +251,7 @@ export class ScheduleStore {
       this.executor.afterCommit(() => deps.emitUpdate("schedule_updated", { topicId }));
     return this.executor.transaction(() => {
       if (command.action === "create") {
-        const nextRunAt = SchedulePolicy.computeNextRunAt(command);
+        const nextRunAt = SchedulePolicy.computeNextRunAt(command, this.now());
         if (!nextRunAt) return { status: 409, code: "invalid_schedule_cadence" };
         if (!deps.store.getTopic(command.topicId)) return { status: 404, code: "topic_not_found" };
         if (
@@ -283,7 +279,7 @@ export class ScheduleStore {
         return { status: 409, code: "schedule_already_completed" };
       }
       const resume = command.action === "resume";
-      const now = Date.now();
+      const now = this.now();
       const nextRunAt =
         resume &&
         current.kind === "recurring" &&
@@ -298,20 +294,13 @@ export class ScheduleStore {
   }
 }
 
-export function getScheduleStore(target: SqliteExecutorTarget): ScheduleStore {
-  return new ScheduleStore(getSqliteExecutor(target));
+export function getScheduleStore(target: SqliteExecutorTarget, now?: () => number): ScheduleStore {
+  return new ScheduleStore(getSqliteExecutor(target), now);
 }
 
 /* -------------------------------------------------------------------------- */
 /* Narrow-Closure ScheduleRunner                                              */
 /* -------------------------------------------------------------------------- */
-
-type RunScheduleOptions = {
-  readonly digestInput?: string | undefined;
-  readonly nowMs?: number | undefined;
-  readonly externalProbe?: ScheduleProbeFn | undefined;
-  readonly signal?: AbortSignal | undefined;
-};
 
 type ScheduleRunResult =
   | { status: 200; data: DeskRunScheduleResponse }
@@ -320,10 +309,8 @@ type ScheduleRunResult =
 type ScheduleRunner = {
   start(): void;
   stop(): void;
-  tick(): Promise<void>;
-  runDue(options?: Omit<RunScheduleOptions, "digestInput">): Promise<void>;
-  runSchedule(target: string | Schedule, options?: RunScheduleOptions): Promise<ScheduleRunResult>;
-  buildDigestInput(schedule: Schedule, externalDigests?: ScheduleExternalDigests | null): string;
+  runDue(): Promise<void>;
+  runSchedule(id: string, digestInput?: string): Promise<ScheduleRunResult>;
 };
 
 function skipped(schedule: Schedule, reason: string): ScheduleRunResult {
@@ -501,12 +488,14 @@ export function createScheduleRunner(
       | undefined;
   },
   config: {
+    readonly clock?: Clock | undefined;
     readonly pollIntervalMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   } = {},
 ): ScheduleRunner {
   const { store, memory, emitUpdate, isClosed } = deps;
-  const schedules = deps.schedules ?? getScheduleStore(store);
+  const clock = config.clock ?? systemClock;
+  const schedules = deps.schedules ?? getScheduleStore(store, clock.nowMs);
   const pollIntervalMs = config.pollIntervalMs ?? 15_000;
 
   let timer: UnrefTimer | null = null;
@@ -515,17 +504,18 @@ export function createScheduleRunner(
 
   const runSchedule = async (
     target: string | Schedule,
-    options: RunScheduleOptions = {},
+    digestInput?: string,
+    dueAt?: number,
   ): Promise<ScheduleRunResult> => {
     const observed = typeof target === "string" ? schedules.getById(target) : target;
     if (!observed) return { status: 404, code: "schedule_not_found" };
-    const effectiveSignal = options.signal ?? config.signal;
+    const effectiveSignal = config.signal;
     const cancelled = () => isClosed() || Boolean(effectiveSignal?.aborted);
     if (cancelled()) return skipped(observed, "cancelled");
 
-    const effectiveProbe = options.externalProbe ?? deps.externalProbe;
+    const effectiveProbe = deps.externalProbe;
     let digests: ScheduleExternalDigests | null | undefined;
-    if (options.digestInput === undefined && effectiveProbe) {
+    if (digestInput === undefined && effectiveProbe) {
       try {
         digests = await effectiveProbe({
           schedule: observed,
@@ -547,10 +537,10 @@ export function createScheduleRunner(
       if (cancelled()) return skipped(observed, "cancelled");
     }
 
-    const digestInput =
-      options.digestInput ?? buildScheduleDigestInput(store, observed, digests, memory);
-    const digestHash = sha256Hex(digestInput);
-    const nowMs = options.nowMs ?? Date.now();
+    const digestHash = sha256Hex(
+      digestInput ?? buildScheduleDigestInput(store, observed, digests, memory),
+    );
+    const nowMs = dueAt ?? clock.nowMs();
     const result = store.transaction(() =>
       commitScheduleRun(store, schedules, observed, digestHash, nowMs),
     );
@@ -590,13 +580,13 @@ export function createScheduleRunner(
     return { status: 200, data: result.data };
   };
 
-  const runDue = async (options: Omit<RunScheduleOptions, "digestInput"> = {}): Promise<void> => {
-    const effectiveSignal = options.signal ?? config.signal;
+  const runDue = async (): Promise<void> => {
+    const effectiveSignal = config.signal;
     if (isClosed() || effectiveSignal?.aborted) return;
-    const nowMs = options.nowMs ?? Date.now();
+    const nowMs = clock.nowMs();
     for (const due of schedules.listDue(new Date(nowMs).toISOString())) {
       if (isClosed() || effectiveSignal?.aborted) return;
-      await runSchedule(due, { ...options, nowMs });
+      await runSchedule(due, undefined, nowMs);
     }
   };
 
@@ -616,7 +606,7 @@ export function createScheduleRunner(
   return Object.freeze({
     start() {
       if (stopped || timer) return;
-      timer = startUnrefInterval(() => {
+      timer = clock.interval(() => {
         tick().catch((error: unknown) => {
           const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
           console.error(JSON.stringify({ type: "schedule_runner_error", message }));
@@ -630,11 +620,7 @@ export function createScheduleRunner(
         timer = null;
       }
     },
-    tick,
     runDue,
     runSchedule,
-    buildDigestInput(schedule: Schedule, externalDigests?: ScheduleExternalDigests | null): string {
-      return buildScheduleDigestInput(store, schedule, externalDigests, memory);
-    },
   });
 }

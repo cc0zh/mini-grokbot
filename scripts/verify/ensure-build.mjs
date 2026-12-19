@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 const REQUIRED_OUTPUTS = [
+  "dist/shared/http.js",
   "dist/server/http/server.js",
   "dist/server/http/service.js",
   "dist/web-ui/index.html",
@@ -27,7 +28,11 @@ export function ensureDistBuilt({ rootDir, force = false }) {
   if (!force && missing.length === 0) {
     return { rebuilt: false };
   }
-  runNode(rootDir, ["node_modules/typescript/bin/tsc"], "tsc");
+  runNode(
+    rootDir,
+    ["node_modules/typescript/bin/tsc", "-b", "tsconfig.build.json", "--force"],
+    "tsc",
+  );
   runNode(rootDir, ["node_modules/vite/bin/vite.js", "build"], "vite build");
   return { rebuilt: true };
 }

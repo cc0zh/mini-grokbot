@@ -1,24 +1,35 @@
-import { describe, expect, it } from "vitest";
-import { startUnrefInterval, startUnrefTimer } from "./timers.js";
+import { expect, it } from "vitest";
 import { createDeterministicVirtualClock } from "./virtual-clock.js";
 
-describe("createDeterministicVirtualClock & UnrefTimer", () => {
-  it("drives startUnrefTimer and startUnrefInterval deterministically and restores globals", () => {
-    const clock = createDeterministicVirtualClock(1_000);
-    const events: string[] = [];
-    clock.install();
-    try {
-      const onceTimer = startUnrefTimer(() => events.push(`once@${clock.nowPerfMs()}`), 250);
-      const cancelled = startUnrefTimer(() => events.push("cancelled"), 100);
-      const interval = startUnrefInterval(() => events.push(`tick@${clock.nowPerfMs()}`), 200);
-      cancelled.clear();
-      clock.advanceByMs(500);
-      interval.clear();
-      onceTimer.clear();
-      clock.advanceByMs(500);
-    } finally {
-      clock.uninstall();
-    }
-    expect(events).toEqual(["tick@1200", "once@1250", "tick@1400"]);
-  });
+it("keeps concurrent timelines independent and fires tied deadlines in order", () => {
+  const a = createDeterministicVirtualClock(1000, 5000);
+  const b = createDeterministicVirtualClock(2000, 8000);
+  const events: string[] = [];
+  a.timer(() => events.push("cancelled"), 100).clear();
+  const interval = a.interval(() => events.push(`tick@${a.nowPerfMs()}`), 200);
+  a.timer(() => {
+    events.push(`once@${a.nowMs()}`);
+    interval.clear();
+  }, 400);
+  b.timer(() => events.push(`b@${b.nowMs()}`), 50);
+  a.advanceByMs(1000);
+  expect(events).toEqual(["tick@1200", "tick@1400", "once@5400"]);
+  expect(a.nextDelayMs()).toBe(Infinity);
+  expect(b.nextDelayMs()).toBe(50);
+  b.advanceByMs(50);
+  expect(events.at(-1)).toBe("b@8050");
+});
+
+it("wakes only due sleeps and clears a cancelled deadline immediately", async () => {
+  const clock = createDeterministicVirtualClock();
+  const stop = new AbortController();
+  const first = clock.sleep(10, stop.signal);
+  const second = clock.sleep(20, stop.signal);
+  clock.advanceByMs(10);
+  await expect(first).resolves.toBe(true);
+  expect(clock.nextDelayMs()).toBe(10);
+  stop.abort();
+  await expect(second).resolves.toBe(false);
+  await expect(clock.sleep(0, stop.signal)).resolves.toBe(false);
+  expect(clock.nextDelayMs()).toBe(Infinity);
 });

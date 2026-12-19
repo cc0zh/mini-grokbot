@@ -1036,7 +1036,7 @@ export function inspectWorkspaceMemoryFileState(
   if (!resolved.ok) return { state: "unsafe" };
   if (!existsSync(resolved.absPath)) return { state: "missing" };
   try {
-    const realTarget = realpathSync(resolved.absPath);
+    const realTarget = realpathSync.native(resolved.absPath);
     const rel = path.relative(resolved.rootRealPath, realTarget);
     if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
       return { state: "unsafe" };
@@ -1091,7 +1091,7 @@ function resolveSearchTarget(
     }
   | { ok: false; code: WorkspaceSearchPathErrorCode | "file_not_found" } {
   if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
-  const rootReal = realpathSync(rootDir);
+  const rootReal = realpathSync.native(rootDir);
   const trimmed = subPath?.trim();
   if (!trimmed || trimmed === "." || trimmed === "./") {
     return {
@@ -1574,7 +1574,7 @@ export function storeWorkspaceBlob(blobsDir: string, absFilePath: string, sha256
   return true;
 }
 
-export function resolveSandboxRoot(
+function resolveSandboxRoot(
   workspacePath: string,
   envOrSandboxRoot?: { readonly DESK_SANDBOX_ROOT?: string | undefined } | string | null,
 ): string {

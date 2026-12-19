@@ -1,13 +1,12 @@
 "use client";
 
-import { markDeskRender, useDeskStores, useInspectorSlice } from "../stores/desk-stores.js";
+import { useDeskStores, useInspectorSlice } from "../stores/desk-stores.js";
 import { IconButton, SegmentedControl } from "../ui/controls.js";
 import { Icon } from "../ui/icons.js";
 import { MemoryRulesPane } from "./MemoryRulesPane.js";
 import { WorkspaceFilesPane } from "./WorkspaceFilesPane.js";
 
 export function ContextInspector() {
-  markDeskRender("ContextInspector");
   const { inspector } = useDeskStores();
   const tab = useInspectorSlice((s) => s.tab);
 

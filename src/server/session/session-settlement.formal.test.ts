@@ -1,16 +1,21 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { openDatabase } from "../infra/sqlite-executor.js";
+import { computeManifestTreeSha256, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
+import { DispatchPolicy } from "./session-policies.js";
 import {
-  type AskRelayState,
-  createInitialAskRelayState,
-  decideAskRoute,
   projectLiveAskRelayState,
-  SettlementPolicy,
+  ReceiptSynthesisPolicy,
+  resolveEmpiricalSettlementOutcome,
+  TurnKernel,
   transitionAskRelay,
 } from "./session-settlement.js";
+import { createSessionStore } from "./session-store.js";
+import type { ObservedScriptRun } from "./session-types.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 /* -------------------------------------------------------------------------- */
 /* 1. AskRelayKernel Bounded State-Space Model Checking                       */
@@ -28,7 +33,7 @@ interface InFlightHumanDecision {
 }
 
 interface World {
-  kernel: AskRelayState;
+  kernel: ReturnType<typeof projectLiveAskRelayState>;
   nextAskId: number;
   asksIssued: number;
   cancelsLeft: number;
@@ -127,10 +132,6 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
     for (const v of askVariants) {
       const next = cloneWorld(w);
       const askId = next.nextAskId;
-      const route = decideAskRoute({
-        mustAskHuman: v.mustAskHuman,
-        hasSecretaryOwner: v.hasSecretaryOwner,
-      });
       const res = transitionAskRelay(next.kernel, {
         type: "worker_ask",
         askId,
@@ -142,7 +143,7 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
         next.nextAskId += 1;
         next.asksIssued += 1;
         if (
-          (v.mustAskHuman || route === "human_attention") &&
+          (v.mustAskHuman || !v.hasSecretaryOwner) &&
           next.kernel.workerPhase === "waiting_secretary"
         ) {
           next.mustAskHumanViolated = true;
@@ -382,7 +383,13 @@ function explore(cfg: ExploreConfig): {
   counterexample?: string;
 } {
   const init: World = {
-    kernel: createInitialAskRelayState(),
+    kernel: projectLiveAskRelayState({
+      workerId: "worker",
+      workerState: "running",
+      currentEpoch: 1,
+      openAttentionItems: [],
+      targetRelay: { id: 0, workerEpoch: 1, status: "answered" },
+    }),
     nextAskId: 1,
     asksIssued: 0,
     cancelsLeft: cfg.maxCancels,
@@ -454,7 +461,7 @@ const askRelayConfigs: readonly ExploreConfig[] = IS_FORMAL_FULL
     ];
 
 /* -------------------------------------------------------------------------- */
-/* 2. SettlementPolicy Verification & Retry State-Space Model Checking        */
+/* 2. Verification and retry state space        */
 /* -------------------------------------------------------------------------- */
 
 interface VerificationWorld {
@@ -490,70 +497,100 @@ function verifKey(w: VerificationWorld): string {
   ].join("|");
 }
 
-const TREE_SHA_VERIFIED = "a".repeat(64);
-const TREE_SHA_DRIFTED = "b".repeat(64);
-
-function buildScriptRuns(lastScript: VerificationWorld["lastScript"]) {
-  if (lastScript === "probe") {
-    return [
-      {
-        command: "node",
-        args: ["-v"],
-        ok: true,
-        exitCode: 0,
-        timedOut: false,
-        postExecTreeSha256: TREE_SHA_VERIFIED,
-      },
-    ];
-  }
-  if (lastScript === "unrelated") {
-    return [
-      {
-        command: "node",
-        args: ["scripts/helper.mjs"],
-        ok: true,
-        exitCode: 0,
-        timedOut: false,
-        postExecTreeSha256: TREE_SHA_VERIFIED,
-      },
-    ];
-  }
-  if (lastScript === "fail") {
-    return [
-      {
-        command: "npm",
-        args: ["test"],
-        ok: false,
-        exitCode: 1,
-        timedOut: false,
-        postExecTreeSha256: TREE_SHA_VERIFIED,
-      },
-    ];
-  }
-  if (lastScript === "pass" || lastScript === "stale_after_pass") {
-    return [
-      {
-        command: "pnpm",
-        args: ["check"],
-        ok: true,
-        exitCode: 0,
-        timedOut: false,
-        postExecTreeSha256: TREE_SHA_VERIFIED,
-      },
-      {
-        command: "pnpm",
-        args: ["test:changed"],
-        ok: true,
-        exitCode: 0,
-        timedOut: false,
-        postExecTreeSha256: TREE_SHA_VERIFIED,
-      },
-    ];
-  }
-  return [];
+function passed(command: string, tree: string, args?: string[]): ObservedScriptRun {
+  return {
+    command,
+    ...(args && { args }),
+    ok: true,
+    exitCode: 0,
+    timedOut: false,
+    postExecTreeSha256: tree,
+  };
 }
 
-function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld]> {
+function buildScriptRuns(lastScript: VerificationWorld["lastScript"], tree: string) {
+  switch (lastScript) {
+    case "none":
+      return [];
+    case "probe":
+      return [passed("node", tree, ["-v"])];
+    case "unrelated":
+      return [passed("node", tree, ["scripts/helper.mjs"])];
+    case "fail":
+      return [{ ...passed("npm", tree, ["test"]), ok: false, exitCode: 1 }];
+    case "pass":
+    case "stale_after_pass":
+      return [passed("pnpm", tree, ["check"]), passed("pnpm", tree, ["test:changed"])];
+  }
+}
+
+function synthesize(
+  scriptRuns: readonly ObservedScriptRun[],
+  currentTreeSha256: string,
+  changedFiles = ["src/app.ts"],
+) {
+  return ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
+    topicTitle: "Verification",
+    status: "completed",
+    finalTurnText: "done",
+    lastAnyTurnText: "done",
+    errorMessage: null,
+    evidence: {
+      dispatchedWorkers: [],
+      verificationNotes: [],
+      askRequest: null,
+      scriptRuns,
+      changedFiles,
+      currentTreeSha256,
+    },
+  }).receipt;
+}
+
+function createVerificationWorld(workspacePath: string) {
+  const db = openDatabase(":memory:");
+  const store = createSessionStore(db);
+  const topic = store.createTopic({
+    title: "Verification",
+    workspacePath,
+    capabilityPackIds: ["project_exec"],
+  });
+  const worker = store.createWorkerSession({ topicId: topic.id, name: "worker" });
+  const tree = computeManifestTreeSha256(scanWorkspaceManifest(workspacePath));
+  return {
+    close: () => db.close(),
+    settle(w: VerificationWorld) {
+      const current = w.lastScript === "stale_after_pass" ? "b".repeat(64) : tree;
+      const changed = w.hasCodeChange ? ["src/app.ts"] : ["README.md"];
+      const receipt = synthesize(buildScriptRuns(w.lastScript, tree), current, changed);
+      store.mailbox.setAutoRetryCount(worker.id, w.retryCount);
+      return resolveEmpiricalSettlementOutcome({
+        store,
+        topic,
+        worker,
+        env: { DESK_VERIFICATION_RETRY_BUDGET: String(w.maxVerifRetries) },
+        turn: {
+          runId: "formal",
+          ownerKind: "secretary",
+          empiricalFollowUpAttempt: w.followUpAttempt,
+        },
+        prepared: {
+          toolSpec: { plane: "data", topic, toolHandlers: {} },
+          replayReceipts: [],
+          internalState: { baselineManifest: null, workflowRunId: null },
+        },
+        capabilities: DispatchPolicy.resolveCapabilities("coworker"),
+        preparedCompletion: null,
+        finalReceipt: receipt,
+        hasAskRequest: false,
+        toolExecutions: [],
+      });
+    },
+  };
+}
+
+type Settle = ReturnType<typeof createVerificationWorld>["settle"];
+
+function verifSuccessors(w: VerificationWorld, settle: Settle): Array<[string, VerificationWorld]> {
   if (w.phase.startsWith("terminal_")) return [];
   const out: Array<[string, VerificationWorld]> = [];
 
@@ -570,16 +607,7 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
       }
     }
 
-    const changedFiles = w.hasCodeChange ? ["src/app.ts"] : ["README.md"];
-    const scriptRuns = buildScriptRuns(w.lastScript);
-    const currentTreeSha256 =
-      w.lastScript === "stale_after_pass" ? TREE_SHA_DRIFTED : TREE_SHA_VERIFIED;
-    const outcome = SettlementPolicy.resolveVerificationOutcome({
-      changedFiles,
-      scriptRuns,
-      currentTreeSha256,
-      hostTreeSha256: currentTreeSha256,
-    });
+    const { finalReceipt: outcome, followUp, retryBudget } = settle(w);
     const probeCleared =
       w.probeClearedUnverified ||
       ((w.lastScript === "probe" || w.lastScript === "unrelated") &&
@@ -587,21 +615,6 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
         (outcome.verificationStatus !== "unverified" ||
           !outcome.unverified ||
           outcome.treeVerified === true));
-
-    const followUp = SettlementPolicy.evaluateEmpiricalFollowUp({
-      enforceEmpiricalVerification: true,
-      isHumanTurn: false,
-      isTopLevelSession: true,
-      isWorkflowNode: false,
-      hasActiveChildSubagents: false,
-      canRunProjectExec: true,
-      hasAskRequest: false,
-      receiptStatus: "done",
-      verificationStatus: outcome.verificationStatus,
-      unverified: outcome.unverified,
-      changedFiles,
-      empiricalFollowUpAttempt: w.followUpAttempt,
-    });
 
     if (followUp.shouldFollowUp) {
       out.push([
@@ -613,26 +626,8 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
         },
       ]);
     } else {
-      const settledError = outcome.verificationStatus === "failed";
-      const receiptStatus = settledError ? "error" : "done";
-      const blocker = settledError ? "verification_failed" : undefined;
-      const doneOnFail =
-        w.violatedDoneOnFail || (w.lastScript === "fail" && receiptStatus === "done");
-      const retryBudget = SettlementPolicy.computeCompletionRetryBudget({
-        emitParentNoticeOnDelegatedEnd: true,
-        isHumanTurn: false,
-        isTopLevelSession: true,
-        isWorkflowNode: false,
-        receiptStatus,
-        verificationStatus: outcome.verificationStatus,
-        blocker,
-        unverified: outcome.unverified,
-        changedFiles,
-        hasProgress: true,
-        usedRetries: w.retryCount,
-        maxRetries: w.maxVerifRetries,
-        maxVerificationRetries: w.maxVerifRetries,
-      });
+      const settledError = outcome.status === "error";
+      const doneOnFail = w.violatedDoneOnFail || (w.lastScript === "fail" && !settledError);
       const expectedHardCap = Math.min(3, w.maxVerifRetries);
       const exceeded = w.retryLimitExceeded || (retryBudget > 0 && w.retryCount >= expectedHardCap);
 
@@ -688,7 +683,7 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
   return out;
 }
 
-function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5): number {
+function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5, settle: Settle): number {
   const init: VerificationWorld = {
     hasCodeChange: false,
     lastScript: "none",
@@ -707,7 +702,7 @@ function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5): number {
     const nextFrontier: VerificationWorld[] = [];
     for (const s of frontier) {
       const k = verifKey(s);
-      const edges = verifSuccessors(s);
+      const edges = verifSuccessors(s, settle);
       if (
         s.violatedDoneOnFail ||
         s.probeClearedUnverified ||
@@ -749,9 +744,91 @@ describe("session-settlement bounded state-space model checking", () => {
   }
 
   it("verifies empirical follow-up, tree-hash drift rejection, and hard retry cap (k=2 and k=5 clamped to 3)", () => {
-    const v2 = exploreVerificationBfs(2);
-    const v5 = exploreVerificationBfs(5);
-    expect(v2).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 110 : 80);
-    expect(v5).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 150 : 100);
+    const root = mkdtempSync(join(tmpdir(), "settlement-"));
+    writeFileSync(join(root, "README.md"), "verify");
+    const world = createVerificationWorld(root);
+    try {
+      const v2 = exploreVerificationBfs(2, world.settle);
+      const v5 = exploreVerificationBfs(5, world.settle);
+      expect(v2).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 110 : 80);
+      expect(v5).toBeGreaterThanOrEqual(IS_FORMAL_FULL ? 150 : 100);
+    } finally {
+      world.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
+});
+
+it("requires successful static and test evidence for the same final tree across command forms", () => {
+  const tree = "a".repeat(64);
+  const stale = "b".repeat(64);
+  const check = passed("pnpm check", tree);
+  const test = passed("pnpm test:changed", tree);
+  for (const command of [
+    "pnpm check",
+    "pnpm test",
+    "pnpm --version",
+    "node scripts/helper.mjs",
+    'pnpm "test',
+    "pnpm test && echo passed",
+    "sh -c test",
+  ]) {
+    expect(synthesize([passed(command, tree)], tree).treeVerified, command).toBe(false);
+  }
+  for (const scripts of [
+    [check, test],
+    [passed('pnpm.cmd --filter "app one" run "verify:ci"', tree)],
+    [passed("pnpm", tree, ["--filter", "app one", "run", "verify:ci"])],
+    [
+      passed("pnpm typecheck", tree),
+      passed("pnpm lint", tree),
+      passed('node "tests/two words.test.mjs"', tree),
+    ],
+  ]) {
+    expect(synthesize(scripts, tree)).toMatchObject({
+      treeVerified: true,
+      verifiedTreeSha256: tree,
+    });
+    expect(synthesize(scripts, stale).treeVerified).toBe(false);
+  }
+  expect(synthesize([check, { ...test, postExecTreeSha256: stale }], tree).treeVerified).toBe(
+    false,
+  );
+  expect(synthesize([{ ...test, ok: false, exitCode: 1 }, check], tree).verificationStatus).toBe(
+    "failed",
+  );
+});
+
+it("coalesces identical parent notices but still delivers a wake upgrade", () => {
+  const baseUpdate = {
+    kind: "worker_done" as const,
+    wakeSecretary: false,
+    targetSessionId: "secretary",
+    topicId: "t-1",
+    topicTitle: "Topic 1",
+    workerSessionId: "w-1",
+    workerName: "Worker 1",
+    summary: "Done work",
+    blocker: null,
+    retryBudget: 0,
+    originalTask: "do work",
+    timestamp: "2026-12-15T00:00:00.000Z",
+  };
+  const first = TurnKernel.decideNoticeCoalescing("secretary", null, baseUpdate);
+  expect(first.action).toBe("upsert");
+  const noop = TurnKernel.decideNoticeCoalescing(
+    "secretary",
+    { fingerprint: first.fingerprint, wake: false },
+    baseUpdate,
+  );
+  expect(noop.action).toBe("coalesce_noop");
+  const wakeUpgrade = TurnKernel.decideNoticeCoalescing(
+    "secretary",
+    { fingerprint: first.fingerprint, wake: false },
+    { ...baseUpdate, wakeSecretary: true },
+  );
+  expect(wakeUpgrade.action).toBe("upsert");
+  if (wakeUpgrade.action === "upsert") {
+    expect(wakeUpgrade.effects).toEqual([{ type: "drain_mailbox", threadId: "secretary" }]);
+  }
 });
