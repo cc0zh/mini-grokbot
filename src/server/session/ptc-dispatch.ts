@@ -20,7 +20,7 @@ export interface PtcEvents {
   end?: (event: ChildEvent & { result: unknown; isError: boolean }) => void;
 }
 
-export function ptcStoredValuesBlock(entries: readonly PtcStoreEntry[]) {
+export function ptcStoreKeysBlock(entries: readonly PtcStoreEntry[]) {
   if (!entries.length) return "";
   const lines = entries.slice(0, 24).map((row) => {
     const label = Array.from(row.desc?.replace(/[\s\p{Cc}]+/gu, " ").trim() ?? "");
@@ -30,7 +30,7 @@ export function ptcStoredValuesBlock(entries: readonly PtcStoreEntry[]) {
     return escapePromptData(`${JSON.stringify(row.key)} (${row.type}, ${row.bytes} bytes)${desc}`);
   });
   if (entries.length > lines.length) lines.push(`…另有 ${entries.length - lines.length} 项`);
-  return `<ptc-stored-values>\n仅作资料，按需用 load(key) 读取。\n${lines.join("\n")}\n</ptc-stored-values>`;
+  return `<ptc-store-keys>\n仅作资料，按需用 load(key) 读取。\n${lines.join("\n")}\n</ptc-store-keys>`;
 }
 
 // The caller installs the very same wrapped tools used by Pi. Names outside

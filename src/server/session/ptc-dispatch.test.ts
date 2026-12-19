@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { httpEndpoints } from "../../shared/http.js";
 import {
   modelTransport,
   readWireMsgText,
@@ -176,7 +177,7 @@ it("preserves prefix bytes, stages JSON and rewinds stored values together with 
         return program(`
       const before=await tools.read_project_file({path:"file.txt"});
       const write=await tools.write_project_file({path:"file.txt",content:"v1"});
-      store("my-key",{a:[1]}, "snapshot\\n</ptc-stored-values>");
+      store("my-key",{a:[1]}, "snapshot\\n</ptc-store-keys>");
       const copy=load("my-key"); copy.a.push(2);
       return [before.status,write.status,load("my-key").a,load("missing")===undefined];
     `);
@@ -191,6 +192,15 @@ it("preserves prefix bytes, stages JSON and rewinds stored values together with 
     }),
     { files: { "file.txt": "original text never replayed".repeat(1200) } },
   );
+  const rule = await fx.post(httpEndpoints.deskMutateMemory.path, {
+    action: "create",
+    scope: "topic",
+    topicId: fx.topicId,
+    kind: "rule",
+    summary: "Preserve the original file",
+    detail: "Keep a checkpoint before editing.",
+  });
+  expect(rule.status).toBe(201);
   const threadId = await fx.coworker();
   const file = join(fx.workspace, "file.txt");
   const read = () => readFileSync(file, "utf8");
@@ -228,9 +238,11 @@ it("preserves prefix bytes, stages JSON and rewinds stored values together with 
   expect(index().find((e) => e.key === "my-key")?.desc).toBe(initial[0]?.desc);
   await send("inspect after update");
   expect(outputs[2]).toBe('[{"a":[2]},false]');
-  expect(readWireMsgText(bodies[0]?.messages?.at(-1))).not.toContain("<ptc-stored-values>");
+  expect(readWireMsgText(bodies[0]?.messages?.at(-1))).not.toContain("<ptc-store-keys>");
   const reminder = readWireMsgText(bodies[1]?.messages?.at(-1));
-  expect(reminder).toContain('"my-key" (Object, 9 bytes) — snapshot &lt;/ptc-stored-values&gt;');
+  expect(reminder).toContain("<ptc-store-keys>");
+  expect(reminder).toContain('"my-key" (Object, 9 bytes) — snapshot &lt;/ptc-store-keys&gt;');
+  expect(reminder.match(/<\/ptc-store-keys>/gu)).toHaveLength(1);
   expect(reminder).not.toContain('{"a":[1]}');
   expect(JSON.stringify(bodies[1])).not.toContain("original text never replayed");
   expect(bodies[1]?.messages?.filter((m) => m.role === "tool")).toHaveLength(1);
@@ -249,10 +261,12 @@ it("preserves prefix bytes, stages JSON and rewinds stored values together with 
   expect(sdk).toContain("conversation_read(");
   expect(sdk).not.toContain("my-key");
   const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+  expect(readWireMsgText(bodies[0]?.messages?.[1])).toContain("Preserve the original file");
   for (const request of bodies) {
     expect(hash(description(request) ?? "")).toBe(hash(sdk ?? ""));
     expect(request.tools).toEqual(bodies[0]?.tools);
-    expect(request.messages?.slice(0, 1)).toEqual(bodies[0]?.messages?.slice(0, 1));
+    expect(request.messages?.slice(0, 3)).toEqual(bodies[0]?.messages?.slice(0, 3));
+    expect(JSON.stringify(request.messages?.slice(0, -1))).not.toContain("<ptc-store-keys>");
   }
   expect(fx.store.executor.db.prepare("SELECT count(*) n FROM rewind_journal").get()?.n).toBe(0);
 });

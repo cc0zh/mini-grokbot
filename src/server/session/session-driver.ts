@@ -68,7 +68,7 @@ import {
 } from "../tools/web-tools.js";
 import { reasoningEffort } from "./compact-context.js";
 import { resolveCompactionBudget } from "./context-footprint.js";
-import { createPtcDispatcher, type PtcEvents, ptcStoredValuesBlock } from "./ptc-dispatch.js";
+import { createPtcDispatcher, type PtcEvents, ptcStoreKeysBlock } from "./ptc-dispatch.js";
 import type { CompactionFrame, SessionCompaction } from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,
@@ -1227,7 +1227,7 @@ function assembleEnvelopeForSpec(params: {
 
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const assembled = buildWorkerUserPrompt({
-    ptcReminder: ptcStoredValuesBlock(
+    ptcReminder: ptcStoreKeysBlock(
       request.toolSpec.plane === "data" ? (request.toolSpec.ptcStore?.index() ?? []) : [],
     ),
     stablePrefix: params.stablePrefix,
