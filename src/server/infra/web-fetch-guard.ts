@@ -9,7 +9,7 @@ export async function cancelResponseBodySafe(response: Response | null | undefin
   }
 }
 
-export const MAX_WEB_FETCH_REDIRECTS = 5;
+const MAX_WEB_FETCH_REDIRECTS = 5;
 const DEFAULT_GUARD_TIMEOUT_MS = 15_000;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -56,10 +56,10 @@ type DnsResolvedAddress = {
 export type WebFetchDnsLookup = (hostname: string) => Promise<readonly DnsResolvedAddress[]>;
 export type WebFetchFn = typeof fetch;
 
-export interface WebFetchValidateOptions {
+interface WebFetchValidateOptions {
   readonly lookupImpl?: WebFetchDnsLookup | undefined;
-  readonly allowLoopbackForTesting?: boolean | undefined;
-  readonly allowedLoopbackOriginsForTesting?: ReadonlySet<string> | undefined;
+  /** Only an explicitly configured search endpoint may use its own loopback origin. */
+  readonly loopbackOrigin?: string | undefined;
 }
 
 export interface WebFetchGuardOptions extends WebFetchValidateOptions {
@@ -168,7 +168,7 @@ function extractEmbeddedIpv4FromIpv6(w: Ipv6Words): string[] {
   return [];
 }
 
-export function isBlockedIpAddress(rawAddress: string, allowLoopback = false): boolean {
+function isBlockedIpAddress(rawAddress: string, allowLoopback: boolean): boolean {
   const trimmed = rawAddress.trim().toLowerCase();
   const unwrapped =
     trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
@@ -236,9 +236,7 @@ export async function validateWebFetchUrl(
   options: WebFetchValidateOptions = {},
 ): Promise<URL> {
   const { parsed, unwrappedHost, hostNoDot } = parseAndCheckUrlSyntax(rawUrl);
-  const allowLoopback = Boolean(
-    options.allowLoopbackForTesting || options.allowedLoopbackOriginsForTesting?.has(parsed.origin),
-  );
+  const allowLoopback = parsed.origin === options.loopbackOrigin;
 
   const literalIp =
     isIP(unwrappedHost) !== 0 ? unwrappedHost : isIP(hostNoDot) !== 0 ? hostNoDot : null;

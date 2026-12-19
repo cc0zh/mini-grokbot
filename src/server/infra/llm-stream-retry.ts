@@ -8,7 +8,7 @@ import {
   isRetryableAssistantError,
   type Model,
 } from "@earendil-works/pi-ai";
-import { startUnrefTimer } from "./timers.js";
+import { type Clock, systemClock } from "./timers.js";
 
 const DEFAULT_LLM_STREAM_MAX_RETRIES = 2;
 const DEFAULT_BASE_DELAY_MS = 400;
@@ -72,14 +72,8 @@ export function resolveLlmStreamRetryPolicyFromEnv(
   };
 }
 
-export function computeLlmStreamRetryDelayMs(
-  attemptIndex: number,
-  policy?: LlmStreamRetryPolicy,
-): number {
-  const baseMs =
-    policy?.baseDelayMs ??
-    resolveEnvInt(process.env.DESK_LLM_RETRY_BASE_MS) ??
-    DEFAULT_BASE_DELAY_MS;
+function computeLlmStreamRetryDelayMs(attemptIndex: number, policy?: LlmStreamRetryPolicy): number {
+  const baseMs = policy?.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
   if (baseMs <= 0) return 0;
   const maxMs = Math.max(baseMs, policy?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS);
   const rawStep =
@@ -90,22 +84,6 @@ export function computeLlmStreamRetryDelayMs(
   const rng = policy?.random ?? Math.random;
   const factor = 1 - jitter + rng() * (2 * jitter);
   return Math.max(1, Math.round(clamped * factor));
-}
-
-function sleepAbortable(delayMs: number, signal: AbortSignal): Promise<"ok" | "aborted"> {
-  if (signal.aborted) return Promise.resolve("aborted");
-  if (delayMs <= 0) return Promise.resolve("ok");
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      timer.clear();
-      resolve("aborted");
-    };
-    const timer = startUnrefTimer(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve("ok");
-    }, delayMs);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function synthesizeErrorAssistantMessage(
@@ -206,6 +184,7 @@ export function wrapStreamFnWithTransientRetry(
   options: {
     readonly signal: AbortSignal;
     readonly livenessCheck?: (() => boolean) | undefined;
+    readonly clock?: Clock;
     readonly policy?: LlmStreamRetryPolicy | undefined;
     readonly onRetryAttemptStart?:
       | ((info: {
@@ -216,10 +195,7 @@ export function wrapStreamFnWithTransientRetry(
       | undefined;
   },
 ): StreamFn {
-  const configuredMax =
-    options.policy?.maxRetries ??
-    resolveEnvInt(process.env.DESK_LLM_STREAM_MAX_RETRIES) ??
-    DEFAULT_LLM_STREAM_MAX_RETRIES;
+  const configuredMax = options.policy?.maxRetries ?? DEFAULT_LLM_STREAM_MAX_RETRIES;
   const maxRetries = Math.min(5, Math.max(0, configuredMax));
 
   return (...args: Parameters<StreamFn>) => {
@@ -260,8 +236,8 @@ export function wrapStreamFnWithTransientRetry(
           return;
         }
         const delayMs = computeLlmStreamRetryDelayMs(attempt, options.policy);
-        const slept = await sleepAbortable(delayMs, options.signal);
-        if (slept === "aborted" || isAbortedOrDead()) {
+        const slept = await (options.clock ?? systemClock).sleep(delayMs, options.signal);
+        if (!slept || isAbortedOrDead()) {
           outer.push({
             type: "error",
             reason: "aborted",
@@ -345,6 +321,7 @@ type TurnThinkSplitter = {
 };
 
 export function createTurnThinkSplitter(callbacks: {
+  now?: () => number;
   onTextDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;
   onThinkingDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;
 }): TurnThinkSplitter {
@@ -362,7 +339,7 @@ export function createTurnThinkSplitter(callbacks: {
 
   const emitThink = (chunk: string) => {
     if (!chunk) return;
-    const now = performance.now();
+    const now = (callbacks.now ?? systemClock.nowPerfMs)();
     if (firstThinkAt === null) firstThinkAt = now;
     lastThinkAt = now;
     turnThinking += chunk;

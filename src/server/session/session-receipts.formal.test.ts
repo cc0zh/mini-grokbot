@@ -7,9 +7,7 @@ import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { createSessionStore } from "./session-store.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 const INHERITED_READS_MAX_CHARS = 20_000;

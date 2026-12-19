@@ -293,7 +293,7 @@ const stageLoopViewSchema = z.strictObject({
   workflowRuns: z.array(workflowRunSummarySchema).optional(),
 });
 
-export const createTopicBodySchema = z.strictObject({
+const createTopicBodySchema = z.strictObject({
   title: nonblankText,
   capabilityPackIds: z
     .array(capabilityPackIdSchema)

@@ -20,8 +20,8 @@ import {
   insertCheckpoint,
   prepareCheckpointDiffAssets,
   readCheckpointTreeManifest,
+  reconcileWorkspaceJournalsAndStages,
   recordRewindJournal,
-  rollForwardRewindJournals,
 } from "./checkpoints.js";
 import {
   applyStagedTreeFs,
@@ -272,8 +272,8 @@ describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, ST
         if (existsSync(w.stageAbs)) unlinkSync(w.stageAbs);
       }
       expect(db.prepare("SELECT stage_dir FROM rewind_journal").all()).toHaveLength(1);
-      expect(rollForwardRewindJournals(db)).toBe(1);
-      expect(rollForwardRewindJournals(db)).toBe(0);
+      expect(reconcileWorkspaceJournalsAndStages(db, [wsDir])).toBe(1);
+      expect(reconcileWorkspaceJournalsAndStages(db, [wsDir])).toBe(0);
       expect(db.prepare("SELECT stage_dir FROM rewind_journal").all()).toHaveLength(0);
       expect(readFileSync(join(wsDir, "src", "main.ts"), "utf8")).toBe("export const step = 1;\n");
       expect(existsSync(join(wsDir, "src", "extra.ts"))).toBe(false);

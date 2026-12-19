@@ -14,9 +14,7 @@ import {
   type SessionSyncRequestMeta,
 } from "./desk-projection.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 type ThreadKey = "A" | "B";
 type RunKey = "r1" | "r2";

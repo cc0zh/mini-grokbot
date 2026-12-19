@@ -12,7 +12,13 @@ import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
-import { type ExternalTapeResolver, resolveTraceDir, TraceStore } from "../infra/trace-store.js";
+import type { Clock } from "../infra/timers.js";
+import {
+  type ExternalTapeResolver,
+  resolveTraceDir,
+  TraceStore,
+  type TurnTraceBundle,
+} from "../infra/trace-store.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { createMemoryCompactionRunner } from "../memory/memory-compaction.js";
 import {
@@ -21,7 +27,6 @@ import {
   type ScheduleProbeFn,
 } from "../schedule/schedule-probes.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
-import { createDeskRuntime } from "../session/desk-runtime.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { sessionEnvironment } from "../session/session-policies.js";
 import { SkillSessionManager } from "../session/session-skills.js";
@@ -41,6 +46,7 @@ import {
   registerWorkspaceViewRoutes,
 } from "./attachment-routes.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
+import { createDeskRuntime } from "./desk-runtime.js";
 
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const errPayload = (code: string) => ({ error: { code } });
@@ -70,10 +76,14 @@ const workerReply = (
     : { status: res.status, body: errPayload(res.code) };
 
 type CreateServiceOptions = {
+  clock?: Clock;
+  llmFetch?: typeof fetch;
+  retryRandom?: () => number;
   dbPath: string;
   accessToken: string;
   env?: NodeJS.ProcessEnv;
   traceDir?: string | null;
+  onTrace?: (bundle: TurnTraceBundle) => void;
   externalTape?: ExternalTapeResolver;
   globalSkillsDir?: string | null;
   builtinSkillsDir?: string | null;
@@ -117,7 +127,7 @@ export function createService(opts: CreateServiceOptions) {
     const snapshots = getSnapshotStore(db, effectiveTraceDir ?? defaultWorkspacesDir);
     const workflows = getWorkflowStore(db);
     const memory = getMemoryStore(db);
-    const schedules = getScheduleStore(db);
+    const schedules = getScheduleStore(db, opts.clock?.nowMs);
     const skillSessions = new SkillSessionManager({
       env,
       ...(opts.globalSkillsDir !== undefined ? { globalSkillsDir: opts.globalSkillsDir } : {}),
@@ -129,6 +139,9 @@ export function createService(opts: CreateServiceOptions) {
     );
     const attachments = createAttachmentCasStore({ dbPath, env });
     const turnDriver = createAgentTurnDriver({
+      clock: opts.clock,
+      llmFetch: opts.llmFetch,
+      retryRandom: opts.retryRandom,
       env,
       capabilityRegistry,
       tools: ALL_DEFINED_TOOLS,
@@ -138,13 +151,17 @@ export function createService(opts: CreateServiceOptions) {
     });
 
     const { desk, workflowRunner, scheduleRunner } = createDeskRuntime({
+      clock: opts.clock,
       store,
       events,
       driver: turnDriver,
       env,
       globalMemoryDir,
       defaultWorkspacesDir,
-      ...(effectiveTraceDir ? { traces: new TraceStore(effectiveTraceDir, env, accessToken) } : {}),
+      traces:
+        effectiveTraceDir || opts.onTrace
+          ? new TraceStore(effectiveTraceDir, env, accessToken, opts.onTrace)
+          : undefined,
       snapshots,
       workflows,
       externalProbe: effectiveExternalProbe,
@@ -172,6 +189,7 @@ export function createService(opts: CreateServiceOptions) {
         driver: turnDriver,
       },
       {
+        clock: opts.clock,
         idleDebounceMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
         pollIntervalMs: parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_POLL_MS) ?? 30_000,
       },
@@ -396,9 +414,7 @@ export function createService(opts: CreateServiceOptions) {
               res.status,
             );
       }
-      const res = await scheduleRunner.runSchedule(act.scheduleId, {
-        ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
-      });
+      const res = await scheduleRunner.runSchedule(act.scheduleId, act.digestInput);
       return res.status === 200
         ? c.json(ep.deskMutateSchedule.actions.run.responseSchema.parse(res.data), 200)
         : c.json(ep.deskMutateSchedule.json[404].parse(errPayload(res.code)), 404);

@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +23,6 @@ import {
   filterManifestByWorkspaceIgnore,
   findWorkspaceFiles,
   grepWorkspaceFiles,
-  hashFileCached,
   isSafeWorkspaceRootPath,
   listWorkspaceTree,
   materializeCowSandbox,
@@ -248,28 +248,24 @@ describe("server/workspace/workspace-fs deep module invariants", () => {
     }
   });
 
-  it("reads file ranges, previews RFC-4180 CSV/HTML/Markdown, hides .desk from tree view, and invalidates hashFileCached under >4096 LRU eviction", () => {
+  it("detects same-size overwrites at a shared timestamp in a fresh workspace manifest", () => {
     const root = mkdtempSync(join(tmpdir(), "mgb-ws-cache-"));
     try {
       const target = join(root, "a.txt");
-      writeFileSync(target, "v1-body", "utf8");
-      expect(hashFileCached(target, 7, 1000)).toBe(sha256("v1-body"));
-
-      writeFileSync(target, "v2-body-longer", "utf8");
-      expect(hashFileCached(target, 14, 1001)).toBe(sha256("v2-body-longer"));
-
-      for (let d = 0; d < 65; d += 1) {
-        mkdirSync(join(root, `d${d}`));
+      const stamp = new Date(Date.now() + 1000);
+      for (const text of ["v1-body", "v2-body", "longer-body"]) {
+        writeFileSync(target, text);
+        utimesSync(target, stamp, stamp);
+        expect(scanWorkspaceManifest(root)["a.txt"]?.sha256).toBe(sha256(text));
       }
-      const expectedH2 = sha256("v2-body-longer");
-      for (let i = 0; i < 4105; i += 1) {
-        const hi = Math.floor(i / 64);
-        const lo = i % 64;
-        const distinctPath = `${root}/d${hi}/../d${lo}/../a.txt`;
-        const digest = hashFileCached(distinctPath, 14, 2000 + i);
-        if (i === 4104) expect(digest).toBe(expectedH2);
-      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
+  it("reads file ranges, previews CSV and HTML, and hides .desk from workspace views", () => {
+    const root = mkdtempSync(join(tmpdir(), "mgb-ws-preview-"));
+    try {
       mkdirSync(join(root, ".desk", "checkpoints"), { recursive: true });
       writeFileSync(join(root, ".desk", "checkpoints", "x.json"), "{}", "utf8");
       writeFileSync(

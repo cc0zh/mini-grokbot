@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createDeskApi } from "../../web/stores/desk-api.js";
-import { makeRealPng } from "../infra/png-fixture.js";
-import { getMemoryStore } from "../memory/memory.js";
-import { createDeskFixture } from "./desk-dom-fixture.js";
+import { createDeskFixture } from "../../server/http/desk-service-fixture.js";
+import { makeRealPng } from "../../server/infra/png-fixture.js";
+import { getMemoryStore } from "../../server/memory/memory.js";
+import { createDeskApi } from "../stores/desk-api.js";
+import { mountDesk } from "./desk-fixture.js";
 
 describe("DeskComposer and Quote-to-Steer with the desk service", () => {
-  it("persists per-thread draft buffers across thread switches, wires Quote-to-Steer selection popover, and preserves draft + quotes on HTTP 409 thread_busy", async () => {
+  it("persists per-thread draft buffers across thread switches, wires Quote-to-Steer selection popover, and preserves draft + quotes on HTTP 409 submission_conflict", async () => {
     const fx = createDeskFixture({ reply: "已收到带引用的重构草稿。" });
     const topic = fx.seedTopic();
     fx.store.createWorkerSession({ id: "w-1", name: "重构同事", topicId: topic.id });
@@ -15,7 +16,23 @@ describe("DeskComposer and Quote-to-Steer with the desk service", () => {
       "从哪里开始？",
       "建议先把零引用导出从共享协议层剥离干净。",
     );
-    const dom = await fx.mount();
+    // Simulate two clients submitting different drafts under the same id.
+    let conflict = false;
+    const request: typeof fetch = async (input, init) => {
+      if (conflict && String(input).endsWith("/messages")) {
+        conflict = false;
+        const { submissionId } = JSON.parse(String(init?.body));
+        const { runId } = fx.store.startRun({
+          threadId: "secretary",
+          submissionId,
+          userText: "另一条消息",
+          ownerKind: "human",
+        });
+        fx.store.completeRun({ threadId: "secretary", runId, replyText: "收到。" });
+      }
+      return fx.request(input, init);
+    };
+    const dom = await mountDesk({ request, token: fx.token });
     // 1. Draft buffer persists per thread in sessionStorage across thread switch
     await dom.inputText("chat-composer-input", "秘书草稿内容");
     expect(dom.getByTestId("chat-composer-input").value).toBe("秘书草稿内容");
@@ -41,10 +58,11 @@ describe("DeskComposer and Quote-to-Steer with the desk service", () => {
     expect(dom.queryByTestId("composer-quote-tray")).not.toBeNull();
     expect(dom.queryAllByTestId("composer-quote-item")).toHaveLength(1);
 
-    // 3. HTTP 409 thread_busy failure renders desk-error-banner AND preserves draft text + quote cards
-    fx.rejectNextSendAsBusy();
+    // 3. HTTP 409 submission_conflict failure renders desk-error-banner AND preserves draft text + quote cards
+    conflict = true;
     await dom.click("chat-send-btn");
-    expect(dom.getByTestId("desk-error-banner").textContent).toContain("当前会话正忙");
+    expect(fx.requests.at(-1)?.status).toBe(409);
+    expect(dom.getByTestId("desk-error-banner").textContent).toContain("发送消息失败");
     expect(dom.getByTestId("chat-composer-input").value).toBe("秘书草稿内容");
     expect(dom.queryAllByTestId("composer-quote-item")).toHaveLength(1);
 
@@ -87,7 +105,7 @@ describe("DeskComposer and Quote-to-Steer with the desk service", () => {
         { id: "td-2", text: "合拢组件模块", status: "in_progress" },
       ],
     });
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     // 1. File path starting with /src/... must NOT trigger slash skill menu
     await dom.inputText("chat-composer-input", "/src/web/desk-app.tsx");
     expect(dom.queryByTestId("slash-skill-menu")).toBeNull();
@@ -164,7 +182,7 @@ describe("DeskComposer and Quote-to-Steer with the desk service", () => {
     expect(metrics.segments.filter((s) => s.tokens > 0).map((s) => s.id)).toEqual(
       expect.arrayContaining(["rules", "messages", "system_prompt", "system_tools"]),
     );
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     expect(dom.getByTestId("composer-attach-image-btn").disabled).toBe(true);
     await dom.click("context-gauge-trigger");
     expect(dom.queryByTestId("context-window-popover")).not.toBeNull();
@@ -200,7 +218,7 @@ describe("DeskComposer and Quote-to-Steer with the desk service", () => {
 
   it("uploads a real PNG, removes and reattaches it, pastes SVG text and persists the CAS reference", async () => {
     const fx = createDeskFixture({ vision: true, reply: "已核对图片。" });
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     const png = makeRealPng(32, 32);
     expect(dom.getByTestId("composer-attach-image-btn").disabled).toBe(false);
 

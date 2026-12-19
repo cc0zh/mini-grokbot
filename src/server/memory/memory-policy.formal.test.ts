@@ -3,9 +3,7 @@ import { describe, expect, it } from "vitest";
 import { isTransientLlmStreamError } from "../infra/llm-stream-retry.js";
 import { MemoryCompactionPrompt } from "./memory-compaction.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 interface CompactionWorld {
   batchIndex: 0 | 1;

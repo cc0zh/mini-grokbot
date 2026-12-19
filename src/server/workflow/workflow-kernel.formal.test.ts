@@ -8,32 +8,25 @@ import {
   type WorkflowBlueprint,
   type WorkflowEdge,
   type WorkflowForkBranch,
-  type WorkflowJoinMode,
   type WorkflowJoinNode,
   type WorkflowNode,
   type WorkflowNodeRuntimeState,
   type WorkflowTaskNode,
   type WorkflowVerifyGateNode,
-  type WorkflowVerifyGateOnFail,
   type WorkflowVerifyGatePredicate,
   workflowBlueprintSchema,
 } from "../../shared/workflow-protocol.js";
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import type { WorkspaceManifest, WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
-import {
-  SnapshotMergePolicy,
-  type WorkflowVerifyGateReceiptInput,
-} from "../workspace/snapshots.js";
+import { SnapshotMergePolicy } from "../workspace/snapshots.js";
 import {
   WORKFLOW_PRESETS,
   type WorkflowJoinBranchResult,
   WorkflowKernel,
 } from "./workflow-kernel.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 const NOW_ISO = "2026-12-11T12:00:00.000Z";
 
@@ -70,7 +63,7 @@ function makeVerifyNode(
   nodeId: string,
   title: string,
   gate: WorkflowVerifyGatePredicate,
-  onFail: WorkflowVerifyGateOnFail = "escalate",
+  onFail: WorkflowVerifyGateNode["onFail"] = "escalate",
 ): WorkflowVerifyGateNode {
   return {
     kind: "verify_gate",
@@ -81,7 +74,11 @@ function makeVerifyNode(
   };
 }
 
-function makeJoinNode(nodeId: string, title: string, joinMode: WorkflowJoinMode): WorkflowJoinNode {
+function makeJoinNode(
+  nodeId: string,
+  title: string,
+  joinMode: WorkflowJoinNode["joinMode"],
+): WorkflowJoinNode {
   return {
     kind: "join",
     nodeId,
@@ -716,7 +713,7 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
           kind: "script_exit_zero",
           command: `node ./check.mjs ${s.flag}`,
         };
-        const matchingReceipt: WorkflowVerifyGateReceiptInput = {
+        const matchingReceipt = {
           receiptId: `r_match_${s.idx}`,
           toolName: "run_project_script",
           ok: true,
@@ -739,12 +736,12 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
           assert.equal(hit.receiptId, matchingReceipt.receiptId);
         }
 
-        const wrongArgReceipt: WorkflowVerifyGateReceiptInput = {
+        const wrongArgReceipt = {
           ...matchingReceipt,
           receiptId: `r_wrong_arg_${s.idx}`,
           argsJson: JSON.stringify({ command: "check.mjs", args: ["--other"] }),
         };
-        const failedReceipt: WorkflowVerifyGateReceiptInput = {
+        const failedReceipt = {
           ...matchingReceipt,
           receiptId: `r_fail_${s.idx}`,
           ok: false,

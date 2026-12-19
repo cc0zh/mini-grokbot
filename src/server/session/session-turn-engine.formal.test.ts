@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { afterAll, describe, expect, it } from "vitest";
 import { openDatabase } from "../infra/sqlite-executor.js";
+import type { UnrefTimer } from "../infra/timers.js";
+import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { dispatchWorker } from "./desk-operations.js";
 import { createSessionRuntime, type SessionRuntime } from "./session-runtime.js";
-import type { SessionStore } from "./session-store.js";
+import { SkillSessionManager } from "./session-skills.js";
+import { createSessionStore, type SessionStore } from "./session-store.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
@@ -26,9 +29,7 @@ function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean
   return store.mailbox.listWorkerAskRelays(threadId, true).length === 0;
 }
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 const RETRY_DELAY_MS = 400;
 const WATCHDOG_ADVANCE_MS = 125_000;
@@ -67,233 +68,47 @@ type EngineAction =
   | { readonly kind: "driver_transient_fail"; readonly runAlias: string }
   | { readonly kind: "driver_ack_abort"; readonly runAlias: string }
   | { readonly kind: "fence_epoch_without_signal"; readonly runAlias: string }
-  | { readonly kind: "driver_zombie_complete"; readonly runAlias: string }
+  | { readonly kind: "driver_zombie_complete" | "driver_zombie_fail"; readonly runAlias: string }
   | { readonly kind: "spawn_scout_wait"; readonly runAlias: string }
   | { readonly kind: "spawn_scout_async"; readonly runAlias: string }
   | { readonly kind: "secretary_callback_dispatch"; readonly runAlias: string };
 
-interface VirtualTimerEntry {
-  readonly id: number;
-  readonly fn: (...args: unknown[]) => void;
-  readonly args: unknown[];
-  readonly delayMs: number;
-  dueAt: number;
-  cleared: boolean;
-}
-
 function createEngineVirtualClock() {
-  const origSetImmediate = globalThis.setImmediate;
-  const origClearImmediate = globalThis.clearImmediate;
-  const origSetTimeout = globalThis.setTimeout;
-  const origClearTimeout = globalThis.clearTimeout;
-  const origPerfNow = performance.now.bind(performance);
-  const origDateNow = Date.now.bind(Date);
+  const clock = createDeterministicVirtualClock();
+  const queue: Array<() => void> = [];
 
-  let nowPerfMs = 10_000;
-  let nowEpochMs = 1_765_800_000_000;
-  let nextImmediateId = 1;
-  let nextTimerId = 1;
-  let installed = false;
-
-  const immediates = new Map<number, () => void>();
-  const timers = new Map<number, VirtualTimerEntry>();
-
-  const pickEarliestTimer = (maxDueAt: number): VirtualTimerEntry | null => {
-    let best: VirtualTimerEntry | null = null;
-    for (const item of timers.values()) {
-      if (item.cleared || item.dueAt > maxDueAt) continue;
-      if (!best || item.dueAt < best.dueAt || (item.dueAt === best.dueAt && item.id < best.id)) {
-        best = item;
-      }
-    }
-    return best;
-  };
-
-  function virtualSetImmediate(
-    cb: (...args: unknown[]) => void,
-    ...args: unknown[]
-  ): NodeJS.Immediate {
-    const id = nextImmediateId;
-    nextImmediateId += 1;
-    immediates.set(id, () => cb(...args));
-    return {
-      __vid: id,
-      hasRef: () => false,
-      ref() {
-        return this;
-      },
-      unref() {
-        return this;
-      },
-      [Symbol.dispose]() {
-        immediates.delete(id);
-      },
-    } as unknown as NodeJS.Immediate;
-  }
-
-  function virtualClearImmediate(handle: NodeJS.Immediate | undefined): void {
-    const raw = handle as unknown as { __vid?: number } | undefined;
-    if (raw && typeof raw.__vid === "number") {
-      immediates.delete(raw.__vid);
-      return;
-    }
-    origClearImmediate(handle);
-  }
-
-  function virtualSetTimeout(
-    cb: (...args: unknown[]) => void,
-    delay?: number,
-    ...args: unknown[]
-  ): NodeJS.Timeout {
-    const cleanDelay = Number.isFinite(Number(delay)) ? Math.max(0, Number(delay)) : 0;
-    const id = nextTimerId;
-    nextTimerId += 1;
-    timers.set(id, {
-      id,
-      fn: cb,
-      args,
-      delayMs: cleanDelay,
-      dueAt: nowPerfMs + cleanDelay,
-      cleared: false,
-    });
-    return {
-      __vtid: id,
-      hasRef: () => false,
-      ref() {
-        return this;
-      },
-      unref() {
-        return this;
-      },
-      refresh() {
-        const t = timers.get(id);
-        if (t && !t.cleared) t.dueAt = nowPerfMs + t.delayMs;
-        return this;
-      },
-      [Symbol.toPrimitive]: () => id,
-      [Symbol.dispose]() {
-        timers.delete(id);
-      },
-    } as unknown as NodeJS.Timeout;
-  }
-
-  function virtualClearTimeout(handle: NodeJS.Timeout | string | number | undefined): void {
-    const raw = handle as unknown as { __vtid?: number } | undefined;
-    if (raw && typeof raw.__vtid === "number") {
-      const entry = timers.get(raw.__vtid);
-      if (entry) entry.cleared = true;
-      timers.delete(raw.__vtid);
-      return;
-    }
-    if (typeof handle === "number" && timers.has(handle)) {
-      const entry = timers.get(handle);
-      if (entry) entry.cleared = true;
-      timers.delete(handle);
-      return;
-    }
-    origClearTimeout(handle as NodeJS.Timeout | undefined);
-  }
-
-  async function drainMicrotasksAndImmediates(): Promise<void> {
-    for (let guard = 0; guard < 128; guard += 1) {
+  async function drain() {
+    for (let turn = 0; turn < 128; turn++) {
       await Promise.resolve();
       await Promise.resolve();
-      const firstKey = immediates.keys().next().value;
-      if (firstKey === undefined) return;
-      const fn = immediates.get(firstKey);
-      immediates.delete(firstKey);
-      fn?.();
+      const task = queue.shift();
+      if (!task) return;
+      task();
     }
-    throw new Error("Virtual immediate queue exceeded 128 turns without converging");
-  }
-
-  async function advanceMs(deltaMs: number): Promise<void> {
-    const target = nowPerfMs + Math.max(0, deltaMs);
-    while (nowPerfMs < target) {
-      const due = pickEarliestTimer(target);
-      if (due) {
-        if (due.dueAt > nowPerfMs) {
-          const step = due.dueAt - nowPerfMs;
-          nowPerfMs += step;
-          nowEpochMs += step;
-        }
-        due.cleared = true;
-        timers.delete(due.id);
-        due.fn(...due.args);
-        await drainMicrotasksAndImmediates();
-      } else {
-        const rem = target - nowPerfMs;
-        nowPerfMs = target;
-        nowEpochMs += rem;
-      }
-    }
-    while (true) {
-      const dueNow = pickEarliestTimer(nowPerfMs);
-      if (!dueNow) break;
-      dueNow.cleared = true;
-      timers.delete(dueNow.id);
-      dueNow.fn(...dueNow.args);
-      await drainMicrotasksAndImmediates();
-    }
+    throw new Error("Deferred actions did not converge");
   }
 
   return {
-    reset() {
-      nowPerfMs = 10_000;
-      nowEpochMs = 1_765_800_000_000;
-      nextImmediateId = 1;
-      nextTimerId = 1;
-      immediates.clear();
-      timers.clear();
-    },
-    install() {
-      if (installed) return;
-      installed = true;
-      globalThis.setImmediate = virtualSetImmediate as typeof globalThis.setImmediate;
-      globalThis.clearImmediate = virtualClearImmediate;
-      globalThis.setTimeout = virtualSetTimeout as typeof globalThis.setTimeout;
-      globalThis.clearTimeout = virtualClearTimeout as typeof globalThis.clearTimeout;
-      performance.now = () => nowPerfMs;
-      Date.now = () => Math.round(nowEpochMs);
-    },
-    uninstall() {
-      if (!installed) return;
-      installed = false;
-      immediates.clear();
-      timers.clear();
-      globalThis.setImmediate = origSetImmediate;
-      globalThis.clearImmediate = origClearImmediate;
-      globalThis.setTimeout = origSetTimeout;
-      globalThis.clearTimeout = origClearTimeout;
-      performance.now = origPerfNow;
-      Date.now = origDateNow;
-    },
-    drainMicrotasksAndImmediates,
-    advanceMs,
-    scheduleVirtualTimer: (delayMs: number, cb: () => void) =>
-      virtualSetTimeout(cb, delayMs).unref(),
-    pendingImmediateCount: () => immediates.size,
-    hasShortRetryTimer: () => {
-      for (const t of timers.values()) {
-        if (!t.cleared && t.delayMs <= 5_000) return true;
+    ...clock,
+    defer: (task: () => void) => queue.push(task),
+    drain,
+    async advanceMs(ms: number) {
+      const end = clock.nowPerfMs() + ms;
+      while (clock.nextDelayMs() <= end - clock.nowPerfMs()) {
+        clock.advanceByMs(clock.nextDelayMs());
+        await drain();
       }
-      return false;
+      clock.advanceByMs(end - clock.nowPerfMs());
     },
-    hasLongWatchdogTimer: () => {
-      for (const t of timers.values()) {
-        if (!t.cleared && t.delayMs >= 20_000) return true;
-      }
-      return false;
-    },
-    timerSummarySignature: () => {
-      const buckets: string[] = [];
-      for (const t of timers.values()) {
-        if (!t.cleared) {
-          buckets.push(t.delayMs <= 5_000 ? "retry" : "wd");
-        }
-      }
-      return buckets.sort().join(",");
-    },
+    pendingImmediateCount: () => queue.length,
+    hasShortRetryTimer: () => clock.pendingDelays().some((ms) => ms <= 5_000),
+    hasLongWatchdogTimer: () => clock.pendingDelays().some((ms) => ms >= 20_000),
+    timerSummarySignature: () =>
+      clock
+        .pendingDelays()
+        .map((ms) => (ms <= 5_000 ? "retry" : "wd"))
+        .sort()
+        .join(","),
   };
 }
 
@@ -313,7 +128,8 @@ interface ControlledTurnHandle {
   abortedSignalSeen: boolean;
   staleEpochFencedInDb: boolean;
   settledInDriver: boolean;
-  retryTimerHandle: NodeJS.Timeout | null;
+  retryTimerHandle: UnrefTimer | null;
+  readonly rejectPromise: (error: Error) => void;
   readonly resolvePromise: (result: AgentTurnExecutionResult) => void;
 }
 
@@ -370,6 +186,8 @@ function formatActionLabel(act: EngineAction): string {
       return `driver_ack_abort(${act.runAlias})`;
     case "fence_epoch_without_signal":
       return `fence_epoch_without_signal(${act.runAlias})`;
+    case "driver_zombie_fail":
+      return `driver_zombie_fail(${act.runAlias})`;
     case "driver_zombie_complete":
       return `driver_zombie_complete(${act.runAlias})`;
     case "spawn_scout_wait":
@@ -391,7 +209,6 @@ interface ReplayHarness {
   readonly aliasByRun: Map<string, string>;
   readonly handlesByRunAlias: Map<string, ControlledTurnHandle>;
   readonly finishedEventCountByRunAlias: Map<string, number>;
-  readonly terminalRunFreeze: Map<string, string>;
   readonly zombieAttemptedRuns: Set<string>;
   humanTurnsSent: number;
   stopsUsed: number;
@@ -454,10 +271,8 @@ async function runReplaySession(
   cfg: EngineExploreConfig,
   knownNodeSignatures: Map<string, string>,
   reusableDb: ReusableMemoryDb,
-  clock: ReturnType<typeof createEngineVirtualClock>,
 ): Promise<StepInspection> {
-  clock.reset();
-  clock.install();
+  const clock = createEngineVirtualClock();
   reusableDb.resetClean();
   const { db } = reusableDb;
   const countQueuedHumanTurns = (tid: string): number => reusableDb.countQueuedHumanTurns(tid);
@@ -474,7 +289,6 @@ async function runReplaySession(
   let coworkerSeq = 0;
   let subagentSeq = 0;
   let runSeq = 0;
-  let paidCalls = 0;
 
   const ensureThreadAlias = (threadId: string, sessionKindHint?: string): string => {
     const existing = aliasByThread.get(threadId);
@@ -499,16 +313,14 @@ async function runReplaySession(
   };
 
   const driver: AgentTurnDriver = {
-    getPaidLlmCallCount: () => paidCalls,
     executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult> {
-      paidCalls += 1;
       const sessionKind =
         request.promptSpec.plane === "control"
           ? "secretary"
           : (request.promptSpec.sessionKind ?? "coworker");
       const threadAlias = ensureThreadAlias(request.threadId, sessionKind);
       const runAlias = ensureRunAlias(request.runId);
-      return new Promise<AgentTurnExecutionResult>((resolve) => {
+      return new Promise<AgentTurnExecutionResult>((resolve, reject) => {
         const handle: ControlledTurnHandle = {
           runAlias,
           runId: request.runId,
@@ -527,11 +339,12 @@ async function runReplaySession(
           settledInDriver: false,
           retryTimerHandle: null,
           resolvePromise: resolve,
+          rejectPromise: reject,
         };
         const onAbort = () => {
           handle.abortedSignalSeen = true;
           if (handle.retryTimerHandle !== null) {
-            globalThis.clearTimeout(handle.retryTimerHandle);
+            handle.retryTimerHandle.clear();
             handle.retryTimerHandle = null;
           }
           handle.phase = "streaming";
@@ -556,9 +369,15 @@ async function runReplaySession(
     DESK_MAX_CALLBACK_AUTO_RETRIES: "1",
   };
 
-  const desk = createSessionRuntime({ db, driver, env });
-  const origPublish = desk.events.publish.bind(desk.events);
-  desk.events.publish = ((event, data) => {
+  const desk = createSessionRuntime({
+    store: createSessionStore(db, null, env),
+    driver,
+    env,
+    clock,
+    defer: clock.defer,
+    skillSessions: new SkillSessionManager({ globalSkillsDir: null, builtinSkillsDir: null }),
+  });
+  desk.events.subscribe(({ event, data }) => {
     const payload = data as { runId?: unknown };
     if (event === "desk.run_started" && typeof payload.runId === "string") {
       ensureRunAlias(payload.runId);
@@ -566,8 +385,7 @@ async function runReplaySession(
       const rAlias = ensureRunAlias(payload.runId);
       finishedEventCountByRunAlias.set(rAlias, (finishedEventCountByRunAlias.get(rAlias) ?? 0) + 1);
     }
-    return origPublish(event, data);
-  }) as typeof desk.events.publish;
+  });
 
   try {
     const topic = desk.createTopic({
@@ -605,7 +423,7 @@ async function runReplaySession(
       });
     }
 
-    await clock.drainMicrotasksAndImmediates();
+    await clock.drain();
 
     const harness: ReplayHarness = {
       cfg,
@@ -617,7 +435,6 @@ async function runReplaySession(
       aliasByRun,
       handlesByRunAlias,
       finishedEventCountByRunAlias,
-      terminalRunFreeze,
       zombieAttemptedRuns,
       humanTurnsSent: 0,
       stopsUsed: 0,
@@ -836,10 +653,30 @@ async function runReplaySession(
     for (let idx = 0; idx < trace.length; idx += 1) {
       const act = trace[idx] as EngineAction;
       if (idx === trace.length - 1 && idx > 0) {
-        checkDeterminismAtPrefix(prefixLabels.join(" >> "));
+        const before = readCoherentDbState();
+        checkDeterminismAtPrefix(prefixLabels.join(" >> "), before);
+        // Freeze terminal rows before the edge whose post-state is being checked.
+        assert.equal(checkViolationFromState(before), null);
       }
+      const late =
+        act.kind === "driver_zombie_fail" || act.kind === "driver_zombie_complete"
+          ? handlesByRunAlias.get(act.runAlias)
+          : undefined;
+      const fencedThread = late?.staleEpochFencedInDb ? late.threadId : undefined;
+      const epoch = fencedThread ? desk.store.mailbox.getThreadEpoch(fencedThread) : 0;
+      const previousActive = fencedThread ? desk.store.getActiveRunId(fencedThread) : null;
       await applyAction(act, desk, clock, harness);
-      await clock.drainMicrotasksAndImmediates();
+      await clock.drain();
+      if (fencedThread) {
+        // Releasing the old handle may let the mailbox claim one new turn.
+        const active = desk.store.getActiveRunId(fencedThread);
+        const claimed = active !== null && active !== previousActive;
+        assert.equal(
+          desk.store.mailbox.getThreadEpoch(fencedThread),
+          epoch + Number(claimed),
+          "Late result changed the epoch without a mailbox claim",
+        );
+      }
       prefixLabels.push(formatActionLabel(act));
     }
 
@@ -861,7 +698,6 @@ async function runReplaySession(
     return { signature: finalSig, violation: finalViolation, actions, interruptedAfterDispatch };
   } finally {
     desk.shutdown();
-    clock.uninstall();
   }
 }
 
@@ -910,7 +746,7 @@ async function applyAction(
       if (!h || h.settledInDriver || h.abortedSignalSeen || h.phase !== "streaming") return;
       harness.transientDropsUsed += 1;
       h.phase = "retry_backoff";
-      h.retryTimerHandle = clock.scheduleVirtualTimer(RETRY_DELAY_MS, () => {
+      h.retryTimerHandle = clock.timer(() => {
         h.retryTimerHandle = null;
         if (!h.abortedSignalSeen && !h.settledInDriver) {
           h.retriesUsed += 1;
@@ -922,7 +758,7 @@ async function applyAction(
             reset: true,
           });
         }
-      });
+      }, RETRY_DELAY_MS);
       return;
     }
     case "clock_advance_retry": {
@@ -1026,11 +862,16 @@ async function applyAction(
       });
       return;
     }
+    case "driver_zombie_fail":
     case "driver_zombie_complete": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
       if (!h || h.settledInDriver || (!h.abortedSignalSeen && !h.staleEpochFencedInDb)) return;
       h.settledInDriver = true;
       harness.zombieAttemptedRuns.add(h.runAlias);
+      if (act.kind === "driver_zombie_fail") {
+        h.rejectPromise(new Error(`ZOMBIE_STALE_COMMIT_${h.runAlias}`));
+        return;
+      }
       h.resolvePromise(
         makeExecResult({
           status: "completed",
@@ -1162,13 +1003,14 @@ function buildCandidateActions(
     .filter((h) => !h.settledInDriver)
     .sort((a, b) => a.runAlias.localeCompare(b.runAlias));
 
-  // 1. Aborted or DB-epoch-fenced handles MUST test cooperative ack_abort and/or racy late zombie_complete
+  // 1. Aborted or DB-epoch-fenced handles MUST test cooperative ack_abort and late completion or failure
   const staleHandles = openHandles.filter((h) => h.abortedSignalSeen || h.staleEpochFencedInDb);
   if (staleHandles.length > 0) {
     const firstStale = staleHandles[0] as ControlledTurnHandle;
     if (firstStale.abortedSignalSeen) {
       actions.push({ kind: "driver_ack_abort", runAlias: firstStale.runAlias });
     }
+    actions.push({ kind: "driver_zombie_fail", runAlias: firstStale.runAlias });
     actions.push({
       kind: "driver_zombie_complete",
       runAlias: firstStale.runAlias,
@@ -1315,10 +1157,9 @@ export async function exploreEngineConfig(
   sharedReusableDb?: ReusableMemoryDb,
 ): Promise<{ states: number; counterexample?: string }> {
   const reusableDb = sharedReusableDb ?? createReusableMemoryDb();
-  const clock = createEngineVirtualClock();
   try {
     const knownNodeSignatures = new Map<string, string>();
-    const initInspect = await runReplaySession([], cfg, knownNodeSignatures, reusableDb, clock);
+    const initInspect = await runReplaySession([], cfg, knownNodeSignatures, reusableDb);
     if (initInspect.violation) {
       return { states: 1, counterexample: `=> ${initInspect.violation}` };
     }
@@ -1339,13 +1180,7 @@ export async function exploreEngineConfig(
         for (const act of node.next) {
           const nextTrace = [...node.trace, act];
           const label = formatActionLabel(act);
-          const inspected = await runReplaySession(
-            nextTrace,
-            cfg,
-            knownNodeSignatures,
-            reusableDb,
-            clock,
-          );
+          const inspected = await runReplaySession(nextTrace, cfg, knownNodeSignatures, reusableDb);
           coveredDispatchInterrupt ||= inspected.interruptedAfterDispatch;
           const nk = inspected.signature;
           if (inspected.violation) {
@@ -1379,7 +1214,6 @@ export async function exploreEngineConfig(
     }
     return { states: parent.size };
   } finally {
-    clock.uninstall();
     if (!sharedReusableDb) {
       reusableDb.close();
     }
@@ -1398,7 +1232,7 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     maxScouts: 0,
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: true,
-    maxEpochFenceRaces: 0,
+    maxEpochFenceRaces: 1,
     minStates: 8,
   },
   {
@@ -1412,7 +1246,7 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     maxScouts: 1,
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
-    maxEpochFenceRaces: 0,
+    maxEpochFenceRaces: 1,
     minStates: 8,
   },
   {

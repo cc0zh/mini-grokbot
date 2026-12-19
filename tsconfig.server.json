@@ -10,9 +10,10 @@
   },
   "references": [
     {
-      "path": "./tsconfig.shared.json"
+      "path": "./tsconfig/server/http.json"
     }
   ],
-  "include": ["src/server/**/*.ts"],
-  "exclude": ["src/server/**/*.test.*", "src/server/**/*.spec.*", "src/server/**/*fixture*"]
+  "include": [],
+  "exclude": ["src/server/**/*.test.*", "src/server/**/*.spec.*", "src/server/**/*fixture*"],
+  "files": []
 }

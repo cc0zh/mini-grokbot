@@ -53,9 +53,6 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       "src/alpha/types.d.ts",
       "scripts/audit-agents.mjs",
       "scripts/audit-diff.mjs",
-      "scripts/lib/source-test-coverage-guard.mjs",
-      "scripts/self-host-worktree.mjs",
-      "scripts/self-host-worktree.test.ts",
     ]);
     const fileExists = (rel: string) => live.has(rel);
 
@@ -64,6 +61,7 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       "pnpm-lock.yaml",
       "tsconfig.json",
       "tsconfig.server.json",
+      "tsconfig/server/session.json",
       "biome.json",
       "vitest.config.ts",
       "scripts/run-vitest.mjs",
@@ -102,23 +100,24 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       gateChecks: [],
     });
 
-    const gates = planAffectedVerification(
-      [
-        "scripts\\audit-agents.mjs",
-        "scripts\\lib\\source-test-coverage-guard.mjs",
-        "scripts\\self-host-worktree.test.ts",
-      ],
-      { fileExists },
-    );
+    const gates = planAffectedVerification(["scripts/audit-agents.mjs", "scripts/audit-diff.mjs"], {
+      fileExists,
+    });
     expect(gates.gateChecks.map((g) => g.label)).toEqual([
       "audit-agents",
       "audit-diff --self-test",
-      "test:self-host",
     ]);
-    expect(gates.relatedFiles).toEqual([
-      "scripts/audit-agents.mjs",
-      "scripts/lib/source-test-coverage-guard.mjs",
-    ]);
+    expect(gates.relatedFiles).toEqual(["scripts/audit-agents.mjs", "scripts/audit-diff.mjs"]);
+    expect(
+      planAffectedVerification(["scripts/verify/traces/sample.trace.json"], { fileExists })
+        .relatedFiles,
+    ).toEqual(["scripts/verify/trace-replay-engine.test.mjs"]);
+    expect(
+      planAffectedVerification([
+        "scripts/replay-trace.mjs",
+        "scripts/verify/traces/sample.trace.json",
+      ]).relatedFiles,
+    ).toEqual(["scripts/cli-options.test.mjs", "scripts/verify/trace-replay-engine.test.mjs"]);
   });
 
   it("collects Git working-tree, branch-fallback, and explicit --base changes", () => {

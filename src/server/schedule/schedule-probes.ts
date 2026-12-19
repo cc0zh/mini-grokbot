@@ -6,8 +6,8 @@ import {
   cancelResponseBodySafe,
   guardedWebFetch,
   isWebFetchDenied,
+  type WebFetchDnsLookup,
   type WebFetchFn,
-  type WebFetchValidateOptions,
 } from "../infra/web-fetch-guard.js";
 
 export type ScheduleExternalDigests = Readonly<Record<string, string | null | undefined>>;
@@ -26,7 +26,8 @@ export type ScheduleProbeFn = (
   | null
   | undefined;
 
-export interface HttpScheduleProbeOptions extends WebFetchValidateOptions {
+export interface HttpScheduleProbeOptions {
+  readonly lookupImpl?: WebFetchDnsLookup;
   readonly urls?: readonly string[];
   readonly extractTaskPromptUrls?: boolean;
   readonly timeoutMs?: number;
@@ -264,8 +265,6 @@ function buildPreservedState(
 function createHttpScheduleProbe(options: HttpScheduleProbeOptions = {}): ScheduleProbeFn {
   const guardOptions = {
     lookupImpl: options.lookupImpl,
-    allowLoopbackForTesting: options.allowLoopbackForTesting,
-    allowedLoopbackOriginsForTesting: options.allowedLoopbackOriginsForTesting,
     fetchImpl: options.fetchImpl,
   };
   const timeoutMs =

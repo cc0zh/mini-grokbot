@@ -11,11 +11,9 @@ import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { SECRETARY_SYSTEM_PROMPT } from "../session/session-prompts.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
 import { createTopicCapabilityRegistry } from "./tool-core.js";
-import { createToolGate, RoleToolPolicy } from "./tool-gate.js";
+import { createToolGate } from "./tool-gate.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 const EXPECTED_32_TOOL_IDS = [
   "create_topic",
@@ -143,20 +141,24 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
             `Readonly role ${roRole} must never advertise write/spawn tool ${desc.id}`,
           ).toBe(false);
 
-          const decision = RoleToolPolicy.evaluate({
+          const decision = createToolGate({
+            runId: "ro",
+            threadId: "worker",
             sessionKind: "coworker",
             agentType: roRole,
-            toolName: desc.id,
-            args: { path: "src/index.ts", content: "x", command: "node", summary: "rule" },
             actorTopicId: "topic-ro",
             capabilityRegistry: fullRegistry,
             sandboxMode: "cow_isolated",
             callerDepth: 1,
+          }).evaluate(desc.id, desc.risk, {
+            path: "src/index.ts",
+            content: "x",
+            command: "node",
+            summary: "rule",
           });
-          expect(
-            decision.allowed,
-            `RoleToolPolicy must block ${roRole} from executing ${desc.id}`,
-          ).toBe(false);
+          expect(decision.allowed, `ToolGate must block ${roRole} from executing ${desc.id}`).toBe(
+            false,
+          );
         }
       }
     }
@@ -237,20 +239,6 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
 
           // Use a test path so tester's default path writeScope doesn't mask role/depth checks
           const safeArgs = { topicId, path: "src/sample.test.ts" };
-          const policyDec = RoleToolPolicy.evaluate({
-            sessionKind: s.sessionKind,
-            agentType: s.agentType,
-            toolName: toolId,
-            args: safeArgs,
-            actorTopicId: topicId,
-            capabilityRegistry: registry,
-            callerDepth: s.evalDepth,
-            allowedPacks: s.packs,
-            sandboxMode: s.sandboxMode,
-            workflowRunId,
-          });
-          assert.equal(policyDec.allowed, expected, `RoleToolPolicy mismatch on ${toolId}`);
-
           const gateDec = gate.evaluate(toolId, meta.risk, safeArgs);
           assert.equal(gateDec.allowed, expected, `ToolGate mismatch on ${toolId}`);
         }

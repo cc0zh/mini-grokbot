@@ -2,19 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
-import { SnapshotMergePolicy } from "../src/server/workspace/snapshots.js";
+import { SnapshotMergePolicy } from "./snapshots.js";
 import {
   computeManifestTreeSha256,
   createWorkspaceIgnoreMatcher,
   findWorkspaceFiles,
   scanWorkspaceManifest,
-} from "../src/server/workspace/workspace-fs.js";
-import {
-  computeHostWorkspaceTreeSha256,
-  scanHostWorkspaceManifest,
-} from "./lib/self-host-verify.mjs";
+} from "./workspace-fs.js";
 
-it("keeps nested Git exclusions, mandatory guards and tree hashes identical across both scanners", () => {
+it("honors nested Git exclusions and mandatory guards in manifests, file searches and write scopes", () => {
   const tmp = mkdtempSync(join(tmpdir(), "mgb-ignore-"));
   const root = join(tmp, "ws");
   const put = (rel: string, body = rel) => {
@@ -106,8 +102,10 @@ it("keeps nested Git exclusions, mandatory guards and tree hashes identical acro
     for (const file of visible) expect(matcher.isIgnored(file, false), file).toBe(false);
     const manifest = scanWorkspaceManifest(root);
     expect(Object.keys(manifest).sort()).toEqual(visible.sort());
-    expect(scanHostWorkspaceManifest(root)).toEqual(manifest);
-    expect(computeHostWorkspaceTreeSha256(root)).toBe(computeManifestTreeSha256(manifest));
+    put("pkg/sub/keep.log", "ignored change");
+    expect(computeManifestTreeSha256(scanWorkspaceManifest(root))).toBe(
+      computeManifestTreeSha256(manifest),
+    );
     expect(findWorkspaceFiles(root, { pattern: "*.TS" })).toMatchObject({
       ok: true,
       files: [{ path: "case.ts" }, { path: "pkg/foo.sqlite.test.ts" }],

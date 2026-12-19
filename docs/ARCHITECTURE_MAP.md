@@ -11,13 +11,25 @@
 
 ## 2. 三物理区地图
 
-| 区域                                                                  | 职责与硬边界                                                                                                     | 源码落点            |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `src/shared/`                                                         | 跨前后端共享传输协议契约（Zod Schema、`httpEndpoints`、`deskSseEvents`）；零 Node API、零单端私有类型、零 Barrel | `src/shared/`       |
-| `src/server/infra/`                                                   | 零业务语义的底层设施底座（SQLite 执行器、CAS 底层、安全脱敏与基础 I/O），严禁反向依赖上层业务域                  | `src/server/infra/` |
-| `src/server/{session,workspace,workflow,memory,schedule,tools,http}/` | 服务端各垂直业务深模块与极薄 HTTP/SSE 传输入口（`http/` 仅负责路由校验、流输出与顶层装配）                       | `src/server/`       |
-| `src/web/`                                                            | 三栏浏览器工作台（状态 Store、工作台面板与基础 UI 控件）；严禁导入 `node:*` 或 `src/server/**`                   | `src/web/`          |
+`src/shared/` 保存 Zod Schema、`httpEndpoints` 与 `deskSseEvents` 等纯契约，不依赖 Node 或任一端。浏览器工作台 `src/web/` 通过这些契约发起 HTTP 请求并订阅 SSE。
 
-## 3. 开源上游归属（Upstream Attribution）
+服务端只在以下八个子目录放置代码。每层可导入本域、表中更低层和共享契约，同层子域相互独立。
+
+| 层级 | 目录                     | 职责                                              |
+| ---- | ------------------------ | ------------------------------------------------- |
+| 1    | `infra/`                 | SQLite 执行器、文件与网络安全、时钟、事件和追踪   |
+| 2    | `workspace/`             | 工作区读写、快照、检查点与崩溃恢复                |
+| 3    | `tools/`、`memory/`      | 工具能力和执行策略、记忆账本和压缩                |
+| 4    | `session/`               | 会话准入、抢占、角色工具绑定、结算与持久化        |
+| 5    | `workflow/`、`schedule/` | 工作流 DAG、定时触发与探测                        |
+| 6    | `http/`                  | HTTP 与 SSE、`desk-runtime.ts` 顶层装配与跨域编排 |
+
+Biome 的目录规则同时检查依赖方向和生产代码对测试资产的导入。TypeScript 项目引用按上述依赖方向连接 `tsconfig/server/` 下的八个子项目，编译时也会拒绝使用内联 `import()` 类型引用越界。共享与浏览器项目单独检查。Desk 的业务测试在 `src/web/` 使用真实 DOM，通过 HTTP 测试 fixture 调用 `createService` 和 `app.request`。`dom-test-fixture.ts` 只处理浏览器环境。
+
+## 3. 验证边界
+
+`pnpm test`、`pnpm test:unit` 和 `pnpm test:changed` 直接执行源码。单个服务使用独立的 SQLite 内存库、临时工作区与模型传输。事故回放显式推进该服务的时钟。常规套件探索小界限，`pnpm run verify:ci` 用 `FORMAL_FULL=1` 扩展搜索范围并构建和审计。真实服务监听、静态文件、鉴权缓存头和 Chromium 交互由 `pnpm run verify:e2e` 在构建后验证。
+
+## 4. 开源上游归属（Upstream Attribution）
 
 前端工作台部分基础样式令牌、头像与发送/停止控件参考并改编自 `elie222/rakazo@903a9e3`（Apache-2.0），详见根目录 [LICENSE](../LICENSE) 与 [NOTICE](../NOTICE)。

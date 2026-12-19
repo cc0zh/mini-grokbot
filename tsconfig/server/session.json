@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.server.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "../../.mgb-tmp/tsconfig.server.session.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./tools.json"
+    },
+    {
+      "path": "./memory.json"
+    }
+  ],
+  "include": ["../../src/server/session/**/*.ts"]
+}

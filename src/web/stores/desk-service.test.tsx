@@ -1,7 +1,8 @@
 import { act } from "react";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { createDeskStores, setDeskRenderProbe } from "../../web/stores/desk-stores.js";
-import { createDeskFixture } from "./desk-dom-fixture.js";
+import { createDeskFixture } from "../../server/http/desk-service-fixture.js";
+import { mountDesk } from "../desk/desk-fixture.js";
+import { createDeskStores } from "../stores/desk-stores.js";
 
 describe("desk-stores multi-slice orchestration & 20-frame 0-rerender regression lock", () => {
   it("bootstraps domain slices, coordinates inspector/memory/coworker attention replies, and guards appliedCursor monotonicity", async () => {
@@ -84,19 +85,9 @@ describe("desk-stores multi-slice orchestration & 20-frame 0-rerender regression
     expect(stores.inspector.cell.get().branchDiff?.error).toBe("该候选分支快照不存在或已被清理。");
   });
 
-  it("renders 20 desk.text_delta SSE frames with 0 re-renders on CommandDeskApp, SidebarNav, and ContextInspector", async () => {
+  it("streams 20 text deltas without mutating the shell, sidebar or inspector", async () => {
     const svc = createDeskFixture();
-    onTestFinished(() => setDeskRenderProbe(null));
-    const counts: Record<string, number> = {
-      CommandDeskApp: 0,
-      SidebarNav: 0,
-      ContextInspector: 0,
-    };
-    setDeskRenderProbe((component) => {
-      counts[component] = (counts[component] ?? 0) + 1;
-    });
-
-    const dom = await svc.mount({
+    const dom = await mountDesk(svc, {
       activeThreadId: "secretary",
       selectedTopicId: "",
       inspectorOpen: true,
@@ -105,10 +96,6 @@ describe("desk-stores multi-slice orchestration & 20-frame 0-rerender regression
     expect(
       svc.requests.some(({ url, status }) => url.pathname.endsWith("/events") && status === 200),
     ).toBe(true);
-    expect(counts.CommandDeskApp).toBeGreaterThan(0);
-    expect(counts.SidebarNav).toBeGreaterThan(0);
-    expect(counts.ContextInspector).toBeGreaterThan(0);
-
     const run = { threadId: "secretary", runId: "run_lock_1", role: "secretary" } as const;
     await act(async () => {
       svc.seedTopic("流式零重绘回归项目");
@@ -118,9 +105,17 @@ describe("desk-stores multi-slice orchestration & 20-frame 0-rerender regression
       svc.events.publish("desk.run_started", { ...run, topicId: null });
     });
     await dom.flush();
-    counts.CommandDeskApp = 0;
-    counts.SidebarNav = 0;
-    counts.ContextInspector = 0;
+    const mutations: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => mutations.push(...records));
+    onTestFinished(() => observer.disconnect());
+    for (const id of ["desk-left-sidebar", "context-inspector", "command-desk-shell"]) {
+      observer.observe(dom.getByTestId(id), {
+        attributes: true,
+        childList: true,
+        characterData: true,
+        subtree: id !== "command-desk-shell",
+      });
+    }
     const deltas = Array.from({ length: 20 }, (_, i) => `chunk_${i + 1} `);
     for (const delta of deltas) {
       await act(async () => {
@@ -128,9 +123,7 @@ describe("desk-stores multi-slice orchestration & 20-frame 0-rerender regression
       });
       await dom.flush(1);
     }
-    expect(counts.CommandDeskApp).toBe(0);
-    expect(counts.SidebarNav).toBe(0);
-    expect(counts.ContextInspector).toBe(0);
+    expect(mutations).toHaveLength(0);
     expect(dom.doc.body.textContent).toContain(deltas.join("").trim());
   });
 });

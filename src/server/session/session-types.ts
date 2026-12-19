@@ -447,7 +447,6 @@ export interface AgentTurnExecutionResult {
 }
 
 export interface AgentTurnDriver {
-  getPaidLlmCallCount(): number;
   executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult>;
   distillTopicMemory?(
     request: MemoryCompactionDistillRequest,

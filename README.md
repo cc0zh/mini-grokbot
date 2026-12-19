@@ -55,11 +55,11 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 
 - **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, 19 domain tables + FTS5 index, no ORM). Incompatible external database files are rejected untouched at startup; point `DB_PATH` at a fresh file path to initialize a clean WAL database.
 - **Architecture Surface**: 3 physical zones (`src/shared/`, `src/server/` one-way DAG, `src/web/`), 32 tools, 16 `/api/v1/desk/*` HTTP endpoints, 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
-- **Incremental Related Check (`pnpm test:changed`)**: Delegates to `vitest related` across `unit`, `web` (`happy-dom`), and `isolated` projects.
-- **Static & Architecture Gate (`pnpm run check`)**: `pnpm run lint && pnpm run audit:agents && pnpm run typecheck`.
-- **Zero-Mock Unit, Formal & `happy-dom` UI Suite (`pnpm run test:unit`)**: Runs co-located server unit/formal/DST tests and React 19 `happy-dom` UI interaction tests (set `FORMAL_FULL=1` or run `node scripts/run-vitest.mjs --full` for full state-space formal verification; `pnpm run test:self-host` and `pnpm trace` verify self-host sandbox and deterministic trace replay).
-- **Compiled contracts (`pnpm test`)** build the server and web bundle before running cold-start, static asset, and trace CLI tests in the Vitest `isolated` project.
-- **Full Local CI Gate (`pnpm run verify:ci`)** runs `check`, builds production artifacts, runs all unit, web, isolated and full formal tests, then audits the diff. Full suites and browser E2E share a file lock. Related tests run independently.
-- **Headless Chromium Main-Chain Smoke (`pnpm run verify:e2e`)**: Single-file `scripts/verify-e2e.mjs` smoke test driving the compiled server, `dist/web-ui/` bundle, and local loopback OpenAI SSE fixture in headless Chromium with zero paid API calls (reuses `dist/` by default; pass `-- --build` to rebuild).
+- **`pnpm run check`** checks import direction with Biome, runs the complete lint and formatting checks, audits project instructions and runs TypeScript project checks.
+- **`pnpm test` and `pnpm test:unit`** run the same source suite with bounded formal exploration. Vitest uses shared worker threads for Node tests and a separate `happy-dom` thread pool for the Desk. Tests use in-memory SQLite, local requests and per-service model streams. No build or API credentials are required.
+- **`pnpm test:changed`** selects related tests. Configuration changes trigger the source suite. Use `--dry` to inspect the plan or `--base <ref>` to choose a comparison.
+- **`pnpm run trace`** replays the committed incidents with virtual time. The same checks run in Vitest. Use `pnpm trace list`, `pnpm trace inspect <file>` or `pnpm trace replay <file>` for local recordings. Manual replay uses the recorded script results unless you explicitly pass `--real-exec` for a trusted recording.
+- **`pnpm run verify:ci`** runs `check`, all tests with `FORMAL_FULL=1`, the production build and the diff audit against `origin/main`.
+- **`pnpm run verify:e2e`** builds, starts the compiled server, checks static assets and authentication headers, then exercises the Desk in headless Chromium with a local model fixture. Pass `--screenshots <directory>` to save screenshots.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

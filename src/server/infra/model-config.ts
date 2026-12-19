@@ -17,7 +17,7 @@ interface CachedDotEnvState {
 
 const dotEnvCache = new Map<string, CachedDotEnvState>();
 
-export function parseDotEnvContent(rawText: string) {
+function parseDotEnvContent(rawText: string) {
   if (rawText.startsWith("\uFEFF")) {
     throw new Error(
       "环境配置包含 UTF-8 BOM（首个键名前有隐藏字符）；请用 UTF-8 无 BOM 保存 .env。",

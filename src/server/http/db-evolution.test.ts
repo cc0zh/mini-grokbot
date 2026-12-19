@@ -4,19 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import {
-  decodeText,
-  encodeText,
-  hasLoneSurrogateOrNul,
-  parsePositiveIntEnv,
-  stmt,
-} from "../infra/sql-primitives.js";
-import {
-  EXPECTED_SCHEMA_TABLES,
-  getSqliteExecutor,
-  openDatabase,
-  SCHEMA_VERSION,
-} from "../infra/sqlite-executor.js";
+import { decodeText, encodeText, parsePositiveIntEnv, stmt } from "../infra/sql-primitives.js";
+import { getSqliteExecutor, openDatabase } from "../infra/sqlite-executor.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
 import { createSessionStore } from "../session/session-store.js";
@@ -27,7 +16,7 @@ const fileSha256 = (filePath: string): string =>
   createHash("sha256").update(readFileSync(filePath)).digest("hex");
 
 describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", () => {
-  it("opens fresh file DB in WAL mode at SCHEMA_VERSION=1 and rejects all incompatible user_version / stale v1 databases with 0-byte file mutation", () => {
+  it("opens fresh file DB in WAL mode at schema version 1 and rejects all incompatible user_version / stale v1 databases with 0-byte file mutation", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-schema-v1-"));
     try {
       const freshPath = path.join(tmpDir, "fresh.sqlite");
@@ -36,10 +25,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
 
       const checkFresh = new DatabaseSync(freshPath, { readOnly: true });
       try {
-        expect(Number(checkFresh.prepare("PRAGMA user_version").get()?.user_version)).toBe(
-          SCHEMA_VERSION,
-        );
-        expect(SCHEMA_VERSION).toBe(1);
+        expect(Number(checkFresh.prepare("PRAGMA user_version").get()?.user_version)).toBe(1);
         expect(
           String(checkFresh.prepare("PRAGMA journal_mode").get()?.journal_mode).toLowerCase(),
         ).toBe("wal");
@@ -65,9 +51,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         expect(() => {
           const leaked = openDatabase(dbPath);
           leaked.close();
-        }).toThrow(
-          new RegExp(`数据库版本 ${version} 不兼容（需要 ${SCHEMA_VERSION}）.*删除数据库文件`),
-        );
+        }).toThrow(new RegExp(`数据库版本 ${version} 不兼容（需要 1）.*删除数据库文件`));
         expect(fileSha256(dbPath)).toBe(before);
         const verifyUnchanged = new DatabaseSync(dbPath, { readOnly: true });
         try {
@@ -142,9 +126,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
 
       const invDb = new DatabaseSync(invPath);
       try {
-        expect(Number(invDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(
-          SCHEMA_VERSION,
-        );
+        expect(Number(invDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(1);
         expect(String(invDb.prepare("PRAGMA journal_mode").get()?.journal_mode).toLowerCase()).toBe(
           "wal",
         );
@@ -155,23 +137,11 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           )
           .all() as Array<{ name: string; sql: string }>;
         expect(rows.length).toBeGreaterThanOrEqual(10);
-        expect(rows.length).toBe(EXPECTED_SCHEMA_TABLES.strictTables.size);
         for (const row of rows) {
           expect(row.sql, `table ${row.name} must be STRICT`).toMatch(/\)\s*STRICT\b/i);
           const cols = invDb.prepare(`PRAGMA table_info(${row.name})`).all();
           expect(cols.length).toBeGreaterThan(0);
         }
-        expect(rows.map((r) => r.name)).toEqual(
-          [...EXPECTED_SCHEMA_TABLES.strictTables.keys()].sort(),
-        );
-        for (const [tableName, expectedCols] of EXPECTED_SCHEMA_TABLES.strictTables) {
-          const liveCols = invDb
-            .prepare("SELECT name FROM pragma_table_info(?)")
-            .all(tableName)
-            .map((r) => String(r.name));
-          expect(liveCols).toEqual([...expectedCols]);
-        }
-
         const expectedStrictTables = [
           "topics",
           "threads",
@@ -313,9 +283,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
 
       const reopened = openDatabase(invPath);
       try {
-        expect(Number(reopened.prepare("PRAGMA user_version").get()?.user_version)).toBe(
-          SCHEMA_VERSION,
-        );
+        expect(Number(reopened.prepare("PRAGMA user_version").get()?.user_version)).toBe(1);
         expect(reopened.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(reopened.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
       } finally {
@@ -340,10 +308,6 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         "quotes: 'single' \"double\" \\backslash\\ -- ; DROP TABLE topics;",
       ];
 
-      expect(hasLoneSurrogateOrNul("normal 😀")).toBe(false);
-      expect(hasLoneSurrogateOrNul("nul\u0000")).toBe(true);
-      expect(hasLoneSurrogateOrNul("high\ud800")).toBe(true);
-      expect(hasLoneSurrogateOrNul("low\udfff")).toBe(true);
       expect(decodeText(null)).toBe("");
       expect(decodeText(undefined)).toBe("");
       expect(decodeText("")).toBe("");

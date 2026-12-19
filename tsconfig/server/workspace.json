@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.server.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "../../.mgb-tmp/tsconfig.server.workspace.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./infra.json"
+    }
+  ],
+  "include": ["../../src/server/workspace/**/*.ts"]
+}

@@ -14,25 +14,26 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { MemoryKind, MemoryScope } from "../../shared/memory-protocol.js";
+import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
+import { createTurnService } from "../http/turn-service-fixture.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
-import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import {
   buildWorkerUserPrompt,
   PromptSegments,
   WORKER_SYSTEM_PROMPT,
 } from "../session/session-prompts.js";
 import { createSessionStore } from "../session/session-store.js";
-import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "../tools/tool-core.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
 import { WORKER_SESSION_TOOLS } from "../tools/worker-session-tools.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { getMemoryStore, MemoryStore, MemoryTextGuard } from "./memory.js";
 
 const MEMORY_TOOL_IDS = new Set(["memory_search", "memory_read", "memory_rule_write"]);
-const MEMORY_POLICY_VIEW = createToolPolicyRegistryView(
-  WORKER_SESSION_TOOLS.filter((t) => MEMORY_TOOL_IDS.has(t.descriptor.id)).map((t) => t.descriptor),
+const { policyView: MEMORY_POLICY_VIEW } = defineToolSet(
+  WORKER_SESSION_TOOLS.filter((t) => MEMORY_TOOL_IDS.has(t.descriptor.id)),
 );
 
 interface BenchmarkCorpusEntry {
@@ -634,14 +635,14 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     const wsB = makeTempDir("mgb-topic-b-");
     writeFileSync(path.join(wsA, "tracked.ts"), "export const x = 1;\n", "utf8");
 
-    const db = openDatabase(":memory:");
-    cleanups.push(() => db.close());
+    const fx = createTurnService(
+      modelTransport(() => sseText("ok")),
+      {
+        env: { DESK_GLOBAL_MEMORY_DIR: globalMemDir },
+      },
+    );
+    const db = fx.store.executor.db;
     const memory = getMemoryStore(db);
-    const fx = createNarrowRuntimeContextFixture({
-      db,
-      globalMemoryDir: globalMemDir,
-      memory,
-    });
     cleanups.push(() => fx.close());
     const memDeps = {
       store: fx.store,
@@ -653,7 +654,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_read")).toBe(false);
     expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_upsert")).toBe(false);
 
-    const seededTopic = fx.ctx.createTopic({
+    const seededTopic = fx.desk.createTopic({
       title: "初始资料种子项目",
       memoryDoc: "限流采用令牌桶算法并结合滑动窗口计数",
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
@@ -667,13 +668,13 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     expect(seededHits[0]?.kind).toBe("experience");
     expect(seededHits[0]?.source).toBe("owner");
 
-    const topicA = fx.ctx.createTopic({
+    const topicA = fx.desk.createTopic({
       title: "面试准备",
       workspacePath: wsA,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
       autoDispatch: true,
     });
-    const topicB = fx.ctx.createTopic({
+    const topicB = fx.desk.createTopic({
       title: "小红书调研",
       workspacePath: wsB,
       capabilityPackIds: ["topic_memory"],
@@ -816,7 +817,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       });
     });
 
-    const handoffRes = fx.ctx.handoffSession({ threadId: "secretary", reason: "阈值触发交接" });
+    const handoffRes = fx.desk.handoffSession({ threadId: "secretary", reason: "阈值触发交接" });
     expect(handoffRes.status).toBe(200);
     if (handoffRes.status === 200) {
       expect(handoffRes.data.rolled).toBe(true);
@@ -845,7 +846,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     });
     memory.syncTopicMirrors(topicA.id, topicA.title, wsA);
 
-    const workerRes = fx.ctx.createCoworkerSession({
+    const workerRes = fx.desk.createCoworkerSession({
       topicId: topicA.id,
       name: "面试复盘同事",
       agentType: "general",

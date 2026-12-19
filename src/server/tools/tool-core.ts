@@ -243,7 +243,7 @@ export interface ToolPolicyRegistryView {
   readonly isAllowedAtDepth: (toolName: string, depth: number) => boolean;
 }
 
-export function createToolPolicyRegistryView(
+function createToolPolicyRegistryView(
   descriptors: readonly ToolDescriptor[],
 ): ToolPolicyRegistryView {
   const byId = new Map<string, ToolDescriptor>();

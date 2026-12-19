@@ -9,7 +9,6 @@ import { StreamTimeline } from "./desk/StreamTimeline.js";
 import {
   createDeskStores,
   DeskStoresContext,
-  markDeskRender,
   type SelectionQuoteDraft,
   useStoreSlice,
 } from "./stores/desk-stores.js";
@@ -259,7 +258,6 @@ export function CommandDeskApp({
   readonly request: typeof fetch;
   readonly credential: string;
 }) {
-  markDeskRender("CommandDeskApp");
   const stores = useMemo(() => createDeskStores(request, credential), [request, credential]);
   const sidebarOpen = useStoreSlice(stores.ui, (s) => s.sidebarOpen);
   const inspectorOpen = useStoreSlice(stores.inspector.cell, (s) => s.open);

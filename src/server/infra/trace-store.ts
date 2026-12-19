@@ -276,16 +276,13 @@ export class TraceStore {
     private readonly traceDir: string | null,
     env: NodeJS.ProcessEnv = process.env,
     accessToken?: string,
+    private readonly onTrace?: (bundle: TurnTraceBundle) => void,
   ) {
     this.#secrets = () => {
       const values = collectSecretValues(env);
       if (accessToken && accessToken.length >= 8) values.push(accessToken);
       return values;
     };
-  }
-
-  getTraceDir(): string | null {
-    return this.traceDir;
   }
 
   buildSeedState(params: {
@@ -325,6 +322,9 @@ export class TraceStore {
   }
 
   saveBundle(bundle: TurnTraceBundle): string | null {
+    if (!this.traceDir && !this.onTrace) return null;
+    const sanitized = redactTraceJson(JSON.stringify(bundle, null, 2), this.#secrets());
+    this.onTrace?.(JSON.parse(sanitized));
     if (!this.traceDir) return null;
     const { bucket, reason } = classifyBundle(bundle);
     const targetDir = path.join(this.traceDir, bucket);
@@ -338,8 +338,6 @@ export class TraceStore {
         : `${ts}-${safeRunId}.trace.json`;
     const filePath = path.join(targetDir, filename);
 
-    const rawJson = JSON.stringify(bundle, null, 2);
-    const sanitized = redactTraceJson(rawJson, this.#secrets());
     writeFileSync(filePath, sanitized, "utf8");
     pruneDirectory(targetDir, bucket === "incidents" ? INCIDENTS_LIMIT : RECENT_LIMIT);
     return filePath;

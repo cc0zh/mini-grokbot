@@ -595,7 +595,7 @@ function buildRecoveredRewindCheckpoint(
   });
 }
 
-export function rollForwardRewindJournals(db: DatabaseSync): number {
+function rollForwardRewindJournals(db: DatabaseSync): number {
   ensureCheckpointsDdl(db);
   const rows = stmt(
     db,

@@ -2,8 +2,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { act } from "react";
 import { describe, expect, it } from "vitest";
-import { createDeskFixture, seedFileTurn } from "./desk-dom-fixture.js";
-import { seedArena, seedInterruptibleWorkflows } from "./desk-workflow-fixture.js";
+import { createDeskFixture, seedFileTurn } from "../../server/http/desk-service-fixture.js";
+import { seedArena, seedInterruptibleWorkflows } from "../../server/http/desk-workflow-fixture.js";
+import { mountDesk } from "./desk-fixture.js";
 
 describe("StreamTimeline with the desk service", () => {
   it("folds/expands execution_unit dispatch+updates, jumps to worker, renders handoff/failure/blocked-tool banners, expands ToolCallCard, previews & executes checkpoint rewind, and toggles rewound branch", async () => {
@@ -56,7 +57,7 @@ describe("StreamTimeline with the desk service", () => {
       userText: "测试异常回合",
     });
     store.failRun("secretary", failed.runId, "model_config", undefined, "API key missing");
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     // 1. Handoff divider toggle + RunFailureCard + blocked tool gate banner
     expect(dom.queryByTestId("handoff-summary-content")).toBeNull();
     await dom.click("handoff-divider-toggle");
@@ -166,7 +167,7 @@ describe("StreamTimeline with the desk service", () => {
         suggestedAction: "SQLite（推荐）",
       },
     });
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     await dom.click("nav-worker-w-1");
 
     // Focusing att-2 switches shortcut target away from att-1; pressing "2" resolves ONLY att-2 ("LFU")
@@ -212,7 +213,7 @@ describe("StreamTimeline with the desk service", () => {
     seedFileTurn(fx, topicId);
     const { decision, candidateId, workflows } = seedArena(fx, topicId);
     seedInterruptibleWorkflows(fx, topicId);
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     // 1. DecisionInbox renders workflow decision item and jumps to topic workflow block
     expect(dom.queryByTestId(`decision-inbox-item-${decision.id}`)).not.toBeNull();
     await dom.click(`decision-inbox-jump-${decision.id}`);

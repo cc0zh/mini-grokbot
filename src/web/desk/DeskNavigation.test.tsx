@@ -1,12 +1,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { createDeskFixture, seedFileTurn } from "../../server/http/desk-service-fixture.js";
+import { seedArena } from "../../server/http/desk-workflow-fixture.js";
+import { makeRealPng } from "../../server/infra/png-fixture.js";
+import { getMemoryStore } from "../../server/memory/memory.js";
+import { getScheduleStore } from "../../server/schedule/schedule-runner.js";
 import { httpEndpoints as ep } from "../../shared/http.js";
-import { makeRealPng } from "../infra/png-fixture.js";
-import { getMemoryStore } from "../memory/memory.js";
-import { getScheduleStore } from "../schedule/schedule-runner.js";
-import { createDeskFixture, seedFileTurn } from "./desk-dom-fixture.js";
-import { seedArena } from "./desk-workflow-fixture.js";
+import { mountDesk } from "./desk-fixture.js";
 
 describe("Desk navigation and inspector with the desk service", () => {
   it("manages SidebarNav collapse/Ctrl+\\/subagent filtering, DeskTopbar navigation, CreateTopic + FolderPickerModal, TopicSettings archive, and SchedulePanelDialog CRUD", async () => {
@@ -29,7 +30,7 @@ describe("Desk navigation and inspector with the desk service", () => {
       workflowNodeId: "task",
       topicId,
     });
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     // 1. Sidebar filters out subagents and workflow-internal workers
     expect(dom.queryByTestId("nav-worker-w-main")).not.toBeNull();
     expect(dom.queryByTestId("nav-worker-sub-1")).toBeNull();
@@ -137,7 +138,7 @@ describe("Desk navigation and inspector with the desk service", () => {
       detail: "只读镜像保持同步",
     });
     memory.syncGlobalMirrors(fx.globalMemoryDir);
-    const dom = await fx.mount();
+    const dom = await mountDesk(fx);
     await dom.click("nav-worker-w-1");
     await dom.click("toggle-workspace-btn");
     expect(dom.queryByTestId("workspace-sidebar")).not.toBeNull();

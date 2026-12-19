@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_CONTEXT_WINDOW, parseDotEnvContent, resolveModelConfig } from "./model-config.js";
+import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
 
 describe("model-config live validation & credential redaction", () => {
   const root = "http://127.0.0.1:1/root-canary/v1";
@@ -81,6 +81,10 @@ describe("model-config live validation & credential redaction", () => {
           ["mixed-case endpoint suffix", "HTTPS://h/CHAT/completions"],
           ["non-HTTP scheme", root.replace("http:", "ftp:")],
           ["credentials", root.replace("//", "//user-canary:password-canary@")],
+          [
+            "compound",
+            "http://user-canary:password-canary@127.0.0.1:1/root-canary/v1?token=query-canary",
+          ],
           ["query", `${root}?token=query-canary`],
           ["fragment", `${root}#hash-canary`],
         ] as const
@@ -108,32 +112,20 @@ describe("model-config live validation & credential redaction", () => {
   });
 
   it("parses .env files with export prefixes/quotes and merges DESK_ENV_FILE defaults without overriding explicit env", async () => {
-    const parsed = parseDotEnvContent(
-      [
-        "# comment",
-        "export OPENAI_MODEL='model-from-file'",
-        'OPENAI_BASE_URL="https://api.example.org/v1"',
-        "OPENAI_API_KEY=file-key # inline comment",
-        'MULTILINE="one\ntwo#three"',
-      ].join("\n"),
-    );
-    expect(parsed).toEqual({
-      OPENAI_MODEL: "model-from-file",
-      OPENAI_BASE_URL: "https://api.example.org/v1",
-      OPENAI_API_KEY: "file-key",
-      MULTILINE: "one\ntwo#three",
-    });
-
     const dir = mkdtempSync(path.join(os.tmpdir(), "mgb-model-cfg-"));
     try {
       const envFile = path.join(dir, ".env");
       writeFileSync(
         envFile,
-        "OPENAI_BASE_URL=https://api.example.org/v1\nOPENAI_API_KEY=file-key\nOPENAI_MODEL=file-model\n",
+        "# comment\nexport OPENAI_MODEL='file-model'\nOPENAI_BASE_URL=\"https://api.example.org/v1\"\nOPENAI_API_KEY=file-key # inline comment\n",
         "utf8",
       );
       const fromFile = await resolveModelConfig({ DESK_ENV_FILE: envFile });
-      expect(fromFile.modelId).toBe("file-model");
+      expect(fromFile).toMatchObject({
+        modelId: "file-model",
+        baseUrl: "https://api.example.org/v1",
+        apiKey: "file-key",
+      });
       const explicitWins = await resolveModelConfig({
         DESK_ENV_FILE: envFile,
         OPENAI_MODEL: "explicit-model",

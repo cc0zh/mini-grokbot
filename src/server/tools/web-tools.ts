@@ -73,8 +73,6 @@ export interface WebCapabilityProvider {
 export interface WebCapabilityProviderOptions {
   fetchImpl?: WebFetchFn;
   lookupImpl?: WebFetchDnsLookup;
-  allowLoopbackForTesting?: boolean;
-  allowedLoopbackOriginsForTesting?: ReadonlySet<string>;
   maxRedirects?: number;
   maxResponseBytes?: number;
   exaEndpoint?: string;
@@ -735,20 +733,6 @@ async function fetchViaDeepSeek(
   }
 }
 
-function withConfiguredEndpointLoopbackOrigin(
-  endpoint: string,
-  guardBase: WebFetchGuardOptions,
-): WebFetchGuardOptions {
-  try {
-    const origin = new URL(endpoint.trim()).origin;
-    const merged = new Set(guardBase.allowedLoopbackOriginsForTesting);
-    merged.add(origin);
-    return { ...guardBase, allowedLoopbackOriginsForTesting: merged };
-  } catch {
-    return guardBase;
-  }
-}
-
 async function executeCustomWebSearch(
   query: string,
   customEndpoint: string,
@@ -757,7 +741,8 @@ async function executeCustomWebSearch(
 ): Promise<WebSearchOk | WebFailure> {
   try {
     const { response } = await guardedWebFetch(customEndpoint, {
-      ...withConfiguredEndpointLoopbackOrigin(customEndpoint, guardBase),
+      ...guardBase,
+      loopbackOrigin: URL.parse(customEndpoint)?.origin,
       headers: {
         Accept: "text/html,application/json",
         "User-Agent": DEFAULT_WEB_USER_AGENT,
@@ -798,8 +783,6 @@ export function createWebCapabilityProvider(
   const guardBase: WebFetchGuardOptions = {
     fetchImpl: options.fetchImpl,
     lookupImpl: options.lookupImpl,
-    allowLoopbackForTesting: options.allowLoopbackForTesting,
-    allowedLoopbackOriginsForTesting: options.allowedLoopbackOriginsForTesting,
     maxRedirects: options.maxRedirects,
   };
 

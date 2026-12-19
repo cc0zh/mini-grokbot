@@ -85,16 +85,6 @@ export function useStoreSlice<T, S>(cell: StoreCell<T>, selector: (state: T) => 
   return useSyncExternalStore(cell.subscribe, () => selector(cell.get()));
 }
 
-let renderProbe: ((component: string) => void) | null = null;
-
-export function setDeskRenderProbe(probe: ((component: string) => void) | null): void {
-  renderProbe = probe;
-}
-
-export function markDeskRender(component: string): void {
-  if (renderProbe) renderProbe(component);
-}
-
 export interface SelectionQuoteDraft {
   readonly source: "stream" | "file" | "diff";
   readonly label: string;
@@ -1119,7 +1109,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   };
 }
 
-export type DeskStores = ReturnType<typeof createDeskStores>;
+type DeskStores = ReturnType<typeof createDeskStores>;
 
 export const DeskStoresContext = createContext<DeskStores | null>(null);
 

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { makeRealPng } from "../infra/png-fixture.js";
 import { PROJECT_FILE_TOOLS } from "./project-file-tools.js";
-import { createToolPolicyRegistryView, type ToolContext } from "./tool-core.js";
+import { defineToolSet, type ToolContext } from "./tool-core.js";
 
 function requireProjectFileTool(id: string) {
   const tool = PROJECT_FILE_TOOLS.find((t) => t.descriptor.id === id);
@@ -20,9 +20,7 @@ const editProjectFileTool = requireProjectFileTool("edit_project_file");
 const grepProjectFilesTool = requireProjectFileTool("grep_project_files");
 const findProjectFilesTool = requireProjectFileTool("find_project_files");
 
-const PROJECT_FS_POLICY_VIEW = createToolPolicyRegistryView(
-  PROJECT_FILE_TOOLS.map((tool) => tool.descriptor),
-);
+const { policyView: PROJECT_FS_POLICY_VIEW } = defineToolSet(PROJECT_FILE_TOOLS);
 
 describe("project-file-tools surgical workspace operations & CRLF preservation", () => {
   const tempDirs: string[] = [];

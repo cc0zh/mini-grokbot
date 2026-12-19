@@ -137,7 +137,7 @@ async function consumeSseResponse(
   }
 }
 
-function waitForReconnect(signal: AbortSignal): Promise<void> {
+function reconnectBackoff(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(finish, 1200);
     function finish() {
@@ -149,7 +149,11 @@ function waitForReconnect(signal: AbortSignal): Promise<void> {
   });
 }
 
-export function createDeskApi(request: typeof fetch, credential: string) {
+export function createDeskApi(
+  request: typeof fetch,
+  credential: string,
+  waitForReconnect = reconnectBackoff,
+) {
   const authHeader = `Bearer ${credential}`;
 
   async function throwHttpError(res: Response): Promise<never> {

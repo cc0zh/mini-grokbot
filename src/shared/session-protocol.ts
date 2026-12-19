@@ -38,7 +38,7 @@ export const WORKER_STATES = [
 const workerStateSchema = z.enum(WORKER_STATES);
 export type WorkerState = z.infer<typeof workerStateSchema>;
 
-export const WORKER_RECEIPT_STATUSES = [
+const WORKER_RECEIPT_STATUSES = [
   "done",
   "waiting_user",
   "stalled",

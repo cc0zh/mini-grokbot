@@ -7,7 +7,7 @@ import { forkSnapshotOp, refreshSnapshotStateOp } from "../session/session-snaps
 import { getWorkflowStore } from "../workflow/workflow-store.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
-import type { DeskFixture } from "./desk-dom-fixture.js";
+import type { DeskFixture } from "./desk-service-fixture.js";
 
 const blueprint: WorkflowBlueprint = {
   title: "基于方案B继续衍生",

@@ -15,14 +15,15 @@ import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.
 import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
+import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import type { TypedToolHandlerMap } from "../tools/tool-core.js";
 import {
   deleteRewindJournal,
   insertCheckpoint,
   prepareCheckpointDiffAssets,
   readCheckpointTreeManifest,
+  reconcileWorkspaceJournalsAndStages,
   recordRewindJournal,
-  rollForwardRewindJournals,
 } from "../workspace/checkpoints.js";
 import {
   applyStagedTreeFs,
@@ -32,9 +33,11 @@ import {
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { dispatchWorker } from "./desk-operations.js";
 import { DispatchPolicy, sealRoleKind, unsealRoleKind } from "./session-policies.js";
-import { createSessionRoleFactory, TaskWatchdog } from "./session-runtime.js";
+import { createSessionRuntime } from "./session-runtime.js";
 import { TurnKernel } from "./session-settlement.js";
+import { SkillSessionManager } from "./session-skills.js";
 import { createSessionStore, type SessionStore } from "./session-store.js";
+import type { AgentTurnExecutionRequest } from "./session-types.js";
 import {
   admitHumanMessage,
   enqueueParentNotice,
@@ -44,9 +47,7 @@ import {
   stopWorkerOp,
 } from "./worker-lifecycle.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 const COMMAND_KINDS = [
   "dispatch_worker",
@@ -108,7 +109,7 @@ interface SimulatedFiber extends TurnAdmittedInfo {
   readonly toolHandlers: TypedToolHandlerMap;
   readonly onExecStart?: (() => void) | undefined;
   readonly onExecEnd?: (() => void) | undefined;
-  readonly controller: AbortController;
+  readonly signal: AbortSignal;
   readonly steeredTexts: string[];
   execDepth: number;
 }
@@ -320,7 +321,6 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
           const liveHandles = new LiveHandleRegistry();
           const events = new DeskEventBus();
           const ctx = createDstContext(db, store, dir, liveHandles, events);
-          const watchdog = new TaskWatchdog(ctx, { stallThresholdMs: 30_000 });
 
           const topicAuto = store.createTopic({
             title: "DST-Auto",
@@ -332,27 +332,40 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             autoDispatch: false,
           });
 
-          const roles = createSessionRoleFactory({
-            store,
-            env: {},
-            liveHandles,
-            emitUpdate: events.emitUpdate,
-            globalMemoryDir: null,
-            defaultWorkspacesDir: dir,
-            snapshots: ctx.snapshots,
-          })({
-            isClosed: ctx.isClosed,
-            isTurnLive: (fence, signal) => !signal?.aborted && store.mailbox.isFenceCurrent(fence),
-            drainMailbox: ctx.drainMailbox,
-            spawnDelegatedTurn: ctx.spawnDelegatedTurn,
-            runGuarded: ctx.runGuarded,
-            emitUpdate: events.emitUpdate,
-            emitStreamEvent: ctx.emitStreamEvent,
+          const clock = createDeterministicVirtualClock(0, Date.now() + 60_000);
+          // The explorer owns settlement order. Hold the model boundary until all fibers are retired.
+          const requests = new Map<string, AgentTurnExecutionRequest>();
+          let finish!: () => void;
+          const done = new Promise<void>((resolve) => {
+            finish = resolve;
           });
-          const secSpec = roles.secretary;
-          const wrkSpec = roles.coworker;
-
-          let virtualNowMs = Date.now() + 60_000;
+          const running: Promise<void>[] = [];
+          const runtime = createSessionRuntime({
+            store,
+            events,
+            liveHandles,
+            skillSessions: new SkillSessionManager({
+              globalSkillsDir: null,
+              builtinSkillsDir: null,
+            }),
+            driver: {
+              async executeTurn(request) {
+                requests.set(request.runId, request);
+                await done;
+                throw new Error("exploration finished");
+              },
+            },
+            clock,
+            snapshots: ctx.snapshots,
+            defaultWorkspacesDir: dir,
+            env: {
+              DESK_TASK_STALL_MS: "30000",
+              DESK_WATCHDOG_POLL_MS: "5000",
+              DESK_WORKER_IDLE_MS: "3600000",
+              DESK_WORKER_HARD_TIMEOUT_MS: "3600000",
+            },
+          });
+          let virtualNowMs = clock.nowMs();
           const trackedThreads = new Set<string>(["secretary"]);
           const maxEpochSeen = new Map<string, number>([
             ["secretary", store.mailbox.getThreadEpoch("secretary")],
@@ -389,22 +402,15 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
           const registerFiber = (turn: TurnAdmittedInfo, steerable: boolean): SimulatedFiber => {
             trackedThreads.add(turn.threadId);
             const fence = mintEpochFenceToken(turn.threadId, turn.epoch);
-            const spec = turn.sessionKind === "coworker" ? wrkSpec : secSpec;
-            const prepared = spec.prepareTurnInput({
-              ...turn,
-              fence,
-              roleKind: sealRoleKind(turn.sessionKind),
-            });
-            const controller = new AbortController();
+            running.push(
+              runtime.executeTurn({ ...turn, fence, roleKind: sealRoleKind(turn.sessionKind) }),
+            );
+            const request = requests.get(turn.runId);
+            assert(request, "the engine must deliver every admitted turn to the model");
+            const { toolSpec, signal } = request;
             const steeredTexts: string[] = [];
-            liveHandles.register({
-              threadId: turn.threadId,
-              runId: turn.runId,
-              epoch: turn.epoch,
-              controller,
-            });
             if (steerable) {
-              liveHandles.setSteerHandler(turn.threadId, turn.runId, (txt) => {
+              request.setSteerHandler?.((txt) => {
                 steeredTexts.push(txt);
                 return true;
               });
@@ -412,12 +418,10 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             const fiber: SimulatedFiber = {
               ...turn,
               fence,
-              toolHandlers: prepared.toolSpec.toolHandlers,
-              onExecStart:
-                prepared.toolSpec.plane === "data" ? prepared.toolSpec.onExecStart : undefined,
-              onExecEnd:
-                prepared.toolSpec.plane === "data" ? prepared.toolSpec.onExecEnd : undefined,
-              controller,
+              toolHandlers: toolSpec.toolHandlers,
+              onExecStart: toolSpec.plane === "data" ? toolSpec.onExecStart : undefined,
+              onExecEnd: toolSpec.plane === "data" ? toolSpec.onExecEnd : undefined,
+              signal,
               steeredTexts,
               execDepth: 0,
             };
@@ -813,10 +817,10 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                   if ("code" in stopped) {
                     assert.equal(stopped.code, "worker_human_busy");
                   }
-                  assert.equal(targetFiber.controller.signal.aborted, false);
+                  assert.equal(targetFiber.signal.aborted, false);
                 } else {
                   assert.equal(stopped.status, 200);
-                  assert.equal(targetFiber.controller.signal.aborted, true);
+                  assert.equal(targetFiber.signal.aborted, true);
                   retireExistingFibersToZombie(targetFiber.threadId);
                 }
                 break;
@@ -834,7 +838,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
 
               case "checkpoint_and_rewind": {
                 if (pendingCrashRewind.active && pendingCrashRewind.targetFiles) {
-                  const rolled = rollForwardRewindJournals(db);
+                  const rolled = reconcileWorkspaceJournalsAndStages(db, [wsDir]);
                   assert(rolled >= 1);
                   expectedWorkspaceFiles.clear();
                   for (const [k, v] of pendingCrashRewind.targetFiles.entries()) {
@@ -924,7 +928,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                   liveHandles.release(victim.threadId, victim.runId);
                   virtualNowMs += 35_000;
                 }
-                watchdog.tick(virtualNowMs);
+                clock.advanceByMs(virtualNowMs - clock.nowMs());
                 for (let i = inFlightFibers.length - 1; i >= 0; i -= 1) {
                   const cur = inFlightFibers[i];
                   if (cur && !store.mailbox.isFenceCurrent(cur.fence)) {
@@ -994,7 +998,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             }
           }
           virtualNowMs += 60_000;
-          watchdog.tick(virtualNowMs);
+          clock.advanceByMs(virtualNowMs - clock.nowMs());
 
           assert.equal(
             store.listActiveRunThreadIds().size,
@@ -1016,7 +1020,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             }
           }
           assert.equal(
-            rollForwardRewindJournals(db),
+            reconcileWorkspaceJournalsAndStages(db, [wsDir]),
             0,
             "[L1] zero uncommitted rewind journals may remain at quiescence",
           );
@@ -1038,7 +1042,9 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             stepLabel: "quiescence",
           });
 
-          watchdog.stop();
+          runtime.shutdown();
+          finish();
+          await Promise.all(running);
           db.close();
         } finally {
           try {

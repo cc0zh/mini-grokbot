@@ -1,526 +1,330 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { setImmediate as nextTickImmediate } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
-import { LiveHandleRegistry } from "../infra/live-handles.js";
-import { openDatabase } from "../infra/sqlite-executor.js";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, onTestFinished } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import {
-  createDeterministicVirtualClock,
-  type DeterministicVirtualClock,
-} from "../infra/virtual-clock.js";
-import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
-import { getSnapshotStore } from "../workspace/snapshots.js";
-import { dispatchWorker } from "./desk-operations.js";
-import {
-  createControlledTurnDriver,
-  createInertTurnDriver,
-  makeCompletedTurnResult,
-} from "./driver-test-fixture.js";
-import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { RunWatchdog } from "./session-policies.js";
-import { createSessionRuntime, type SessionRuntime } from "./session-runtime.js";
-import type {
-  AgentTurnDriver,
-  AgentTurnExecutionRequest,
-  AgentTurnExecutionResult,
-} from "./session-types.js";
-import {
-  reconcileOrphansOnStartupOp,
-  steerWorkerOp,
-  transitionWorkerLifecycle,
-} from "./worker-lifecycle.js";
+  modelTransport,
+  readWireMsgText,
+  sseText,
+  sseToolCall,
+} from "../http/openai-stream-fixture.js";
+import { captureDatabase, createTurnService } from "../http/turn-service-fixture.js";
+import { reconcileOrphansOnStartupOp } from "./worker-lifecycle.js";
 
-type TimeoutCause = Parameters<ConstructorParameters<typeof RunWatchdog>[2]>[0];
+function workspace() {
+  const root = mkdtempSync(join(tmpdir(), "mgb-lifecycle-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  return root;
+}
 
-describe("worker-lifecycle, mailbox steering/fencing, startup recovery & cascading stop/rewind", () => {
-  const tempDirs: string[] = [];
-  const runtimes: SessionRuntime[] = [];
-  const dbs: Array<{ close(): void }> = [];
-  const clocks: DeterministicVirtualClock[] = [];
-
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
-  afterEach(() => {
-    while (clocks.length > 0) clocks.pop()?.uninstall();
-    while (runtimes.length > 0) runtimes.pop()?.shutdown();
-    while (dbs.length > 0) dbs.pop()?.close();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
+it("preserves todos and messages on file rewind, then cuts both on full rewind and releases the slot", async () => {
+  const workspacePath = workspace();
+  const fx = createTurnService(
+    modelTransport(({ secretary, user, results }) => {
+      if (secretary || results.length) return sseText("已保存。");
+      return sseToolCall("write_project_file", {
+        path: "app.ts",
+        content: user.includes("Save v2") ? "v2" : "v1",
+      });
+    }),
+  );
+  onTestFinished(fx.close);
+  const { id: topicId } = await fx.createTopic({
+    title: "Lifecycle",
+    workspacePath,
+    capabilityPackIds: ["project_fs"],
   });
+  const { id: workerId } = await fx.createWorker({ topicId, name: "Primary" });
+  await fx.sendAndWait(workerId, "Save v1");
+  const checkpointId = (await fx.projectView(topicId, "checkpoints")).checkpoints[0]?.id ?? "";
+  await fx.sendAndWait(workerId, "Save v2");
+  const second = fx.store.getLatestRun(workerId)?.inputMessageId;
+  const todos = [{ id: "t1", text: "Keep on files_only", status: "in_progress" as const }];
+  await fx.perform("update_task_meta", { taskId: workerId, todos });
+  const task = () => fx.store.tasks.get(workerId);
+  expect(readFileSync(join(workspacePath, "app.ts"), "utf8")).toBe("v2");
+  await fx.perform("rewind_checkpoint", { checkpointId, mode: "files_only" });
+  expect(readFileSync(join(workspacePath, "app.ts"), "utf8")).toBe("v1");
+  expect(task()).toMatchObject({ todos, rewoundMessageGroups: [] });
+  await fx.perform("rewind_checkpoint", { checkpointId, mode: "full" });
+  expect(task()?.todos).toEqual([]);
+  expect(task()?.rewoundMessageGroups.flatMap((g) => g.excludedMessageIds)).toContain(second);
+  const result = await fx.perform("dismiss_coworker", { workerId });
+  expect(result.workerSession.dismissedAt).toBeTruthy();
+  expect(fx.store.listWorkerSessions(topicId)).toHaveLength(0);
+});
 
-  it("enforces RunWatchdog idle timeout, extendLease clamping, chain_hard ceiling, and rewind_files_only vs rewind_context_cut todo semantics", () => {
-    const clock = createDeterministicVirtualClock(10_000);
-    clock.install();
-    clocks.push(clock);
-    const causes: TimeoutCause[] = [];
-    const now0 = performance.now();
-    const dog = new RunWatchdog(
-      now0,
-      now0,
-      (cause) => {
-        causes.push(cause);
-      },
-      {
-        idleWindowMs: { idle_model: 1_000, idle_text: 2_000, idle_tool: 3_000 },
-        runTimeoutMs: 5_000,
-        maxRunTimeoutMs: 8_000,
-        chainTimeoutMs: 12_000,
-      },
+function stalledRequests(count: number) {
+  const signals: AbortSignal[] = [];
+  let ready!: () => void;
+  const started = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  async function stall(signal: AbortSignal): Promise<never> {
+    signal.throwIfAborted();
+    signals.push(signal);
+    if (signals.length === count) ready();
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
     );
+    throw signal.reason;
+  }
+  return { signals, started, stall };
+}
 
-    dog.setIdle("idle_model");
-    clock.advanceByMs(500);
-    dog.setIdle(undefined);
-    const extended = dog.extendLease(performance.now());
-    expect(extended).toBeGreaterThan(now0 + 5_000);
-    expect(extended).toBeLessThanOrEqual(now0 + 8_000);
-
-    clock.advanceByMs(8_500);
-    expect(causes).toEqual(["run_hard"]);
-    dog.dispose();
-
-    const fx = createNarrowRuntimeContextFixture();
-    try {
-      const topic = fx.ctx.createTopic({ title: "Todo Lifecycle Policy" });
-      const created = fx.ctx.createCoworkerSession({ topicId: topic.id, name: "TodoWorker" });
-      expect(created.status).toBe(201);
-      if (created.status !== 201) return;
-      const wid = created.data.id;
-      fx.store.transaction(() => {
-        fx.store.tasks.update([], wid, {
-          todos: [{ id: "t1", text: "Keep on files_only", status: "in_progress" }],
+it("cascades a parent stop to its running scout and cancels both provider requests", async () => {
+  const workspacePath = workspace();
+  const held = stalledRequests(2);
+  const fx = createTurnService(
+    modelTransport(({ request, secretary, user, results }) => {
+      if (secretary) return sseText("已处理");
+      if (!results.length && user.includes("PARENT_LAUNCH"))
+        return sseToolCall("spawn_subagent", {
+          agentType: "scout",
+          mode: "scout",
+          wait: false,
+          brief: "ChildScout",
+          prompt: "SCOUT_INSPECT",
+          packs: ["project_fs"],
         });
-      });
-
-      transitionWorkerLifecycle({ store: fx.store }, wid, "rewind_files_only");
-      expect(fx.store.tasks.get(wid)?.todos).toHaveLength(1);
-
-      transitionWorkerLifecycle({ store: fx.store }, wid, "rewind_context_cut");
-      expect(fx.store.tasks.get(wid)?.todos).toEqual([]);
-    } finally {
-      fx.close();
-    }
+      return held.stall(request.signal);
+    }),
+  );
+  onTestFinished(fx.close);
+  const { id: topicId } = await fx.createTopic({
+    title: "Cascade",
+    workspacePath,
+    capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    autoDispatch: true,
   });
-
-  it("executes rewindCheckpoint files_only vs full cut and dismissCoworker slot release", () => {
-    const ws = makeTempDir("mgb-orch-fork-");
-    const appFile = path.join(ws, "app.ts");
-    writeFileSync(appFile, "export const v = 1;\n", "utf8");
-
-    const db = openDatabase(":memory:");
-    dbs.push(db);
-    const liveHandles = new LiveHandleRegistry();
-    const desk = createSessionRuntime({
-      db,
-      driver: createInertTurnDriver(),
-      liveHandles,
-      env: {
-        DESK_DISABLE_SCHEDULE_RUNNER: "1",
-        DESK_DISABLE_WATCHDOG: "1",
-        DESK_DISABLE_MEMORY_COMPACTION: "1",
-      },
-      globalMemoryDir: null,
-      defaultWorkspacesDir: null,
-      snapshots: getSnapshotStore(db),
+  const { id: workerId } = await fx.createWorker({ topicId, name: "Parent" });
+  expect((await fx.send(workerId, { text: "PARENT_LAUNCH" })).status).toBe(200);
+  await held.started;
+  const children = fx.store.listSubagentSessionsByParent(workerId);
+  expect(children).toHaveLength(1);
+  const ids = [workerId, children[0]?.id ?? ""];
+  const runs = ids.map((id) => fx.store.getActiveRunId(id));
+  expect(runs.every(Boolean)).toBe(true);
+  await fx.perform("stop_worker", { workerId });
+  for (const [index, id] of ids.entries()) {
+    expect(fx.store.getWorkerSession(id)?.workerState).toBe("paused");
+    expect(fx.store.getActiveRunId(id)).toBeNull();
+    expect(fx.store.getLatestRun(id)).toMatchObject({
+      id: runs[index],
+      status: "failed",
+      reason: "interrupted",
     });
-    runtimes.push(desk);
+  }
+  expect(held.signals.map((s) => s.aborted)).toEqual([true, true]);
+});
 
-    const topic = desk.createTopic({
-      title: "Lifecycle Topic",
-      workspacePath: ws,
-      capabilityPackIds: ["project_fs"],
-    });
-    const createdWorkerRes = desk.createCoworkerSession({
-      topicId: topic.id,
-      name: "Primary",
-      agentType: "general",
-    });
-    expect(createdWorkerRes.status).toBe(201);
-    if (createdWorkerRes.status !== 201) return;
-    const workerId = createdWorkerRes.data.id;
-
-    const msg1Id = desk.store.transaction(() => {
-      const r1 = desk.store.startRun({
-        threadId: workerId,
-        submissionId: "sub_v1",
-        userText: "Create v1",
-        ownerKind: "human",
-      });
-      desk.store.completeRun({
-        threadId: workerId,
-        runId: r1.runId,
-        replyText: "Created v1.",
-      });
-      return desk.store.listMessages(workerId)[0]?.id ?? null;
-    });
-    const cp1 = prepareCheckpointDiffAssets({
-      topicId: topic.id,
-      workspacePath: ws,
-      taskId: workerId,
-      originMessageId: msg1Id,
-      kind: "task_complete",
-      intentSummary: "Baseline v1",
-    });
-    desk.store.transaction(() => insertCheckpoint(db, cp1));
-    writeFileSync(appFile, "export const v = 2;\n", "utf8");
-
-    const msg2Id = desk.store.transaction(() =>
-      desk.store.appendUserMessage(workerId, "Post-v1 message to cut on full rewind"),
-    );
-    const filesOnly = desk.rewindCheckpoint(cp1.id, { mode: "files_only" });
-    expect(filesOnly.status).toBe(200);
-    expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
-    const taskAfterFilesOnly = desk.store.transaction(() => desk.store.tasks.get(workerId));
-    expect(taskAfterFilesOnly?.rewoundMessageGroups.length ?? 0).toBe(0);
-
-    writeFileSync(appFile, "export const v = 99;\n", "utf8");
-    const fullRewind = desk.rewindCheckpoint(cp1.id, { mode: "full" });
-    expect(fullRewind.status).toBe(200);
-    expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
-    const taskAfterFull = desk.store.transaction(() => desk.store.tasks.get(workerId));
-    const excludedIds =
-      taskAfterFull?.rewoundMessageGroups.flatMap((g) => g.excludedMessageIds) ?? [];
-    expect(excludedIds).toContain(msg2Id);
-
-    const dismissed = desk.dismissCoworker({ workerId });
-    expect(dismissed.status).toBe(200);
-  });
-
-  it("cascades stopWorker from parent session to running child subagents in real :memory: SQLite orchestration", async () => {
-    const inFlightByThread = new Map<
-      string,
-      {
-        request: AgentTurnExecutionRequest;
-        resolve: (res: AgentTurnExecutionResult) => void;
+it("refuses to steer an obsolete live stream after SQLite has committed a replacement run", async () => {
+  const held = stalledRequests(1);
+  let topicId = "",
+    workerId = "";
+  let result: unknown;
+  const fx = createTurnService(
+    modelTransport(({ secretary, user, results, request }) => {
+      if (!secretary) return held.stall(request.signal);
+      if (user.includes("<desk-updates")) return sseText("ok");
+      if (user.includes("<request>dispatch")) {
+        if (!results.length)
+          return sseToolCall("dispatch_worker", { topicId, brief: "Work", prompt: "original" });
+        workerId = JSON.parse(readWireMsgText(results[0])).workerSessionId;
+      } else {
+        if (!results.length)
+          return sseToolCall("steer_worker", { workerSessionId: workerId, instruction: "stale" });
+        result = JSON.parse(readWireMsgText(results[0]));
       }
-    >();
-    const flushImmediates = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-    const controlledDriver: AgentTurnDriver = {
-      ...createInertTurnDriver(),
-      executeTurn: (request) =>
-        new Promise<AgentTurnExecutionResult>((resolve) => {
-          inFlightByThread.set(request.threadId, { request, resolve });
-        }),
-    };
-
-    const db = openDatabase(":memory:");
-    dbs.push(db);
-    const desk = createSessionRuntime({
-      db,
-      driver: controlledDriver,
-      env: {
-        DESK_DISABLE_SCHEDULE_RUNNER: "1",
-        DESK_DISABLE_WATCHDOG: "1",
-        DESK_DISABLE_MEMORY_COMPACTION: "1",
-      },
+      return sseText("ok");
+    }),
+  );
+  onTestFinished(fx.close);
+  topicId = (await fx.createTopic({ title: "Steer", autoDispatch: true })).id;
+  await fx.sendAndWait("secretary", "dispatch");
+  await held.started;
+  const old = fx.store.getActiveRunId(workerId);
+  if (!old) throw new Error("Expected an active worker");
+  fx.store.transaction(() => {
+    fx.store.failRun(workerId, old, "interrupted");
+    fx.store.startRun({
+      threadId: workerId,
+      ownerKind: "system",
+      submissionId: "new",
+      userText: "replacement",
     });
-    runtimes.push(desk);
-
-    const topic = desk.createTopic({
-      title: "Cascade Stop Topic",
-      capabilityPackIds: ["project_fs"],
-    });
-    const dispatched = desk.store.transaction(() =>
-      dispatchWorker(desk.store, {
-        topicId: topic.id,
-        task: "Coordinate parent work with background scout",
-        requiresApproval: false,
-        requestedBy: "secretary",
-      }),
-    );
-    expect(dispatched.accepted).toBe(true);
-    if (!dispatched.accepted) return;
-    const parentId = dispatched.workerSessionId;
-
-    const sendRes = await desk.sendMessage(parentId, {
-      text: "Launch a child scout and wait for instructions",
-      submissionId: "sub-cascade-parent-1",
-    });
-    expect(sendRes.status).toBe(200);
-    await flushImmediates();
-
-    const parentHandle = inFlightByThread.get(parentId);
-    expect(parentHandle).toBeDefined();
-    if (parentHandle?.request.toolSpec.plane !== "data") return;
-
-    const spawnRaw = (await parentHandle.request.toolSpec.toolHandlers.spawn_subagent?.({
-      agentType: "scout",
-      mode: "scout",
-      brief: "ChildScout",
-      prompt: "Inspect modules in background",
-      wait: false,
-    })) as
-      | {
-          accepted?: boolean;
-          childThreadId?: string;
-          subagentSessionId?: string;
-        }
-      | undefined;
-    expect(spawnRaw?.accepted).toBe(true);
-    await flushImmediates();
-
-    const childrenBeforeStop = desk.store.transaction(() =>
-      desk.store.listSubagentSessionsByParent(parentId),
-    );
-    expect(childrenBeforeStop).toHaveLength(1);
-    const childId = childrenBeforeStop[0]?.id ?? "";
-    expect(childId.length).toBeGreaterThan(0);
-
-    const childHandle = inFlightByThread.get(childId);
-    expect(childHandle).toBeDefined();
-    expect(
-      desk.store.transaction(() => ({
-        parentState: desk.store.getWorkerSession(parentId)?.workerState,
-        parentActiveRun: desk.store.getActiveRunId(parentId),
-        childState: desk.store.getWorkerSession(childId)?.workerState,
-        childActiveRun: desk.store.getActiveRunId(childId),
-      })),
-    ).toEqual({
-      parentState: "running",
-      parentActiveRun: parentHandle.request.runId,
-      childState: "running",
-      childActiveRun: childHandle?.request.runId ?? null,
-    });
-
-    const stopped = desk.stopWorker({ workerId: parentId, allowPreemptHuman: true });
-    expect(stopped.status).toBe(200);
-
-    const postStopSnap = desk.store.transaction(() => ({
-      parentState: desk.store.getWorkerSession(parentId)?.workerState,
-      parentActiveRun: desk.store.getActiveRunId(parentId),
-      parentLatestRun: desk.store.getLatestRun(parentId),
-      childState: desk.store.getWorkerSession(childId)?.workerState,
-      childActiveRun: desk.store.getActiveRunId(childId),
-      childLatestRun: desk.store.getLatestRun(childId),
-    }));
-
-    expect(postStopSnap.parentState).toBe("paused");
-    expect(postStopSnap.parentActiveRun).toBeNull();
-    expect(postStopSnap.parentLatestRun?.status).toBe("failed");
-    expect(parentHandle.request.signal.aborted).toBe(true);
-
-    expect(postStopSnap.childState).toBe("paused");
-    expect(postStopSnap.childActiveRun).toBeNull();
-    expect(postStopSnap.childLatestRun?.status).toBe("failed");
-    if (postStopSnap.childLatestRun?.status === "failed") {
-      expect(postStopSnap.childLatestRun.reason).toBe("interrupted");
-    }
-    expect(childHandle?.request.signal.aborted).toBe(true);
-
-    parentHandle.resolve({
-      ...makeCompletedTurnResult(""),
-      status: "aborted",
-      stopReason: "aborted",
-      errorMessage: "aborted",
-      toolCallCount: 1,
-    });
-    childHandle?.resolve({
-      ...makeCompletedTurnResult(""),
-      status: "aborted",
-      stopReason: "aborted",
-      errorMessage: "aborted",
-    });
-    await flushImmediates();
   });
+  await fx.sendAndWait("secretary", "steer");
+  expect(result).toMatchObject({ accepted: false, code: "worker_not_running" });
+  expect(fx.store.listMessages(workerId).map((m) => m.text)).not.toContain("stale");
+  await fx.perform("stop_worker", { workerId });
+});
 
-  it("does not steer an obsolete in-memory handle when SQLite owns a different run", () => {
-    const fx = createNarrowRuntimeContextFixture();
-    try {
-      const topic = fx.ctx.createTopic({
-        title: "steer",
-        autoDispatch: false,
-        capabilityPackIds: [],
-      });
-      const worker = fx.store.createWorkerSession({
-        topicId: topic.id,
-        name: "w",
-        parentThreadId: "secretary",
-        workerState: "running",
-      });
-      const { runId } = fx.store.startRun({
-        threadId: worker.id,
-        ownerKind: "system",
-        submissionId: "start",
-        userText: "original",
-      });
-      const received: string[] = [];
-      function attach(id: string) {
-        fx.liveHandles.register({
-          threadId: worker.id,
-          runId: id,
-          epoch: 0,
-          controller: new AbortController(),
-          steerFn: (text) => {
-            received.push(text);
-            return true;
-          },
-        });
+it("admits two foreground requests in order and waits for the outstanding one to settle", async () => {
+  const requests: string[] = [];
+  let release!: () => void;
+  let started!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const active = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const fx = createTurnService(
+    modelTransport(async ({ user }) => {
+      requests.push(user);
+      if (requests.length === 1) {
+        started();
+        await blocked;
       }
-      attach("previous");
-      expect(steerWorkerOp(fx.ctx, worker.id, "stale")).toMatchObject({
-        accepted: false,
-        code: "worker_not_running",
-      });
-      expect(received).toEqual([]);
-      attach(runId);
-      expect(steerWorkerOp(fx.ctx, worker.id, "valid")).toMatchObject({ accepted: true });
-      expect(received).toEqual(["valid"]);
-      expect(fx.store.listMessages(worker.id).map((m) => m.text)).toEqual(["original", "valid"]);
-    } finally {
-      fx.close();
-    }
+      return sseText("ok");
+    }),
+  );
+  onTestFinished(fx.close);
+  const submissions = await Promise.all(
+    ["first", "second"].map((text) => fx.send("secretary", { text, submissionId: text })),
+  );
+  expect(submissions.map((response) => response.status)).toEqual([200, 200]);
+  await active;
+  expect(requests).toEqual([expect.stringContaining("<request>first</request>")]);
+  release();
+  await fx.wait(
+    () => fx.store.findRunBySubmission("secretary", "second")?.assistantMessage != null,
+  );
+  expect(requests).toEqual([
+    expect.stringContaining("<request>first</request>"),
+    expect.stringContaining("<request>second</request>"),
+  ]);
+});
+
+it("does not issue a provider request for a foreground run cancelled before launch", async () => {
+  const requests: string[] = [];
+  const fx = createTurnService(
+    modelTransport(({ user }) => {
+      requests.push(user);
+      return sseText("ok");
+    }),
+  );
+  onTestFinished(fx.close);
+  const { id: topicId } = await fx.createTopic({ title: "Stopped" });
+  const { id: workerId } = await fx.createWorker({ topicId, name: "Cancelled" });
+  expect((await fx.send(workerId, { text: "original" })).status).toBe(200);
+  await fx.perform("stop_worker", { workerId });
+  await fx.sendAndWait("secretary", "barrier");
+  expect(fx.store.getLatestRun(workerId)).toMatchObject({
+    status: "failed",
+    reason: "interrupted",
+  });
+  expect(requests).toEqual([expect.stringContaining("<request>barrier</request>")]);
+});
+
+it("rolls back interrupted recovery and restores durable epochs, retries and orphan notices on restart", async () => {
+  const backup = captureDatabase();
+  const transport = modelTransport(() => sseText("已收到。"));
+  const fx1 = createTurnService(transport, { onSeedDatabase: backup.record });
+  onTestFinished(fx1.close);
+  const topic = await fx1.createTopic({
+    title: "重构后主题 📌",
+    capabilityPackIds: [],
+    autoDispatch: false,
+    memoryDoc: "",
+    workspacePath: null,
+  });
+  const topicId = topic.id;
+
+  const idleWorker = fx1.store.createWorkerSession({
+    topicId,
+    name: "持久测试-Worker",
+    workerState: "idle",
+  });
+  const idleWorkerId = idleWorker.id;
+  fx1.store.mailbox.bumpAndMintFence(idleWorkerId);
+  fx1.store.mailbox.bumpAndMintFence(idleWorkerId);
+  fx1.store.mailbox.bumpAndMintFence(idleWorkerId);
+  fx1.store.mailbox.setAutoRetryCount(idleWorkerId, 1);
+
+  const now = new Date().toISOString();
+  fx1.store.mailbox.upsertParentNotice({
+    targetThreadId: "secretary",
+    dedupKey: "worker:test-1",
+    fingerprint: "fp-persist-1",
+    wake: false,
+    update: {
+      kind: "worker_done",
+      wakeSecretary: false,
+      targetSessionId: "secretary",
+      topicId,
+      topicTitle: "重构后主题 📌",
+      workerSessionId: idleWorkerId,
+      workerName: "持久测试-Worker",
+      summary: "持久化回调",
+      blocker: null,
+      retryBudget: 0,
+      timestamp: now,
+    },
   });
 
-  it("fences a deferred foreground launch when superseded before the first driver call", async () => {
-    const { driver, ordered } = createControlledTurnDriver();
-    const fx = createNarrowRuntimeContextFixture({ driver });
-    const engine = fx.ctx;
-    try {
-      for (const text of ["first", "second"]) {
-        const result = await engine.sendMessage("secretary", { submissionId: text, text });
-        expect(result.status).toBe(200);
-      }
-      await nextTickImmediate();
-      expect(ordered.map((turn) => turn.request.runId)).toEqual([
-        fx.store.getActiveRunId("secretary"),
-      ]);
-    } finally {
-      for (const turn of ordered) turn.resolve(makeCompletedTurnResult());
-      await fx.flushBackground();
-      fx.close();
-    }
+  fx1.store.mailbox.enqueueHumanTurn({
+    threadId: idleWorkerId,
+    submissionId: "sub-q-1",
+    text: "排队中的追问 📌",
+    message: {
+      author: "user",
+      senderKind: "user",
+      id: "q-msg-1",
+      text: "排队中的追问 📌",
+      createdAt: now,
+    },
   });
 
-  it("preserves run_epoch, auto_retry_count, and parent_notice across DB reopen while clearing stale human_turn and reconciling orphan running workers", () => {
-    const tmpDir = makeTempDir("mgb-startup-rec-");
-    const dbPath = path.join(tmpDir, "desk.sqlite");
+  const orphan = fx1.store.createWorkerSession({
+    topicId,
+    name: "孤儿运行中-Worker",
+    workerState: "running",
+  });
+  const orphanWorkerId = orphan.id;
+  fx1.store.startRun({
+    threadId: orphanWorkerId,
+    submissionId: "sub-orphan-1",
+    userText: "重启前正在执行的任务",
+    ownerKind: "secretary",
+  });
 
-    const fx1 = createNarrowRuntimeContextFixture({ dbPath });
-    let topicId = "";
-    let idleWorkerId = "";
-    let orphanWorkerId = "";
-    try {
-      fx1.store.ensureSecretarySession();
-      const topic = fx1.ctx.createTopic({
-        title: "重构后主题 📌",
-        capabilityPackIds: [],
-        autoDispatch: false,
-        memoryDoc: "",
-        workspacePath: null,
-      });
-      topicId = topic.id;
-
-      const idleWorker = fx1.store.createWorkerSession({
-        topicId,
-        name: "持久测试-Worker",
-        workerState: "idle",
-      });
-      idleWorkerId = idleWorker.id;
-      fx1.store.mailbox.bumpAndMintFence(idleWorkerId);
-      fx1.store.mailbox.bumpAndMintFence(idleWorkerId);
-      fx1.store.mailbox.bumpAndMintFence(idleWorkerId);
-      fx1.store.mailbox.setAutoRetryCount(idleWorkerId, 1);
-
-      const now = new Date().toISOString();
-      fx1.store.mailbox.upsertParentNotice({
-        targetThreadId: "secretary",
-        dedupKey: "worker:test-1",
-        fingerprint: "fp-persist-1",
-        wake: false,
-        update: {
-          kind: "worker_done",
-          wakeSecretary: false,
-          targetSessionId: "secretary",
-          topicId,
-          topicTitle: "重构后主题 📌",
-          workerSessionId: idleWorkerId,
-          workerName: "持久测试-Worker",
-          summary: "持久化回调",
-          blocker: null,
-          retryBudget: 0,
-          timestamp: now,
-        },
-      });
-
-      fx1.store.mailbox.enqueueHumanTurn({
-        threadId: idleWorkerId,
-        submissionId: "sub-q-1",
-        text: "排队中的追问 📌",
-        message: {
-          author: "user",
-          senderKind: "user",
-          id: "q-msg-1",
-          text: "排队中的追问 📌",
-          createdAt: now,
-        },
-      });
-
-      const orphan = fx1.store.createWorkerSession({
-        topicId,
-        name: "孤儿运行中-Worker",
-        workerState: "running",
-      });
-      orphanWorkerId = orphan.id;
-      fx1.store.startRun({
-        threadId: orphanWorkerId,
-        submissionId: "sub-orphan-1",
-        userText: "重启前正在执行的任务",
-        ownerKind: "secretary",
-      });
-    } finally {
-      fx1.close();
-    }
-
-    const interrupted = createNarrowRuntimeContextFixture({ dbPath });
-    try {
-      interrupted.db.exec(`CREATE TEMP TRIGGER reject_notice BEFORE INSERT ON session_mailbox
+  fx1.store.executor.db.exec(`CREATE TEMP TRIGGER reject_notice BEFORE INSERT ON session_mailbox
         WHEN NEW.signal_kind = 'parent_notice'
         BEGIN SELECT RAISE(ABORT, 'notice failed'); END`);
-      expect(() => reconcileOrphansOnStartupOp(interrupted.ctx)).toThrow("notice failed");
-      expect(interrupted.store.getWorkerSession(orphanWorkerId)?.workerState).toBe("running");
-      expect(interrupted.store.getActiveRunId(orphanWorkerId)).not.toBeNull();
-      expect(interrupted.store.listAttentionItems({ status: "open", topicId })).toHaveLength(0);
-    } finally {
-      interrupted.close();
-    }
 
-    const fx2 = createNarrowRuntimeContextFixture({ dbPath });
-    try {
-      reconcileOrphansOnStartupOp(fx2.ctx);
-      reconcileOrphansOnStartupOp(fx2.ctx);
-      const persistedIdle = fx2.store.getWorkerSession(idleWorkerId);
-      expect(persistedIdle).not.toBeNull();
-      expect(fx2.store.mailbox.getThreadEpoch(idleWorkerId)).toBe(3);
-      expect(fx2.store.mailbox.getAutoRetryCount(idleWorkerId)).toBe(1);
-      expect(fx2.store.mailbox.shiftHumanTurn(idleWorkerId)).toBeNull();
+  expect(() => reconcileOrphansOnStartupOp({ store: fx1.store })).toThrow("notice failed");
+  expect(fx1.store.getWorkerSession(orphanWorkerId)?.workerState).toBe("running");
+  expect(fx1.store.getActiveRunId(orphanWorkerId)).not.toBeNull();
+  expect(fx1.store.listAttentionItems({ status: "open", topicId })).toHaveLength(0);
+  const restore = backup.checkpoint();
+  fx1.close();
 
-      const notices = fx2.store.mailbox.listParentNotices("secretary");
-      const recovered = notices.filter((n) => n.update.workerSessionId === orphanWorkerId);
-      expect(recovered).toHaveLength(1);
-      expect(recovered[0]?.wake).toBe(true);
-      expect(recovered[0]?.update.kind).toBe("worker_interrupted");
-      const keptNotice = notices.find((n) => n.dedupKey === "worker:test-1");
-      expect(keptNotice?.update.summary).toBe("持久化回调");
+  const fx2 = createTurnService(transport, { onSeedDatabase: restore });
+  onTestFinished(fx2.close);
+  const persistedIdle = fx2.store.getWorkerSession(idleWorkerId);
+  expect(persistedIdle).not.toBeNull();
+  expect(fx2.store.mailbox.getThreadEpoch(idleWorkerId)).toBe(3);
+  expect(fx2.store.mailbox.getAutoRetryCount(idleWorkerId)).toBe(1);
+  expect(fx2.store.mailbox.shiftHumanTurn(idleWorkerId)).toBeNull();
 
-      const recoveredOrphan = fx2.store.getWorkerSession(orphanWorkerId);
-      expect(recoveredOrphan?.workerState).toBe("stalled");
-      expect(recoveredOrphan?.lastReceipt?.blocker).toBe("restart_interrupted");
-      expect(fx2.store.getActiveRunId(orphanWorkerId)).toBeNull();
-      const attn = fx2.store.listAttentionItems({ status: "open", topicId });
-      expect(attn).toHaveLength(1);
-      expect(
-        attn.some((a) => a.workerSessionId === orphanWorkerId && a.type === "STALLED_OR_ERROR"),
-      ).toBe(true);
-    } finally {
-      fx2.close();
-    }
-  });
+  const notices = fx2.store.mailbox.listParentNotices("secretary");
+  const recovered = notices.filter((n) => n.update.workerSessionId === orphanWorkerId);
+  expect(recovered).toHaveLength(1);
+  expect(recovered[0]?.wake).toBe(true);
+  expect(recovered[0]?.update.kind).toBe("worker_interrupted");
+  const keptNotice = notices.find((n) => n.dedupKey === "worker:test-1");
+  expect(keptNotice?.update.summary).toBe("持久化回调");
+
+  const recoveredOrphan = fx2.store.getWorkerSession(orphanWorkerId);
+  expect(recoveredOrphan?.workerState).toBe("stalled");
+  expect(recoveredOrphan?.lastReceipt?.blocker).toBe("restart_interrupted");
+  expect(fx2.store.getActiveRunId(orphanWorkerId)).toBeNull();
+  const attn = fx2.store.listAttentionItems({ status: "open", topicId });
+  expect(attn).toHaveLength(1);
+  expect(
+    attn.some((a) => a.workerSessionId === orphanWorkerId && a.type === "STALLED_OR_ERROR"),
+  ).toBe(true);
 });

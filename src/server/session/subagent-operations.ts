@@ -505,59 +505,6 @@ interface AwaitedSubagentOutcome {
   readonly verifiedFiles: readonly string[];
 }
 
-const awaitedSubagentWaiters = new Map<string, (outcome: AwaitedSubagentOutcome) => void>();
-
-function settleAwaitedSubagentWaiter(
-  childThreadId: string,
-  outcome: AwaitedSubagentOutcome,
-): boolean {
-  const resolver = awaitedSubagentWaiters.get(childThreadId);
-  if (!resolver) return false;
-  awaitedSubagentWaiters.delete(childThreadId);
-  resolver(outcome);
-  return true;
-}
-
-function resolveScoutOrFailedSubagentDelivery(params: {
-  readonly child: WorkerSession;
-  readonly isSubworker: boolean;
-  readonly turnFailed: boolean;
-  readonly settledStatus: string;
-  readonly report: string;
-  readonly verifiedFiles: readonly string[];
-  readonly buildNotice: (info: {
-    kind: DeskQueuedUpdate["kind"];
-    summary: string;
-    report?: string;
-    blocker: string | null;
-  }) => DeskQueuedUpdate;
-}): DeskQueuedUpdate | null {
-  const { child, isSubworker, turnFailed, settledStatus, report, verifiedFiles } = params;
-  const receipt = child.lastReceipt;
-  const roleLabel = isSubworker ? "subworker" : "scout";
-  const summary = `[${roleLabel} 子代理「${child.name}」回执] ${receipt?.summary ?? settledStatus}`;
-  const waiterReport = !turnFailed ? report || summary : report ? `${summary}\n${report}` : summary;
-  if (
-    settleAwaitedSubagentWaiter(child.id, {
-      status: turnFailed ? "failed" : "completed",
-      report: clampResearchReport(waiterReport, SCOUT_REPORT_MAX_CHARS),
-      verifiedFiles,
-    })
-  ) {
-    return null;
-  }
-  const noticeReport =
-    !turnFailed && !isSubworker && report.length > 0
-      ? clampResearchReport(`[${child.name}]\n${report}`, DESK_UPDATE_REPORT_MAX_CHARS)
-      : undefined;
-  return params.buildNotice({
-    kind: turnFailed ? "worker_error" : "worker_done",
-    summary,
-    ...(noticeReport ? { report: noticeReport } : {}),
-    blocker: receipt?.blocker ?? (turnFailed ? settledStatus : null),
-  });
-}
-
 export const ScoutHandoff = Object.freeze({
   DESK_UPDATE_REPORT_MAX_CHARS,
   isReadOnlyAgentType,
@@ -572,7 +519,6 @@ export const ScoutHandoff = Object.freeze({
 const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
 const AUTH_FORK_ERROR_CODES = new Set(["depth_limit_exceeded", "capability_pack_escalation"]);
 const READONLY_AGENT_SET = new Set<AgentType>(["scout", "reviewer"]);
-const parentSettlementMutex = createKeyedAsyncMutex();
 
 function failSpawn(
   code: Extract<SpawnSubagentResult, { accepted: false }>["code"],
@@ -662,6 +608,7 @@ function buildSubagentNotice(params: {
 }
 
 export function createSubagentOperations(deps: {
+  defer(task: () => void): void;
   readonly store: SessionStore;
   readonly env: SessionEnvironment;
   readonly liveHandles: ScopedLiveHandles;
@@ -696,6 +643,64 @@ export function createSubagentOperations(deps: {
   const verifyGateCtx = { store, snapshots, env };
   const noticeCtx = { store, isClosed, drainMailbox };
   const lifecycleCtx = { store, snapshots, liveHandles, skillSessions };
+
+  const parentSettlementMutex = createKeyedAsyncMutex();
+  const awaitedSubagentWaiters = new Map<string, (outcome: AwaitedSubagentOutcome) => void>();
+
+  function settleAwaitedSubagentWaiter(
+    childThreadId: string,
+    outcome: AwaitedSubagentOutcome,
+  ): boolean {
+    const resolver = awaitedSubagentWaiters.get(childThreadId);
+    if (!resolver) return false;
+    awaitedSubagentWaiters.delete(childThreadId);
+    resolver(outcome);
+    return true;
+  }
+
+  function resolveScoutOrFailedSubagentDelivery(params: {
+    readonly child: WorkerSession;
+    readonly isSubworker: boolean;
+    readonly turnFailed: boolean;
+    readonly settledStatus: string;
+    readonly report: string;
+    readonly verifiedFiles: readonly string[];
+    readonly buildNotice: (info: {
+      kind: DeskQueuedUpdate["kind"];
+      summary: string;
+      report?: string;
+      blocker: string | null;
+    }) => DeskQueuedUpdate;
+  }): DeskQueuedUpdate | null {
+    const { child, isSubworker, turnFailed, settledStatus, report, verifiedFiles } = params;
+    const receipt = child.lastReceipt;
+    const roleLabel = isSubworker ? "subworker" : "scout";
+    const summary = `[${roleLabel} 子代理「${child.name}」回执] ${receipt?.summary ?? settledStatus}`;
+    const waiterReport = !turnFailed
+      ? report || summary
+      : report
+        ? `${summary}\n${report}`
+        : summary;
+    if (
+      settleAwaitedSubagentWaiter(child.id, {
+        status: turnFailed ? "failed" : "completed",
+        report: clampResearchReport(waiterReport, SCOUT_REPORT_MAX_CHARS),
+        verifiedFiles,
+      })
+    ) {
+      return null;
+    }
+    const noticeReport =
+      !turnFailed && !isSubworker && report.length > 0
+        ? clampResearchReport(`[${child.name}]\n${report}`, DESK_UPDATE_REPORT_MAX_CHARS)
+        : undefined;
+    return params.buildNotice({
+      kind: turnFailed ? "worker_error" : "worker_done",
+      summary,
+      ...(noticeReport ? { report: noticeReport } : {}),
+      blocker: receipt?.blocker ?? (turnFailed ? settledStatus : null),
+    });
+  }
 
   const dropChildSnapshot = (snapshotId: string): void => {
     if (snapshots) dropSnapshotSubtreeOp(snapshotCtx, snapshotId);
@@ -761,10 +766,10 @@ export function createSubagentOperations(deps: {
         awaitedSubagentWaiters.set(params.childThreadId, finish);
         effectiveSignal?.addEventListener("abort", onAbort, { once: true });
 
-        setImmediate(() =>
+        deps.defer(() =>
           runGuarded("subagent_turn", async () => {
             await spawnDelegatedTurn(params.childThreadId, params.promptText, "system");
-            setImmediate(() => {
+            deps.defer(() => {
               if (!awaitedSubagentWaiters.has(params.childThreadId)) return;
               if (isClosed()) {
                 finish({ status: "cancelled", report: "", verifiedFiles: [] });
@@ -1429,7 +1434,7 @@ export function createSubagentOperations(deps: {
         onExecEnd: params.onExecEnd,
       });
     }
-    setImmediate(() =>
+    deps.defer(() =>
       runGuarded("subagent_turn", () =>
         spawnDelegatedTurn(provisioned.childThreadId, promptText, "system"),
       ),

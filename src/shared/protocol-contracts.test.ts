@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { attentionItemSchema } from "./attention-protocol.js";
-import { createTopicBodySchema } from "./http.js";
+import { httpEndpoints } from "./http.js";
 import { workerReceiptSchema } from "./session-protocol.js";
 import { estimateTextTokens } from "./text-tokens.js";
 import { normalizeWorkspaceRelPath } from "./workspace-path.js";
@@ -141,9 +141,10 @@ describe("shared wire protocol invariants", () => {
     ).toBe("done");
 
     expect(
-      createTopicBodySchema.safeParse({ title: "旧阶段字段拒绝验证", stages: [] }).success,
+      httpEndpoints.createTopic.request.body.safeParse({ title: "旧阶段字段拒绝验证", stages: [] })
+        .success,
     ).toBe(false);
-    const zeroCfg = createTopicBodySchema.parse({ title: "零配置项目" });
+    const zeroCfg = httpEndpoints.createTopic.request.body.parse({ title: "零配置项目" });
     expect("stages" in zeroCfg).toBe(false);
   });
 });

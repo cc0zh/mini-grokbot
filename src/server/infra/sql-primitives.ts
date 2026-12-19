@@ -36,21 +36,6 @@ export function sqlEnumList(values: readonly string[]): string {
   return values.map((v) => `'${v.replaceAll("'", "''")}'`).join(", ");
 }
 
-export function hasLoneSurrogateOrNul(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 0) return true;
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = text.charCodeAt(i + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-      i += 1;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function parsePositiveIntEnv(value: string | undefined): number | undefined {
   if (!value) return undefined;
   const parsed = Number.parseInt(value.trim(), 10);

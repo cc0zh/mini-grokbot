@@ -15,28 +15,32 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    name: ci
+  diff-policy-audit:
+    name: diff-policy-audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
         with:
-          version: 10.4.1
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22.19.0
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: node scripts/audit-agents.mjs
-      - run: pnpm run typecheck
-      - name: Build and run Vitest with full formal state-space verification
-        run: node scripts/run-vitest.mjs --build --full
+      - name: Audit diff and PR body policy against origin/main
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main
 
-  ci-windows:
-    name: ci-windows
-    runs-on: windows-latest
+  ci:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: ci
+          - os: windows-latest
+            name: ci-windows
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,29 +53,10 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: node scripts/audit-agents.mjs
-      - run: pnpm run typecheck
-      - name: Fetch PR base branch
-        if: github.event_name == 'pull_request'
+      - name: Check, run full formal tests, build and audit against origin/main
         env:
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        run: git fetch --no-tags origin "+refs/heads/${env:BASE_REF}:refs/remotes/origin/${env:BASE_REF}"
-      - name: Run affected Windows tests and compiled contracts (PR)
-        if: github.event_name == 'pull_request'
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        run: |
-          node scripts/test-changed.mjs --base "origin/${env:BASE_REF}"
-          pnpm test
-      - name: Build and run full Windows verification suite (main push)
-        if: github.event_name != 'pull_request'
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: node scripts/run-vitest.mjs --build --full
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: pnpm run verify:ci
 
   desk-e2e:
     name: desk-e2e
@@ -96,33 +81,5 @@ jobs:
             fi
           done
           pnpm exec playwright-core install --with-deps chromium
-      - run: pnpm build
-      - name: Run Command Desk E2E journeys
-        run: node scripts/verify-e2e.mjs --screenshots "${{ runner.temp }}/e2e"
-
-  diff-policy-audit:
-    name: diff-policy-audit
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.4.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.19.0
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Fetch PR base branch
-        env:
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        run: git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-      - run: node scripts/audit-diff.mjs --self-test
-      - name: Audit PR diff against base branch
-        env:
-          BASE_REF: ${{ github.base_ref || 'main' }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: node scripts/audit-diff.mjs "origin/${BASE_REF}"
+      - name: Verify built assets and Command Desk journeys
+        run: pnpm run verify:e2e --screenshots "${{ runner.temp }}/e2e"

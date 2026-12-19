@@ -25,8 +25,8 @@ import type { ToolExecutionCapture } from "../session/session-types.js";
 import {
   insertCheckpoint as commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
+  reconcileWorkspaceJournalsAndStages,
   recordRewindJournal,
-  rollForwardRewindJournals,
 } from "./checkpoints.js";
 import {
   applyStagedTreeFs,
@@ -40,15 +40,12 @@ import {
   grepWorkspaceFiles,
   listWorkspaceTree,
   materializeCowSandbox,
-  resolveSandboxRoot,
   scanWorkspaceManifest,
   storeWorkspaceBlob,
   teardownSandboxDir,
 } from "./workspace-fs.js";
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 
@@ -248,7 +245,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
               workspacePath: ws,
               snapshotId: snapId,
               baseManifest: baseline,
-              env: { DESK_SANDBOX_ROOT: sandboxParent },
+              env: b === 0 ? {} : { DESK_SANDBOX_ROOT: sandboxParent },
             });
             sandboxes.push(mat.sandboxDir);
             assert.equal(
@@ -348,10 +345,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           assert.equal(child0.sandboxMode, "readonly_shared");
           assert.notEqual(b0.id, b1.id);
           assert.equal("reparentSnapshotMemoryInTx" in store, false);
-
-          const defaultSandboxRoot = resolveSandboxRoot(ws, {});
-          assert.equal(hasDotDeskSegment(defaultSandboxRoot), false);
-          rmSync(join(root, ".mgb-sandboxes"), RM_OPTS);
         } finally {
           for (const dir of sandboxes) {
             teardownSandboxDir(dir);
@@ -746,15 +739,15 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           assert.equal(readFileSync(join(ws, "src", "a.txt"), "utf8"), `promoted-a-${s.tok}`);
           assert.equal(existsSync(join(ws, "src", "c-new.txt")), false);
 
-          assert.equal(rollForwardRewindJournals(db), 1);
-          assert.equal(rollForwardRewindJournals(db), 0);
+          assert.equal(reconcileWorkspaceJournalsAndStages(db, [ws]), 1);
+          assert.equal(reconcileWorkspaceJournalsAndStages(db, [ws]), 0);
           assert.equal(readFileSync(join(ws, "src", "a.txt"), "utf8"), `crash-recovered-${s.tok}`);
           assert.equal(readFileSync(join(ws, "src", "c-new.txt"), "utf8"), `c-new-${s.tok}`);
           assert.equal(existsSync(join(ws, "extra", "new-a.txt")), false);
           assert.deepEqual(
             listStageDirs(ws),
             [],
-            "rollForwardRewindJournals must leave 0 orphan stage directories",
+            "reconcileWorkspaceJournalsAndStages must leave 0 orphan stage directories",
           );
         } finally {
           for (const dir of sandboxes) teardownSandboxDir(dir);
@@ -972,11 +965,11 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             "rewind_journal must remain after apply fail",
           );
 
-          const firstRecovery = rollForwardRewindJournals(db);
+          const firstRecovery = reconcileWorkspaceJournalsAndStages(db, [ws]);
           assert.equal(
             firstRecovery,
             0,
-            "rollForwardRewindJournals must NOT report success when FS apply still fails",
+            "reconcileWorkspaceJournalsAndStages must NOT report success when FS apply still fails",
           );
           const pendingAfterFailedRecovery = db
             .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
@@ -993,8 +986,8 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           );
 
           rmSync(failItem.targetAbs, RM_OPTS);
-          assert.equal(rollForwardRewindJournals(db), 1);
-          assert.equal(rollForwardRewindJournals(db), 0);
+          assert.equal(reconcileWorkspaceJournalsAndStages(db, [ws]), 1);
+          assert.equal(reconcileWorkspaceJournalsAndStages(db, [ws]), 0);
           const pendingAfterSuccess = db
             .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
             .get(journalId) as { cnt?: number } | undefined;
@@ -1033,7 +1026,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             },
           });
           assert.equal(
-            rollForwardRewindJournals(db),
+            reconcileWorkspaceJournalsAndStages(db, [ws]),
             0,
             "missing staged file with missing target & blob must NOT succeed",
           );

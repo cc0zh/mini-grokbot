@@ -1035,68 +1035,9 @@ export class SkillSessionManager {
     this.frozenCatalogByThread.delete(threadId);
     this.activatedGlobalDirsByThread.delete(threadId);
   }
-
-  hasThreadState(threadId: string): boolean {
-    return (
-      this.assignedSkillsByThread.has(threadId) ||
-      this.frozenCatalogByThread.has(threadId) ||
-      this.activatedGlobalDirsByThread.has(threadId)
-    );
-  }
 }
 
-export interface SkillAssignmentTracker {
-  assignSkills(threadId: string, skills: readonly string[] | undefined): readonly string[];
-  getAssignedSkills(threadId: string): readonly string[];
-  clearThread(threadId: string): void;
-  prepareControlTurn?(input: {
-    readonly threadId: string;
-    readonly workspaceRoots: readonly string[];
-  }): {
-    readonly availableSkillsXml?: string;
-    readonly loadedSkills?: readonly DiscoveredSkillMeta[];
-  };
-  prepareDataTurn?(input: {
-    readonly threadId: string;
-    readonly executionRootDir: string | null;
-    readonly topicWorkspacePath: string | null;
-    readonly explicitSkills: readonly string[] | null;
-  }): {
-    readonly skillCatalog: FrozenSkillCatalog | undefined;
-    readonly activatedGlobalSkillDirs: Set<string>;
-    readonly promptFields: {
-      readonly availableSkillsXml?: string;
-      readonly loadedSkills?: readonly DiscoveredSkillMeta[];
-      readonly activatedGlobalSkillDirs: Set<string>;
-    };
-  };
-  activateSkill?(input: {
-    readonly catalog?: FrozenSkillCatalog | undefined;
-    readonly name: string;
-    readonly resourcePath?: string | undefined;
-    readonly activatedGlobalSkillDirs?: Set<string> | undefined;
-  }): ActivateSkillResult;
-  listSessionSkills?(input: {
-    readonly plane: "control" | "data";
-    readonly workspaceRoot: string | null;
-  }): readonly PublicSkillMeta[];
-}
-
-export function createInMemorySkillAssignmentTracker(): SkillAssignmentTracker {
-  const assignedByThread = new Map<string, readonly string[]>();
-  return {
-    assignSkills(threadId, skills) {
-      const existing = assignedByThread.get(threadId);
-      if (!skills || skills.length === 0) return existing ?? [];
-      const merged = SkillPolicy.mergeSkillNames(existing, skills);
-      if (merged.length > 0) assignedByThread.set(threadId, merged);
-      return merged;
-    },
-    getAssignedSkills(threadId) {
-      return assignedByThread.get(threadId) ?? [];
-    },
-    clearThread(threadId) {
-      assignedByThread.delete(threadId);
-    },
-  };
-}
+export type SkillAssignmentTracker = Pick<
+  SkillSessionManager,
+  "assignSkills" | "getAssignedSkills" | "clearThread" | "listSessionSkills"
+>;

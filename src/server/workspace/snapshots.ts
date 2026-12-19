@@ -142,7 +142,7 @@ const snapshotRecordSchema = z.strictObject({
 });
 export type SnapshotRecord = z.infer<typeof snapshotRecordSchema>;
 
-export interface SnapshotMergeBranchInput {
+interface SnapshotMergeBranchInput {
   readonly snapshotId: string;
   readonly baseManifest?: Readonly<WorkspaceManifest>;
   readonly headManifest: Readonly<WorkspaceManifest>;
@@ -592,7 +592,7 @@ export const SnapshotMergePolicy = Object.freeze({
 /* 3. Pure Algebraic VerifyGate Evaluation                                    */
 /* -------------------------------------------------------------------------- */
 
-export interface WorkflowVerifyGateReceiptInput {
+interface WorkflowVerifyGateReceiptInput {
   readonly receiptId: string;
   readonly toolName: string;
   readonly ok: boolean;

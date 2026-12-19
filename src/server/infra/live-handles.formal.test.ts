@@ -31,6 +31,7 @@ function replay(trace: Event[]) {
       runId: String(id),
       epoch: id,
       controller,
+      steerFn: (text) => text === String(id),
       disposeTimer: () => {
         timers.delete(id);
       },
@@ -66,6 +67,9 @@ function replay(trace: Event[]) {
       handles.release("t", String(id));
     }
     assert.equal(handles.get("t")?.epoch ?? 0, expected);
+    const active = String(expected);
+    assert.equal(handles.trySteer("t", String(expected - 1), active), false);
+    assert.equal(handles.trySteer("t", active, active), Boolean(expected));
     assert.deepEqual([...timers.keys()], expected ? [expected] : []);
     assert.deepEqual(aborted, cancellations);
   }

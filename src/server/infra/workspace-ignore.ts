@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import ignore from "ignore";
 
@@ -14,14 +14,15 @@ export function isMandatoryWorkspaceIgnored(name: string): boolean {
 }
 
 /** A visible alias must never expose a reserved tree or recurse back into an ancestor. */
-export function isSafeWorkspaceLink(rootReal: string, link: string): boolean {
+export function isSafeWorkspaceLink(rawRoot: string, link: string): boolean {
   try {
+    const rootReal = realpathSync.native(rawRoot);
     const target = realpathSync.native(link);
     const rel = path.relative(rootReal, target);
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
     if (rel.split(path.sep).some(isMandatoryWorkspaceIgnored)) return false;
     let dir = path.dirname(link);
-    while (dir !== rootReal) {
+    while (realpathSync.native(dir) !== rootReal) {
       if (realpathSync.native(dir) === target) return false;
       const parent = path.dirname(dir);
       if (parent === dir) return false;
@@ -48,7 +49,8 @@ function inheritScope(scope: Scope, dir: string): Scope {
 }
 
 /** Entry paths are root-relative. Callers visit parents before children and prune ignored directories. */
-export function createWorkspaceEntryFilter(rootReal: string) {
+export function createWorkspaceEntryFilter(rawRoot: string) {
+  const rootReal = existsSync(rawRoot) ? realpathSync.native(rawRoot) : path.resolve(rawRoot);
   const scopes = new Map<string, readonly Scope[]>();
 
   function scopesFor(dir: string): readonly Scope[] {

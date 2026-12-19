@@ -4,11 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished } from "vitest";
 import { type DeskSendMessageBody, httpEndpoints as ep } from "../../shared/http.js";
-import { CommandDeskApp } from "../../web/desk-app.js";
-import { type DomHarness, mountDom } from "../../web/dom-test-fixture.js";
 import { insertCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../workspace/workspace-fs.js";
-import { serveCompletions, sseText } from "./openai-stream-fixture.js";
+import { serveCompletions } from "./completions-fixture.js";
+import { sseText } from "./openai-stream-fixture.js";
 import { createService } from "./service.js";
 
 export function createDeskFixture(
@@ -37,6 +36,7 @@ export function createDeskFixture(
   const upstream = reply ? serveCompletions((model) => sseText(reply, model)) : null;
   const svc = createService({
     dbPath: ":memory:",
+    ...(upstream && { llmFetch: upstream.llmFetch }),
     accessToken: token,
     env: {
       ...(upstream ? { ...upstream.env, OPENAI_MODEL: "desk-vision" } : { AI_MODE: "disabled" }),
@@ -57,19 +57,13 @@ export function createDeskFixture(
   const { desk, app } = svc;
   const { store, events } = desk;
   const db = store.executor.db;
-  let dom: DomHarness | undefined;
-  onTestFinished(async () => {
-    try {
-      await dom?.cleanup();
-    } finally {
-      svc.close();
-      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-    }
+  onTestFinished(() => {
+    svc.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   });
 
   const requests: { url: URL; method: string; body: unknown; status: number }[] = [];
   const sentMessages: (DeskSendMessageBody & { threadId: string })[] = [];
-  let busy = false;
   const request: typeof fetch = async (input, init) => {
     const url = new URL(
       typeof input === "string" || input instanceof URL ? input : input.url,
@@ -80,10 +74,6 @@ export function createDeskFixture(
     if (method === "POST" && url.pathname.endsWith("/messages")) {
       const threadId = decodeURIComponent(url.pathname.split("/").at(-2) ?? "");
       sentMessages.push({ threadId, ...ep.deskSendMessage.request.body.parse(body) });
-      if (busy) {
-        busy = false;
-        return Response.json({ error: { code: "thread_busy" } }, { status: 409 });
-      }
     }
     const response = await app.request(url.href, init);
     requests.push({ url, method, body, status: response.status });
@@ -106,16 +96,6 @@ export function createDeskFixture(
     posted,
     get actions() {
       return posted(ep.deskAction.path);
-    },
-    rejectNextSendAsBusy() {
-      busy = true;
-    },
-    async mount(initialNav?: Record<string, unknown>) {
-      dom = await mountDom(
-        <CommandDeskApp request={request} credential={token} />,
-        initialNav ? { initialNav } : {},
-      );
-      return dom;
     },
     seedTopic(title = "核心重构") {
       return desk.createTopic({

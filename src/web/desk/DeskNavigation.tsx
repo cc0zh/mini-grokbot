@@ -5,7 +5,6 @@ import type { AgentType } from "../../shared/agent-primitives.js";
 import type { DeskWorkerSummary, WorkerState } from "../../shared/session-protocol.js";
 import type { SidebarTopicEntry } from "../stores/desk-projection.js";
 import {
-  markDeskRender,
   useDeskStores,
   useFeedbackSlice,
   useInspectorSlice,
@@ -176,7 +175,6 @@ function ProjectSection({
 }
 
 export const SidebarNav = memo(function SidebarNav() {
-  markDeskRender("SidebarNav");
   const stores = useDeskStores();
   const activeThreadId = useSessionSlice((s) => s.activeThreadId);
   const selectedTopicId = useSessionSlice((s) => s.effectiveTopicId);

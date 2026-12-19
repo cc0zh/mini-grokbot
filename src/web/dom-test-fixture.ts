@@ -84,12 +84,23 @@ export async function mountDom(
   const doc = document;
   const deviceSettings = (win as HappyDomWindowHost).happyDOM?.settings.device;
   const prevColorScheme = deviceSettings?.prefersColorScheme ?? "light";
-  const prevActEnv = globals.IS_REACT_ACT_ENVIRONMENT;
-  const prevCreateImageBitmap = globals.createImageBitmap;
-  const prevClipboardWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
-  const prevGetContext = HTMLCanvasElement.prototype.getContext;
-  const prevToBlob = HTMLCanvasElement.prototype.toBlob;
-
+  const originalClipboardWrite = navigator.clipboard.writeText;
+  const restore = (target: object, key: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    return () => {
+      if (descriptor) Object.defineProperty(target, key, descriptor);
+      else Reflect.deleteProperty(target, key);
+    };
+  };
+  const restoreWindow = [
+    restore(globals, "IS_REACT_ACT_ENVIRONMENT"),
+    restore(globals, "createImageBitmap"),
+    restore(win, "innerWidth"),
+    restore(win, "innerHeight"),
+    restore(navigator.clipboard, "writeText"),
+    restore(HTMLCanvasElement.prototype, "getContext"),
+    restore(HTMLCanvasElement.prototype, "toBlob"),
+  ];
   globals.IS_REACT_ACT_ENVIRONMENT = true;
   Object.defineProperty(win, "innerWidth", { value: 1280, configurable: true, writable: true });
   Object.defineProperty(win, "innerHeight", { value: 800, configurable: true, writable: true });
@@ -108,7 +119,7 @@ export async function mountDom(
   const clipboardWrites: string[] = [];
   navigator.clipboard.writeText = async (txt: string) => {
     clipboardWrites.push(txt);
-    await prevClipboardWriteText(txt);
+    await originalClipboardWrite.call(navigator.clipboard, txt);
   };
 
   globals.createImageBitmap = async (file: Blob) => {
@@ -134,16 +145,44 @@ export async function mountDom(
   const flush = async (rounds = 3) => {
     await act(async () => {
       for (let i = 0; i < rounds; i += 1) {
-        await Promise.resolve();
-        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+        await new Promise<void>((resolve) => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = () => {
+            channel.port1.close();
+            channel.port2.close();
+            resolve();
+          };
+          channel.port2.postMessage(null);
+        });
       }
     });
   };
 
-  await act(async () => {
-    root.render(element);
-  });
-  await flush(2);
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      win.getSelection()?.removeAllRanges();
+      await act(async () => root.unmount());
+    } finally {
+      container.remove();
+      doc.documentElement.removeAttribute("data-theme");
+      doc.documentElement.className = "";
+      win.sessionStorage.clear();
+      win.localStorage.clear();
+      if (deviceSettings) deviceSettings.prefersColorScheme = prevColorScheme;
+      for (const undo of restoreWindow) undo();
+    }
+  };
+
+  try {
+    await act(async () => root.render(element));
+    await flush(2);
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 
   const resolveEl = (target: Element | string): DomControlElement => {
     if (typeof target !== "string") return target as DomControlElement;
@@ -157,7 +196,6 @@ export async function mountDom(
   const resolveTarget = (target: EventTarget | string): EventTarget =>
     typeof target === "string" ? resolveEl(target) : target;
 
-  let cleaned = false;
   return {
     doc,
     win,
@@ -335,28 +373,6 @@ export async function mountDom(
       await flush(1);
     },
     flush,
-    cleanup: async () => {
-      if (cleaned) return;
-      cleaned = true;
-      win.getSelection()?.removeAllRanges();
-      await act(async () => {
-        root.unmount();
-      });
-      container.remove();
-      doc.documentElement.removeAttribute("data-theme");
-      doc.documentElement.className = "";
-      win.sessionStorage.clear();
-      win.localStorage.clear();
-      if (deviceSettings) {
-        deviceSettings.prefersColorScheme = prevColorScheme;
-      }
-      navigator.clipboard.writeText = prevClipboardWriteText;
-      HTMLCanvasElement.prototype.getContext = prevGetContext;
-      HTMLCanvasElement.prototype.toBlob = prevToBlob;
-      if (prevCreateImageBitmap === undefined) delete globals.createImageBitmap;
-      else globals.createImageBitmap = prevCreateImageBitmap;
-      if (prevActEnv === undefined) delete globals.IS_REACT_ACT_ENVIRONMENT;
-      else globals.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
-    },
+    cleanup,
   };
 }

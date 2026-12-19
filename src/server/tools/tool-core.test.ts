@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TOOL_OUTPUT_MAX_BYTES, TOOL_OUTPUT_MAX_LINES } from "../infra/exec-argv.js";
 import { utf8ByteLength } from "../infra/prompt-xml.js";
-import { createToolPolicyRegistryView, truncateToolOutputText } from "./tool-core.js";
+import { truncateToolOutputText } from "./tool-core.js";
 
 const utf8Encoder = new TextEncoder();
 const byteLen = (s: string): number => utf8Encoder.encode(s).length;
@@ -60,38 +60,5 @@ describe("server/tools/tool-core invariants", () => {
     for (const sample of ["", "ascii", "中文🚀𐍈", "lone-\ud800-\udfff-end\ud800"]) {
       expect(utf8ByteLength(sample)).toBe(byteLen(sample));
     }
-  });
-
-  it("derives frozen control/worker tool sets via createToolPolicyRegistryView", () => {
-    const view = createToolPolicyRegistryView([
-      {
-        id: "dispatch_worker",
-        label: "派发",
-        progressPhrase: "派发",
-        risk: "control",
-        controlPlaneGroup: "control",
-      },
-      {
-        id: "memory_search",
-        label: "检索",
-        progressPhrase: "检索",
-        risk: "read",
-        controlPlaneGroup: "shared",
-        capabilityPack: "topic_memory",
-      },
-      {
-        id: "ask",
-        label: "提问",
-        progressPhrase: "提问",
-        risk: "control",
-        workerBuiltIn: true,
-        maxCallerDepth: 1,
-      },
-    ]);
-    expect([...view.secretaryControlToolIds]).toEqual(["dispatch_worker"]);
-    expect([...view.secretaryToolIds]).toEqual(["dispatch_worker", "memory_search"]);
-    expect([...view.workerToolIds]).toEqual(["memory_search", "ask"]);
-    expect(view.isAllowedAtDepth("ask", 1)).toBe(true);
-    expect(view.isAllowedAtDepth("ask", 2)).toBe(false);
   });
 });

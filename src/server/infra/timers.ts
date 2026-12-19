@@ -21,7 +21,7 @@ export function startUnrefTimer(callback: () => void, delayMs: number): UnrefTim
   };
 }
 
-export function startUnrefInterval(callback: () => void, intervalMs: number): UnrefTimer {
+function startUnrefInterval(callback: () => void, intervalMs: number): UnrefTimer {
   const handle = globalThis.setInterval(callback, intervalMs);
   unrefHandle(handle);
   return {
@@ -30,6 +30,43 @@ export function startUnrefInterval(callback: () => void, intervalMs: number): Un
     },
   };
 }
+
+/** Deadlines use monotonic time. Persisted timestamps use the wall clock. */
+export interface Clock {
+  nowMs(): number;
+  nowPerfMs(): number;
+  timer(callback: () => void, delayMs: number): UnrefTimer;
+  interval(callback: () => void, intervalMs: number): UnrefTimer;
+  /** Resolves false if the caller cancels before the delay expires. */
+  sleep(ms: number, signal: AbortSignal): Promise<boolean>;
+}
+
+export function createClock(source: Omit<Clock, "sleep">): Clock {
+  return {
+    ...source,
+    sleep(ms, signal) {
+      if (signal.aborted || ms <= 0) return Promise.resolve(!signal.aborted);
+      return new Promise<boolean>((resolve) => {
+        const abort = () => {
+          timer.clear();
+          resolve(false);
+        };
+        const timer = source.timer(() => {
+          signal.removeEventListener("abort", abort);
+          resolve(true);
+        }, ms);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+    },
+  };
+}
+
+export const systemClock = createClock({
+  nowMs: Date.now,
+  nowPerfMs: () => performance.now(),
+  timer: startUnrefTimer,
+  interval: startUnrefInterval,
+});
 
 interface KeyedAsyncMutex {
   withLock<T>(key: string, fn: () => Promise<T>): Promise<T>;

@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "vitest";
-import {
-  CAPABILITY_PACK_IDS,
-  type CapabilityPackId,
-  type SnapshotSandboxMode,
-} from "../../shared/agent-primitives.js";
+import { CAPABILITY_PACK_IDS, type CapabilityPackId } from "../../shared/agent-primitives.js";
 import { MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import {
@@ -13,84 +9,13 @@ import {
   type WorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../infra/workspace-manifest.js";
-import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "../tools/tool-core.js";
-import { createToolGate, RoleToolPolicy } from "../tools/tool-gate.js";
-import { type SnapshotMergeBranchInput, SnapshotMergePolicy } from "./snapshots.js";
+import { SnapshotMergePolicy } from "./snapshots.js";
 
-const SYNTHETIC_POLICY_VIEW = createToolPolicyRegistryView([
-  {
-    id: "read_project_file",
-    label: "read",
-    progressPhrase: "read",
-    risk: "read",
-    capabilityPack: "project_fs",
-    fileAccess: "read",
-  },
-  {
-    id: "write_project_file",
-    label: "write",
-    progressPhrase: "write",
-    risk: "write",
-    capabilityPack: "project_fs",
-    fileAccess: "write",
-  },
-  {
-    id: "run_project_script",
-    label: "exec",
-    progressPhrase: "exec",
-    risk: "write",
-    capabilityPack: "project_exec",
-    scriptExecution: true,
-  },
-  {
-    id: "memory_read",
-    label: "mem_read",
-    progressPhrase: "mem_read",
-    risk: "read",
-    capabilityPack: "topic_memory",
-  },
-  {
-    id: "memory_rule_write",
-    label: "mem_write",
-    progressPhrase: "mem_write",
-    risk: "write",
-    capabilityPack: "topic_memory",
-  },
-  {
-    id: "web_search",
-    label: "web",
-    progressPhrase: "web",
-    risk: "read",
-    capabilityPack: "web_search_fetch",
-  },
-  {
-    id: "ask",
-    label: "ask",
-    progressPhrase: "ask",
-    risk: "control",
-    workerBuiltIn: true,
-    maxCallerDepth: 1,
-  },
-  {
-    id: "spawn_subagent",
-    label: "spawn",
-    progressPhrase: "spawn",
-    risk: "control",
-    workerBuiltIn: true,
-    maxCallerDepth: 1,
-  },
-  {
-    id: "activate_skill",
-    label: "skill",
-    progressPhrase: "skill",
-    risk: "read",
-    workerBuiltIn: true,
-  },
-]);
+type SnapshotMergeBranchInput = Parameters<
+  typeof SnapshotMergePolicy.evaluateDisjointMerge
+>[0]["branches"][number];
 
-const IS_FORMAL_FULL =
-  process.env.FORMAL_FULL === "1" ||
-  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
+const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
 function makeManifestEntry(content: string, mtimeMs = 1_700_000_000_000): WorkspaceManifestEntry {
   const bytes = new TextEncoder().encode(content);
@@ -160,8 +85,6 @@ interface AttenuationSample {
   readonly childDepth: number;
   readonly parentPacks: CapabilityPackId[];
   readonly requestedPacks: CapabilityPackId[] | undefined;
-  readonly sandboxMode: SnapshotSandboxMode;
-  readonly evalDepth: number;
   readonly parentIndices: number[];
   readonly dropIdx: number;
 }
@@ -412,9 +335,9 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
     );
   });
 
-  it("i4-monotonic-attenuation-and-readonly-blocking", async () => {
+  it("i4-child-capability-attenuation-and-cascading-drop", async () => {
     await runProperty(
-      "i4-monotonic-attenuation-and-readonly-blocking",
+      "i4-child-capability-attenuation-and-cascading-drop",
       IS_FORMAL_FULL ? 48 : 16,
       (rng, idx) => {
         const parentDepth = idx % 4;
@@ -422,8 +345,6 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
         const parentPacks = pickRandomSubset(rng, [...CAPABILITY_PACK_IDS]);
         const requestedPacks =
           rng() < 0.2 ? undefined : pickRandomSubset(rng, [...CAPABILITY_PACK_IDS]);
-        const sandboxMode: SnapshotSandboxMode = rng() < 0.5 ? "readonly_shared" : "cow_isolated";
-        const evalDepth = idx % 3;
         const nodeCount = 5 + Math.floor(rng() * 6);
         const parentIndices: number[] = [];
         for (let i = 0; i < nodeCount; i += 1) {
@@ -436,8 +357,6 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
           childDepth,
           parentPacks,
           requestedPacks,
-          sandboxMode,
-          evalDepth,
           parentIndices,
           dropIdx,
         };
@@ -469,83 +388,6 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
           assert.equal(capCheck.ok, true);
           for (const p of capCheck.allowedPacks) {
             assert.equal(parentSet.has(p), true);
-          }
-        }
-
-        const topicId = `topic-i4-${s.idx}`;
-        const registry = createTopicCapabilityRegistry(
-          () => [...CAPABILITY_PACK_IDS],
-          SYNTHETIC_POLICY_VIEW,
-        );
-        const allowedPackList = s.parentPacks;
-        const allowedPackSet = new Set(allowedPackList);
-        const opts = {
-          callerDepth: s.evalDepth,
-          allowedPacks: allowedPackList,
-          sandboxMode: s.sandboxMode,
-        };
-
-        const resolvedTools = registry.resolveAllowedWorkerTools(topicId, opts);
-        const resolvedSet = new Set(resolvedTools);
-        assert.equal(resolvedSet.size, resolvedTools.length);
-
-        const gate = createToolGate({
-          runId: `run-i4-${s.idx}`,
-          threadId: `worker-i4-${s.idx}`,
-          sessionKind: "coworker",
-          topicId,
-          capabilityRegistry: registry,
-          sandboxMode: s.sandboxMode,
-          callerDepth: s.evalDepth,
-          allowedPacks: allowedPackList,
-        });
-
-        for (const toolId of SYNTHETIC_POLICY_VIEW.workerToolIds) {
-          const meta = SYNTHETIC_POLICY_VIEW.get(toolId);
-          assert(meta);
-          const depthOk = SYNTHETIC_POLICY_VIEW.isAllowedAtDepth(toolId, s.evalDepth);
-          const packOk =
-            meta.capabilityPack === undefined || allowedPackSet.has(meta.capabilityPack);
-          const writeBlocked = s.sandboxMode === "readonly_shared" && meta.risk === "write";
-          const expectedAllowed = depthOk && packOk && !writeBlocked;
-
-          assert.equal(
-            resolvedSet.has(toolId),
-            expectedAllowed,
-            `tool ${toolId} advertising mismatch at depth=${s.evalDepth} mode=${s.sandboxMode}`,
-          );
-
-          const policyRes = RoleToolPolicy.evaluate({
-            sessionKind: "coworker",
-            toolName: toolId,
-            args: { topicId },
-            actorTopicId: topicId,
-            capabilityRegistry: registry,
-            sandboxMode: s.sandboxMode,
-            callerDepth: s.evalDepth,
-            allowedPacks: allowedPackList,
-          });
-          assert.equal(policyRes.allowed, expectedAllowed);
-          if (!policyRes.allowed) {
-            if (!packOk) {
-              assert.equal(policyRes.code, "capability_not_mounted");
-            } else if (!depthOk) {
-              assert.equal(policyRes.code, "caller_depth_forbidden");
-            } else if (writeBlocked) {
-              assert.equal(policyRes.code, "readonly_sandbox_write_forbidden");
-            }
-          }
-
-          const gateRes = gate.evaluate(toolId, meta.risk, { topicId });
-          assert.equal(gateRes.allowed, expectedAllowed);
-        }
-
-        if (s.evalDepth === 2) {
-          for (const toolId of SYNTHETIC_POLICY_VIEW.workerToolIds) {
-            const entry = SYNTHETIC_POLICY_VIEW.get(toolId);
-            if (entry?.maxCallerDepth !== undefined && entry.maxCallerDepth < 2) {
-              assert.equal(resolvedSet.has(toolId), false);
-            }
           }
         }
 

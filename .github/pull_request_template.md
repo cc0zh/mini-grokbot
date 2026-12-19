@@ -11,9 +11,9 @@
 ## 机器红绿灯门禁
 
 - [ ] `pnpm run check`（`lint` + `audit:agents` + `typecheck`）
-- [ ] `pnpm run verify:ci`（含生产构建、编译产物契约及全状态空间验证）
+- [ ] `pnpm run verify:ci`（含静态检查、全状态空间验证、生产构建及差异审计）
 - [ ] `pnpm run audit:diff`（`node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main`）
-- [ ] `pnpm run verify:e2e`（Playwright E2E：无 UI/交互改动填 N/A，有改动勾选并附截图）
+- [ ] `pnpm run verify:e2e`（构建后校验静态产物、鉴权缓存头及 Chromium 主链路，界面改动附截图）
 
 ## 架构红线、取舍与边界
 
