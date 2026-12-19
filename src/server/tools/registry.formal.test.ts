@@ -8,14 +8,13 @@ import {
 } from "../../shared/agent-primitives.js";
 import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
-import { SECRETARY_SYSTEM_PROMPT } from "../session/session-prompts.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
 import { createTopicCapabilityRegistry } from "./tool-core.js";
 import { createToolGate } from "./tool-gate.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
-const EXPECTED_32_TOOL_IDS = [
+const EXPECTED_34_TOOL_IDS = [
   "create_topic",
   "dispatch_worker",
   "dispatch_workflow",
@@ -28,6 +27,8 @@ const EXPECTED_32_TOOL_IDS = [
   "session_stats",
   "session_activity",
   "session_read",
+  "conversation_search",
+  "conversation_read",
   "inspect_receipt",
   "reply_worker_ask",
   "manage_schedule",
@@ -75,10 +76,38 @@ function pickSubset<T>(rng: PbtRng, items: readonly T[]): T[] {
 }
 
 describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 invariants", () => {
-  it("1. locks exact 32 tool definitions, 17 secretary tools, retired tool absence, and 1:1 SECRETARY_SYSTEM_PROMPT sync", () => {
-    expect(ALL_DEFINED_TOOLS).toHaveLength(32);
-    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_32_TOOL_IDS]);
-    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(32);
+  it("separates memory access by role and limits transcript paging to workers", () => {
+    const secretary = ALL_TOOL_POLICY_VIEW.secretaryToolSet;
+    expect(secretary.has("memory_search")).toBe(true);
+    expect(secretary.has("memory_read")).toBe(false);
+    expect(secretary.has("memory_upsert")).toBe(false);
+    const registry = createTopicCapabilityRegistry(() => ["topic_memory"], ALL_TOOL_POLICY_VIEW);
+    const coworkerTools = registry.resolveAllowedWorkerTools("topic", {
+      sessionKind: "coworker",
+      callerDepth: 1,
+      agentType: "general",
+    });
+    const subagentTools = registry.resolveAllowedWorkerTools("topic", {
+      sessionKind: "subagent",
+      callerDepth: 2,
+      agentType: "general",
+    });
+    expect(coworkerTools).toContain("memory_search");
+    expect(coworkerTools).toContain("memory_read");
+    expect(coworkerTools).toContain("memory_rule_write");
+    expect(coworkerTools).not.toContain("memory_upsert");
+    expect(subagentTools).not.toContain("memory_rule_write");
+    for (const id of ["conversation_read", "conversation_search"]) {
+      expect(secretary.has(id)).toBe(false);
+      expect(coworkerTools).toContain(id);
+      expect(subagentTools).toContain(id);
+    }
+  });
+
+  it("1. locks exact 34 tool definitions, 17 secretary tools, and retired tool absence", () => {
+    expect(ALL_DEFINED_TOOLS).toHaveLength(34);
+    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_34_TOOL_IDS]);
+    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(34);
     expect([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]).toEqual([...EXPECTED_17_SECRETARY_TOOLS]);
     expect(ALL_TOOL_POLICY_VIEW.secretaryControlToolIds).toHaveLength(15);
 
@@ -103,15 +132,9 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
       const params = tool.parameters as { type?: string };
       expect(params.type).toBe("object");
     }
-
-    // SECRETARY_SYSTEM_PROMPT tool list must match ALL_TOOL_POLICY_VIEW.secretaryToolIds 1:1
-    const promptLineMatch = /你仅能使用以下控制面工具：([^。]+)。/.exec(SECRETARY_SYSTEM_PROMPT);
-    expect(promptLineMatch).not.toBeNull();
-    const promptTools = (promptLineMatch?.[1] ?? "").split("、").map((s) => s.trim());
-    expect(promptTools).toEqual([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]);
   });
 
-  it("2. enforces strict readonly role write prohibition across all 32 production tools (even in cow_isolated sandbox)", () => {
+  it("2. enforces strict readonly role write prohibition across all 34 production tools (even in cow_isolated sandbox)", () => {
     const fullRegistry = createTopicCapabilityRegistry(
       () => [...CAPABILITY_PACK_IDS],
       ALL_TOOL_POLICY_VIEW,

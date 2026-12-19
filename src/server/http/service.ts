@@ -28,6 +28,7 @@ import {
   type ScheduleProbeFn,
 } from "../schedule/schedule-probes.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
+import { SessionCompaction } from "../session/session-compaction.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
 import { sessionEnvironment } from "../session/session-policies.js";
 import { SkillSessionManager } from "../session/session-skills.js";
@@ -141,6 +142,7 @@ export function createService(opts: CreateServiceOptions) {
     );
     const attachments = createAttachmentCasStore({ dbPath, env });
     const turnDriver = createAgentTurnDriver({
+      compaction: new SessionCompaction(store, emitUpdate, opts.clock),
       clock: opts.clock,
       llmFetch: opts.llmFetch,
       retryRandom: opts.retryRandom,
@@ -199,12 +201,14 @@ export function createService(opts: CreateServiceOptions) {
     if (env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") scheduleRunner.start();
     if (env.DESK_DISABLE_MEMORY_COMPACTION !== "1") memoryCompactor.start();
 
-    const actionHandlers: { [K in DeskActionName]: (act: DeskActionOf<K>) => ActionReply } = {
+    const actionHandlers: {
+      [K in DeskActionName]: (act: DeskActionOf<K>) => ActionReply | Promise<ActionReply>;
+    } = {
       resolve_attention: ({ action: _, ...input }) => toReply(desk.resolveAttentionItem(input)),
       stop_worker: (act) =>
         workerReply(desk.stopWorker({ workerId: act.workerId, allowPreemptHuman: true })),
       dismiss_coworker: ({ action: _, ...input }) => workerReply(desk.dismissCoworker(input)),
-      handoff_session: ({ action: _, ...input }) => toReply(desk.handoffSession(input)),
+      handoff_session: async ({ action: _, ...input }) => toReply(await desk.handoffSession(input)),
       update_task_meta: ({ action: _, taskId, ...patch }) =>
         toReply(desk.updateTaskMeta({ taskId, patch })),
       rewind_checkpoint: ({ action: _, checkpointId, ...rewindOpts }) =>
@@ -345,7 +349,9 @@ export function createService(opts: CreateServiceOptions) {
       if (!body.ok)
         return c.json(ep.deskAction.json[400].parse(errPayload("invalid_request")), 400);
       const act = body.data;
-      const reply = (actionHandlers[act.action] as (input: typeof act) => ActionReply)(act);
+      const reply = await (
+        actionHandlers[act.action] as (input: typeof act) => ActionReply | Promise<ActionReply>
+      )(act);
       return reply.status === 200
         ? c.json(deskActions[act.action].responseSchema.parse(reply.body), 200)
         : c.json(ep.deskAction.json[reply.status].parse(reply.body), reply.status);

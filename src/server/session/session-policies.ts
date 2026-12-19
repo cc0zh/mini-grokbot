@@ -10,6 +10,7 @@ import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
 import { classifyLlmError } from "../infra/llm-stream-retry.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
+import { resolveCompactionBudget } from "./context-footprint.js";
 import {
   type ApprovalDispatchPayload,
   type AttentionPayloadMap,
@@ -109,12 +110,11 @@ export const RewindPolicy = Object.freeze({
 /* 2. CompactionPolicy                                                        */
 /* -------------------------------------------------------------------------- */
 
-const OUTPUT_RESERVE_TOKENS = 4096;
+const OUTPUT_RESERVE_TOKENS = resolveCompactionBudget().outputReserveTokens;
 const PROMPT_SAFETY_MARGIN_TOKENS = 128;
 const HISTORY_CHUNK_SIZE = 8;
-const DEFAULT_SESSION_ROLL_TOKENS = 120_000;
+const DEFAULT_SESSION_ROLL_TOKENS = resolveCompactionBudget().softLine;
 const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
-const SMALL_WINDOW_ROLL_RATIO = 0.8;
 const MESSAGE_FRAMING_OVERHEAD_TOKENS = 6;
 
 function estimateMessageTokens(input: string | { text: string } | { content: string }): number {
@@ -145,7 +145,8 @@ function computeHistoryBudgetTokens(input: {
   if (input.overrideTokens !== undefined) {
     return Math.max(0, input.overrideTokens);
   }
-  const reserve = input.outputReserveTokens ?? OUTPUT_RESERVE_TOKENS;
+  const reserve =
+    input.outputReserveTokens ?? resolveCompactionBudget(input.contextWindow).outputReserveTokens;
   const margin = input.safetyMarginTokens ?? PROMPT_SAFETY_MARGIN_TOKENS;
   return Math.max(0, input.contextWindow - reserve - input.baseOverheadTokens - margin);
 }
@@ -182,16 +183,7 @@ function resolveEffectiveRollThreshold(input: {
   if (input.configuredThreshold !== undefined && input.configuredThreshold > 0) {
     return Math.trunc(input.configuredThreshold);
   }
-  if (input.contextWindow !== undefined && input.contextWindow > 0) {
-    return Math.max(
-      1,
-      Math.min(
-        DEFAULT_SESSION_ROLL_TOKENS,
-        Math.floor(input.contextWindow * SMALL_WINDOW_ROLL_RATIO),
-      ),
-    );
-  }
-  return DEFAULT_SESSION_ROLL_TOKENS;
+  return resolveCompactionBudget(input.contextWindow).softLine;
 }
 
 function selectHandoffCutIndex(input: {
@@ -277,19 +269,18 @@ function shouldRollHandoff(input: {
 }): boolean {
   if (input.force || input.contextOverflow) return true;
   const threshold = input.thresholdTokens ?? DEFAULT_SESSION_ROLL_TOKENS;
-  return input.estimatedTokens >= threshold;
+  return input.estimatedTokens > threshold;
 }
 
 function resolveSessionRollThreshold(
   env: Readonly<Record<string, string | undefined>>,
   contextWindow?: number,
 ): number {
-  const configuredThreshold = parsePositiveIntEnv(env.SESSION_ROLL_TOKENS);
-  const effectiveWindow = contextWindow ?? parsePositiveIntEnv(env.OPENAI_CONTEXT_WINDOW);
-  return resolveEffectiveRollThreshold({
-    configuredThreshold,
-    contextWindow: effectiveWindow,
-  });
+  return resolveCompactionBudget(
+    contextWindow ?? parsePositiveIntEnv(env.OPENAI_CONTEXT_WINDOW),
+    parsePositiveIntEnv(env.OPENAI_MAX_TOKENS),
+    env,
+  ).softLine;
 }
 
 export const CompactionPolicy = Object.freeze({
@@ -298,7 +289,6 @@ export const CompactionPolicy = Object.freeze({
   HISTORY_CHUNK_SIZE,
   DEFAULT_SESSION_ROLL_TOKENS,
   DEFAULT_KEEP_RECENT_TOKENS,
-  SMALL_WINDOW_ROLL_RATIO,
   estimateMessageTokens,
   estimateMessagesTokens,
   computeHistoryBudgetTokens,

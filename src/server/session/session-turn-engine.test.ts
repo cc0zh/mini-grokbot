@@ -136,6 +136,8 @@ it.each(["budget", "overflow", "twice"])(
     const rejected: unknown[] = [];
     const fx = await createTurnProject(
       modelTransport(({ secretary, user, results, messages }) => {
+        if (user.includes("<context-compaction>"))
+          return sseText(JSON.stringify({ summary: "继续 #1", ledger_delta: [] }));
         if (secretary) {
           const callback = user.includes("<desk-updates");
           if (results.length) {

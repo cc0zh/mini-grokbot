@@ -417,7 +417,8 @@ function applySingleWorkerRewindCut(input: {
     checkpointCreatedAt: cp.createdAt,
   });
   if (rewindPlan.clearHandoffPastCut) ctx.store.sessions.clearHandoffBoundary(cut.threadId);
-  if (rewindPlan.bounceTaskMeta && ctx.store.tasks.get(cut.threadId)) {
+  if (rewindPlan.bounceTaskMeta) {
+    if (!ctx.store.tasks.get(cut.threadId)) ctx.store.tasks.ensure({ taskId: cut.threadId });
     const noteText = formatRewindBounceNote(
       note,
       excludedCount,

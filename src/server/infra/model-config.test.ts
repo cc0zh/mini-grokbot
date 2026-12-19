@@ -131,13 +131,29 @@ describe("model-config live validation & credential redaction", () => {
         OPENAI_MODEL: "explicit-model",
       });
       expect(explicitWins.modelId).toBe("explicit-model");
-      writeFileSync(envFile, 'export OPENAI_MODEL="hot#reload" # changed\n');
+      writeFileSync(
+        envFile,
+        [
+          'export OPENAI_MODEL="hot#reload" # changed',
+          'OPENAI_BACKGROUND_MODEL="summarizer"',
+          "OPENAI_REASONING_EFFORT=high",
+          "OPENAI_BACKGROUND_REASONING_EFFORT=low",
+          "OPENAI_INPUT_LIMIT=68000",
+          "SESSION_ROLL_TOKENS=45000",
+        ].join("\n"),
+      );
       const { OPENAI_MODEL: _model, ...withoutModel } = valid;
       const hot = await resolveModelConfig(
         { ...withoutModel, DESK_ENV_FILE: path.join(dir, "unused") },
         { envFilePath: envFile },
       );
       expect(hot.modelId).toBe("hot#reload");
+      expect(hot).toMatchObject({
+        backgroundModelId: "summarizer",
+        reasoningEffort: "high",
+        backgroundReasoningEffort: "low",
+        compaction: { OPENAI_INPUT_LIMIT: "68000", SESSION_ROLL_TOKENS: "45000" },
+      });
       writeFileSync(envFile, "\uFEFFOPENAI_MODEL=invalid");
       await expect(resolveModelConfig(valid, { envFilePath: envFile })).rejects.toThrow(
         /UTF-8 BOM/,

@@ -11,10 +11,8 @@ import {
   sseText,
   sseToolCall,
 } from "../http/openai-stream-fixture.js";
-import { createTurnProject } from "../http/turn-service-fixture.js";
+import { createMaintenanceDriver, createTurnProject } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { createAgentTurnDriver } from "../session/session-driver.js";
-import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { getMemoryStore, MemoryTextGuard } from "./memory.js";
 import { createMemoryCompactionRunner } from "./memory-compaction.js";
 
@@ -90,12 +88,7 @@ async function setup(automatic = false) {
 async function manual() {
   const scenario = await setup();
   const { store, events, desk, env, clock, llmFetch, topicId } = scenario;
-  const driver = createAgentTurnDriver({
-    env,
-    clock,
-    llmFetch,
-    capabilityRegistry: createTopicCapabilityRegistry(() => []),
-  });
+  const driver = createMaintenanceDriver(env, clock, llmFetch);
   const compactor = createMemoryCompactionRunner(
     {
       store,

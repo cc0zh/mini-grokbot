@@ -244,7 +244,6 @@ type SessionTurnEngineDeps = {
   ): ReturnType<typeof admitHumanMessage>;
   readTraceMemories(): readonly MemoryItem[];
   onSyncMemoryMirror(scope: "global" | "topic", topicId: string | null): void;
-  onRollCompaction(threadId: string, epoch: number, forceOverflow?: boolean): void;
   isClosed(): boolean;
   runGuarded(label: string, fn: () => Promise<unknown>): void;
   onTurnSettled(threadId: string, status: string): Promise<void> | void;
@@ -966,7 +965,10 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
     if (!isClosed()) deps.runGuarded(label, task);
   };
 
-  function interpretEffects(effects: readonly KernelEffect[]): void {
+  function interpretEffects(
+    effects: readonly KernelEffect[],
+    afterTurn?: AgentTurnExecutionResult["afterTurn"],
+  ): void {
     if (isClosed()) return;
     for (const effect of effects) {
       if (isClosed()) return;
@@ -992,7 +994,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
           break;
         }
         case "roll_compaction": {
-          deps.onRollCompaction(effect.threadId, effect.epoch, effect.forceOverflow);
+          afterTurn?.(effect.epoch);
           break;
         }
       }
@@ -1046,6 +1048,8 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
       monitor.watchdog.setIdle("idle_model");
 
       const execResult = await driver.executeTurn({
+        runEpoch: turn.epoch,
+        inputMessageId: turn.inputMessageId ?? null,
         runId: turn.runId,
         threadId: turn.threadId,
         trustLevel: turn.ownerKind === "human" ? "human" : "delegated",
@@ -1140,16 +1144,20 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
         return;
       }
 
-      const committed = commitFencedTurnCompletion(store, interpretEffects, {
-        turn,
-        roleSpec,
-        prepared,
-        translated,
-        thinkingText: execResult.thinkingText ?? null,
-        blockedToolAttempts: execResult.blockedToolAttempts,
-        toolExecutions: execResult.toolExecutions,
-        usage: execResult.usage,
-      });
+      const committed = commitFencedTurnCompletion(
+        store,
+        (effects) => interpretEffects(effects, execResult.afterTurn),
+        {
+          turn,
+          roleSpec,
+          prepared,
+          translated,
+          thinkingText: execResult.thinkingText ?? null,
+          blockedToolAttempts: execResult.blockedToolAttempts,
+          toolExecutions: execResult.toolExecutions,
+          usage: execResult.usage,
+        },
+      );
       settled = committed.committed;
       traceSession.finalizeSuccess({
         execResult,
@@ -1199,6 +1207,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
         store.updateWorkerState(targetThreadId, "running");
         store.tasks.touchHeartbeat(targetThreadId);
       }
+      store.sessions.commitReadyAtTurnStart(targetThreadId, nextHuman.text);
       const fence = store.mailbox.bumpAndMintFence(targetThreadId);
       const started = store.startRun({
         threadId: targetThreadId,
@@ -1251,11 +1260,13 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
         }
       }
       const updates = claimed.map((n) => n.update);
+      const noticeText = formatDeskUpdatesEnvelope(updates);
+      store.sessions.commitReadyAtTurnStart(claimTarget, noticeText);
       const fence = store.mailbox.bumpAndMintFence(claimTarget);
       const started = store.startRun({
         threadId: claimTarget,
         submissionId: `notice-${randomUUID()}`,
-        userText: formatDeskUpdatesEnvelope(updates),
+        userText: noticeText,
         ownerKind: "system",
         senderKind: noticeSenderKind(updates),
       });
@@ -1324,6 +1335,7 @@ export function createSessionTurnEngine(deps: SessionTurnEngineDeps) {
         if (current?.workerState !== "running") return null;
         topicId = current.topicId;
       }
+      store.sessions.commitReadyAtTurnStart(threadId, task);
       const fence = store.mailbox.bumpAndMintFence(threadId);
       const started = store.startRun({
         threadId,

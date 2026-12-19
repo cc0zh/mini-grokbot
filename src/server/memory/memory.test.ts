@@ -17,15 +17,8 @@ import {
   WORKER_SYSTEM_PROMPT,
 } from "../session/session-prompts.js";
 import { createSessionStore } from "../session/session-store.js";
-import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
-import { WORKER_SESSION_TOOLS } from "../tools/worker-session-tools.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { getMemoryStore, MemoryStore, MemoryTextGuard } from "./memory.js";
-
-const MEMORY_TOOL_IDS = new Set(["memory_search", "memory_read", "memory_rule_write"]);
-const { policyView: MEMORY_POLICY_VIEW } = defineToolSet(
-  WORKER_SESSION_TOOLS.filter((t) => MEMORY_TOOL_IDS.has(t.descriptor.id)),
-);
 
 interface BenchmarkCorpusEntry {
   readonly key: string;
@@ -607,7 +600,13 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     const globalMemDir = createTurnTempDir();
     const wsB = createTurnTempDir();
     const fx = await createTurnProject(
-      modelTransport(() => sseText("ok")),
+      modelTransport(({ user }) =>
+        sseText(
+          user.includes("<context-compaction>")
+            ? JSON.stringify({ summary: "保留待定事项 #1", ledger_delta: [] })
+            : "ok",
+        ),
+      ),
       {
         topicTitle: "面试准备",
         files: { "tracked.ts": "export const x = 1;\n" },
@@ -622,10 +621,6 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       globalMemoryDir: globalMemDir,
       emitUpdate: fx.events.emitUpdate,
     };
-
-    expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_search")).toBe(true);
-    expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_read")).toBe(false);
-    expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_upsert")).toBe(false);
 
     const seededTopic = fx.desk.createTopic({
       title: "初始资料种子项目",
@@ -647,31 +642,6 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       capabilityPackIds: ["topic_memory"],
       autoDispatch: true,
     });
-
-    const registry = createTopicCapabilityRegistry(
-      (tid) => fx.store.getTopic(tid)?.capabilityPackIds ?? [],
-      MEMORY_POLICY_VIEW,
-    );
-    const coworkerTools = new Set(
-      registry.resolveAllowedWorkerTools(topicA.id, {
-        sessionKind: "coworker",
-        callerDepth: 1,
-        agentType: "general",
-      }),
-    );
-    expect(coworkerTools.has("memory_search")).toBe(true);
-    expect(coworkerTools.has("memory_read")).toBe(true);
-    expect(coworkerTools.has("memory_rule_write")).toBe(true);
-    expect((coworkerTools as ReadonlySet<string>).has("memory_upsert")).toBe(false);
-
-    const subagentTools = new Set(
-      registry.resolveAllowedWorkerTools(topicA.id, {
-        sessionKind: "subagent",
-        callerDepth: 2,
-        agentType: "general",
-      }),
-    );
-    expect(subagentTools.has("memory_rule_write")).toBe(false);
 
     expect(
       memory.createFromDesk(memDeps, {
@@ -784,7 +754,10 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       });
     });
 
-    const handoffRes = fx.desk.handoffSession({ threadId: "secretary", reason: "阈值触发交接" });
+    const handoffRes = await fx.desk.handoffSession({
+      threadId: "secretary",
+      reason: "阈值触发交接",
+    });
     expect(handoffRes.status).toBe(200);
     if (handoffRes.status === 200) {
       expect(handoffRes.data.rolled).toBe(true);

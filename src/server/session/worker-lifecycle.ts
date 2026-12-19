@@ -1062,6 +1062,8 @@ function startAdmittedHumanTurnInTx(
   text: string,
 ): InternalAdmissionOutcome {
   const caps = DispatchPolicy.resolveCapabilities(kind);
+  if (!ctx.store.getActiveRunId(threadId))
+    ctx.store.sessions.commitReadyAtTurnStart(threadId, text);
   const lifecycle = preemptThreadForHumanTurnInTx(
     ctx.store,
     threadId,

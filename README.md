@@ -1,6 +1,6 @@
 # Mini-Grokbot · Personal AI Command Desk
 
-A private, local-first **Durable Multi-Agent Execution Runtime** organized into a **3-zone physical architecture** (`src/shared/`, `src/server/` strict one-way DAG, and `src/web/`) with SQLite WAL as the single source of truth (RAM retains only disposable cancellation and live-steer handles):
+A private, local-first **Durable Multi-Agent Execution Runtime** organized into a **3-zone physical architecture** (`src/shared/`, `src/server/` strict one-way DAG, and `src/web/`) with SQLite WAL as the single source of truth. Cancellation handles, usage anchors and uncommitted background checkpoints live in memory.
 
 - **Control Plane vs. Data Plane Isolation**: One global **Secretary** (plus optional `standalone` dispatcher sessions) orchestrates **Topics**, dispatches workers or multi-branch workflows, triages `worker_ask` relays, manages schedules, and consumes bounded structured `WorkerReceipt`s synthesized from empirical runtime evidence—never touching project files, scripts, web pages, or full memory bodies (`ToolGate` hard enforcement).
 - **Separation of Mechanism and Policy**: A single role-colorblind event-driven state machine (`SessionTurnEngine`) executes every session turn through declarative `RoleSpec` policies, unified persistent `session_mailbox` queues (fingerprint-based interrupt coalescing + human focus preemption), monotonic `run_epoch` fencing tokens, and unified worker lifecycle teardown cleanup.
@@ -20,6 +20,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 
 ## Core Capabilities
 
+- **Conversation history** stays searchable after compaction. Workers use `conversation_search` to find messages and `conversation_read` to follow `[msg:ID]` references, page through long replies or inspect neighboring messages. Both tools read only the current thread's live branch.
+- **Session compaction** prepares a checkpoint in the background at the soft limit and compacts synchronously at the hard limit or after a provider overflow. Each committed checkpoint includes the active constraints, corrections, questions and context gaps from a rewindable working-state ledger.
 - **Unified Three-Column Command Desk**: `ResizableThreeColumnShell` combines `SidebarNav` (Topic & Co-Worker tree, triage badge, active schedule counter), a single-stream center lane (`DeskTopbar`, `StreamTimeline`, `DeskComposer` with quote-to-steer selection popover, context window telemetry, and docked `todo_write` progress tracker), and `ContextInspector` (`WorkspaceFilesPane`, `MemoryRulesPane`).
 - **5-Primitive Workflow DAGs, Checkpoint Rewind & Fork**: Execute multi-branch workflows (`TaskNode`, `ForkEdge`, `VerifyGate`, `LoopEdge`, `JoinNode / HumanGate`) inline via `InlineWorkflowBlock`; inspect per-branch file diffs and empirical verification receipts, fork any historical checkpoint into an isolated `cow_isolated` sandbox, or preview and apply non-destructive CAS + WAL Checkpoint Rewind (`files_and_context` or `files_only` inline in `StreamTimeline`).
 - **Memory V0 (Frozen Position-2 L1, 0-Token File Liveness & Idle Compaction)**: Separate owner `rule` constraints (pinned in Position 2 and mirrored to read-only `RULES.md` / `MEMORY.md`) from `experience` entries with SQLite FTS5 (`memory_items_fts`), 0-token disk SHA-256 liveness checks (hard-skipping deleted files and soft-marking modified files for re-verification), domain-colorblind per-Topic idle compaction with anti-bloat locks, and live per-segment token + prompt-cache telemetry.
@@ -53,8 +55,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 
 ## Persistence & Verification Gates
 
-- **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, 19 domain tables + FTS5 index, no ORM). Incompatible external database files are rejected untouched at startup; point `DB_PATH` at a fresh file path to initialize a clean WAL database.
-- **Architecture Surface**: 3 physical zones (`src/shared/`, `src/server/` one-way DAG, `src/web/`), 32 tools, 16 `/api/v1/desk/*` HTTP endpoints, 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
+- **Persistence** uses Node.js `node:sqlite` with 21 `STRICT` domain tables and FTS5 indexes for memory and messages. Startup leaves incompatible databases untouched. Set `DB_PATH` to a fresh file path to initialize a clean WAL database.
+- **Architecture Surface** spans 3 physical zones (`src/shared/`, `src/server/` one-way DAG, `src/web/`), 34 tools, 16 `/api/v1/desk/*` HTTP endpoints and 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
 - **`pnpm run check`** checks import direction with Biome, runs the complete lint and formatting checks, audits project instructions and runs TypeScript project checks.
 - **`pnpm test` and `pnpm test:unit`** run the same source suite with bounded formal exploration. Vitest uses shared worker threads for Node tests and a separate `happy-dom` thread pool for the Desk. Tests use in-memory SQLite, local requests and per-service model streams. No build or API credentials are required.
 - **`pnpm test:changed`** selects related tests. Configuration changes trigger the source suite. Use `--dry` to inspect the plan or `--base <ref>` to choose a comparison.

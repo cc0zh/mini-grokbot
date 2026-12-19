@@ -1068,7 +1068,20 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       void api.dismissCoworker(workerId).then(refreshDeskAndSession);
     },
     handoffSession: () => {
-      void api.handoffSession(proj.activeThreadId).then(refreshDeskAndSession);
+      const { signal } = lifetime;
+      const threadId = proj.activeThreadId;
+      feedback.setBannerError("");
+      void api
+        .handoffSession(threadId)
+        .then(async (result) => {
+          if (threadId !== proj.activeThreadId || signal.aborted) return;
+          if (!result.rolled) feedback.setBannerError("这次未生成可用的交接摘要，已保留原对话。");
+          await refreshDeskAndSession();
+        })
+        .catch(() => {
+          if (threadId === proj.activeThreadId && !signal.aborted)
+            feedback.setBannerError("会话压缩未完成，请检查模型连接或稍后重试。");
+        });
     },
     cancelWorkflow: (wfId: string) => {
       void api.cancelWorkflow(wfId).then(async () => {

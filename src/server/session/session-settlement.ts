@@ -2331,7 +2331,6 @@ export type KernelEffect =
       readonly type: "roll_compaction";
       readonly threadId: string;
       readonly epoch: number;
-      readonly forceOverflow?: boolean;
     };
 
 function computeSignalFingerprint(update: {
@@ -2884,8 +2883,8 @@ function defaultFailureSummary(
 ): string {
   if (failReason === "context_overflow") {
     return isRetryable
-      ? "任务上下文达到窗口上限，已自动压缩会话并保留进度锚点，可继续执行剩余步骤。"
-      : "任务上下文超出模型长度上限，已触发会话压缩，请重试或补充指示。";
+      ? "本轮达到模型上下文上限，续跑时会尝试压缩历史并保留进度。"
+      : "本轮超出模型上下文上限，请缩短当前输入或减少附件后重试。";
   }
   if (failReason === "timeout") {
     return ownerKind === "human"
@@ -2974,24 +2973,16 @@ function buildFailureParentNotice(params: {
 
 function buildFailurePostEffects(params: {
   input: TurnFailureReductionInput;
-  nextEpoch: number;
   failReason: RunFailure;
   failureDetail: string;
   receipt: WorkerReceipt | null;
-  shouldTriggerCompaction: boolean;
   hasCreatedAttention: boolean;
   parentNotice: TurnCompletionReduction["parentNotice"];
 }): KernelEffect[] {
-  const { input, nextEpoch, failReason, failureDetail, receipt } = params;
+  const { input, failReason, failureDetail, receipt } = params;
   const effects: KernelEffect[] = [];
-  if (params.shouldTriggerCompaction) {
-    effects.push({
-      type: "roll_compaction",
-      threadId: input.threadId,
-      epoch: nextEpoch,
-      forceOverflow: true,
-    });
-  }
+  // Overflow recovery runs at the stream boundary. An irreducible turn is
+  // durable in runs.failure_code and the next request checks it before sending.
   if (params.parentNotice) {
     effects.push({
       type: "drain_mailbox",
@@ -3104,11 +3095,9 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
   });
   const effects = buildFailurePostEffects({
     input,
-    nextEpoch,
     failReason,
     failureDetail,
     receipt,
-    shouldTriggerCompaction: classified.shouldTriggerCompaction,
     hasCreatedAttention: Boolean(attentionPlan?.create),
     parentNotice,
   });

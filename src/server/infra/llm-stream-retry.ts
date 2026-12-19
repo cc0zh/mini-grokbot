@@ -6,7 +6,9 @@ import {
   createAssistantMessageEventStream,
   isContextOverflow,
   isRetryableAssistantError,
+  type Message,
   type Model,
+  normalizeContext,
 } from "@earendil-works/pi-ai";
 import { type Clock, systemClock } from "./timers.js";
 
@@ -29,7 +31,13 @@ export function classifyLlmError(error: AssistantMessage | string) {
     typeof error === "string" ? synthesizeErrorAssistantMessage(null, error, false) : error;
   const text = message.errorMessage?.trim();
   if (message.stopReason !== "error" || !text) return "permanent";
-  if (isContextOverflow(message) || text === "context_overflow") return "context_overflow";
+  if (
+    isContextOverflow(message) ||
+    /\b(?:context_overflow|input_overflow|context_length_exceeded|context_window_exceeded|input_too_large)\b/i.test(
+      text,
+    )
+  )
+    return "context_overflow";
 
   // A local breaker returns 429/504 too. Replaying that request cannot reopen it.
   if (/circuit[_ -]breaker|\b(?:aborted|abort_err|user[_ -]cancell?ed)\b/i.test(text))
@@ -186,6 +194,9 @@ export function wrapStreamFnWithTransientRetry(
     readonly livenessCheck?: (() => boolean) | undefined;
     readonly clock?: Clock;
     readonly policy?: LlmStreamRetryPolicy | undefined;
+    readonly prepareMessages?:
+      | ((raw: readonly Message[], overflow: boolean) => Promise<Message[] | null>)
+      | undefined;
     readonly onRetryAttemptStart?:
       | ((info: {
           readonly attempt: number;
@@ -207,7 +218,12 @@ export function wrapStreamFnWithTransientRetry(
 
     const driveRetries = async () => {
       let forwardedStart = false;
-      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const raw = args[1].messages;
+      const initial = options.prepareMessages && (await options.prepareMessages(raw, false));
+      if (initial) args[1] = normalizeContext({ messages: initial });
+      let recovered = false;
+      for (let attempt = 0; attempt <= maxRetries; ) {
+        if (isAbortedOrDead()) throw new Error("aborted");
         const res = await consumeSingleAttempt(
           baseStreamFn,
           args,
@@ -221,6 +237,24 @@ export function wrapStreamFnWithTransientRetry(
           return;
         }
         const errText = res.error.errorMessage ?? "";
+        if (
+          !recovered &&
+          !isAbortedOrDead() &&
+          options.prepareMessages &&
+          classifyLlmError(res.error) === "context_overflow"
+        ) {
+          const replacement = await options.prepareMessages(raw, true);
+          if (replacement) {
+            recovered = true;
+            args[1] = normalizeContext({ messages: replacement });
+            options.onRetryAttemptStart?.({
+              attempt: attempt + 1,
+              previousError: errText,
+              delayMs: 0,
+            });
+            continue;
+          }
+        }
         const canRetry =
           attempt < maxRetries &&
           !isAbortedOrDead() &&
@@ -251,6 +285,7 @@ export function wrapStreamFnWithTransientRetry(
           previousError: errText,
           delayMs,
         });
+        attempt++;
       }
     };
 

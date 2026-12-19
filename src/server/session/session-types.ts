@@ -11,6 +11,7 @@ import type {
   readyForReviewPayloadSchema,
   stalledOrErrorPayloadSchema,
 } from "../../shared/attention-protocol.js";
+import type { SessionHandoffResult } from "../../shared/http.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
   DeskBlockedToolAttempt,
@@ -33,6 +34,7 @@ import type {
   MemoryCompactionDistillResult,
 } from "../memory/memory-compaction.js";
 import type { TypedToolHandlerMap } from "../tools/tool-core.js";
+import type { TranscriptPagingPort } from "../tools/transcript-paging.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
@@ -49,6 +51,8 @@ export const SESSION_ENV_KEYS = [
   "OPENAI_MODEL",
   "OPENAI_SUPPORTS_VISION",
   "OPENAI_CONTEXT_WINDOW",
+  "OPENAI_MAX_TOKENS",
+  "OPENAI_INPUT_LIMIT",
   "SESSION_ROLL_TOKENS",
 ] as const;
 
@@ -338,6 +342,7 @@ export interface DeskSituationSnapshot {
 }
 
 export interface DataTurnRuntimeHooks {
+  readonly transcript?: TranscriptPagingPort;
   listSnapshotFiles?(snapshotId: string): unknown;
   readSnapshotFile?(input: {
     readonly snapshotId: string;
@@ -407,6 +412,8 @@ export type TurnPromptContextSpec =
     };
 
 export interface AgentTurnExecutionRequest {
+  runEpoch?: number;
+  inputMessageId?: string | null;
   runId: string;
   threadId: string;
   trustLevel: "human" | "delegated";
@@ -430,6 +437,7 @@ export interface AgentTurnExecutionRequest {
 }
 
 export interface AgentTurnExecutionResult {
+  afterTurn?: (settledEpoch: number) => void;
   status: SessionLoopTerminalStatus;
   finalTurnText: string;
   lastAnyTurnText: string;
@@ -447,6 +455,12 @@ export interface AgentTurnExecutionResult {
 }
 
 export interface AgentTurnDriver {
+  handoff?(
+    data: RawSessionContextData,
+    epoch: number,
+    reason?: string,
+  ): Promise<SessionHandoffResult>;
+  close?(): void;
   executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult>;
   distillTopicMemory?(
     request: MemoryCompactionDistillRequest,

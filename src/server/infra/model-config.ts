@@ -5,7 +5,7 @@ import { z } from "zod";
 import { ImagePolicy } from "./image-policy.js";
 
 const positiveTokenCount = z.int().positive();
-const DEFAULT_MAX_TOKENS = 16_384;
+export const DEFAULT_MAX_TOKENS = 16_384;
 export const DEFAULT_CONTEXT_WINDOW = 273_000;
 
 interface CachedDotEnvState {
@@ -165,6 +165,12 @@ export async function resolveModelConfig(
     apiKey,
     modelId,
     backgroundModelId,
+    reasoningEffort: env.OPENAI_REASONING_EFFORT,
+    backgroundReasoningEffort: env.OPENAI_BACKGROUND_REASONING_EFFORT,
+    compaction: {
+      OPENAI_INPUT_LIMIT: env.OPENAI_INPUT_LIMIT,
+      SESSION_ROLL_TOKENS: env.SESSION_ROLL_TOKENS,
+    },
     supportsVision,
     contextWindow: explicitWindow,
     explicitMaxTokens,
