@@ -119,6 +119,118 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
     }
   });
 
+  it("migrates topic-only watermarks, batches, dead letters and inferred memories atomically on disk", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "mgb-memory-upgrade-"));
+    const dbPath = path.join(dir, "memory.sqlite");
+    try {
+      const old = openDatabase(dbPath);
+      let topicId = "",
+        memoryId = "";
+      try {
+        topicId = createSessionStore(old).createTopic({ title: "原项目" }).id;
+        const memory = getMemoryStore(old);
+        const created = memory.recordExperience({
+          topicId,
+          summary: "核对登记表日期的约定",
+          detail: "按登记表日期核对交付版本。",
+        });
+        if (!created.ok) throw new Error(created.code);
+        memoryId = created.item.id;
+        old.exec(`ALTER TABLE memory_items DROP COLUMN category;
+         ALTER TABLE memory_items DROP COLUMN basis;
+         DROP TABLE memory_consolidation_state;
+         DROP TABLE memory_compaction_watermarks;
+         CREATE TABLE memory_compaction_watermarks(
+           topic_id TEXT PRIMARY KEY NOT NULL REFERENCES topics(id),
+           settled_seq INTEGER NOT NULL, compacted_seq INTEGER NOT NULL, unmerged_turns INTEGER NOT NULL,
+           last_message_rowid INTEGER NOT NULL, compacted_message_rowid INTEGER NOT NULL,updated_at TEXT NOT NULL
+         ) STRICT;`);
+        for (const name of ["memory_compaction_batches", "memory_compaction_dead_letters"]) {
+          const ddl = String(
+            old.prepare("SELECT sql FROM sqlite_schema WHERE name=?").get(name)?.sql,
+          );
+          old.exec(
+            `DROP TABLE ${name}; ${ddl.replace("topic_id TEXT REFERENCES", "topic_id TEXT NOT NULL REFERENCES")}`,
+          );
+        }
+        const when = "2026-12-18T10:00:00.000Z";
+        old
+          .prepare("INSERT INTO memory_compaction_watermarks VALUES(?,8,6,2,16,12,?)")
+          .run(topicId, when);
+        old
+          .prepare(
+            "INSERT INTO memory_compaction_batches VALUES('before',?,4,6,8,12,?,'[]','committed',?,NULL)",
+          )
+          .run(topicId, JSON.stringify([memoryId]), when);
+        old
+          .prepare("INSERT INTO memory_compaction_dead_letters VALUES('stale',?,4,8,?,?,3,?)")
+          .run(topicId, encodeText("解析失败"), "0".repeat(64), when);
+        old.exec("PRAGMA journal_mode=DELETE;");
+      } finally {
+        old.close();
+      }
+      // A later incompatible table must roll back even the earlier ALTERs.
+      const damaged = new DatabaseSync(dbPath);
+      try {
+        damaged.exec("ALTER TABLE topics ADD COLUMN unknown TEXT;");
+      } finally {
+        damaged.close();
+      }
+      const hash = fileSha256(dbPath);
+      expect(() => openDatabase(dbPath).close()).toThrow(/不兼容/u);
+      expect(fileSha256(dbPath)).toBe(hash);
+      const repaired = new DatabaseSync(dbPath);
+      try {
+        repaired.exec("ALTER TABLE topics DROP COLUMN unknown;");
+      } finally {
+        repaired.close();
+      }
+      for (let pass = 0; pass < 2; pass++) {
+        const db = openDatabase(dbPath);
+        try {
+          const memory = getMemoryStore(db);
+          expect(memory.getWatermark(topicId)).toMatchObject({
+            settledSeq: 8,
+            compactedSeq: 6,
+            unmergedTurns: 2,
+            ledgerSeq: 0,
+            compactedMessageRowid: 12,
+          });
+          expect(memory.getById(memoryId)).toMatchObject({
+            summary: "核对登记表日期的约定",
+            basis: "ai_inferred",
+            category: "practice",
+          });
+          expect(
+            db
+              .prepare("SELECT created_ids_json FROM memory_compaction_batches WHERE id='before'")
+              .get()?.created_ids_json,
+          ).toBe(JSON.stringify([memoryId]));
+          expect(
+            decodeText(
+              db
+                .prepare(
+                  "SELECT error_summary FROM memory_compaction_dead_letters WHERE id='stale'",
+                )
+                .get()?.error_summary,
+            ),
+          ).toBe("解析失败");
+          memory.saveWatermark({ ...memory.getWatermark(null), ledgerSeq: 3 });
+          expect(memory.getWatermark(null).ledgerSeq).toBe(3);
+          expect(db.prepare("SELECT COUNT(*) n FROM memory_compaction_watermarks").get()?.n).toBe(
+            2,
+          );
+          expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+          expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+        } finally {
+          db.close();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("enforces STRICT tables, FTS5, retired table absence, unique secretary index, CHECK constraints, foreign keys, and idempotent reopen", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-schema-inv-"));
     try {
@@ -148,6 +260,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           "threads",
           "runs",
           "messages",
+          "memory_consolidation_state",
           "working_state_entries",
           "working_state_events",
           "ptc_store_versions",

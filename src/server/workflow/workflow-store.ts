@@ -499,6 +499,12 @@ export class WorkflowStore {
     return rows.map(workflowRunFromRow);
   }
 
+  hasRunning(): boolean {
+    return Boolean(
+      stmt(this.db, "SELECT 1 FROM workflow_runs WHERE status='running' LIMIT 1").get(),
+    );
+  }
+
   listRunning(): WorkflowRunRecord[] {
     const rows = stmt(
       this.db,

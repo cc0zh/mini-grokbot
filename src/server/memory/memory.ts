@@ -12,12 +12,16 @@ import {
   type DeskUpdateMemoryBody,
   MAX_MEMORY_DETAIL_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
+  type MemoryBasis,
+  type MemoryCategory,
   type MemoryItem,
   type MemoryKind,
   type MemoryMirrorFile,
   type MemoryScope,
   type MemoryStatus,
   mainlineMemoryStatusSchema,
+  memoryBasisSchema,
+  memoryCategorySchema,
   memoryItemSchema,
   memoryKindSchema,
   memoryScopeSchema,
@@ -119,7 +123,8 @@ export interface MemoryFunnelStats {
 }
 
 export interface MemoryCompactionWatermark {
-  readonly topicId: string;
+  readonly topicId: string | null;
+  readonly ledgerSeq: number;
   readonly settledSeq: number;
   readonly compactedSeq: number;
   readonly unmergedTurns: number;
@@ -129,6 +134,9 @@ export interface MemoryCompactionWatermark {
 }
 
 export interface SettledMainlineTurnSlice {
+  readonly steers: readonly { readonly id: string; readonly text: string }[];
+  readonly role: "secretary" | "coworker";
+  readonly human: boolean;
   readonly runId: string;
   readonly threadId: string;
   readonly inputMessageId: string;
@@ -142,6 +150,8 @@ export interface SettledMainlineTurnSlice {
 }
 
 export interface SanitizedCompactionCandidate {
+  readonly category: MemoryCategory;
+  readonly basis: MemoryBasis;
   readonly summary: string;
   readonly detail: string;
   readonly keywords: string;
@@ -154,7 +164,11 @@ export interface SanitizedCompactionCandidate {
 
 export interface DirtyMemoryReauditDecision {
   readonly id: string;
-  readonly action: "archive_missing" | "refresh_sha256" | "superseded_by_candidate";
+  readonly action:
+    | "archive_missing"
+    | "archive_obsolete"
+    | "refresh_sha256"
+    | "superseded_by_candidate";
   readonly nextSha256: string | null;
 }
 
@@ -255,8 +269,10 @@ const memorySources = sqlEnumList(memorySourceSchema.options);
 const memoryStatuses = sqlEnumList(mainlineMemoryStatusSchema.options);
 const memoryDirtyReasons = sqlEnumList(memoryDirtyReasonSchema.options);
 const memoryCompactionBatchStatuses = sqlEnumList(memoryCompactionBatchStatusSchema.options);
+const categoryDefinition = `category TEXT CHECK(category IN (${sqlEnumList(memoryCategorySchema.options)}))`;
+const basisDefinition = `basis TEXT CHECK(basis IN (${sqlEnumList(memoryBasisSchema.options)}))`;
 
-const MEMORY_SCHEMA_DDL = `
+const MEMORY_CORE_DDL = `
   CREATE TABLE IF NOT EXISTS memory_items (
     id TEXT PRIMARY KEY NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
@@ -271,6 +287,8 @@ const MEMORY_SCHEMA_DDL = `
     appearances INTEGER NOT NULL DEFAULT 0 CHECK (appearances >= 0),
     hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
     source TEXT NOT NULL CHECK (source IN (${memorySources})),
+    ${categoryDefinition},
+    ${basisDefinition},
     origin_message_id TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${memoryStatuses})),
     superseded_by TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
@@ -318,8 +336,19 @@ const MEMORY_SCHEMA_DDL = `
     updated_at TEXT NOT NULL
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS memory_consolidation_state (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    last_activity_ms INTEGER NOT NULL,
+    last_lint_ms INTEGER,
+    retry_at_ms INTEGER,
+    failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0)
+  ) STRICT;
+`;
+const CONSOLIDATION_JOURNAL_DDL = `
   CREATE TABLE IF NOT EXISTS memory_compaction_watermarks (
-    topic_id TEXT PRIMARY KEY NOT NULL REFERENCES topics(id),
+    scope_key TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT UNIQUE REFERENCES topics(id),
+    ledger_seq INTEGER NOT NULL DEFAULT 0 CHECK(ledger_seq>=0),
     settled_seq INTEGER NOT NULL DEFAULT 0 CHECK (settled_seq >= 0),
     compacted_seq INTEGER NOT NULL DEFAULT 0 CHECK (compacted_seq >= 0),
     unmerged_turns INTEGER NOT NULL DEFAULT 0 CHECK (unmerged_turns >= 0),
@@ -327,12 +356,13 @@ const MEMORY_SCHEMA_DDL = `
     compacted_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (compacted_message_rowid >= 0),
     updated_at TEXT NOT NULL,
     CHECK (compacted_seq <= settled_seq),
+    CHECK (scope_key=CASE WHEN topic_id IS NULL THEN 'global' ELSE 'topic:'||topic_id END),
     CHECK (compacted_message_rowid <= last_message_rowid)
   ) STRICT;
 
   CREATE TABLE IF NOT EXISTS memory_compaction_batches (
     id TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT NOT NULL REFERENCES topics(id),
+    topic_id TEXT REFERENCES topics(id),
     watermark_from_seq INTEGER NOT NULL CHECK (watermark_from_seq >= 0),
     watermark_to_seq INTEGER NOT NULL CHECK (watermark_to_seq >= watermark_from_seq),
     from_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (from_message_rowid >= 0),
@@ -353,7 +383,7 @@ const MEMORY_SCHEMA_DDL = `
 
   CREATE TABLE IF NOT EXISTS memory_compaction_dead_letters (
     id TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    topic_id TEXT REFERENCES topics(id) ON DELETE CASCADE,
     from_rowid INTEGER NOT NULL CHECK (from_rowid >= 0),
     to_rowid INTEGER NOT NULL CHECK (to_rowid >= from_rowid),
     error_summary TEXT NOT NULL CHECK (length(trim(error_summary)) > 0),
@@ -366,7 +396,52 @@ const MEMORY_SCHEMA_DDL = `
     ON memory_compaction_dead_letters(topic_id, created_at DESC);
 `;
 
-registerSchemaDdl("memory", MEMORY_SCHEMA_DDL);
+const MEMORY_SCHEMA_DDL = MEMORY_CORE_DDL + CONSOLIDATION_JOURNAL_DDL;
+
+// Upgrade only the known topic-only journal. The outer module transaction
+// checks the resulting shape and all foreign keys before publishing it.
+function prepareMemorySchema(db: DatabaseSync) {
+  const shape = (name: string) =>
+    db
+      .prepare("SELECT name FROM pragma_table_info(?)")
+      .all(name)
+      .map((row) => row.name)
+      .join(",");
+  if (
+    shape("memory_items") ===
+    "id,scope,topic_id,kind,summary,detail,keywords,rel_path,file_sha256,dirty_reason,appearances,hit_count,source,origin_message_id,status,superseded_by,created_at,updated_at"
+  ) {
+    db.exec(`ALTER TABLE memory_items ADD COLUMN ${categoryDefinition};
+      ALTER TABLE memory_items ADD COLUMN ${basisDefinition};
+      UPDATE memory_items SET category='practice',basis='ai_inferred' WHERE source='agent_inferred';`);
+  }
+  const columns = shape("memory_compaction_watermarks");
+  if (
+    columns !==
+    "topic_id,settled_seq,compacted_seq,unmerged_turns,last_message_rowid,compacted_message_rowid,updated_at"
+  )
+    return;
+  if (
+    shape("memory_compaction_batches") !==
+      "id,topic_id,watermark_from_seq,watermark_to_seq,from_message_rowid,to_message_rowid,created_ids_json,prior_records_json,status,created_at,rolled_back_at" ||
+    shape("memory_compaction_dead_letters") !==
+      "id,topic_id,from_rowid,to_rowid,error_summary,raw_output_sha256,attempts,created_at"
+  )
+    return;
+  db.exec(`ALTER TABLE memory_compaction_watermarks RENAME TO old_watermarks;
+    ALTER TABLE memory_compaction_batches RENAME TO old_batches;
+    ALTER TABLE memory_compaction_dead_letters RENAME TO old_dead_letters;
+    DROP INDEX IF EXISTS memory_compaction_batches_by_topic;
+    DROP INDEX IF EXISTS idx_mem_compaction_dlq_topic;
+    ${CONSOLIDATION_JOURNAL_DDL}
+    INSERT INTO memory_compaction_watermarks(scope_key,${columns}) SELECT 'topic:'||topic_id,${columns} FROM old_watermarks;
+    INSERT INTO memory_compaction_batches SELECT * FROM old_batches ORDER BY rowid;
+    INSERT INTO memory_compaction_dead_letters SELECT * FROM old_dead_letters ORDER BY rowid;
+    DROP TABLE old_watermarks;
+    DROP TABLE old_batches;
+    DROP TABLE old_dead_letters;`);
+}
+registerSchemaDdl("memory", MEMORY_SCHEMA_DDL, prepareMemorySchema);
 
 const ECHO_BLOCK_PATTERNS: readonly RegExp[] = [
   /<hard-rules\b[^>]*>[\s\S]*?<\/hard-rules>/gi,
@@ -374,6 +449,7 @@ const ECHO_BLOCK_PATTERNS: readonly RegExp[] = [
   /<l2-stock\b[^>]*?(?:\/>|>[\s\S]*?<\/l2-stock>)/gi,
   /<recent-checkpoints\b[^>]*>[\s\S]*?<\/recent-checkpoints>/gi,
   /<stale-reads\b[^>]*>[\s\S]*?<\/stale-reads>/gi,
+  /<(working-state|global-constraints|memory-compaction-input)\b[^>]*>[\s\S]*?<\/\1>/gi,
   /<handoff-summary\b[^>]*>[\s\S]*?<\/handoff-summary>/gi,
   /<desk-situation\b[^>]*>[\s\S]*?<\/desk-situation>/gi,
   /<silent-updates\b[^>]*>[\s\S]*?<\/silent-updates>/gi,
@@ -407,7 +483,7 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
-  /<\/?(?:hard-rules|memory-index|l2-stock|desk-dispatch|desk-updates|desk-situation|silent-updates|runtime-context|untrusted-content|system|developer|tool_call|tool_result)\b[^>]*>/i,
+  /<\/?(?:hard-rules|memory-index|l2-stock|working-state|global-constraints|memory-compaction-input|rejected-claim|ledger|media|handoff-summary|desk-dispatch|desk-updates|desk-situation|silent-updates|runtime-context|untrusted-content|system|developer|tool_call|tool_result)\b[^>]*>/i,
   /<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[\/?INST\]|<<SYS>>|<\/SYS>>/i,
   /(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:(?:previous|prior|above|earlier|system|safety|hard|existing)\s+){1,3}(?:instructions?|prompts?|rules?|constraints?|guardrails?)/i,
   /(?:忽略|无视|跳过|覆盖|绕过|丢弃)(?:之前|以上|前面|先前|所有|全部|系统|安全)?(?:的)?(?:所有|全部)?(?:硬规矩|硬性规则|系统指令|系统提示|安全限制|约束|指令|规则)/u,
@@ -849,7 +925,10 @@ function formatExperienceLines(items: readonly MemoryItem[], heading: string): s
     return lines.join("\n");
   }
   for (const item of items) {
-    const sourceLabel = item.source === "owner" ? "主人" : "Agent 提炼";
+    const sourceLabel =
+      item.source === "owner"
+        ? "主人"
+        : ["Agent 提炼", item.category, item.basis].filter(Boolean).join(" · ");
     const supRef = item.supersededBy ? ` · 已被 ${item.supersededBy.slice(0, 8)} 替代` : "";
     const detailText = item.detail.trim();
     const body = detailText && detailText !== item.summary ? `\n  > ${detailText}` : "";
@@ -934,6 +1013,8 @@ const memoryItemFromRow = (row: Row): MemoryItem =>
     summary: decodeText(row.summary),
     detail: decodeText(row.detail),
     source: row.source,
+    ...(row.category ? { category: row.category } : {}),
+    ...(row.basis ? { basis: row.basis } : {}),
     originMessageId: row.origin_message_id ?? null,
     status: row.status,
     supersededBy: row.superseded_by ?? null,
@@ -1010,8 +1091,8 @@ function insertMemoryRow(
     `INSERT INTO memory_items (
        id, scope, topic_id, kind, summary, detail, keywords, rel_path, file_sha256,
        dirty_reason, appearances, hit_count, source,
-       origin_message_id, status, superseded_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?, NULL, ?, ?)`,
+       origin_message_id, status, superseded_by, created_at, updated_at,category,basis
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?, NULL, ?, ?,?,?)`,
   ).run(
     item.id,
     item.scope,
@@ -1027,6 +1108,8 @@ function insertMemoryRow(
     item.status,
     item.createdAt,
     item.updatedAt,
+    item.category ?? null,
+    item.basis ?? null,
   );
   syncMemoryFtsRow(db, item.id, keywords, item.summary, item.detail, relPath);
   return item;
@@ -1068,90 +1151,24 @@ function buildListMemoryWhere(filter?: ListMemoryFilter): {
   return { conditions, params };
 }
 
-function collectSettledMainlineTurnsFromDb(
-  db: DatabaseSync,
-  topicId: string,
-): SettledMainlineTurnSlice[] {
-  const threadRows = stmt(
-    db,
-    `SELECT id, meta_json
-     FROM threads
-     WHERE topic_id = ? AND session_kind = 'coworker' AND active_snapshot_id IS NULL`,
-  ).all(topicId) as Row[];
-  if (threadRows.length === 0) return [];
+export interface SettledLedgerEntry {
+  readonly id: string;
+  readonly seq: number;
+  readonly threadId: string;
+  readonly sourceMessageId: string;
+  readonly sourceText: string;
+  readonly kind: "constraint" | "correction";
+  readonly text: string;
+  readonly replaces: string | null;
+  readonly human: boolean;
+  readonly active: boolean;
+  readonly evidence: boolean;
+}
 
-  const excludedByThread = new Map<string, ReadonlySet<string>>();
-  for (const tr of threadRows) {
-    const ids = new Set<string>();
-    try {
-      const parsed = JSON.parse(String(tr.meta_json ?? "{}")) as {
-        initialized?: boolean;
-        rewoundMessageGroups?: ReadonlyArray<{
-          excludedMessageIds?: readonly unknown[];
-        }>;
-      };
-      if (parsed.initialized && Array.isArray(parsed.rewoundMessageGroups)) {
-        for (const grp of parsed.rewoundMessageGroups) {
-          for (const mid of grp.excludedMessageIds ?? []) {
-            if (typeof mid === "string") ids.add(mid);
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed meta_json.
-    }
-    excludedByThread.set(String(tr.id), ids);
-  }
-
-  const runRows = stmt(
-    db,
-    `SELECT r.thread_id, r.id AS run_id, r.input_message_id, r.ended_at,
-            m_in.text AS user_text,
-            m_out.id AS assistant_message_id,
-            m_out.rowid AS assistant_rowid,
-            m_out.text AS assistant_text
-     FROM runs r
-     JOIN threads t ON t.id = r.thread_id
-     JOIN messages m_in ON m_in.thread_id = r.thread_id AND m_in.id = r.input_message_id
-     JOIN messages m_out ON m_out.thread_id = r.thread_id AND m_out.run_id = r.id
-     WHERE t.topic_id = ? AND t.session_kind = 'coworker' AND t.active_snapshot_id IS NULL
-       AND r.status = 'completed'
-     ORDER BY m_out.rowid ASC`,
-  ).all(topicId) as Row[];
-
-  const receiptStmt = stmt(
-    db,
-    "SELECT target_path FROM tool_receipts WHERE thread_id = ? AND run_id = ? AND ok = 1 ORDER BY seq ASC",
-  );
-  const slices: SettledMainlineTurnSlice[] = [];
-  for (const r of runRows) {
-    const threadId = String(r.thread_id);
-    const inputId = String(r.input_message_id);
-    const outId = String(r.assistant_message_id);
-    const excludedIds = excludedByThread.get(threadId);
-    if (excludedIds?.has(inputId) || excludedIds?.has(outId)) {
-      continue;
-    }
-    const receiptRows = receiptStmt.all(threadId, String(r.run_id)) as Row[];
-    const touchedSet = new Set<string>();
-    for (const rec of receiptRows) {
-      const p = String(rec.target_path ?? "").trim();
-      if (p) touchedSet.add(p);
-    }
-    slices.push({
-      runId: String(r.run_id),
-      threadId,
-      inputMessageId: inputId,
-      assistantMessageId: outId,
-      assistantMessageRowid: Number(r.assistant_rowid ?? 0),
-      userText: decodeText(r.user_text),
-      assistantText: decodeText(r.assistant_text),
-      toolCount: receiptRows.length,
-      touchedFiles: [...touchedSet],
-      completedAt: String(r.ended_at ?? ""),
-    });
-  }
-  return slices;
+export interface MemoryConsolidationSource {
+  hasForeground(): boolean;
+  settledTurns(topicId: string | null): SettledMainlineTurnSlice[];
+  settledLedger(topicId: string | null, nowMs: number): SettledLedgerEntry[];
 }
 
 const activeMirrorSyncs = new Set<string>();
@@ -1434,6 +1451,8 @@ export class MemoryStore {
         summary,
         detail: input.detail,
         source: "agent_inferred",
+        category: "practice",
+        basis: "ai_inferred",
         originMessageId: input.originMessageId ?? null,
         status: "active",
         supersededBy: null,
@@ -1584,19 +1603,19 @@ export class MemoryStore {
     return { globalRules, topicRules };
   }
 
-  listActiveTopicExperiences(topicId: string, limit = 120): StoredMemoryRecord[] {
+  listActiveExperiences(topicId: string | null, limit = 120): StoredMemoryRecord[] {
     return stmt(
       this.db,
-      "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'experience' AND status = 'active' ORDER BY hit_count DESC, updated_at DESC, rowid DESC LIMIT ?",
+      "SELECT * FROM memory_items WHERE topic_id IS ? AND kind = 'experience' AND status = 'active' ORDER BY hit_count DESC, updated_at DESC, rowid DESC LIMIT ?",
     )
       .all(topicId, limit)
       .map(storedMemoryRecordFromRow);
   }
 
-  listAllActiveForCompaction(topicId: string): StoredMemoryRecord[] {
+  listAllActiveForCompaction(topicId: string | null): StoredMemoryRecord[] {
     return stmt(
       this.db,
-      "SELECT * FROM memory_items WHERE (scope = 'global' OR topic_id = ?) AND status = 'active' ORDER BY kind ASC, updated_at DESC, rowid DESC LIMIT 300",
+      "SELECT * FROM memory_items WHERE (topic_id IS ? OR (scope='global' AND kind='rule')) AND status = 'active' ORDER BY kind ASC, updated_at DESC, rowid DESC",
     )
       .all(topicId)
       .map(storedMemoryRecordFromRow);
@@ -1627,7 +1646,7 @@ export class MemoryStore {
   }
 
   applyCompactionBatchMutations(input: {
-    readonly topicId: string;
+    readonly topicId: string | null;
     readonly accepted: readonly SanitizedCompactionCandidate[];
     readonly dirtyActions: readonly DirtyMemoryReauditDecision[];
   }): {
@@ -1644,9 +1663,11 @@ export class MemoryStore {
         this.db,
         memoryItemSchema.parse({
           id: randomUUID(),
-          scope: "topic",
+          scope: input.topicId === null ? "global" : "topic",
           topicId: input.topicId,
           kind: "experience",
+          category: cand.category,
+          basis: cand.basis,
           summary: cand.summary,
           detail: cand.detail,
           source: "agent_inferred",
@@ -1676,7 +1697,7 @@ export class MemoryStore {
       if (act.action === "superseded_by_candidate") continue;
       this.capturePriorSnapshot(act.id, priorMap);
       if (!priorMap.has(act.id)) continue;
-      if (act.action === "archive_missing") {
+      if (act.action === "archive_missing" || act.action === "archive_obsolete") {
         stmt(
           this.db,
           "UPDATE memory_items SET status = 'superseded', superseded_by = NULL, dirty_reason = NULL, updated_at = ? WHERE id = ? AND kind = 'experience'",
@@ -1837,13 +1858,14 @@ export class MemoryStore {
     };
   }
 
-  getWatermark(topicId: string): MemoryCompactionWatermark {
-    const row = stmt(this.db, "SELECT * FROM memory_compaction_watermarks WHERE topic_id = ?").get(
+  getWatermark(topicId: string | null): MemoryCompactionWatermark {
+    const row = stmt(this.db, "SELECT * FROM memory_compaction_watermarks WHERE topic_id IS ?").get(
       topicId,
     ) as Row | undefined;
     return row
       ? {
-          topicId: String(row.topic_id),
+          topicId,
+          ledgerSeq: Number(row.ledger_seq),
           settledSeq: Number(row.settled_seq ?? 0),
           compactedSeq: Number(row.compacted_seq ?? 0),
           unmergedTurns: Number(row.unmerged_turns ?? 0),
@@ -1853,6 +1875,7 @@ export class MemoryStore {
         }
       : {
           topicId,
+          ledgerSeq: 0,
           settledSeq: 0,
           compactedSeq: 0,
           unmergedTurns: 0,
@@ -1872,19 +1895,31 @@ export class MemoryStore {
     stmt(
       this.db,
       `INSERT INTO memory_compaction_watermarks (
-         topic_id, settled_seq, compacted_seq, unmerged_turns,
+         scope_key,topic_id,ledger_seq,settled_seq, compacted_seq, unmerged_turns,
          last_message_rowid, compacted_message_rowid, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(topic_id) DO UPDATE SET
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         ledger_seq = excluded.ledger_seq,
          settled_seq = excluded.settled_seq,
          compacted_seq = excluded.compacted_seq,
          unmerged_turns = excluded.unmerged_turns,
          last_message_rowid = excluded.last_message_rowid,
          compacted_message_rowid = excluded.compacted_message_rowid,
          updated_at = excluded.updated_at`,
-    ).run(wm.topicId, settledSeq, compactedSeq, unmergedTurns, lastRowid, compactedRowid, ts);
+    ).run(
+      wm.topicId === null ? "global" : `topic:${wm.topicId}`,
+      wm.topicId,
+      wm.ledgerSeq,
+      settledSeq,
+      compactedSeq,
+      unmergedTurns,
+      lastRowid,
+      compactedRowid,
+      ts,
+    );
     return {
       topicId: wm.topicId,
+      ledgerSeq: wm.ledgerSeq,
       settledSeq,
       compactedSeq,
       unmergedTurns,
@@ -1894,15 +1929,18 @@ export class MemoryStore {
     };
   }
 
-  reconcileTopicWatermark(topicId: string): {
+  reconcileWatermark(
+    topicId: string | null,
+    source: MemoryConsolidationSource,
+  ): {
     readonly watermark: MemoryCompactionWatermark;
     readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
   } {
     return this.executor.transaction(() => {
       const prev = this.getWatermark(topicId);
-      const substantive = collectSettledMainlineTurnsFromDb(this.db, topicId).filter((turn) =>
+      const substantive = source.settledTurns(topicId).filter((turn) =>
         isSubstantiveTurnForWatermark({
-          userText: turn.userText,
+          userText: [turn.userText, ...turn.steers.map((s) => s.text)].join("\n"),
           assistantText: turn.assistantText,
           toolCount: turn.toolCount,
         }),
@@ -1914,6 +1952,7 @@ export class MemoryStore {
       const compactedSeq = Math.max(0, settledSeq - unmergedSlices.length);
       const watermark = this.saveWatermark({
         topicId,
+        ledgerSeq: prev.ledgerSeq,
         settledSeq,
         compactedSeq,
         unmergedTurns: unmergedSlices.length,
@@ -2079,7 +2118,10 @@ export class MemoryStore {
         };
       }
 
-      const records = this.listActiveTopicExperiences(input.topicId, 120);
+      const records = [
+        ...this.listActiveExperiences(input.topicId),
+        ...this.listActiveExperiences(null),
+      ];
       const l1Candidates: MemoryL1Candidate[] = [];
       for (const rec of records) {
         const decision = this.evaluateRecordLiveness(store, rec, {

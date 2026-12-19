@@ -11,7 +11,7 @@ import { createService } from "./service.js";
 import { createTurnTempDir, waitForDesk } from "./turn-service-fixture.js";
 
 describe("transport createService end-to-end orchestration invariants", () => {
-  it("starts the watchdog, schedule runner and compactor together and clears every poll on close", async () => {
+  it("starts the watchdog, schedule runner and one deep-idle deadline and clears them on close", async () => {
     const clock = createDeterministicVirtualClock();
     const service = createService({
       dbPath: ":memory:",
@@ -22,13 +22,12 @@ describe("transport createService end-to-end orchestration invariants", () => {
         AI_MODE: "disabled",
         DESK_WATCHDOG_POLL_MS: "1000",
         DESK_SCHEDULE_POLL_MS: "2000",
-        DESK_MEMORY_COMPACTION_POLL_MS: "3000",
       },
     });
     onTestFinished(service.close);
     clock.advanceByMs(3_000);
     await Promise.resolve();
-    expect(clock.pendingDelays().sort((a, b) => a - b)).toEqual([1_000, 2_000, 3_000]);
+    expect(clock.pendingDelays().sort((a, b) => a - b)).toEqual([1_000, 2_000, 1_800_000]);
     service.close();
     expect(clock.pendingDelays()).toEqual([]);
   });

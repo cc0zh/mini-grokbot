@@ -68,6 +68,7 @@ import { type Clock, systemClock } from "../infra/timers.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
 import { PTC_LIMITS, type PtcStoreEntry, type PtcStorePort } from "../tools/ptc/contracts.js";
 import type { SegmentMedia } from "./compaction-protocol.js";
+import { createConsolidationSource } from "./consolidation-source.js";
 import { prepareTranscriptIndex, TRANSCRIPT_INDEX_DDL } from "./conversation-index.js";
 import { bindTranscript } from "./conversation-paging.js";
 import { createReceiptStore } from "./session-receipts.js";
@@ -2997,6 +2998,7 @@ export function createSessionStore(
     tasks,
     sessions,
     rewind,
+    consolidation: createConsolidationSource(db),
     ptc,
     workingState,
     receipts,

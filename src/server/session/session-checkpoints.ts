@@ -759,7 +759,7 @@ function rewindCheckpointOp(
       ? ctx.workflowRunner.reconcileOrphanWaiting(cp.topicId)
       : { reconciledRunIds: [] as readonly string[], resolvedAttentionCount: 0 };
     dismissedReviews += orphanWorkflows.resolvedAttentionCount;
-    if (ctx.memory) ctx.memory.reconcileTopicWatermark(cp.topicId);
+    if (ctx.memory) ctx.memory.reconcileWatermark(cp.topicId, ctx.store.consolidation);
 
     return {
       ok: true as const,
@@ -1174,7 +1174,7 @@ function promoteForkOp(
   teardownSandboxDirsSafe(walRes.sandboxDirsToCleanup);
   const mem = ctx.memory;
   if (!ctx.isClosed() && mem) {
-    mem.reconcileTopicWatermark(topic.id);
+    mem.reconcileWatermark(topic.id, ctx.store.consolidation);
   }
   const updatedWorker =
     ctx.store.transaction(() => ctx.store.getWorkerSession(checked.worker.id), "BEGIN") ??
