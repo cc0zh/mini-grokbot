@@ -21,6 +21,7 @@ const CANONICAL_TOOL_ORDER = [
   "session_read",
   "conversation_search",
   "conversation_read",
+  "working_state",
   "inspect_receipt",
   "reply_worker_ask",
   "manage_schedule",

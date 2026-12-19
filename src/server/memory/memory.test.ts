@@ -11,6 +11,7 @@ import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
+import { checkpointText } from "../session/checkpoint-fixture.js";
 import {
   buildWorkerUserPrompt,
   PromptSegments,
@@ -601,11 +602,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     const wsB = createTurnTempDir();
     const fx = await createTurnProject(
       modelTransport(({ user }) =>
-        sseText(
-          user.includes("<context-compaction>")
-            ? JSON.stringify({ summary: "保留待定事项 #1", ledger_delta: [] })
-            : "ok",
-        ),
+        sseText(user.includes("<context-compaction>") ? checkpointText("保留待定事项 #1") : "ok"),
       ),
       {
         topicTitle: "面试准备",

@@ -2,7 +2,7 @@ import type { Message as NativeMessage, SystemMessage } from "@earendil-works/pi
 import type { Message } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { isFileTargetTool, isTreeHashExecTool } from "../infra/exec-argv.js";
-import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
+import { escapePromptData } from "../infra/prompt-xml.js";
 import { isPtcChildCallId } from "../tools/ptc/contracts.js";
 import type { SegmentCheckpoint } from "./compaction-protocol.js";
 import { coveredReceipts, type SegmentHistory } from "./segment-checks.js";
@@ -13,7 +13,11 @@ import type {
   PromptVisionLookup,
   ToolReceiptReplayRow,
 } from "./session-types.js";
-import type { WorkingStateEntry } from "./working-state.js";
+import {
+  FULL_BLOCK_LEDGER_TOKENS,
+  renderWorkingStateHeader,
+  type WorkingStateEntry,
+} from "./working-state.js";
 
 export interface ProjectionFrame {
   readonly system: SystemMessage;
@@ -30,7 +34,6 @@ export function projectHistory(frame: ProjectionFrame, history: SegmentHistory):
       stablePrefix: frame.stablePrefix,
       handoffAnchor: PromptSegments.formatHandoffAnchorXml(history.handoffSummary),
       retainedMessages: history.messages,
-      omittedCount: 0,
       replayReceipts: history.receipts,
       model: frame.model,
       vision: frame.vision,
@@ -102,22 +105,35 @@ function fitText(value: string, budget: number) {
     .replace(/(?:\[msg:[^\]]*|&[a-z]*)$/u, "")}…`;
 }
 
-function renderLedger(entries: readonly WorkingStateEntry[], budget: number) {
-  const lines: string[] = [];
-  let used = 0;
-  for (const entry of entries.filter((e) => e.status === "active").reverse()) {
-    const head = `<entry id="${escapeXmlAttr(entry.id)}" kind="${entry.kind}">[msg:${escapePromptData(entry.sourceMessageId)}] `;
-    const tail = "</entry>";
-    const room = budget - used - estimateTextTokens(head + tail) - 2;
-    if (room < 8) break;
-    const text = escapePromptData(
-      entry.text + (entry.replaces ? `（已推翻原话 ${entry.replaces}）` : ""),
-    );
-    const line = head + fitText(text, room) + tail;
-    lines.push(line);
-    used += estimateTextTokens(`${line}\n`);
+const LAST_SECTION_RESERVE = 0.25;
+
+export function fitSummary(sections: SegmentCheckpoint["sections"], budget: number) {
+  const all = sections.map((section) => `## ${section.heading}\n${escapePromptData(section.body)}`);
+  const full = all.join("\n");
+  if (estimateTextTokens(full) <= budget) return full;
+  const last = all.pop() ?? "";
+  const reserve = Math.min(estimateTextTokens(last), Math.floor(budget * LAST_SECTION_RESERVE));
+  const available = Math.max(0, budget - reserve - 1);
+  const headings = sections.slice(0, -1).map((s) => `## ${s.heading}\n`);
+  let remaining = available - estimateTextTokens(headings.join("\n")) - all.length;
+  let body: string;
+  if (remaining < all.length * 2) {
+    body = fitText(all.join("\n"), available);
+  } else {
+    // Redistribute unused room from short sections before cutting long ones.
+    const bodies = sections.slice(0, -1).map((s) => escapePromptData(s.body));
+    const order = bodies
+      .map((text, i) => ({ i, cost: estimateTextTokens(text) }))
+      .sort((a, b) => a.cost - b.cost);
+    for (const [n, { i }] of order.entries()) {
+      const fitted = fitText(bodies[i] ?? "", Math.floor(remaining / (order.length - n)));
+      bodies[i] = fitted;
+      remaining -= estimateTextTokens(fitted);
+    }
+    body = headings.map((h, i) => h + bodies[i]).join("\n");
   }
-  return lines.join("\n");
+  const hints = fitText(last, Math.max(reserve, budget - estimateTextTokens(body) - 1));
+  return [body, hints].filter(Boolean).join("\n");
 }
 
 export function buildHandoffXml(input: {
@@ -129,6 +145,9 @@ export function buildHandoffXml(input: {
   readonly budget: number;
   readonly cut: number;
   readonly archivedCount: number;
+  readonly nowMs: number;
+  readonly topicId?: string | null;
+  readonly topicNotes?: readonly string[];
   readonly runningSource?: string | undefined;
   readonly reason?: string | undefined;
 }) {
@@ -140,7 +159,7 @@ export function buildHandoffXml(input: {
   const compose = (summary: string, ledger: string, extra: string) =>
     [
       "<handoff-summary>",
-      `<working-state>${ledger}</working-state>`,
+      ledger,
       `<segment archived="${input.archivedCount + cut}">${anchor} ${summary}</segment>`,
       extra,
       "</handoff-summary>",
@@ -149,19 +168,26 @@ export function buildHandoffXml(input: {
       .join("\n");
   const room = budget - estimateTextTokens(compose("", "", "")) - 4;
   if (room < 8) return null;
-  const ledgerBudget = Math.floor(room * 0.4);
-  const ledger = renderLedger(input.ledger, ledgerBudget);
+  const statusShare = Math.floor(room * 0.15);
+  const topicShare = Math.floor(room * 0.1);
+  const baseLedger = Math.min(FULL_BLOCK_LEDGER_TOKENS, Math.floor(room * 0.25));
   const notes = [
     ...(input.reason ? [input.reason] : []),
     ...fileAnchors(coveredReceipts(history, cut)),
     ...(input.pending.length ? ["【未决事项（优先跟进）】", ...input.pending] : []),
     ...input.rules,
   ];
-  const spare = room - estimateTextTokens(ledger);
-  const extra = fitText(escapePromptData(notes.join("\n")), Math.floor(spare * 0.45));
-  const summary = fitText(escapePromptData(checkpoint.summary), spare - estimateTextTokens(extra));
-  const xml = compose(summary, ledger, extra);
-  return { xml, ledgerGrowth: Math.max(0, ledgerBudget - estimateTextTokens(ledger)) };
+  const status = fitText(escapePromptData(notes.join("\n")), statusShare);
+  const topics = fitText(escapePromptData((input.topicNotes ?? []).join("\n")), topicShare);
+  const extra = [status, topics].filter(Boolean).join("\n");
+  const ledgerBudget =
+    baseLedger +
+    Math.max(0, statusShare - estimateTextTokens(status)) +
+    Math.max(0, topicShare - estimateTextTokens(topics));
+  const ledger = renderWorkingStateHeader(input.ledger, input.nowMs, ledgerBudget, input.topicId);
+  const summary = fitSummary(checkpoint.sections, room - ledger.tokens - estimateTextTokens(extra));
+  const xml = compose(summary, ledger.text, extra);
+  return { xml, ledgerGrowth: Math.max(0, baseLedger - ledger.tokens), ledgerBudget };
 }
 
 export function retainedHistory(history: SegmentHistory, cut: number, xml: string): SegmentHistory {

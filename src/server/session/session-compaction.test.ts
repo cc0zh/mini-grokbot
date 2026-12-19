@@ -10,9 +10,10 @@ import {
 import { createTurnProject } from "../http/turn-service-fixture.js";
 import { encodeText } from "../infra/sql-primitives.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { checkpointText } from "./checkpoint-fixture.js";
 
-const checkpoint = (summary = "完成 #1", ledger_delta: unknown[] = []) =>
-  sseText(JSON.stringify({ summary, ledger_delta }));
+const checkpoint = (summary = "完成 #1", operations: unknown[] = []) =>
+  sseText(checkpointText(summary, operations));
 const overflow = () =>
   Response.json(
     {
@@ -282,8 +283,10 @@ it("rejects a header above the soft target and backs off the next settlement wit
     0,
   );
   expect(fx.store.sessions.getHandoffContext(id).boundaryMsgId).toBeNull();
-  clock.advanceByMs(2000);
-  await fx.sendAndWait(id, "retry after backoff");
+  clock.advanceByMs(59_999);
+  await flush();
+  expect(calls).toBe(1);
+  clock.advanceByMs(1);
   await flush();
   expect(calls).toBe(2);
 });
@@ -361,4 +364,36 @@ it("aborts a live rebuild on checkpoint rewind and refuses the late generation",
   await fx.sendAndWait(threadId, "after rewind");
   expect(fx.store.workingState.list(threadId)).toEqual([]);
   expect(fx.store.sessions.getHandoffContext(threadId).boundaryMsgId).toBeNull();
+});
+
+it("rebuilds just the appended suffix against a ready checkpoint and commits both source ledgers together", async () => {
+  const requests: WireReq[] = [];
+  const main: WireReq[] = [];
+  const fx = await createTurnProject(
+    modelTransport(({ body }) => {
+      if (!isCheckpoint(body)) {
+        main.push(body);
+        return sseText("ok");
+      }
+      requests.push(body);
+      return checkpoint(requests.length === 1 ? "covered #1" : "merged #1", delta);
+    }),
+    { env: { SESSION_ROLL_TOKENS: "16000", OPENAI_INPUT_LIMIT: "34000" } },
+  );
+  const id = await fx.coworker();
+  const first = await fx.sendAndWait(id, "原文".repeat(8000));
+  await flush();
+  expect(requests).toHaveLength(1);
+  const appended = fx.store.appendUserMessage(id, "附加".repeat(14000));
+  expect((await fx.sendAndWait(id, "LATEST_TAIL"))?.status).toBe("completed");
+  expect(requests).toHaveLength(2);
+  expect(texts(requests[1])).toContain("covered [msg:");
+  expect(texts(requests[1])).not.toContain("原文".repeat(100));
+  expect(texts(requests[1])).toContain("附加".repeat(100));
+  expect(texts(requests[1])).not.toContain("LATEST_TAIL");
+  expect(texts(main.at(-1))).toContain("LATEST_TAIL");
+  expect(fx.store.workingState.list(id).map((e) => e.sourceMessageId)).toEqual([
+    first?.inputMessageId,
+    appended,
+  ]);
 });

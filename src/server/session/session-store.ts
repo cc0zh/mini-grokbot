@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type AgentType,
@@ -13,7 +13,7 @@ import {
   attentionItemStatusSchema,
   attentionItemTypeSchema,
 } from "../../shared/attention-protocol.js";
-import type { DeskSendMessageResponse } from "../../shared/http.js";
+import type { DeskSendMessageResponse, SecretaryRewindResult } from "../../shared/http.js";
 import {
   type AssistantMessage,
   assistantMessageSchema,
@@ -64,20 +64,20 @@ import {
   stmt,
 } from "../infra/sql-primitives.js";
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
+import { type Clock, systemClock } from "../infra/timers.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
 import { PTC_LIMITS, type PtcStoreEntry, type PtcStorePort } from "../tools/ptc/contracts.js";
+import type { SegmentMedia } from "./compaction-protocol.js";
+import { prepareTranscriptIndex, TRANSCRIPT_INDEX_DDL } from "./conversation-index.js";
 import { bindTranscript } from "./conversation-paging.js";
 import { createReceiptStore } from "./session-receipts.js";
 import type { AttentionPayloadMap, InheritedFileReadBaseline } from "./session-types.js";
+import { renderWorkingStateHeader } from "./working-state.js";
 import {
-  closeReasons,
-  type WorkingStateDelta,
-  type WorkingStateDrop,
-  type WorkingStateEntry,
-  type WorkingStateOperation,
-  workingStateKinds,
-  workingStateOperation,
-} from "./working-state.js";
+  createWorkingStateProjection,
+  migrateWorkingState,
+  WORKING_STATE_DDL,
+} from "./working-state-store.js";
 
 const MAILBOX_SIGNAL_KINDS = [
   "human_turn",
@@ -289,55 +289,9 @@ const SESSION_SCHEMA_DDL = `
         WHERE live.thread_id=a.thread_id AND live.id=a.id)
     );
 
-  CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='unicode61');
-  CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, json_extract(new.text, '$'));
-  END;
-  CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
-    DELETE FROM messages_fts WHERE rowid = old.rowid;
-    INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, json_extract(new.text, '$'));
-  END;
-  CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
-    DELETE FROM messages_fts WHERE rowid = old.rowid;
-  END;
-  INSERT INTO messages_fts(rowid, text)
-    SELECT m.rowid, json_extract(m.text, '$') FROM messages m
-    WHERE NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.rowid);
+  ${TRANSCRIPT_INDEX_DDL}
 
-  CREATE TABLE IF NOT EXISTS working_state_entries (
-    thread_id TEXT NOT NULL REFERENCES threads(id),
-    id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN (${sqlEnumList(workingStateKinds)})),
-    text TEXT NOT NULL CHECK (json_type(text) = 'text'),
-    replaces TEXT CHECK (replaces IS NULL OR (kind = 'correction' AND json_type(replaces) = 'text')),
-    supersedes TEXT,
-    status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'done')),
-    close_reason TEXT CHECK (close_reason IN (${sqlEnumList(closeReasons)})),
-    close_note TEXT CHECK (close_note IS NULL OR json_type(close_note) = 'text'),
-    source_message_id TEXT NOT NULL,
-    author TEXT NOT NULL CHECK (author IN ('compactor', 'front', 'user')),
-    inferred INTEGER NOT NULL DEFAULT 1 CHECK (inferred IN (0, 1)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (thread_id, id),
-    UNIQUE (thread_id, kind, source_message_id),
-    FOREIGN KEY (thread_id, source_message_id) REFERENCES messages(thread_id, id),
-    CHECK ((status = 'done') = (close_reason IS NOT NULL)),
-    CHECK (status = 'done' OR close_note IS NULL)
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS working_state_events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    thread_id TEXT NOT NULL REFERENCES threads(id),
-    operation_id TEXT NOT NULL,
-    entry_id TEXT NOT NULL,
-    source_message_id TEXT NOT NULL,
-    operation_json TEXT NOT NULL CHECK (json_type(operation_json) = 'object'),
-    created_at TEXT NOT NULL,
-    UNIQUE (thread_id, operation_id),
-    FOREIGN KEY (thread_id, source_message_id) REFERENCES messages(thread_id, id)
-  ) STRICT;
-  CREATE INDEX IF NOT EXISTS working_state_by_thread ON working_state_events(thread_id, seq);
+  ${WORKING_STATE_DDL}
 
   CREATE TABLE IF NOT EXISTS session_mailbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -428,7 +382,10 @@ const SESSION_SCHEMA_DDL = `
     ON tool_receipts(thread_id, run_id, seq ASC);
 `;
 
-registerSchemaDdl("sessions", SESSION_SCHEMA_DDL);
+registerSchemaDdl("sessions", SESSION_SCHEMA_DDL, (db) => {
+  prepareTranscriptIndex(db);
+  migrateWorkingState(db);
+});
 
 /* -------------------------------------------------------------------------- */
 /* 1. Private Row Mappers (0 Exports)                                         */
@@ -865,6 +822,7 @@ export function createSessionStore(
   db: DatabaseSync,
   traceDir: string | null = null,
   env: NodeJS.ProcessEnv = process.env,
+  clock: Clock = systemClock,
 ) {
   const executor = getSqliteExecutor(db);
   executor.ensureModuleDdl("sessions", SESSION_SCHEMA_DDL);
@@ -967,146 +925,7 @@ export function createSessionStore(
   }
   const ptc = Object.freeze({ index: ptcIndex, forRun: bindPtcStore });
 
-  // Only the projection is mutable. Both live application and replay use this transition,
-  // including the target of a correction (one operation, one event).
-  function projectLedgerOperation(
-    threadId: string,
-    id: string,
-    op: WorkingStateOperation,
-    at: string,
-  ): WorkingStateDrop | null {
-    if (op.op === "close") {
-      const result = stmt(
-        db,
-        `UPDATE working_state_entries
-        SET status='done', close_reason=?, close_note=?, updated_at=?
-        WHERE thread_id=? AND id=? AND status='active'`,
-      ).run(op.reason, op.note ? encodeText(op.note) : null, at, threadId, id);
-      return result.changes ? null : "target-not-active";
-    }
-    if (
-      stmt(
-        db,
-        `SELECT 1 FROM working_state_entries
-        WHERE thread_id=? AND kind=? AND source_message_id=?`,
-      ).get(threadId, op.kind, op.sourceMessageId)
-    )
-      return "duplicate";
-    if (op.supersedes) {
-      const target = stmt(
-        db,
-        `UPDATE working_state_entries SET status='superseded', updated_at=?
-        WHERE thread_id=? AND id=? AND status='active'`,
-      ).run(at, threadId, op.supersedes);
-      if (!target.changes) return "target-not-active";
-    }
-    stmt(
-      db,
-      `INSERT INTO working_state_entries
-      (thread_id,id,kind,text,replaces,supersedes,status,source_message_id,author,inferred,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,'active',?,'compactor',1,?,?)`,
-    ).run(
-      threadId,
-      id,
-      op.kind,
-      encodeText(op.text),
-      op.kind === "correction" && op.replaces ? encodeText(op.replaces) : null,
-      op.supersedes ?? null,
-      op.sourceMessageId,
-      at,
-      at,
-    );
-    return null;
-  }
-
-  function rebuildWorkingState(threadId: string) {
-    stmt(db, "DELETE FROM working_state_entries WHERE thread_id=?").run(threadId);
-    const events = stmt(
-      db,
-      `SELECT e.* FROM working_state_events e
-      JOIN session_live_messages m ON m.thread_id=e.thread_id AND m.id=e.source_message_id
-      WHERE e.thread_id=? ORDER BY e.seq`,
-    ).all(threadId);
-    for (const event of events) {
-      const op = workingStateOperation.parse(JSON.parse(String(event.operation_json)));
-      // If a target itself left this branch, dependent closes/replacements have no effect.
-      projectLedgerOperation(threadId, String(event.entry_id), op, String(event.created_at));
-    }
-  }
-
-  const workingState = Object.freeze({
-    list(threadId: string): WorkingStateEntry[] {
-      return stmt(db, "SELECT * FROM working_state_entries WHERE thread_id=? ORDER BY rowid")
-        .all(threadId)
-        .map((row) => ({
-          id: String(row.id),
-          kind: row.kind as WorkingStateEntry["kind"],
-          text: decodeText(row.text),
-          replaces: row.replaces == null ? null : decodeText(row.replaces),
-          supersedes: row.supersedes == null ? null : String(row.supersedes),
-          status: row.status as WorkingStateEntry["status"],
-          closeReason: row.close_reason as WorkingStateEntry["closeReason"],
-          closeNote: row.close_note == null ? null : decodeText(row.close_note),
-          sourceMessageId: String(row.source_message_id),
-          author: row.author as WorkingStateEntry["author"],
-          inferred: Boolean(row.inferred),
-          createdAt: String(row.created_at),
-          updatedAt: String(row.updated_at),
-        }));
-    },
-
-    applyDelta({ threadId, batchId, coveredMessageIds, operations }: WorkingStateDelta) {
-      if (!batchId.trim()) throw new TypeError("batchId is required");
-      return executor.transaction(() => {
-        const covered = new Set(coveredMessageIds);
-        const alreadyApplied = stmt(
-          db,
-          "SELECT 1 FROM working_state_events WHERE thread_id=? AND operation_id=?",
-        );
-        const live = stmt(db, "SELECT 1 FROM session_live_messages WHERE thread_id=? AND id=?");
-        const insert = stmt(
-          db,
-          `INSERT INTO working_state_events
-          (thread_id,operation_id,entry_id,source_message_id,operation_json,created_at)
-          VALUES (?,?,?,?,?,?)`,
-        );
-        const at = nowIso();
-        const drops: Array<{ index: number; reason: WorkingStateDrop }> = [];
-        const entryIds: string[] = [];
-        let replayed = 0;
-        operations.forEach((raw, index) => {
-          const operationId = `${batchId}:${index}`;
-          if (alreadyApplied.get(threadId, operationId)) {
-            replayed++;
-            return;
-          }
-          const parsed = workingStateOperation.safeParse(raw);
-          if (!parsed.success) {
-            const badSource = parsed.error.issues.some(
-              (issue) => issue.path[0] === "sourceMessageId",
-            );
-            drops.push({ index, reason: badSource ? "source-out-of-range" : "invalid" });
-            return;
-          }
-          const op = parsed.data;
-          if (!covered.has(op.sourceMessageId) || !live.get(threadId, op.sourceMessageId)) {
-            drops.push({ index, reason: "source-out-of-range" });
-            return;
-          }
-          if (op.op === "add" && op.kind !== "correction") delete op.replaces;
-          const id = op.op === "close" ? op.entryId : randomUUID();
-          const reason = projectLedgerOperation(threadId, id, op, at);
-          if (reason) {
-            drops.push({ index, reason });
-            return;
-          }
-          insert.run(threadId, operationId, id, op.sourceMessageId, JSON.stringify(op), at);
-          entryIds.push(id);
-        });
-        return { written: entryIds.length, entryIds, replayed, dropped: drops.length, drops };
-      });
-    },
-  });
+  const { workingState, rebuildWorkingState } = createWorkingStateProjection(executor, clock);
 
   function getTopic(topicId: string): Topic | null {
     const row = stmt(db, "SELECT * FROM topics WHERE id = ?").get(topicId);
@@ -1191,17 +1010,18 @@ export function createSessionStore(
     return row ? Number(row.run_epoch ?? 0) : null;
   }
 
-  const epochListeners = new Set<(threadId: string) => void>();
+  const epochListeners = new Set<(threadId: string, settledEpoch?: number) => void>();
   const admissionListeners = new Set<(threadId: string, input: string) => void>();
 
-  function bumpThreadEpoch(threadId: string): number {
+  function bumpThreadEpoch(threadId: string, reason?: "settled"): number {
     const row = stmt(
       db,
       "UPDATE threads SET run_epoch = run_epoch + 1, updated_at = ? WHERE id = ? RETURNING run_epoch",
     ).get(nowIso(), threadId);
     if (row)
       executor.afterCommit(() => {
-        for (const invalidate of epochListeners) invalidate(threadId);
+        for (const invalidate of epochListeners)
+          invalidate(threadId, reason === "settled" ? Number(row.run_epoch) : undefined);
       });
     return row ? Number(row.run_epoch ?? 0) : 0;
   }
@@ -1230,13 +1050,14 @@ export function createSessionStore(
     threadId: string,
     handoffSummary: string,
     boundaryMsgId: string | null,
+    ledgerBudget?: number,
   ): void {
     stmt(
       db,
       `UPDATE threads
-       SET handoff_summary = ?, handoff_boundary_msg_id = ?, updated_at = ?
+       SET handoff_summary = ?, handoff_boundary_msg_id = ?, updated_at = ?, meta_json=json_set(meta_json,'$.handoffLedgerBudget',?)
        WHERE id = ?`,
-    ).run(encodeText(handoffSummary), boundaryMsgId, nowIso(), threadId);
+    ).run(encodeText(handoffSummary), boundaryMsgId, nowIso(), ledgerBudget ?? null, threadId);
   }
 
   function getHandoffContext(threadId: string): {
@@ -1245,7 +1066,7 @@ export function createSessionStore(
   } {
     const row = stmt(
       db,
-      "SELECT handoff_summary, handoff_boundary_msg_id FROM threads WHERE id = ?",
+      "SELECT handoff_summary, handoff_boundary_msg_id, topic_id, json_extract(meta_json,'$.handoffLedgerBudget') AS ledger_budget FROM threads WHERE id = ?",
     ).get(threadId);
     if (!row) return { handoffSummary: null, boundaryMsgId: null };
     const raw =
@@ -1253,7 +1074,18 @@ export function createSessionStore(
         ? String(decodeText(row.handoff_summary))
         : "";
     return {
-      handoffSummary: raw.length > 0 ? raw : null,
+      handoffSummary: raw
+        ? raw.replace(
+            /<working-state>[\s\S]*?<\/working-state>/u,
+            () =>
+              renderWorkingStateHeader(
+                workingState.list(threadId),
+                clock.nowMs(),
+                row.ledger_budget == null ? undefined : Number(row.ledger_budget),
+                row.topic_id == null ? null : String(row.topic_id),
+              ).text,
+          )
+        : null,
       boundaryMsgId: row.handoff_boundary_msg_id ? String(row.handoff_boundary_msg_id) : null,
     };
   }
@@ -1874,10 +1706,117 @@ export function createSessionStore(
     },
   });
 
+  function planInclusive(threadId: string, fromMessageId: string): SecretaryRewindResult | null {
+    if (threadId !== "secretary") return null;
+    const rows = stmt(
+      db,
+      `SELECT m.id,m.role,m.sender_kind,r.id AS turn_id FROM session_live_messages m
+      LEFT JOIN runs r ON r.thread_id=m.thread_id AND (r.input_message_id=m.id OR r.id=m.run_id)
+      WHERE m.thread_id=? ORDER BY m.position`,
+    ).all(threadId);
+    const index = rows.findIndex(
+      (row) => row.id === fromMessageId && row.role === "user" && row.sender_kind === "user",
+    );
+    if (index < 0) return null;
+    const suffix = rows.slice(index);
+    const epoch = readEpoch(threadId) ?? 0;
+    const deletedMessageIds = suffix.map((row) => String(row.id));
+    const planId = createHash("sha256")
+      .update(JSON.stringify([threadId, epoch, deletedMessageIds]))
+      .digest("hex");
+    return {
+      threadId,
+      fromMessageId,
+      deletedMessageIds,
+      epoch,
+      planId,
+      committed: false,
+      anchorMessageId: index ? String(rows[index - 1]?.id) : null,
+      affectedTurnIds: [
+        ...new Set(suffix.flatMap((row) => (row.turn_id ? [String(row.turn_id)] : []))),
+      ],
+      subsequentUserMessageIds: suffix
+        .slice(1)
+        .filter((row) => row.role === "user" && row.sender_kind === "user")
+        .map((row) => String(row.id)),
+    };
+  }
+
+  const rewind = Object.freeze({
+    planInclusive,
+    commit(plan: SecretaryRewindResult) {
+      return executor.transaction(() => {
+        const live = planInclusive(plan.threadId, plan.fromMessageId);
+        if (!live || live.planId !== plan.planId) return null;
+        const threadId = live.threadId;
+        const group: TaskRewoundMessageGroup = {
+          checkpointId: randomUUID(),
+          anchorMessageId: live.anchorMessageId,
+          excludedMessageIds: live.deletedMessageIds,
+        };
+        failAllRunningRuns(threadId, "interrupted");
+        mailbox.clearHumanTurns(threadId);
+        const row = stmt(db, "SELECT meta_json FROM threads WHERE id=?").get(threadId);
+        if (!row) throw new Error("missing rewind thread");
+        const meta = parseRawThreadMeta(row);
+        meta.rewoundMessageGroups = [...(meta.rewoundMessageGroups ?? []), group];
+        stmt(
+          db,
+          `UPDATE threads SET meta_json=json_remove(?,'$.segmentId','$.rebuildReason','$.handoffLedgerBudget'),
+          auto_retry_count=0,last_heartbeat_at=NULL,undelivered_completion=0,handoff_summary=NULL,handoff_boundary_msg_id=NULL WHERE id=?`,
+        ).run(JSON.stringify(meta), threadId);
+        rebuildWorkingState(threadId);
+        const epoch = bumpThreadEpoch(threadId);
+        return { ...live, committed: true, epoch };
+      });
+    },
+  });
+
   const sessions = Object.freeze({
+    liveRuns(threadId: string, limit = 100): Run[] {
+      return stmt(
+        db,
+        `SELECT r.* FROM runs r JOIN session_live_messages m
+        ON m.thread_id=r.thread_id AND m.id=r.input_message_id
+        WHERE r.thread_id=? ORDER BY r.rowid DESC LIMIT ?`,
+      )
+        .all(threadId, limit)
+        .reverse()
+        .map(runFromRow);
+    },
+    unrepliedMessages(threadId: string): Message[] {
+      return stmt(
+        db,
+        `SELECT m.* FROM session_live_messages m
+        WHERE m.thread_id=? AND m.role='user' AND m.sender_kind='user'
+        AND NOT EXISTS(SELECT 1 FROM runs r JOIN session_live_messages a
+          ON a.thread_id=r.thread_id AND a.run_id=r.id
+          WHERE r.thread_id=m.thread_id AND r.input_message_id=m.id AND a.role='assistant')
+        ORDER BY m.position`,
+      )
+        .all(threadId)
+        .map(messageFromRow);
+    },
+    startResetSegment(
+      threadId: string,
+      summary: string,
+      boundary: string | null,
+      ledgerBudget: number,
+    ) {
+      const segmentId = randomUUID();
+      failAllRunningRuns(threadId, "interrupted");
+      mailbox.setAutoRetryCount(threadId, 0);
+      setHandoffBoundary(threadId, summary, boundary, ledgerBudget);
+      stmt(
+        db,
+        `UPDATE threads SET meta_json=json_set(meta_json,'$.segmentId',?,'$.rebuildReason','user_reset')
+        WHERE id=?`,
+      ).run(segmentId, threadId);
+      return { segmentId, epoch: bumpThreadEpoch(threadId) };
+    },
     observeCompaction(
       beforeTurn: (threadId: string, input: string) => void,
-      invalidate: (threadId: string) => void,
+      invalidate: (threadId: string, settledEpoch?: number) => void,
     ) {
       admissionListeners.add(beforeTurn);
       epochListeners.add(invalidate);
@@ -1925,8 +1864,25 @@ export function createSessionStore(
         ).get(threadId)?.failure_code === "context_overflow"
       );
     },
-    transcript: (threadId: string) => bindTranscript(executor, threadId),
+    transcript: (threadId: string) => bindTranscript(executor, threadId, () => clock.nowMs()),
     setHandoffBoundary,
+    saveMedia(threadId: string, media: readonly SegmentMedia[]) {
+      for (const item of media) {
+        stmt(
+          db,
+          `INSERT INTO session_message_media(thread_id,message_id,asset,description,seen)
+        SELECT thread_id,id,?,?,? FROM session_live_messages WHERE thread_id=? AND id=?
+        ON CONFLICT(thread_id,message_id,asset) DO UPDATE SET description=excluded.description,seen=excluded.seen
+        WHERE excluded.seen>=session_message_media.seen`,
+        ).run(
+          item.asset,
+          encodeText(item.description),
+          Number(item.seen),
+          threadId,
+          item.sourceMessageId,
+        );
+      }
+    },
 
     clearHandoffBoundary(threadId: string): void {
       setHandoffBoundary(threadId, "", null);
@@ -2065,6 +2021,15 @@ export function createSessionStore(
         return String(row.id);
       }
       return "secretary";
+    },
+
+    listLiveMessages(threadId: string): Message[] {
+      return stmt(
+        db,
+        "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM session_live_messages WHERE thread_id = ? ORDER BY position",
+      )
+        .all(threadId)
+        .map(messageFromRow);
     },
 
     listMessagesSinceHandoffBoundary(threadId: string): Message[] {
@@ -3031,6 +2996,7 @@ export function createSessionStore(
     mailbox,
     tasks,
     sessions,
+    rewind,
     ptc,
     workingState,
     receipts,

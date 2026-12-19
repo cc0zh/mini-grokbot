@@ -49,7 +49,7 @@ import {
 } from "../workspace/checkpoints.js";
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
-import { AttentionPolicy, CompactionPolicy, DispatchPolicy } from "./session-policies.js";
+import { AttentionPolicy, DispatchPolicy } from "./session-policies.js";
 import { projectLiveAskRelayState, transitionAskRelay } from "./session-settlement.js";
 import type { SkillAssignmentTracker } from "./session-skills.js";
 import {
@@ -1168,21 +1168,25 @@ function getSessionSnapshotOp(
   const base = ctx.store.transaction(() => {
     if (threadId === "secretary") {
       const secretary = ctx.store.ensureSecretarySession();
+      const runs = ctx.store.sessions.liveRuns(secretary.id);
       return {
         plane: "control" as const,
         workspaceRoot: null,
         snapshot: {
-          session: secretary,
+          session: {
+            ...secretary,
+            handoffSummary: ctx.store.sessions.getHandoffContext(secretary.id).handoffSummary,
+          },
           topic: null,
-          messages: ctx.store.listMessages(secretary.id),
-          runs: ctx.store.listRuns(secretary.id),
+          messages: ctx.store.sessions.listLiveMessages(secretary.id),
+          runs,
           toolReceipts: ctx.store.receipts.listTurnReceipts({
             threadId: secretary.id,
             workspacePath: null,
           }),
           subagents: [],
           attentionItems: ctx.store.listAttentionItems({ status: "open" }),
-          latestRun: ctx.store.getLatestRun(secretary.id),
+          latestRun: runs.at(-1) ?? null,
           eventCursor: ctx.events.cursor(),
           eventEpoch: ctx.events.eventEpoch,
         },
@@ -1263,7 +1267,6 @@ const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
 
 function buildDispatcherData(
   store: SessionStore,
-  env: NodeJS.ProcessEnv,
   input: {
     threadId: string;
     name: string;
@@ -1299,7 +1302,6 @@ function buildDispatcherData(
     },
     situation: input.situation,
     hasActiveRun: Boolean(store.getActiveRunId(input.threadId)),
-    rollThresholdTokens: CompactionPolicy.resolveSessionRollThreshold(env),
   };
 }
 
@@ -1349,7 +1351,6 @@ function buildWorkerData(
 
 function resolveCurrentSessionContext(params: {
   store: SessionStore;
-  env: NodeJS.ProcessEnv;
   threadId: string;
   secretaryId: string;
   preferredTopicId: string | undefined;
@@ -1361,7 +1362,6 @@ function resolveCurrentSessionContext(params: {
 }): { current: RawSessionContextData; focusTopicId: string | null } | null {
   const {
     store,
-    env,
     threadId,
     secretaryId,
     preferredTopicId,
@@ -1374,7 +1374,7 @@ function resolveCurrentSessionContext(params: {
   if (threadId === "secretary") {
     return {
       focusTopicId: preferredTopicId || null,
-      current: buildDispatcherData(store, env, {
+      current: buildDispatcherData(store, {
         threadId: secretaryId,
         name: "常驻秘书",
         sessionKind: "secretary",
@@ -1399,7 +1399,6 @@ function resolveCurrentSessionContext(params: {
 
 function collectSessionContextData(
   store: SessionStore,
-  env: NodeJS.ProcessEnv,
   threadId: string,
   preferredTopicId?: string,
   options?: {
@@ -1452,7 +1451,6 @@ function collectSessionContextData(
     const secretarySession = store.ensureSecretarySession();
     const resolved = resolveCurrentSessionContext({
       store,
-      env,
       threadId,
       secretaryId: secretarySession.id,
       preferredTopicId,
@@ -1481,7 +1479,7 @@ function collectSessionContextData(
       addPeer(current);
     } else {
       addPeer(
-        buildDispatcherData(store, env, {
+        buildDispatcherData(store, {
           threadId: secretarySession.id,
           name: "常驻秘书",
           sessionKind: "secretary",
@@ -1962,7 +1960,7 @@ export function createDeskOperations(deps: {
       readonly preferredTopicId?: string | undefined;
       readonly includePeers?: boolean | undefined;
     }) =>
-      collectSessionContextData(store, env, input.threadId, input.preferredTopicId, {
+      collectSessionContextData(store, input.threadId, input.preferredTopicId, {
         ...(input.includePeers !== undefined ? { includePeers: input.includePeers } : {}),
         memory,
         snapshots,

@@ -14,11 +14,14 @@ const RETIRED_TABLES = [
   "pages",
 ] as const;
 
+type PrepareSchema = (db: DatabaseSync) => void;
+const schemaPreparers = new Map<string, PrepareSchema>();
 const registeredDdls = new Map<string, string>();
 const appliedModulesByDb = new WeakMap<DatabaseSync, Set<string>>();
 const executorByDb = new WeakMap<DatabaseSync, SqliteExecutor>();
 
-export function registerSchemaDdl(moduleId: string, ddl: string): void {
+export function registerSchemaDdl(moduleId: string, ddl: string, prepare?: PrepareSchema): void {
+  if (prepare) schemaPreparers.set(moduleId, prepare);
   registeredDdls.set(moduleId, ddl);
 }
 
@@ -111,6 +114,10 @@ export function openDatabase(
     );
     const isFresh = initialVersion === 0 && !hasExistingTables;
     const targetDdl = getRegisteredSchemaDdl(options?.moduleIds);
+    db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
+    if (isFresh || initialVersion === SCHEMA_VERSION) {
+      for (const id of options?.moduleIds ?? registeredDdls.keys()) schemaPreparers.get(id)?.(db);
+    }
     const isCompatible =
       initialVersion === SCHEMA_VERSION &&
       !hasIncompatibleExistingTables(db, parseSchemaDdlTables(targetDdl));
@@ -119,12 +126,13 @@ export function openDatabase(
         `数据库版本 ${initialVersion} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
       );
     }
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
     if (targetDdl.trim().length > 0) db.exec(targetDdl);
     if (db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error("数据库外键一致性检查失败；请删除损坏的数据库文件后重启。");
     }
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON;`);
+    db.exec(
+      `PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;`,
+    );
     markRegisteredDdlsApplied(db, options?.moduleIds);
     return db;
   } catch (error) {
@@ -148,12 +156,13 @@ export class SqliteExecutor {
       appliedModulesByDb.set(this.db, applied);
     }
     if (applied.has(moduleId)) return;
-    if (hasIncompatibleExistingTables(this.db, parseSchemaDdlTables(ddl))) {
-      throw new Error(
-        `数据库版本 ${SCHEMA_VERSION} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
-      );
-    }
     this.transaction(() => {
+      schemaPreparers.get(moduleId)?.(this.db);
+      if (hasIncompatibleExistingTables(this.db, parseSchemaDdlTables(ddl))) {
+        throw new Error(
+          `数据库版本 ${SCHEMA_VERSION} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
+        );
+      }
       this.db.exec(ddl);
       if (this.db.prepare("PRAGMA foreign_key_check").get()) {
         throw new Error("数据库外键一致性检查失败；请删除损坏的数据库文件后重启。");

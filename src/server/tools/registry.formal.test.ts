@@ -14,7 +14,7 @@ import { createToolGate } from "./tool-gate.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
-const EXPECTED_35_TOOL_IDS = [
+const EXPECTED_36_TOOL_IDS = [
   "create_topic",
   "dispatch_worker",
   "dispatch_workflow",
@@ -29,6 +29,7 @@ const EXPECTED_35_TOOL_IDS = [
   "session_read",
   "conversation_search",
   "conversation_read",
+  "working_state",
   "inspect_receipt",
   "reply_worker_ask",
   "manage_schedule",
@@ -52,7 +53,7 @@ const EXPECTED_35_TOOL_IDS = [
   "todo_write",
 ] as const;
 
-const EXPECTED_17_SECRETARY_TOOLS = [
+const EXPECTED_20_SECRETARY_TOOLS = [
   "create_topic",
   "dispatch_worker",
   "dispatch_workflow",
@@ -65,6 +66,9 @@ const EXPECTED_17_SECRETARY_TOOLS = [
   "session_stats",
   "session_activity",
   "session_read",
+  "conversation_search",
+  "conversation_read",
+  "working_state",
   "inspect_receipt",
   "reply_worker_ask",
   "manage_schedule",
@@ -77,7 +81,7 @@ function pickSubset<T>(rng: PbtRng, items: readonly T[]): T[] {
 }
 
 describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 invariants", () => {
-  it("separates memory access by role and limits transcript paging to workers", () => {
+  it("separates memory access by role and shares thread-bound paging but reserves ledger mutation for the secretary", () => {
     const secretary = ALL_TOOL_POLICY_VIEW.secretaryToolSet;
     expect(secretary.has("memory_search")).toBe(true);
     expect(secretary.has("memory_read")).toBe(false);
@@ -93,24 +97,27 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
       callerDepth: 2,
       agentType: "general",
     });
+    expect(secretary.has("working_state")).toBe(true);
+    expect(coworkerTools).not.toContain("working_state");
+    expect(subagentTools).not.toContain("working_state");
     expect(coworkerTools).toContain("memory_search");
     expect(coworkerTools).toContain("memory_read");
     expect(coworkerTools).toContain("memory_rule_write");
     expect(coworkerTools).not.toContain("memory_upsert");
     expect(subagentTools).not.toContain("memory_rule_write");
     for (const id of ["conversation_read", "conversation_search"]) {
-      expect(secretary.has(id)).toBe(false);
+      expect(secretary.has(id)).toBe(true);
       expect(coworkerTools).toContain(id);
       expect(subagentTools).toContain(id);
     }
   });
 
-  it("1. locks exact 35 tool definitions, 17 secretary tools, and retired tool absence", () => {
-    expect(ALL_DEFINED_TOOLS).toHaveLength(35);
-    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_35_TOOL_IDS]);
-    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(35);
-    expect([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]).toEqual([...EXPECTED_17_SECRETARY_TOOLS]);
-    expect(ALL_TOOL_POLICY_VIEW.secretaryControlToolIds).toHaveLength(15);
+  it("1. locks exact 36 tool definitions, 20 secretary tools, and retired tool absence", () => {
+    expect(ALL_DEFINED_TOOLS).toHaveLength(36);
+    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_36_TOOL_IDS]);
+    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(36);
+    expect([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]).toEqual([...EXPECTED_20_SECRETARY_TOOLS]);
+    expect(ALL_TOOL_POLICY_VIEW.secretaryControlToolIds).toHaveLength(16);
 
     // Retired tools must never reappear
     for (const retired of ["memory_upsert", "update_task_progress"]) {
@@ -135,7 +142,7 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     }
   });
 
-  it("2. enforces strict readonly role write prohibition across all 35 production tools (even in cow_isolated sandbox)", () => {
+  it("2. enforces strict readonly role write prohibition across all 36 production tools (even in cow_isolated sandbox)", () => {
     const fullRegistry = createTopicCapabilityRegistry(
       () => [...CAPABILITY_PACK_IDS],
       ALL_TOOL_POLICY_VIEW,

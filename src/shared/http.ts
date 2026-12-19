@@ -136,6 +136,29 @@ const sessionHandoffResultSchema = z.strictObject({
 });
 export type SessionHandoffResult = z.infer<typeof sessionHandoffResultSchema>;
 
+const sessionResetResultSchema = z.strictObject({
+  threadId: id,
+  segmentId: id,
+  reason: z.literal("user_reset"),
+  epoch: z.int().nonnegative(),
+  messagesBefore: z.int().nonnegative(),
+  handoffSummary: z.string(),
+  resetNote: z.string(),
+});
+export type SessionResetResult = z.infer<typeof sessionResetResultSchema>;
+const secretaryRewindResultSchema = z.strictObject({
+  threadId: z.literal("secretary"),
+  fromMessageId: id,
+  anchorMessageId: id.nullable(),
+  deletedMessageIds: z.array(id),
+  affectedTurnIds: z.array(id),
+  subsequentUserMessageIds: z.array(id),
+  planId: id,
+  committed: z.boolean(),
+  epoch: z.int().nonnegative(),
+});
+export type SecretaryRewindResult = z.infer<typeof secretaryRewindResultSchema>;
+
 const contextSegmentIdSchema = z.enum([
   "messages",
   "system_prompt",
@@ -178,6 +201,29 @@ const contextPeerSessionSchema = z.strictObject({
 export type ContextPeerSession = z.infer<typeof contextPeerSessionSchema>;
 
 export const deskContextTelemetrySchema = z.strictObject({
+  footprint: z.strictObject({
+    source: z.enum(["provider_anchor", "local_estimate"]),
+    inputTokens: z.int().nonnegative(),
+    serializedBytes: z.int().nonnegative(),
+    anchoredPromptTokens: z.int().nonnegative().optional(),
+    estimatedSuffixTokens: z.int().nonnegative().optional(),
+  }),
+  compaction: z.strictObject({
+    phase: z.enum(["idle", "running", "ready"]),
+    generation: z.int().optional(),
+    trigger: z
+      .enum(["model_switch", "soft_line", "tool_result_watermark", "hard_line", "provider_limit"])
+      .optional(),
+    coverBefore: z.string().nullable().optional(),
+    backoff: z.strictObject({ count: z.int(), reason: z.string(), until: z.number() }).optional(),
+    fallbacks: z.strictObject({ tool_call: z.int(), empty_text: z.int(), input_overflow: z.int() }),
+    effectiveWindow: z.int().nonnegative(),
+    softLine: z.int().nonnegative(),
+    hardLine: z.int().nonnegative(),
+    providerInputLimit: z.int().nonnegative(),
+    rebuildBudget: z.int().nonnegative(),
+    outputReserveTokens: z.int().nonnegative(),
+  }),
   modelId: z.string().nullable(),
   roleLabel: nonblankText,
   contextWindow: z.int().positive(),
@@ -489,6 +535,20 @@ export const deskActions = {
     }),
     responseSchema: sessionHandoffResultSchema,
   },
+  reset_session_context: {
+    requestSchema: z.strictObject({ action: z.literal("reset_session_context"), threadId: id }),
+    responseSchema: sessionResetResultSchema,
+  },
+  rewind_session: {
+    requestSchema: z.strictObject({
+      action: z.literal("rewind_session"),
+      threadId: z.literal("secretary"),
+      fromMessageId: id,
+      dryRun: z.boolean().optional(),
+      planId: id.optional(),
+    }),
+    responseSchema: secretaryRewindResultSchema,
+  },
   update_task_meta: {
     requestSchema: z.strictObject({
       action: z.literal("update_task_meta"),
@@ -582,6 +642,8 @@ const deskActionBodySchema = z.union([
   deskActions.stop_worker.requestSchema,
   deskActions.dismiss_coworker.requestSchema,
   deskActions.handoff_session.requestSchema,
+  deskActions.reset_session_context.requestSchema,
+  deskActions.rewind_session.requestSchema,
   deskActions.update_task_meta.requestSchema,
   deskActions.rewind_checkpoint.requestSchema,
   deskActions.open_workspace.requestSchema,
@@ -767,6 +829,7 @@ export const httpEndpoints = {
         "worker_human_busy",
         "topic_not_found",
         "handoff_not_supported",
+        "rewind_conflict",
         "worker_running",
         "coworker_cap_exceeded",
         "workflow_conflict",

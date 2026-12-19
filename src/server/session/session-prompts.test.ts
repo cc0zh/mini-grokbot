@@ -5,6 +5,7 @@ import { deskActions } from "../../shared/http.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
 import { createTurnProject, createTurnService } from "../http/turn-service-fixture.js";
+import { DeskEventBus } from "../infra/desk-events.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import {
   bindSecretaryTools,
@@ -12,6 +13,8 @@ import {
   createTopicCapabilityRegistry,
   defineToolSet,
 } from "../tools/tool-core.js";
+import { checkpointText } from "./checkpoint-fixture.js";
+import { SessionCompaction } from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -343,7 +346,11 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     ).toContain("ws_1");
 
     const registry = createTopicCapabilityRegistry(() => ["project_fs"], promptPolicyView);
+    const service = createTurnService(modelTransport(() => sseTextResponse("ok")));
+    service.store.ensureSecretarySession();
+    const compaction = new SessionCompaction(service.store, new DeskEventBus().emitUpdate);
     const telemetry = buildContextWindowTelemetry({
+      compaction,
       tools: promptTools,
       env: { OPENAI_CONTEXT_WINDOW: "64000", OPENAI_MODEL: "gpt-unit" },
       capabilityRegistry: registry,
@@ -360,11 +367,11 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
           handoffSummary: null,
           history: [],
           hasActiveRun: false,
-          rollThresholdTokens: 48_000,
         },
         peers: [],
       },
     });
+    compaction.close();
     expect(telemetry.contextWindow).toBe(64_000);
     const segmentSum = telemetry.segments.reduce((acc, s) => acc + s.tokens, 0);
     expect(telemetry.usedTokens).toBe(segmentSum);
@@ -389,9 +396,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     const llmFetch = modelTransport(
       ({ messages: msgs, user: lastUserText, secretary: isSecretary, results }) => {
         if (lastUserText.includes("<context-compaction>"))
-          return sseTextResponse(
-            JSON.stringify({ summary: "保留工作区回执 #1", ledger_delta: [] }),
-          );
+          return sseTextResponse(checkpointText("保留工作区回执 #1"));
         const lastMsg = msgs.at(-1);
         const allText = msgs.map(readMsgText).join("\n");
         const toolResultCount = results.length;
@@ -658,9 +663,9 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
           return sseTextResponse(`已记录会话内容：${user.slice(0, 36)}`);
         const source = /^#(\d+) user "硬性规则/mu.exec(user)?.[1];
         return sseTextResponse(
-          JSON.stringify({
-            summary: "本段已完成 #1",
-            ledger_delta: source
+          checkpointText(
+            "本段已完成 #1",
+            source
               ? [
                   {
                     op: "add",
@@ -670,7 +675,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
                   },
                 ]
               : [],
-          }),
+          ),
         );
       }),
       { env: { SESSION_ROLL_TOKENS: "18000" } },

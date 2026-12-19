@@ -126,7 +126,7 @@ export function createService(opts: CreateServiceOptions) {
       opts.externalProbeOptions,
     );
 
-    const store = createSessionStore(db, effectiveTraceDir ?? null, env);
+    const store = createSessionStore(db, effectiveTraceDir ?? null, env, opts.clock);
     const snapshots = getSnapshotStore(db, effectiveTraceDir ?? defaultWorkspacesDir);
     const workflows = getWorkflowStore(db);
     const memory = getMemoryStore(db);
@@ -141,8 +141,9 @@ export function createService(opts: CreateServiceOptions) {
       ALL_TOOL_POLICY_VIEW,
     );
     const attachments = createAttachmentCasStore({ dbPath, env });
+    const compaction = new SessionCompaction(store, emitUpdate, opts.clock);
     const turnDriver = createAgentTurnDriver({
-      compaction: new SessionCompaction(store, emitUpdate, opts.clock),
+      compaction,
       clock: opts.clock,
       llmFetch: opts.llmFetch,
       retryRandom: opts.retryRandom,
@@ -209,6 +210,8 @@ export function createService(opts: CreateServiceOptions) {
         workerReply(desk.stopWorker({ workerId: act.workerId, allowPreemptHuman: true })),
       dismiss_coworker: ({ action: _, ...input }) => workerReply(desk.dismissCoworker(input)),
       handoff_session: async ({ action: _, ...input }) => toReply(await desk.handoffSession(input)),
+      reset_session_context: ({ action: _, ...input }) => toReply(desk.resetSessionContext(input)),
+      rewind_session: ({ action: _, ...input }) => toReply(desk.rewindSession(input)),
       update_task_meta: ({ action: _, taskId, ...patch }) =>
         toReply(desk.updateTaskMeta({ taskId, patch })),
       rewind_checkpoint: ({ action: _, checkpointId, ...rewindOpts }) =>
@@ -317,6 +320,8 @@ export function createService(opts: CreateServiceOptions) {
       const contextTelemetry = collected
         ? buildContextWindowTelemetry({
             collected,
+            compaction,
+            attachmentCas: attachments,
             env,
             capabilityRegistry,
             tools: ALL_DEFINED_TOOLS,

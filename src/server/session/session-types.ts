@@ -11,7 +11,7 @@ import type {
   readyForReviewPayloadSchema,
   stalledOrErrorPayloadSchema,
 } from "../../shared/attention-protocol.js";
-import type { SessionHandoffResult } from "../../shared/http.js";
+import type { SessionHandoffResult, SessionResetResult } from "../../shared/http.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
   DeskBlockedToolAttempt,
@@ -36,6 +36,7 @@ import type {
 import type { PtcStorePort } from "../tools/ptc/contracts.js";
 import type { TypedToolHandlerMap } from "../tools/tool-core.js";
 import type { TranscriptPagingPort } from "../tools/transcript-paging.js";
+import type { WorkingStatePort } from "../tools/working-state-port.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
@@ -363,6 +364,8 @@ export interface DataTurnRuntimeHooks {
 export type TurnToolBindingSpec =
   | {
       plane: "control";
+      readonly workingState?: WorkingStatePort;
+      readonly transcript?: TranscriptPagingPort;
       sessionKind: "secretary";
       actorTopicId: string | null;
       toolHandlers: TypedToolHandlerMap;
@@ -457,6 +460,8 @@ export interface AgentTurnExecutionResult {
 }
 
 export interface AgentTurnDriver {
+  resetSessionContext?(threadId: string): SessionResetResult;
+  discardPending?(threadId: string): void;
   handoff?(
     data: RawSessionContextData,
     epoch: number,
@@ -481,7 +486,6 @@ export interface RawDispatcherContextData {
   hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   situation: DeskSituationSnapshot;
   hasActiveRun: boolean;
-  rollThresholdTokens: number;
 }
 
 export interface RawWorkerContextData {

@@ -907,7 +907,7 @@ function commitFencedTurnCompletion(
       }
     }
 
-    const settledEpoch = store.mailbox.bumpThreadEpoch(turn.threadId);
+    const settledEpoch = store.mailbox.bumpThreadEpoch(turn.threadId, "settled");
     const finalParentNotice = prepared.resolveParentNoticeInTx({
       settledEpoch,
       attentionItemId,

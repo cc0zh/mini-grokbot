@@ -56,7 +56,7 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 ## Persistence & Verification Gates
 
 - **Persistence** uses Node.js `node:sqlite` with 22 `STRICT` domain tables and FTS5 indexes for memory and messages. Startup leaves incompatible databases untouched. Set `DB_PATH` to a fresh file path to initialize a clean WAL database.
-- **Architecture Surface** spans 3 physical zones (`src/shared/`, `src/server/` one-way DAG, `src/web/`), 35 tools, 16 `/api/v1/desk/*` HTTP endpoints and 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
+- **Architecture Surface** spans 3 physical zones (`src/shared/`, `src/server/` one-way DAG, `src/web/`), 36 tools, 16 `/api/v1/desk/*` HTTP endpoints and 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
 - **Worker programs** use `run_code` to run JavaScript in a fresh QuickJS WASM runtime on a separate Node worker thread. Every child tool call passes through the turn's permission gate. Session-scoped `store` and `load` preserve JSON across programs and follow context rewind. Completed file writes survive a script exception, so check the reported calls before retrying.
 - **`pnpm run check`** checks import direction with Biome, runs the complete lint and formatting checks, audits project instructions and runs TypeScript project checks.
 - **`pnpm test` and `pnpm test:unit`** run the same source suite with bounded formal exploration. Vitest uses shared worker threads for Node tests and a separate `happy-dom` thread pool for the Desk. Tests use in-memory SQLite, local requests and per-service model streams. No build or API credentials are required.

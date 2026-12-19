@@ -120,7 +120,7 @@ function fingerprint(messages: readonly Message[]) {
   return hash.digest("hex");
 }
 
-function systemToolsSha256(messages: readonly Message[]) {
+export function systemToolsSha256(messages: readonly Message[]) {
   return fingerprint(messages.filter((m) => m.role === "system"));
 }
 
