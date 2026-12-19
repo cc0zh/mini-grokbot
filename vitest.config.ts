@@ -3,6 +3,8 @@ import { defineConfig } from "vitest/config";
 
 const web = "src/web/**/*.{test,spec}.{ts,tsx}";
 const shared = {
+  globals: false,
+  setupFiles: ["./src/server/infra/vitest-setup.ts"],
   pool: "threads",
   isolate: false,
   testTimeout: process.env.FORMAL_FULL === "1" ? 120_000 : 30_000,
@@ -38,7 +40,7 @@ export default defineConfig({
         test: {
           ...shared,
           name: "web",
-          environment: "happy-dom",
+          environment: "./src/web/happy-dom-fixture.ts",
           include: [web],
         },
       },

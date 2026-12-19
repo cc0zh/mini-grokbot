@@ -30,6 +30,18 @@ Biome 的目录规则同时检查依赖方向和生产代码对测试资产的�
 
 `pnpm test`、`pnpm test:unit` 和 `pnpm test:changed` 直接执行源码。单个服务使用独立的 SQLite 内存库、临时工作区与模型传输。事故回放显式推进该服务的时钟。常规套件探索小界限，`pnpm run verify:ci` 用 `FORMAL_FULL=1` 扩展搜索范围并构建和审计。真实服务监听、静态文件、鉴权缓存头和 Chromium 交互由 `pnpm run verify:e2e` 在构建后验证。
 
+项目用例从 `src/server/http/turn-service-fixture.ts` 导入 `createTurnProject`，用 `openai-stream-fixture.ts` 的 `modelTransport` 提供模型响应。以下三行会写入初始文件、通过内存 HTTP 请求创建主题和同事，并等待真实回合落库。
+
+```ts
+const llmFetch = modelTransport(() => sseText("收到"));
+const fx = await createTurnProject(llmFetch, { files: { "a.txt": "A" } });
+await fx.sendAndWait(await fx.coworker(), "检查项目");
+```
+
+只需要服务时用 `createTurnService(llmFetch)`。两种夹具都在所属用例结束时关闭服务，项目夹具随后删除临时目录。并发测试通过 `AsyncLocalStorage` 绑定用例上下文。全局探针在夹具清理完成后回收并报告遗漏的服务和未捕获异常。测试使用显式注入的传输和 `createDeterministicVirtualClock()`，全局 `fetch` 已锁定。Web、工作流和 HTTP 测试通过公开协议准备状态，底层 Schema 损坏与拒绝测试集中在 `db-evolution.test.ts`。
+
+形式化用例负责枚举输入、调度交错和核对不变量，业务状态由生产内核或运行时推进。记忆压缩的重试、死信和水位线事务由 `memory-compaction.test.ts` 通过真实回合与 SQLite 验证。
+
 ## 4. 开源上游归属（Upstream Attribution）
 
 前端工作台部分基础样式令牌、头像与发送/停止控件参考并改编自 `elie222/rakazo@903a9e3`（Apache-2.0），详见根目录 [LICENSE](../LICENSE) 与 [NOTICE](../NOTICE)。

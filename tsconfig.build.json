@@ -6,5 +6,10 @@
     "tsBuildInfoFile": ".mgb-tmp/tsconfig.build.tsbuildinfo"
   },
   "include": ["src/shared/**/*.ts", "src/server/**/*.ts"],
-  "exclude": ["src/**/*.test.*", "src/**/*.spec.*", "src/**/*fixture*"]
+  "exclude": [
+    "src/**/*.test.*",
+    "src/**/*.spec.*",
+    "src/**/*fixture*",
+    "src/server/infra/vitest-setup.ts"
+  ]
 }

@@ -1,13 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { deskActions } from "../../shared/http.js";
 import type { Message } from "../../shared/session-protocol.js";
 import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import { createTurnProject, createTurnService } from "../http/turn-service-fixture.js";
 import { ALL_DEFINED_TOOLS } from "../tools/registry.js";
 import {
   bindSecretaryTools,
@@ -89,17 +86,6 @@ function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string):
 }
 
 describe("session-prompts prefix immutability, telemetry, orphan receipt replay & rolling handoff", () => {
-  const tempDirs: string[] = [];
-  const fixtures: Array<ReturnType<typeof createTurnService>> = [];
-
-  afterEach(() => {
-    while (fixtures.length > 0) fixtures.pop()?.close();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("sorts Position-0 tool bindings deterministically and strips write/coworker-only tools for readonly, depth-2, and scout roles", () => {
     const secTools = bindSecretaryTools(promptTools, {});
     const secNames = secTools.map((t) => t.name);
@@ -381,15 +367,11 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
   });
 
   it("replays orphan receipts from a 429-interrupted run without fake assistant rows, cuts rewound dirty receipts, anchors #r_ in handoff summary for CAS inspect_receipt, and keeps 0% WORKER_SYSTEM_PROMPT drift", async () => {
-    const ws4 = mkdtempSync(path.join(os.tmpdir(), "mgb-w4-replay-"));
-    tempDirs.push(ws4);
-    writeFileSync(path.join(ws4, "seed.txt"), "seed-v0\n", "utf8");
-    writeFileSync(
-      path.join(ws4, "emit-w4-log.mjs"),
-      'for (let i = 1; i <= 35; i++) console.log("W4_LONG_LOG_LINE_" + i + "_MARKER_8821_PADDING_ABCDEF");\n',
-      "utf8",
-    );
-
+    const files = {
+      "seed.txt": "seed-v0\n",
+      "emit-w4-log.mjs":
+        'for (let i = 1; i <= 35; i++) console.log("W4_LONG_LOG_LINE_" + i + "_MARKER_8821_PADDING_ABCDEF");\n',
+    };
     const workerSystemPromptHashes = new Set<string>();
     const w4State = {
       rateLimitAttempt: 0,
@@ -552,22 +534,10 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
         return sseTextResponse("done");
       },
     );
-    const fx = createTurnService(llmFetch);
-    fixtures.push(fx);
+    const fx = await createTurnProject(llmFetch, { files, topicTitle: "W4 孤儿回执闭环验证" });
     {
-      const topic4 = fx.desk.createTopic({
-        title: "W4 孤儿回执闭环验证",
-        workspacePath: ws4,
-        autoDispatch: true,
-        capabilityPackIds: [...CAPABILITY_PACK_IDS],
-      });
-      const w4Created = fx.desk.createCoworkerSession({
-        topicId: topic4.id,
-        name: "W4-专员",
-      });
-      expect(w4Created.status).toBe(201);
-      if (w4Created.status !== 201) return;
-      const worker4Id = w4Created.data.id;
+      const topic4 = fx.topic;
+      const worker4Id = await fx.coworker("W4-专员");
 
       const start429 = await fx.send("secretary", {
         topicId: topic4.id,
@@ -677,7 +647,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       modelTransport(({ user }) => sseTextResponse(`已记录会话内容：${user.slice(0, 36)}`)),
       { env: { SESSION_ROLL_TOKENS: "120" } },
     );
-    fixtures.push(fx);
     const topic = fx.desk.createTopic({
       title: "Rolling Handoff Topic",
       autoDispatch: false,

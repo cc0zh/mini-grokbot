@@ -18,6 +18,7 @@
     }
   ],
   "include": [
+    "src/server/infra/vitest-setup.ts",
     "src/**/*.test.ts",
     "src/**/*.test.tsx",
     "src/**/*.spec.ts",

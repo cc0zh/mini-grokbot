@@ -9,6 +9,7 @@ import { getSqliteExecutor, openDatabase } from "../infra/sqlite-executor.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { getScheduleStore } from "../schedule/schedule-runner.js";
 import { createSessionStore } from "../session/session-store.js";
+import { WORKFLOW_PRESETS } from "../workflow/workflow-kernel.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
 
@@ -487,6 +488,30 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
 
         const workflows2 = getWorkflowStore(stage2bDb);
         expect(workflows2.listByTopic(topicId)).toEqual([]);
+        expect(
+          stage2bDb
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='workflow_runs_by_topic_created'",
+            )
+            .get(),
+        ).toBeTruthy();
+        const run = workflows2.createRun({
+          topicId,
+          rootSnapshotId: rootSnap.id,
+          title: "Schema validation",
+          blueprint: WORKFLOW_PRESETS.build("tdd-critic-loop", { title: "Schema validation" }),
+        });
+        for (const column of [
+          "blueprint_json",
+          "node_states_json",
+          "slot_threads_json",
+          "edge_bounces_json",
+        ]) {
+          expect(() =>
+            stage2bDb.prepare(`UPDATE workflow_runs SET ${column} = '[]' WHERE id = ?`).run(run.id),
+          ).toThrow(/CHECK constraint failed/);
+        }
+        expect(workflows2.getById(run.id)).toEqual(run);
 
         expect(stage2bDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(stage2bDb.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");

@@ -164,7 +164,14 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
   ].sort();
 
   const gateChecks = collectGateScriptChecks(normalizedChanged, isExistingFile);
-  const configTrigger = normalizedChanged.find((file) => FULL_SUITE_RE.test(file)) ?? null;
+  const configTrigger =
+    normalizedChanged.find(
+      (file) =>
+        FULL_SUITE_RE.test(file) ||
+        file === "src/server/infra/vitest-setup.ts" ||
+        file === "src/server/infra/test-scope-fixture.ts" ||
+        file === "src/web/happy-dom-fixture.ts",
+    ) ?? null;
   if (configTrigger) {
     return {
       normalizedChanged,

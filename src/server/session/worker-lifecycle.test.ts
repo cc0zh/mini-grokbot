@@ -1,26 +1,21 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { expect, it } from "vitest";
 import {
   modelTransport,
   readWireMsgText,
   sseText,
   sseToolCall,
 } from "../http/openai-stream-fixture.js";
-import { captureDatabase, createTurnService } from "../http/turn-service-fixture.js";
+import {
+  captureDatabase,
+  createTurnProject,
+  createTurnService,
+} from "../http/turn-service-fixture.js";
 import { reconcileOrphansOnStartupOp } from "./worker-lifecycle.js";
 
-function workspace() {
-  const root = mkdtempSync(join(tmpdir(), "mgb-lifecycle-"));
-  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
-  return root;
-}
-
 it("preserves todos and messages on file rewind, then cuts both on full rewind and releases the slot", async () => {
-  const workspacePath = workspace();
-  const fx = createTurnService(
+  const fx = await createTurnProject(
     modelTransport(({ secretary, user, results }) => {
       if (secretary || results.length) return sseText("已保存。");
       return sseToolCall("write_project_file", {
@@ -28,14 +23,10 @@ it("preserves todos and messages on file rewind, then cuts both on full rewind a
         content: user.includes("Save v2") ? "v2" : "v1",
       });
     }),
+    { topicTitle: "Lifecycle", capabilityPackIds: ["project_fs"] },
   );
-  onTestFinished(fx.close);
-  const { id: topicId } = await fx.createTopic({
-    title: "Lifecycle",
-    workspacePath,
-    capabilityPackIds: ["project_fs"],
-  });
-  const { id: workerId } = await fx.createWorker({ topicId, name: "Primary" });
+  const { topicId, workspace: workspacePath } = fx;
+  const workerId = await fx.coworker("Primary");
   await fx.sendAndWait(workerId, "Save v1");
   const checkpointId = (await fx.projectView(topicId, "checkpoints")).checkpoints[0]?.id ?? "";
   await fx.sendAndWait(workerId, "Save v2");
@@ -74,9 +65,8 @@ function stalledRequests(count: number) {
 }
 
 it("cascades a parent stop to its running scout and cancels both provider requests", async () => {
-  const workspacePath = workspace();
   const held = stalledRequests(2);
-  const fx = createTurnService(
+  const fx = await createTurnProject(
     modelTransport(({ request, secretary, user, results }) => {
       if (secretary) return sseText("已处理");
       if (!results.length && user.includes("PARENT_LAUNCH"))
@@ -90,15 +80,9 @@ it("cascades a parent stop to its running scout and cancels both provider reques
         });
       return held.stall(request.signal);
     }),
+    { topicTitle: "Cascade" },
   );
-  onTestFinished(fx.close);
-  const { id: topicId } = await fx.createTopic({
-    title: "Cascade",
-    workspacePath,
-    capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    autoDispatch: true,
-  });
-  const { id: workerId } = await fx.createWorker({ topicId, name: "Parent" });
+  const workerId = await fx.coworker("Parent");
   expect((await fx.send(workerId, { text: "PARENT_LAUNCH" })).status).toBe(200);
   await held.started;
   const children = fx.store.listSubagentSessionsByParent(workerId);
@@ -140,7 +124,6 @@ it("refuses to steer an obsolete live stream after SQLite has committed a replac
       return sseText("ok");
     }),
   );
-  onTestFinished(fx.close);
   topicId = (await fx.createTopic({ title: "Steer", autoDispatch: true })).id;
   await fx.sendAndWait("secretary", "dispatch");
   await held.started;
@@ -181,7 +164,6 @@ it("admits two foreground requests in order and waits for the outstanding one to
       return sseText("ok");
     }),
   );
-  onTestFinished(fx.close);
   const submissions = await Promise.all(
     ["first", "second"].map((text) => fx.send("secretary", { text, submissionId: text })),
   );
@@ -206,7 +188,6 @@ it("does not issue a provider request for a foreground run cancelled before laun
       return sseText("ok");
     }),
   );
-  onTestFinished(fx.close);
   const { id: topicId } = await fx.createTopic({ title: "Stopped" });
   const { id: workerId } = await fx.createWorker({ topicId, name: "Cancelled" });
   expect((await fx.send(workerId, { text: "original" })).status).toBe(200);
@@ -223,7 +204,6 @@ it("rolls back interrupted recovery and restores durable epochs, retries and orp
   const backup = captureDatabase();
   const transport = modelTransport(() => sseText("已收到。"));
   const fx1 = createTurnService(transport, { onSeedDatabase: backup.record });
-  onTestFinished(fx1.close);
   const topic = await fx1.createTopic({
     title: "重构后主题 📌",
     capabilityPackIds: [],
@@ -303,7 +283,6 @@ it("rolls back interrupted recovery and restores durable epochs, retries and orp
   fx1.close();
 
   const fx2 = createTurnService(transport, { onSeedDatabase: restore });
-  onTestFinished(fx2.close);
   const persistedIdle = fx2.store.getWorkerSession(idleWorkerId);
   expect(persistedIdle).not.toBeNull();
   expect(fx2.store.mailbox.getThreadEpoch(idleWorkerId)).toBe(3);

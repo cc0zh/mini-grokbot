@@ -291,6 +291,7 @@ function CreateTopicDialog({
           <TextField
             label="项目名称"
             required
+            data-initial-focus
             inputTestId="create-topic-title-input"
             value={title}
             onChange={(e) => setTitle(e.target.value)}

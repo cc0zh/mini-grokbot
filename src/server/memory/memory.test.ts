@@ -1,21 +1,12 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { MemoryKind, MemoryScope } from "../../shared/memory-protocol.js";
 import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import { createTurnProject, createTurnTempDir } from "../http/turn-service-fixture.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
@@ -88,23 +79,6 @@ function extractUserTexts(
 }
 
 describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role surfaces & Position-2 freeze", () => {
-  const tempDirs: string[] = [];
-  const cleanups: Array<() => void> = [];
-
-  const makeTempDir = (prefix: string): string => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-    tempDirs.push(dir);
-    return dir;
-  };
-
-  afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()?.();
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("bootstraps local 7-table memory STRICT + FTS5 DDL, lossless text encoding, sanitization guards, and batch mutation inverse", () => {
     const rawDb = new DatabaseSync(":memory:");
     try {
@@ -294,7 +268,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     expect(spec.queryCases).toHaveLength(23);
     expect(spec.structuralChecks).toHaveLength(3);
 
-    const root = makeTempDir("mgb-mem-v0-bench-");
+    const root = createTurnTempDir();
     const wsAlpha = path.join(root, "ws-alpha");
     const wsOverflow = path.join(root, "ws-overflow");
     for (const sub of [
@@ -629,21 +603,20 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     }
   });
 
-  it("enforces role surfaces, desk CRUD & 3 read-only mirrors, managed_memory_mirror write guard, memory_rule_write redaction, handoff pending items, and Position-2 zero drift", () => {
-    const globalMemDir = makeTempDir("mgb-global-mem-");
-    const wsA = makeTempDir("mgb-topic-a-");
-    const wsB = makeTempDir("mgb-topic-b-");
-    writeFileSync(path.join(wsA, "tracked.ts"), "export const x = 1;\n", "utf8");
-
-    const fx = createTurnService(
+  it("enforces role surfaces, desk CRUD & 3 read-only mirrors, managed_memory_mirror write guard, memory_rule_write redaction, handoff pending items, and Position-2 zero drift", async () => {
+    const globalMemDir = createTurnTempDir();
+    const wsB = createTurnTempDir();
+    const fx = await createTurnProject(
       modelTransport(() => sseText("ok")),
       {
+        topicTitle: "面试准备",
+        files: { "tracked.ts": "export const x = 1;\n" },
         env: { DESK_GLOBAL_MEMORY_DIR: globalMemDir },
       },
     );
+    const { topic: topicA, workspace: wsA } = fx;
     const db = fx.store.executor.db;
     const memory = getMemoryStore(db);
-    cleanups.push(() => fx.close());
     const memDeps = {
       store: fx.store,
       globalMemoryDir: globalMemDir,
@@ -668,12 +641,6 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     expect(seededHits[0]?.kind).toBe("experience");
     expect(seededHits[0]?.source).toBe("owner");
 
-    const topicA = fx.desk.createTopic({
-      title: "面试准备",
-      workspacePath: wsA,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-      autoDispatch: true,
-    });
     const topicB = fx.desk.createTopic({
       title: "小红书调研",
       workspacePath: wsB,

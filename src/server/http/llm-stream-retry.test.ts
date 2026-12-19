@@ -1,5 +1,5 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it } from "vitest";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import {
   createCompletionEncoder,
@@ -42,7 +42,6 @@ it.each([0, 0.5, 1])(
       },
       { clock, retryRandom: () => random, env: { DESK_LLM_STREAM_MAX_RETRIES: "2" } },
     );
-    onTestFinished(service.close);
     let text = "";
     const chunks: string[] = [];
     service.events.subscribe(({ event, data }) => {
@@ -78,9 +77,7 @@ it.each([0, 0.5, 1])(
   },
 );
 
-it("defers the watchdog while an external script runs and times out post-script model silence after the last throttled heartbeat", async ({
-  onTestFinished,
-}) => {
+it("defers the watchdog while an external script runs and times out post-script model silence after the last throttled heartbeat", async () => {
   const clock = createDeterministicVirtualClock(0);
   let started!: () => void, release!: () => void;
   const script = new Promise<void>((resolve) => {
@@ -122,7 +119,6 @@ it("defers the watchdog while an external script runs and times out post-script 
       },
     },
   );
-  onTestFinished(fx.close);
   const topic = fx.desk.createTopic({ title: "长任务超时", capabilityPackIds: ["project_exec"] });
   const { id } = fx.store.createWorkerSession({ topicId: topic.id, name: "执行同事" });
   expect((await fx.send(id, { text: "运行长任务" })).status).toBe(200);

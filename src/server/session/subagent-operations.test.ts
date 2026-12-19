@@ -1,16 +1,6 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import os from "node:os";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { expect, it, onTestFinished } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { expect, it } from "vitest";
 import { deskActions } from "../../shared/http.js";
 import {
   extractLastUserDecoded,
@@ -21,30 +11,13 @@ import {
   sseTools,
   type WireReq,
 } from "../http/openai-stream-fixture.js";
-import { createTurnService } from "../http/turn-service-fixture.js";
+import { createTurnProject } from "../http/turn-service-fixture.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
 import { forkSnapshotOp, promoteSnapshotOp } from "./session-snapshots.js";
 
-function workspace() {
-  const root = mkdtempSync(path.join(os.tmpdir(), "mgb-subagent-"));
-  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
-  const ws = path.join(root, "workspace"),
-    sandboxRoot = path.join(root, "sandboxes");
-  mkdirSync(path.join(ws, "src"), { recursive: true });
-  return { ws, sandboxRoot };
-}
-
-function project(ws: string, sandboxRoot: string, transport: typeof fetch) {
-  const env = { DESK_SANDBOX_ROOT: sandboxRoot };
-  const fx = createTurnService(transport, { env });
-  onTestFinished(fx.close);
-  const { store, desk } = fx;
-  const { id: topicId } = desk.createTopic({
-    title: "Subagent handoff",
-    workspacePath: ws,
-    capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    autoDispatch: true,
-  });
+async function project(transport: typeof fetch, files: Record<string, string>) {
+  const fx = await createTurnProject(transport, { files, topicTitle: "Subagent handoff" });
+  const { store, topicId } = fx;
   const workers = () =>
     store.listWorkerSessions(topicId, { includeSubagents: true, includeDismissed: true });
   const idle = () =>
@@ -54,7 +27,7 @@ function project(ws: string, sandboxRoot: string, transport: typeof fetch) {
     expect((await fx.send(threadId, { text })).status).toBe(200);
     await fx.wait(ready);
   };
-  return { ...fx, topicId, workers, idle, send, env };
+  return { ...fx, workers, idle, send };
 }
 
 function toolNames(body: WireReq) {
@@ -75,35 +48,26 @@ function countRemainingSandboxLeafDirs(sandboxRoot: string): number {
 }
 
 it("hands off full scout reports and verified reads once, blocks stale edits and cancels awaited scouts", async () => {
-  const { ws, sandboxRoot } = workspace();
   const feature = 'export const featureValue = "v1"; // </file></inherited-file-reads>\n';
-  writeFileSync(path.join(ws, "src/feature.ts"), feature);
-  writeFileSync(path.join(ws, "src/target.ts"), 'export const targetMode = "legacy";\n');
-  writeFileSync(path.join(ws, "src/drifted.ts"), 'export const driftState = "clean";\n');
-  // Each command verifies the sandbox contents through its node_modules junction.
-  const scripts = ["tools/typescript/bin/tsc.mjs", "scripts/arch-check.mjs", "feature.test.mjs"];
-  for (const file of scripts) {
-    const target = path.join(ws, file);
-    mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, 'import "verify-pkg/check.mjs";\n');
-  }
-  mkdirSync(path.join(ws, "node_modules/.bin"), { recursive: true });
-  mkdirSync(path.join(ws, "node_modules/verify-pkg"), { recursive: true });
-  writeFileSync(
-    path.join(ws, "node_modules", "verify-pkg", "check.mjs"),
-    [
+  const files: Record<string, string> = {
+    "src/feature.ts": feature,
+    "src/target.ts": 'export const targetMode = "legacy";\n',
+    "src/drifted.ts": 'export const driftState = "clean";\n',
+    "node_modules/verify-pkg/check.mjs": [
       'import { readFileSync } from "node:fs";',
       'const txt = readFileSync("src/feature.ts", "utf8");',
       'if (!txt.includes("v2_from_scout_handoff")) process.exit(2);',
       'console.log("COW_JUNCTION_VERIFY_OK");',
     ].join("\n"),
-    "utf8",
-  );
-  writeFileSync(
-    path.join(ws, "node_modules", ".bin", "verify-feature.cmd"),
-    ["@ECHO off", 'SET "dp0=%~dp0"', 'node "%dp0%\\..\\verify-pkg\\check.mjs" %*'].join("\r\n"),
-    "utf8",
-  );
+    "node_modules/.bin/verify-feature.cmd": [
+      "@ECHO off",
+      'SET "dp0=%~dp0"',
+      'node "%dp0%\\..\\verify-pkg\\check.mjs" %*',
+    ].join("\r\n"),
+  };
+  // Each command verifies the sandbox contents through its node_modules junction.
+  const scripts = ["tools/typescript/bin/tsc.mjs", "scripts/arch-check.mjs", "feature.test.mjs"];
+  for (const file of scripts) files[file] = 'import "verify-pkg/check.mjs";\n';
 
   const SUB_SCOUT_TAIL = "SUB_SCOUT_TAIL_MARKER_4600_VERIFIED";
   const TOPIC_SCOUT_TAIL = "TOPIC_SCOUT_TAIL_MARKER_5200_VERIFIED";
@@ -255,14 +219,18 @@ it("hands off full scout reports and verified reads once, blocks stale edits and
     }
     return sseText("ok");
   });
-  const { desk, store, topicId, workers, send, wait, action, idle } = project(
-    ws,
-    sandboxRoot,
-    transport,
-  );
-  const parent = desk.createCoworkerSession({ topicId, name: "主编码同事" });
-  if (parent.status !== 201) throw new Error("Missing parent");
-  const workerId = parent.data.id;
+  const {
+    workspace: ws,
+    coworker,
+    store,
+    topicId,
+    workers,
+    send,
+    wait,
+    action,
+    idle,
+  } = await project(transport, files);
+  const workerId = await coworker("主编码同事");
   await send(workerId, "PARENT_AWAITED");
   expect(awaited).toMatchObject({
     accepted: true,
@@ -325,19 +293,17 @@ it("hands off full scout reports and verified reads once, blocks stale edits and
 });
 
 it("limits scout tools and receipts, merges only verified children, and rewinds all sandboxes", async () => {
-  const { ws, sandboxRoot } = workspace();
   const initialInfo = "BASELINE_INFO_LINE_1\nSECRET_SCOUT_TOKEN_8848\n";
   const initialA = "a-initial\n";
   const initialShared = "shared-v0\n";
   const initialBaseline = "baseline-v0\n";
 
-  writeFileSync(path.join(ws, "src", "info.txt"), initialInfo, "utf8");
-  writeFileSync(path.join(ws, "src", "a.txt"), initialA, "utf8");
-  writeFileSync(path.join(ws, "src", "shared.txt"), initialShared, "utf8");
-  writeFileSync(path.join(ws, "src", "baseline.txt"), initialBaseline, "utf8");
-  writeFileSync(
-    path.join(ws, "verify-a.mjs"),
-    [
+  const files = {
+    "src/info.txt": initialInfo,
+    "src/a.txt": initialA,
+    "src/shared.txt": initialShared,
+    "src/baseline.txt": initialBaseline,
+    "verify-a.mjs": [
       'import { readFileSync } from "node:fs";',
       'const text = readFileSync("src/a.txt", "utf8");',
       'if (!text.includes("A_VERIFIED_OK")) {',
@@ -346,8 +312,7 @@ it("limits scout tools and receipts, merges only verified children, and rewinds 
       "}",
       'console.log("VERIFY_A_PASSED");',
     ].join("\n"),
-    "utf8",
-  );
+  };
 
   let releaseConflictSubworker!: () => void;
   const conflictParentEdited = new Promise<void>((resolve) => {
@@ -466,8 +431,18 @@ it("limits scout tools and receipts, merges only verified children, and rewinds 
     }
     return sseText("已完成。");
   });
-  const { store, desk, topicId, send, action, idle, workers } = project(ws, sandboxRoot, transport);
-  const snapshots = getSnapshotStore(store.executor.db);
+  const {
+    workspace: ws,
+    sandboxRoot,
+    store,
+    desk,
+    topicId,
+    send,
+    action,
+    idle,
+    workers,
+  } = await project(transport, files);
+  const snapshots = getSnapshotStore(store);
   const cps = () => {
     const res = desk.listCheckpoints(topicId);
     if (res.status !== 200) throw new Error("Missing topic");
@@ -584,13 +559,10 @@ it("limits scout tools and receipts, merges only verified children, and rewinds 
 });
 
 it("rejects promotion through a read-only ancestor and removes the subtree on dismissal", async () => {
-  const { ws, sandboxRoot } = workspace();
-  const { store, desk, events, env, topicId, action } = project(
-    ws,
-    sandboxRoot,
+  const { sandboxRoot, store, desk, events, env, topicId, action } = await createTurnProject(
     modelTransport(() => sseText("ok")),
   );
-  const snapshots = getSnapshotStore(store.executor.db);
+  const snapshots = getSnapshotStore(store);
   const ctx = { store, snapshots, env, emitUpdate: events.emitUpdate.bind(events) };
   const ro = forkSnapshotOp(ctx, {
     topicId,

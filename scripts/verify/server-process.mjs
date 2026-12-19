@@ -26,7 +26,9 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
       DB_PATH: dbPath,
       ACCESS_TOKEN: accessToken,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    // Windows terminates a process on SIGTERM without running its signal handler.
+    stdio:
+      process.platform === "win32" ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
   });
   let stdout = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
@@ -89,13 +91,16 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
 export async function stopChild(child) {
   if (child.pid && child.exitCode === null && child.signalCode === null) {
     const closed = once(child, "close");
-    child.kill("SIGTERM");
+    let timer;
     try {
+      // Let the child release IPC so Node reports "close" after draining both pipes.
+      if (child.connected) child.send("shutdown");
+      else child.kill("SIGTERM");
       await Promise.race([
         closed,
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("child did not close")), 10_000).unref(),
-        ),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("child did not close")), 10_000).unref();
+        }),
       ]);
     } catch (error) {
       child.kill("SIGKILL");
@@ -103,6 +108,8 @@ export async function stopChild(child) {
       child.stderr?.destroy();
       await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
   return { code: child.exitCode, signal: child.signalCode };

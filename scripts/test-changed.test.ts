@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   collectCowSandboxChangedFiles,
   collectGitChangedFiles,
@@ -64,6 +65,9 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       "tsconfig/server/session.json",
       "biome.json",
       "vitest.config.ts",
+      "src/server/infra/vitest-setup.ts",
+      "src/server/infra/test-scope-fixture.ts",
+      "src/web/happy-dom-fixture.ts",
       "scripts/run-vitest.mjs",
     ]) {
       const plan = planAffectedVerification([trigger, "src/alpha/mod.ts"], { fileExists });
@@ -120,38 +124,50 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     ).toEqual(["scripts/cli-options.test.mjs", "scripts/verify/trace-replay-engine.test.mjs"]);
   });
 
-  it("collects Git working-tree, branch-fallback, and explicit --base changes", () => {
-    const repo = makeDir();
-    const git = (...args: string[]) =>
-      execFileSync("git", ["-C", repo, ...args], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    mkdirSync(path.join(repo, "src"), { recursive: true });
-    writeFileSync(path.join(repo, "README.md"), "# base\n");
-    writeFileSync(path.join(repo, "src", "a.ts"), "export const v = 1;\n");
-    git("init", "-b", "main");
-    git("config", "user.name", "Test");
-    git("config", "user.email", "test@local.invalid");
-    git("add", ".");
-    git("commit", "-m", "init");
-    git("checkout", "-b", "feat/x");
-    writeFileSync(path.join(repo, "src", "a.ts"), "export const v = 2;\n");
-    git("commit", "-am", "update");
+  describe("Git change collection", () => {
+    let template: string;
+    beforeAll(() => {
+      template = mkdtempSync(path.join(tmpdir(), "mgb-git-template-"));
+      const git = (...args: string[]) =>
+        execFileSync("git", ["-C", template, ...args], { stdio: "pipe" });
+      mkdirSync(path.join(template, "src"));
+      writeFileSync(path.join(template, "README.md"), "# base\n");
+      writeFileSync(path.join(template, "src", "a.ts"), "export const v = 1;\n");
+      git("init", "-b", "main");
+      git("config", "user.name", "Test");
+      git("config", "user.email", "test@local.invalid");
+      git("add", ".");
+      git("commit", "-m", "init");
+      git("checkout", "-b", "feat/x");
+      writeFileSync(path.join(template, "src", "a.ts"), "export const v = 2;\n");
+      git("commit", "-am", "update");
+    });
+    afterAll(() => rmSync(template, { recursive: true, force: true, maxRetries: 5 }));
 
-    expect(collectGitChangedFiles(undefined, repo).files).toEqual(["src/a.ts"]);
+    function checkout() {
+      const repo = makeDir();
+      cpSync(template, repo, { recursive: true });
+      return repo;
+    }
 
-    writeFileSync(path.join(repo, "README.md"), "# next\n");
-    writeFileSync(path.join(repo, "src", "b.ts"), "export const u = 1;\n");
-    const wt = collectGitChangedFiles(undefined, repo);
-    expect(wt.label).toBe("working tree vs HEAD");
-    expect(wt.files).toEqual(["README.md", "src/b.ts"]);
-    expect(wt.fallback?.().files).toEqual(["README.md", "src/a.ts", "src/b.ts"]);
-    expect(collectGitChangedFiles("main", repo).files).toEqual([
-      "README.md",
-      "src/a.ts",
-      "src/b.ts",
-    ]);
+    it("falls back to the feature branch diff for a clean checkout", () => {
+      expect(collectGitChangedFiles(undefined, checkout()).files).toEqual(["src/a.ts"]);
+    });
+
+    it("combines local edits and untracked files with the branch or explicit base", () => {
+      const repo = checkout();
+      writeFileSync(path.join(repo, "README.md"), "# next\n");
+      writeFileSync(path.join(repo, "src", "b.ts"), "export const u = 1;\n");
+      const wt = collectGitChangedFiles(undefined, repo);
+      expect(wt.label).toBe("working tree vs HEAD");
+      expect(wt.files).toEqual(["README.md", "src/b.ts"]);
+      expect(wt.fallback?.().files).toEqual(["README.md", "src/a.ts", "src/b.ts"]);
+      expect(collectGitChangedFiles("main", repo).files).toEqual([
+        "README.md",
+        "src/a.ts",
+        "src/b.ts",
+      ]);
+    });
   });
 
   it("collects CoW sandbox changes from cow-baseline.json, linked origin, and fallback", () => {

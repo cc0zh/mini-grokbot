@@ -15,11 +15,7 @@ import { join } from "node:path";
 import { describe, it } from "vitest";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import {
-  diffManifests,
-  type WorkspaceManifest,
-  type WorkspaceManifestEntry,
-} from "../infra/workspace-manifest.js";
+import type { WorkspaceManifest, WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import { createSessionStore } from "../session/session-store.js";
 import type { ToolExecutionCapture } from "../session/session-types.js";
 import {
@@ -32,6 +28,7 @@ import {
   applyStagedTreeFs,
   getSnapshotStore,
   prepareManifestTreeStage,
+  SnapshotMergePolicy,
   type SnapshotRecord,
   SnapshotStore,
 } from "./snapshots.js";
@@ -126,27 +123,6 @@ function referenceTreeSha256(manifest: Readonly<WorkspaceManifest>): string {
     hash.update(`${relPath}\0${entry.sha256}\0${entry.size}\n`);
   }
   return hash.digest("hex");
-}
-
-function mergeDisjointManifestOverlays(
-  baseManifest: Readonly<WorkspaceManifest>,
-  branchHeads: readonly Readonly<WorkspaceManifest>[],
-): WorkspaceManifest {
-  const merged: WorkspaceManifest = {};
-  for (const [rel, entry] of Object.entries(baseManifest)) {
-    merged[rel] = { ...entry };
-  }
-  for (const head of branchHeads) {
-    for (const change of diffManifests(baseManifest, head)) {
-      if (change.change === "deleted") {
-        delete merged[change.path];
-      } else {
-        const nextEntry = head[change.path];
-        if (nextEntry) merged[change.path] = { ...nextEntry };
-      }
-    }
-  }
-  return merged;
 }
 
 function computeDescendantSnapshotIds(
@@ -661,7 +637,16 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
 
           const headA = scanWorkspaceManifest(matA.sandboxDir);
           const headB = scanWorkspaceManifest(matB.sandboxDir);
-          const mergedManifest = mergeDisjointManifestOverlays(baseManifest, [headA, headB]);
+          const merge = SnapshotMergePolicy.evaluateDisjointMerge({
+            baseManifest,
+            liveManifest: scanWorkspaceManifest(ws),
+            branches: [
+              { snapshotId: snapA.id, headManifest: headA, readSet: {} },
+              { snapshotId: snapB.id, headManifest: headB, readSet: {} },
+            ],
+          });
+          assert(merge.conflictFree);
+          const { mergedManifest } = merge;
 
           const promo = snapshots.promoteWithWal({
             snapshotIds: [snapA.id, snapB.id],

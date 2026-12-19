@@ -1,19 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it } from "vitest";
 import { httpEndpoints } from "../../shared/http.js";
 import type { DeskCreateScheduleBody } from "../../shared/schedule-protocol.js";
 import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
-import { captureDatabase, createTurnService } from "../http/turn-service-fixture.js";
+import {
+  captureDatabase,
+  createTurnProject,
+  createTurnService,
+} from "../http/turn-service-fixture.js";
 import { SqliteExecutor } from "../infra/sqlite-executor.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { getScheduleStore, ScheduleStore } from "./schedule-runner.js";
 
 const ep = httpEndpoints.deskMutateSchedule;
 function schedules(fx: ReturnType<typeof createTurnService>) {
-  onTestFinished(fx.close);
   const post = (data: unknown) => fx.post(ep.path, data);
   const create = async (body: DeskCreateScheduleBody) => {
     const res = await post({ action: "create", ...body });
@@ -174,19 +176,16 @@ it("blocks a scheduled takeover throughout a human turn, then resumes and reacts
   expect((await fx.postSchedule({ action: "run", scheduleId })).status).toBe(404);
 });
 
-function patrol(options: Parameters<typeof createTurnService>[1] = {}) {
-  const root = mkdtempSync(path.join(os.tmpdir(), "mgb-patrol-"));
-  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+async function patrol(options: Parameters<typeof createTurnProject>[1] = {}) {
   const workerRequests: string[] = [];
-  const fx = schedules(
-    createTurnService(
-      modelTransport(({ user, secretary }) => {
-        if (!secretary) workerRequests.push(user);
-        return sseText("定时巡检完毕。");
-      }),
-      options,
-    ),
+  const project = await createTurnProject(
+    modelTransport(({ user, secretary }) => {
+      if (!secretary) workerRequests.push(user);
+      return sseText("定时巡检完毕。");
+    }),
+    { topicTitle: "外部巡检", capabilityPackIds: ["project_fs"], ...options },
   );
+  const fx = schedules(project);
   async function fire(id: string) {
     const result = await fx.run(id);
     const workerId = result.schedule.workerSessionId;
@@ -199,24 +198,17 @@ function patrol(options: Parameters<typeof createTurnService>[1] = {}) {
       );
     return result;
   }
-  const topic = () =>
-    fx.createTopic({
-      title: "外部巡检",
-      workspacePath: root,
-      capabilityPackIds: ["project_fs"],
-      autoDispatch: true,
-    });
-  return { ...fx, root, workerRequests, fire, topic };
+  return { ...fx, workspace: project.workspace, topicId: project.topicId, workerRequests, fire };
 }
 
 it("excludes ignored files and memory mirrors, reuses a patrol worker, then rebinds after dismissal", async () => {
-  const fx = patrol();
-  const put = (file: string, text: string) => writeFileSync(path.join(fx.root, file), text);
-  mkdirSync(path.join(fx.root, ".desk", "memory"), { recursive: true });
+  const fx = await patrol();
+  const put = (file: string, text: string) => writeFileSync(path.join(fx.workspace, file), text);
+  mkdirSync(path.join(fx.workspace, ".desk", "memory"), { recursive: true });
   put(".gitignore", "ignored.tmp\n");
   put("ignored.tmp", "noise-0");
   put("status.log", "ok");
-  const { id: topicId } = await fx.topic();
+  const { topicId } = fx;
   const other = await fx.createWorker({ topicId, name: "OtherWorker" });
   const job = await fx.recurring(topicId, "巡检 status.log 是否有异常");
   expect(job.workerSessionId).toBeNull();
@@ -253,14 +245,14 @@ it("excludes ignored files and memory mirrors, reuses a patrol worker, then rebi
 it("wakes a worker for new external digests and still executes a poll after probe failure", async () => {
   let etag = "v1";
   const observed: string[] = [];
-  const fx = patrol({
+  const fx = await patrol({
     externalProbe: async ({ schedule, topic }) => {
       observed.push([topic?.title, schedule.taskPrompt].join("/"));
       if (!etag) throw new Error("simulated_upstream_head_timeout");
       return { releases: etag };
     },
   });
-  const { id: topicId } = await fx.topic();
+  const { topicId } = fx;
   const { id } = await fx.recurring(topicId, "外部源 ETag 变更巡检");
   expect((await fx.fire(id)).changed).toBe(true);
   expect((await fx.fire(id)).changed).toBe(false);
@@ -279,7 +271,7 @@ it.each(["etag", "last-modified"])(
     let token = header === "etag" ? '"rel-v1"' : "Wed, 16 Dec 2026 00:00:00 GMT";
     const condition = header === "etag" ? "if-none-match" : "if-modified-since";
     const seen: Array<[string, string | null]> = [];
-    const fx = patrol({
+    const fx = await patrol({
       externalProbeOptions: {
         lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
         fetchImpl: async (input, init) => {
@@ -294,7 +286,7 @@ it.each(["etag", "last-modified"])(
         },
       },
     });
-    const { id: topicId } = await fx.topic();
+    const { topicId } = fx;
     const { id } = await fx.recurring(topicId, "HEAD https://releases.example/feed?channel=stable");
     expect((await fx.fire(id)).changed).toBe(true);
     expect((await fx.fire(id)).changed).toBe(false);

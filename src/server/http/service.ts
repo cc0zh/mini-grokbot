@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { Hono } from "hono";
 import {
@@ -48,6 +49,7 @@ import {
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import { createDeskRuntime } from "./desk-runtime.js";
 
+const serviceCreated = channel("mini-grokbot.service.created");
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const errPayload = (code: string) => ({ error: { code } });
 const isValidWsPath = (p?: string | null) => !p?.trim() || isSafeWorkspaceRootPath(p);
@@ -420,7 +422,7 @@ export function createService(opts: CreateServiceOptions) {
         : c.json(ep.deskMutateSchedule.json[404].parse(errPayload(res.code)), 404);
     });
 
-    return {
+    const service = {
       app,
       desk,
       close() {
@@ -435,6 +437,10 @@ export function createService(opts: CreateServiceOptions) {
         }
       },
     };
+    if (serviceCreated.hasSubscribers) {
+      serviceCreated.publish({ close: service.close, signal: shutdown.signal });
+    }
+    return service;
   } catch (error) {
     db.close();
     throw error;
