@@ -20,6 +20,7 @@ import {
   TraceStore,
   type TurnTraceBundle,
 } from "../infra/trace-store.js";
+import type { WebFetchFn } from "../infra/web-fetch-guard.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { createMemoryCompactionRunner } from "../memory/memory-compaction.js";
 import {
@@ -79,7 +80,7 @@ const workerReply = (
 
 type CreateServiceOptions = {
   clock?: Clock;
-  llmFetch?: typeof fetch;
+  llmFetch?: WebFetchFn;
   retryRandom?: () => number;
   dbPath: string;
   accessToken: string;

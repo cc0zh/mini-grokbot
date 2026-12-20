@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { mintEpochFenceToken } from "./epoch-fence.js";
+import { spawnSafeChild } from "./exec-argv.js";
 import { wrapUntrustedContent } from "./prompt-xml.js";
 import { diffManifests, type WorkspaceManifest } from "./workspace-manifest.js";
 
@@ -76,5 +77,47 @@ describe("server/infra primitives invariants", () => {
       }
       expect(diffManifests(before, before)).toEqual([]);
     }
+  });
+
+  it("strips host secrets and DESK_/OPENAI_ keys inside spawnSafeChild by default while allowing explicit extraSafeEnv", async () => {
+    const child = spawnSafeChild(
+      process.execPath,
+      [
+        "-e",
+        "process.stdout.write(JSON.stringify({ openai: process.env.OPENAI_API_KEY ?? null, deskToken: process.env.DESK_ACCESS_TOKEN ?? null, customSecret: process.env.MY_API_KEY ?? null, root: process.env.DESK_PROJECT_ROOT ?? null, safe: process.env.SAFE_VISIBLE_VAR ?? null }))",
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          OPENAI_API_KEY: "sk-leak",
+          DESK_ACCESS_TOKEN: "desk-leak",
+          MY_API_KEY: "secret-leak",
+          DESK_PROJECT_ROOT: "should-be-stripped-before-extra",
+          SAFE_VISIBLE_VAR: "kept",
+        },
+        extraSafeEnv: {
+          DESK_PROJECT_ROOT: "/sandbox/topic",
+          OPENAI_API_KEY: "blocked-even-in-extra",
+        },
+      },
+    );
+    let stdout = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code) => resolve(code));
+    });
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({
+      openai: null,
+      deskToken: null,
+      customSecret: null,
+      root: "/sandbox/topic",
+      safe: "kept",
+    });
   });
 });

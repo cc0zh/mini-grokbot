@@ -1,4 +1,7 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+
+export type { ChildProcess };
+
 import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
@@ -233,13 +236,73 @@ export function canonicalizeExecArgv(
   return { ok: true, argv: [normalizedBin, ...argList] };
 }
 
+const SENSITIVE_ENV_KEY_RE =
+  /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
+const HOST_INSTANCE_ENV_KEY_RE = /^(?:DESK_|OPENAI_)/i;
+const EXPLICIT_BLOCKED_ENV_KEYS: ReadonlySet<string> = new Set([
+  "OPENAI_API_KEY",
+  "DESK_ACCESS_TOKEN",
+  "ACCESS_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "AI_MODE",
+  "DB_PATH",
+  "PORT",
+]);
+
+export function sanitizeChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraSafeEnv?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    const upperKey = key.toUpperCase();
+    if (
+      EXPLICIT_BLOCKED_ENV_KEYS.has(upperKey) ||
+      HOST_INSTANCE_ENV_KEY_RE.test(upperKey) ||
+      SENSITIVE_ENV_KEY_RE.test(key)
+    ) {
+      continue;
+    }
+    sanitized[key] = value;
+  }
+  if (extraSafeEnv) {
+    for (const [key, value] of Object.entries(extraSafeEnv)) {
+      const upperKey = key.toUpperCase();
+      if (EXPLICIT_BLOCKED_ENV_KEYS.has(upperKey) || SENSITIVE_ENV_KEY_RE.test(key)) {
+        continue;
+      }
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
+export type SafeSpawnOptions = Omit<SpawnOptions, "shell"> & {
+  readonly extraSafeEnv?: Readonly<Record<string, string>>;
+};
+
 export function spawnSafeChild(
   command: string,
   args: readonly string[],
-  options?: Omit<SpawnOptions, "shell">,
+  options?: SafeSpawnOptions,
 ): ChildProcess {
-  const { shell: _ignored, ...rest } = (options ?? {}) as SpawnOptions;
-  return spawn(command, args, { ...rest, shell: false });
+  const {
+    shell: _ignored,
+    env,
+    extraSafeEnv,
+    ...rest
+  } = (options ?? {}) as SpawnOptions & {
+    readonly extraSafeEnv?: Readonly<Record<string, string>>;
+  };
+  return spawn(command, args, {
+    ...rest,
+    env: sanitizeChildEnv(env ?? process.env, extraSafeEnv),
+    shell: false,
+  });
 }
 
 function isStrictlyInsideDir(parentReal: string, targetReal: string): boolean {
