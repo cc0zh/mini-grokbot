@@ -14,7 +14,11 @@ import {
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
-import type { SqliteDatabase, SqliteExecutorTarget } from "../infra/sqlite-executor.js";
+import {
+  getSqliteExecutor,
+  type SqliteDatabase,
+  type SqliteExecutorTarget,
+} from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
@@ -1942,8 +1946,10 @@ export function createMemoryCompactionRunner(
       return { executed: false, reason: result.kind };
     const outcome = commit(prepared, result, signal);
     if (outcome.executed && !outcome.noop) {
-      memory.syncScopeMirrors(mirrorDeps, scopeOf(topicId), topicId);
-      events.emitUpdate("memory_updated", { topicId });
+      getSqliteExecutor(store).afterCommit(() => {
+        memory.syncScopeMirrors(mirrorDeps, scopeOf(topicId), topicId);
+        events.emitUpdate("memory_updated", { topicId });
+      });
     }
     return outcome;
   }
@@ -2022,8 +2028,11 @@ export function createMemoryCompactionRunner(
         };
       });
       if (txRes.ok) {
-        memory.syncScopeMirrors(mirrorDeps, scopeOf(txRes.batch.topicId), txRes.batch.topicId);
-        events.emitUpdate("memory_updated", { topicId: txRes.batch.topicId });
+        const rolledTopicId = txRes.batch.topicId;
+        getSqliteExecutor(store).afterCommit(() => {
+          memory.syncScopeMirrors(mirrorDeps, scopeOf(rolledTopicId), rolledTopicId);
+          events.emitUpdate("memory_updated", { topicId: rolledTopicId });
+        });
       }
       return txRes;
     },

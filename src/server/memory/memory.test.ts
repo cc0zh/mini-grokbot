@@ -862,5 +862,28 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       expect(postRuleMirror.content).toContain("统一通过环境变量或密钥托管注入。");
       expect(postRuleMirror.content).not.toContain(rawInlineSecret);
     }
+
+    // Rolled-back outer transaction must discard queued mirror file writes and memory_updated SSE broadcasts
+    let rolledBackEvents = 0;
+    const unsub = fx.events.subscribe(({ event, data }) => {
+      if (event === "desk.updated" && data.reason === "memory_updated") rolledBackEvents += 1;
+    });
+    const beforeMirror = readFileSync(path.join(wsA, ".desk", "memory", "RULES.md"), "utf8");
+    expect(() =>
+      fx.store.transaction(() => {
+        const res = memory.createFromDesk(memDeps, {
+          scope: "topic",
+          topicId: topicA.id,
+          kind: "rule",
+          summary: "回滚事务中的临时规则绝不可落盘或广播",
+          detail: "外层事务抛错后应丢弃 afterCommit 副作用。",
+        });
+        expect(res.status).toBe(201);
+        throw new Error("abort outer memory tx");
+      }),
+    ).toThrow("abort outer memory tx");
+    unsub();
+    expect(rolledBackEvents).toBe(0);
+    expect(readFileSync(path.join(wsA, ".desk", "memory", "RULES.md"), "utf8")).toBe(beforeMirror);
   });
 });
