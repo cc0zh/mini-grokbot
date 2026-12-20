@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   type AgentType,
   CAPABILITY_PACK_IDS,
@@ -41,7 +40,8 @@ import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { ImagePolicy } from "../infra/image-policy.js";
-import { decodeText, stmt } from "../infra/sql-primitives.js";
+import { decodeText, type SQLOutputValue, stmt } from "../infra/sql-primitives.js";
+import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";
 import {
   listRecentCheckpointSummariesForRelay,
@@ -542,7 +542,7 @@ function hasWorkflowRunIdInPayloadJson(rawJson: SQLOutputValue | undefined): boo
 }
 
 function indexStageLoopLookups(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string | undefined,
   topicById: Map<string, Topic>,
 ) {
@@ -722,7 +722,7 @@ function registerObservedStages(
 
 function resolveSubagentMode(
   store: SessionStore,
-  db: DatabaseSync,
+  db: SqliteDatabase,
   child: WorkerSession,
 ): StageSubagentMode {
   const configuredMode = store.sessions.getExecutionConfig(child.id).subagentMode;
@@ -748,7 +748,7 @@ function resolveSubagentMode(
 
 function buildSubagentsByParent(
   store: SessionStore,
-  db: DatabaseSync,
+  db: SqliteDatabase,
   children: readonly WorkerSession[],
   workspacePath: string | null,
 ): Map<string, StageSubagentSummary[]> {

@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   MAX_MEMORY_SUMMARY_CHARS,
@@ -1288,7 +1287,7 @@ function batchFromRow(row: Row): MemoryCompactionBatchRecord {
 }
 
 function recordCompactionBatch(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     readonly id?: string;
     readonly topicId: string | null;
@@ -1341,7 +1340,7 @@ function recordCompactionBatch(
 }
 
 function getCompactionBatchById(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   batchId: string,
 ): MemoryCompactionBatchRecord | null {
   const row = stmt(db, "SELECT * FROM memory_compaction_batches WHERE id = ?").get(batchId) as
@@ -1351,7 +1350,7 @@ function getCompactionBatchById(
 }
 
 function markCompactionBatchRolledBack(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   batchId: string,
 ): MemoryCompactionBatchRecord | null {
   const ts = nowIso();
@@ -1366,7 +1365,7 @@ function markCompactionBatchRolledBack(
 }
 
 function recordCompactionDeadLetter(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     topicId: string | null;
     fromRowid: number;
@@ -1410,7 +1409,7 @@ function recordCompactionDeadLetter(
 }
 
 function listCompactionDeadLetters(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string | null,
   limit = 50,
 ): MemoryCompactionDeadLetterRecord[] {

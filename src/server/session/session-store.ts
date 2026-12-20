@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import {
   type AgentType,
   CAPABILITY_PACK_IDS,
@@ -66,7 +65,11 @@ import {
   sqlEnumList,
   stmt,
 } from "../infra/sql-primitives.js";
-import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
+import {
+  getSqliteExecutor,
+  registerSchemaDdl,
+  type SqliteDatabase,
+} from "../infra/sqlite-executor.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
 import {
@@ -155,7 +158,7 @@ const { running, completed, failed } = runStatusSchema.enum;
 const SESSION_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS topics (
     id TEXT PRIMARY KEY NOT NULL,
-    title TEXT NOT NULL CHECK (length(trim(title)) > 0 AND instr(title, char(0)) = 0),
+    title TEXT NOT NULL CHECK (json_type(title) = 'text' AND length(trim(title)) > 2 AND instr(title, char(0)) = 0),
     capability_pack_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(capability_pack_ids) = 'array'),
     auto_dispatch INTEGER NOT NULL DEFAULT 0 CHECK (auto_dispatch IN (0, 1)),
     workspace_path TEXT CHECK (workspace_path IS NULL OR instr(workspace_path, char(0)) = 0),
@@ -177,7 +180,7 @@ const SESSION_SCHEMA_DDL = `
     dismissed_at INTEGER,
     worker_state TEXT CHECK (worker_state IN (${workerStates})),
     last_receipt_json TEXT CHECK (last_receipt_json IS NULL OR json_type(last_receipt_json) = 'object'),
-    handoff_summary TEXT,
+    handoff_summary TEXT CHECK (handoff_summary IS NULL OR json_type(handoff_summary) = 'text'),
     handoff_boundary_msg_id TEXT,
     meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(meta_json) = 'object'),
     last_heartbeat_at TEXT,
@@ -222,7 +225,7 @@ const SESSION_SCHEMA_DDL = `
     status TEXT NOT NULL CHECK (status IN (${runStatuses})),
     started_at TEXT NOT NULL,
     ended_at TEXT,\n    failure_code TEXT CHECK (failure_code IN (${runFailures})),
-    failure_detail TEXT,
+    failure_detail TEXT CHECK (failure_detail IS NULL OR json_type(failure_detail) = 'text'),
     input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
     output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
     cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR cache_read_tokens >= 0),
@@ -246,8 +249,8 @@ const SESSION_SCHEMA_DDL = `
     position INTEGER NOT NULL CHECK (position > 0),
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     sender_kind TEXT NOT NULL DEFAULT 'user' CHECK (sender_kind IN (${messageSenderKinds})),
-    text TEXT NOT NULL,
-    thinking_text TEXT,
+    text TEXT NOT NULL CHECK (json_type(text) = 'text'),
+    thinking_text TEXT CHECK (thinking_text IS NULL OR json_type(thinking_text) = 'text'),
     created_at TEXT NOT NULL,
     run_id TEXT,
     PRIMARY KEY (thread_id, id),
@@ -306,7 +309,7 @@ const SESSION_SCHEMA_DDL = `
     fingerprint TEXT NOT NULL DEFAULT '',
     wake INTEGER NOT NULL DEFAULT 1 CHECK (wake IN (0, 1)),
     priority INTEGER NOT NULL DEFAULT 10,
-    text TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '' CHECK (text = '' OR json_type(text) = 'text'),
     payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(payload_json) = 'object'),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -323,11 +326,11 @@ const SESSION_SCHEMA_DDL = `
     topic_id TEXT NOT NULL REFERENCES topics(id),
     worker_epoch INTEGER NOT NULL DEFAULT 0 CHECK (worker_epoch >= 0),
     status TEXT NOT NULL CHECK (status IN (${askRelayStatuses})),
-    question TEXT NOT NULL,
+    question TEXT NOT NULL CHECK (json_type(question) = 'text'),
     options_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(options_json) = 'array'),
     receipt_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(receipt_ids_json) = 'array'),
     recommended_index INTEGER CHECK (recommended_index IS NULL OR recommended_index >= 0),
-    answer TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL DEFAULT '' CHECK (answer = '' OR json_type(answer) = 'text'),
     attention_item_id TEXT REFERENCES attention_items(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -585,7 +588,7 @@ export function isMessageExcludedByRewind(
   return groups.some((g) => g.excludedMessageIds.includes(messageId));
 }
 
-export function getTaskMeta(db: DatabaseSync, taskId: string): TaskMeta | null {
+export function getTaskMeta(db: SqliteDatabase, taskId: string): TaskMeta | null {
   const row = stmt(
     db,
     `SELECT t.id, t.meta_json, t.last_heartbeat_at, t.undelivered_completion, t.updated_at,
@@ -615,7 +618,7 @@ export function validateTaskStage(
   return { ok: true, stage: trimmed };
 }
 
-export function listWorkerThreadIdsByTopic(db: DatabaseSync, topicId: string): string[] {
+export function listWorkerThreadIdsByTopic(db: SqliteDatabase, topicId: string): string[] {
   return stmt(
     db,
     "SELECT id FROM threads WHERE session_kind IN ('coworker', 'subagent') AND topic_id = ? ORDER BY rowid ASC",
@@ -624,7 +627,7 @@ export function listWorkerThreadIdsByTopic(db: DatabaseSync, topicId: string): s
     .map((r) => String(r.id));
 }
 
-function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
+function writeTaskMeta(db: SqliteDatabase, meta: TaskMeta): void {
   const existingRow = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(meta.taskId) as
     | Row
     | undefined;
@@ -751,7 +754,7 @@ function applySameStageUpdate(input: {
 }
 
 function getThreadInheritedFileReads(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   threadId: string,
 ): Record<string, InheritedFileReadBaseline> {
   const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
@@ -775,7 +778,7 @@ function getThreadInheritedFileReads(
 }
 
 function mergeThreadInheritedFileReads(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   threadId: string,
   incoming: Readonly<Record<string, InheritedFileReadBaseline>>,
 ): number {
@@ -824,7 +827,7 @@ function inferDefaultAssistantSenderKind(row: Row | undefined): MessageSenderKin
 export type SessionStore = ReturnType<typeof createSessionStore>;
 
 export function createSessionStore(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   traceDir: string | null = null,
   env: NodeJS.ProcessEnv = process.env,
   clock: Clock = systemClock,

@@ -17,7 +17,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   FILE_HEADERS_ONLY,
   formatPatch,
@@ -60,12 +59,14 @@ import {
   encodeText,
   nowIso,
   type Row,
+  type SQLOutputValue,
   sqlEnumList,
   stmt,
 } from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
+  type SqliteDatabase,
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
@@ -1113,12 +1114,12 @@ const snapshotFromRow = (row: Row): SnapshotRecord =>
 
 const MAX_ANCESTOR_HOPS = 64;
 
-function getSnapshotById(db: DatabaseSync, snapshotId: string): SnapshotRecord | null {
+function getSnapshotById(db: SqliteDatabase, snapshotId: string): SnapshotRecord | null {
   const row = stmt(db, "SELECT * FROM snapshots WHERE id = ?").get(snapshotId);
   return row ? snapshotFromRow(row) : null;
 }
 
-function listSnapshotAncestorChain(db: DatabaseSync, snapshotId: string): SnapshotRecord[] {
+function listSnapshotAncestorChain(db: SqliteDatabase, snapshotId: string): SnapshotRecord[] {
   const chain: SnapshotRecord[] = [];
   const seen = new Set<string>();
   let cursor: string | null = snapshotId;
@@ -1133,7 +1134,7 @@ function listSnapshotAncestorChain(db: DatabaseSync, snapshotId: string): Snapsh
 }
 
 function resolveSnapshotLineageOrigin(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   snapshotId: string,
 ): { origin: SnapshotRecord | null; unpromotedChain: SnapshotRecord[] } {
   const chain = listSnapshotAncestorChain(db, snapshotId);
@@ -1292,7 +1293,7 @@ function sanitizePathLeaks(
 }
 
 function readBranchFile(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   snap: SnapshotRecord,
   blobsDir: string,
   relPath: SafeWorkspaceRelPath,
@@ -1376,7 +1377,7 @@ function resolveChangeKind(
 }
 
 function readSnapshotFileDiff(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: ReadSnapshotFileDiffInput,
 ): ReadSnapshotFileDiffResult {
   const norm = normalizeWorkspaceRelPath(input.relPath);
@@ -1454,7 +1455,7 @@ function readSnapshotFileDiff(
 }
 
 function listSnapshotFiles(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     readonly topicId: string;
     readonly workspacePath: string | null;
@@ -1487,7 +1488,7 @@ function listSnapshotFiles(
 }
 
 function readSnapshotFileRange(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     readonly topicId: string;
     readonly workspacePath: string | null;
@@ -1579,7 +1580,7 @@ const SNAPSHOT_SCHEMA_DDL = `
     read_set_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(read_set_json) = 'object'),
     write_set_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(write_set_json) = 'array'),
     verify_receipt_id TEXT,
-    verify_summary TEXT NOT NULL DEFAULT '',
+    verify_summary TEXT NOT NULL DEFAULT '' CHECK (verify_summary = '' OR json_type(verify_summary) = 'text'),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (parent_snapshot_id IS NULL OR parent_snapshot_id <> id)
@@ -1628,7 +1629,7 @@ type PromoteSnapshotWithWalResult =
       readonly code: "workspace_not_bound" | "manifest_missing";
     };
 
-function insertSnapshotRow(db: DatabaseSync, record: SnapshotRecord): SnapshotRecord {
+function insertSnapshotRow(db: SqliteDatabase, record: SnapshotRecord): SnapshotRecord {
   stmt(
     db,
     `INSERT INTO snapshots (
@@ -1677,7 +1678,7 @@ export class SnapshotStore {
     this.fallbackBlobDir = fallbackBlobDir;
   }
 
-  private get db(): DatabaseSync {
+  private get db(): SqliteDatabase {
     return this.executor.db;
   }
 

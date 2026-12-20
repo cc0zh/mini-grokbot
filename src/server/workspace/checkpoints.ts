@@ -11,7 +11,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
   type Checkpoint,
@@ -22,7 +21,11 @@ import {
   fileExplainEntrySchema,
 } from "../../shared/workspace-protocol.js";
 import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
-import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
+import {
+  getSqliteExecutor,
+  registerSchemaDdl,
+  type SqliteDatabase,
+} from "../infra/sqlite-executor.js";
 import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import {
   ensureWorkspaceDeskDirs,
@@ -42,8 +45,8 @@ const CHECKPOINT_SCHEMA_DDL = `
     origin_message_id TEXT,
     stage TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('task_complete', 'manual', 'rewind_backup', 'rewind')),
-    intent_summary TEXT NOT NULL,
-    decision_notes TEXT NOT NULL DEFAULT '',
+    intent_summary TEXT NOT NULL CHECK (json_type(intent_summary) = 'text'),
+    decision_notes TEXT NOT NULL DEFAULT '' CHECK (decision_notes = '' OR json_type(decision_notes) = 'text'),
     files_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(files_json) = 'array'),
     transcript_rel_path TEXT,
     created_at TEXT NOT NULL
@@ -57,14 +60,14 @@ const CHECKPOINT_SCHEMA_DDL = `
     topic_id TEXT NOT NULL REFERENCES topics(id),
     checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id),
     stage_dir TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_type(payload_json) = 'object'),
     created_at TEXT NOT NULL
   ) STRICT;
 `;
 
 registerSchemaDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
 
-export function ensureCheckpointsDdl(db: DatabaseSync): void {
+export function ensureCheckpointsDdl(db: SqliteDatabase): void {
   getSqliteExecutor(db).ensureModuleDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
 }
 
@@ -106,7 +109,7 @@ function rowToCheckpoint(row: Row): Checkpoint {
   });
 }
 
-export function insertCheckpoint(db: DatabaseSync, cp: Checkpoint): Checkpoint {
+export function insertCheckpoint(db: SqliteDatabase, cp: Checkpoint): Checkpoint {
   ensureCheckpointsDdl(db);
   stmt(
     db,
@@ -231,14 +234,14 @@ export function prepareCheckpointDiffAssets(input: PreparedCheckpointInput): Che
   });
 }
 
-export function getCheckpointById(db: DatabaseSync, checkpointId: string): Checkpoint | null {
+export function getCheckpointById(db: SqliteDatabase, checkpointId: string): Checkpoint | null {
   ensureCheckpointsDdl(db);
   const row = stmt(db, "SELECT * FROM checkpoints WHERE id = ?").get(checkpointId);
   return row ? rowToCheckpoint(row) : null;
 }
 
 export function listProjectCheckpoints(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string,
   limit = 50,
 ): Checkpoint[] {
@@ -252,7 +255,7 @@ export function listProjectCheckpoints(
 }
 
 /** Stage history needs every task checkpoint in insertion order for equal timestamps. */
-export function listTaskCheckpoints(db: DatabaseSync, topicId?: string): Checkpoint[] {
+export function listTaskCheckpoints(db: SqliteDatabase, topicId?: string): Checkpoint[] {
   ensureCheckpointsDdl(db);
   const rows =
     topicId === undefined
@@ -268,7 +271,7 @@ export function listTaskCheckpoints(db: DatabaseSync, topicId?: string): Checkpo
 }
 
 export function listRecentCheckpointSummariesForRelay(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string,
   limit = 5,
 ) {
@@ -284,7 +287,7 @@ export function listRecentCheckpointSummariesForRelay(
 }
 
 export function explainProjectFile(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string,
   rawRelPath: string,
 ):
@@ -399,7 +402,7 @@ type RewindJournalPayload = {
 };
 
 export function recordRewindJournal(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   entry: {
     id: string;
     topicId: string;
@@ -423,12 +426,12 @@ export function recordRewindJournal(
   );
 }
 
-export function deleteRewindJournal(db: DatabaseSync, id: string): void {
+export function deleteRewindJournal(db: SqliteDatabase, id: string): void {
   ensureCheckpointsDdl(db);
   stmt(db, "DELETE FROM rewind_journal WHERE id = ?").run(id);
 }
 
-function listPendingRewindStageDirs(db: DatabaseSync): string[] {
+function listPendingRewindStageDirs(db: SqliteDatabase): string[] {
   ensureCheckpointsDdl(db);
   return stmt(db, "SELECT stage_dir FROM rewind_journal")
     .all()
@@ -442,7 +445,7 @@ function sha256MatchesFile(absPath: string, expectedSha256: string): boolean {
 }
 
 function resolveJournalPaths(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string,
   stageDir: string,
   payload: RewindJournalPayload,
@@ -541,7 +544,7 @@ function refreshAppliedManifestStats(
 }
 
 function buildRecoveredRewindCheckpoint(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     topicId: string;
     checkpointId: string;
@@ -595,7 +598,7 @@ function buildRecoveredRewindCheckpoint(
   });
 }
 
-function rollForwardRewindJournals(db: DatabaseSync): number {
+function rollForwardRewindJournals(db: SqliteDatabase): number {
   ensureCheckpointsDdl(db);
   const rows = stmt(
     db,
@@ -686,7 +689,7 @@ function cleanupOrphanRewindStages(
 }
 
 export function reconcileWorkspaceJournalsAndStages(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   workspacePaths: readonly (string | null)[],
 ): number {
   const rolled = rollForwardRewindJournals(db);

@@ -515,6 +515,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -607,6 +611,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -699,6 +707,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -785,6 +797,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -871,6 +887,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -957,6 +977,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -1039,6 +1063,10 @@
                       "child_process/**"
                     ],
                     "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
                   }
                 ]
               }
@@ -1439,6 +1467,98 @@
                   "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
                   "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/infra/**",
+        "!src/server/infra/**/*.test.*",
+        "!src/server/infra/**/*.spec.*",
+        "!src/server/infra/**/*fixture*",
+        "!src/server/infra/vitest-setup.ts",
+        "!src/server/infra/sqlite-executor.ts",
+        "!src/server/infra/sql-primitives.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/vitest-setup.*",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**",
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "INFRA_ISOLATION — src/server/infra/ cannot depend on workspace, tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  }
+                ]
               }
             }
           }

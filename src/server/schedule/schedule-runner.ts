@@ -51,7 +51,7 @@ const SCHEDULE_SCHEMA_DDL = `
     kind TEXT NOT NULL CHECK (kind IN (${scheduleKinds})),
     cron_expr TEXT,
     run_at TEXT,
-    task_prompt TEXT NOT NULL CHECK (length(trim(task_prompt)) > 0 AND instr(task_prompt, char(0)) = 0),
+    task_prompt TEXT NOT NULL CHECK (json_type(task_prompt) = 'text' AND length(trim(task_prompt)) > 2 AND instr(task_prompt, char(0)) = 0),
     workflow_preset_id TEXT,
     workflow_args_json TEXT CHECK (workflow_args_json IS NULL OR json_type(workflow_args_json) = 'object'),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${scheduleStatuses})),

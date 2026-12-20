@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import {
   type WorkflowBlueprint,
   type WorkflowBranchCompareItem,
@@ -29,6 +28,7 @@ import {
 import {
   getSqliteExecutor,
   registerSchemaDdl,
+  type SqliteDatabase,
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
@@ -57,7 +57,7 @@ const WORKFLOW_SCHEMA_DDL = `
     trigger_source TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_source IN (${workflowTriggerSources})),
     schedule_id TEXT,
     stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1)),
-    title TEXT NOT NULL,
+    title TEXT NOT NULL CHECK (json_type(title) = 'text'),
     blueprint_json TEXT NOT NULL CHECK (json_type(blueprint_json) = 'object'),
     node_states_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(node_states_json) = 'object'),
     slot_threads_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(slot_threads_json) = 'object'),
@@ -102,7 +102,7 @@ function workflowRunFromRow(row: Row): WorkflowRunRecord {
   });
 }
 
-function insertWorkflowRunRow(db: DatabaseSync, record: WorkflowRunRecord): WorkflowRunRecord {
+function insertWorkflowRunRow(db: SqliteDatabase, record: WorkflowRunRecord): WorkflowRunRecord {
   stmt(
     db,
     `INSERT INTO workflow_runs (
@@ -306,7 +306,7 @@ function collectBranchLabels(blueprint: WorkflowBlueprint): Map<string, string> 
 }
 
 function resolveTopicWorkspacePath(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string,
   cache: Map<string, string | null>,
 ): string | null {
@@ -318,7 +318,7 @@ function resolveTopicWorkspacePath(
 }
 
 function buildWorkflowRunSummary(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   run: WorkflowRunRecord,
   workspacePathCache: Map<string, string | null>,
 ): WorkflowRunSummary {
@@ -424,7 +424,7 @@ export class WorkflowStore {
     this.executor.ensureModuleDdl("workflows", WORKFLOW_SCHEMA_DDL);
   }
 
-  private get db(): DatabaseSync {
+  private get db(): SqliteDatabase {
     return this.executor.db;
   }
 
