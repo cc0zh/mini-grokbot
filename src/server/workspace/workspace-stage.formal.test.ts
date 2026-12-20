@@ -13,11 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
+import { createStoreFixture, type ToolExecutionCapture } from "../http/turn-service-fixture.js";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import type { WorkspaceManifest, WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
-import { createSessionStore } from "../session/session-store.js";
-import type { ToolExecutionCapture } from "../session/session-types.js";
 import {
   insertCheckpoint as commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
@@ -196,7 +195,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         }
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = createSessionStore(db);
+        const store = createStoreFixture(db);
         const snapshots = getSnapshotStore(db);
         const sandboxes: string[] = [];
         try {
@@ -459,7 +458,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         const ws = join(root, "ws");
         mkdirSync(join(ws, "src"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = createSessionStore(db, root);
+        const store = createStoreFixture(db, root);
         try {
           const relPaths: string[] = [];
           for (let i = 0; i < s.fileCount; i += 1) {
@@ -582,7 +581,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         writeFileSync(join(ws, "src", "obsolete.txt"), `old-${s.tok}`, "utf8");
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = createSessionStore(db);
+        const store = createStoreFixture(db);
         const snapshots = getSnapshotStore(db);
         const sandboxes: string[] = [];
         try {
@@ -766,7 +765,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         writeFileSync(join(ws, "seed.txt"), `seed-${s.idx}`, "utf8");
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = createSessionStore(db);
+        const store = createStoreFixture(db);
         const snapshots = getSnapshotStore(db);
         const createdSandboxes: string[] = [];
         try {
@@ -868,7 +867,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         const ws = join(root, "workspace");
         mkdirSync(join(ws, "src", "nested"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = createSessionStore(db);
+        const store = createStoreFixture(db);
         try {
           const topic = store.createTopic({ title: `Topic ${s.idx}`, workspacePath: ws });
           writeFileSync(join(ws, "src", "keep.txt"), `keep-${s.tok}`, "utf8");

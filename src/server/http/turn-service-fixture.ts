@@ -16,11 +16,20 @@ import {
   httpEndpoints,
 } from "../../shared/http.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
+import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import type { Clock } from "../infra/timers.js";
 import { createAgentTurnDriver } from "../session/session-driver.js";
+import { createSessionStore } from "../session/session-store.js";
+import type { ToolExecutionCapture } from "../session/session-types.js";
 import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { createService } from "./service.js";
+
+export type { ToolExecutionCapture };
+
+export function createStoreFixture(db: SqliteDatabase, workspacePath?: string) {
+  return createSessionStore(db, workspacePath);
+}
 
 export function createMaintenanceDriver(
   env: NodeJS.ProcessEnv,

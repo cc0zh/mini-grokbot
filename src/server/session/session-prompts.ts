@@ -24,6 +24,7 @@ import {
   type DeskQueuedUpdate,
   escapePromptData,
   escapeXmlAttr,
+  formatMemoryIndexXml,
   type MemorySummaryItem,
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
@@ -87,25 +88,6 @@ function formatHardRulesXml(
     return `  <rule id="${escapeXmlAttr(rule.id)}" scope="${escapeXmlAttr(rule.scope)}"${topicAttr} source="owner">${escapePromptData(body)}</rule>`;
   });
   return `<hard-rules priority="must-follow">\n${lines.join("\n")}\n</hard-rules>`;
-}
-
-function formatMemoryIndexXml(
-  memoryIndex?: readonly MemorySummaryItem[],
-  l2RemainingCount = 0,
-): string {
-  const items = memoryIndex ?? [];
-  if (items.length === 0 && l2RemainingCount <= 0) return "";
-  const lines = items.map((item) => {
-    const pathAttr = item.relPath ? ` path="${escapeXmlAttr(item.relPath)}"` : "";
-    const noticeSuffix = item.livenessNotice ? ` ${item.livenessNotice}` : "";
-    return `  <item id="${escapeXmlAttr(item.id)}" scope="${escapeXmlAttr(item.scope)}" kind="${escapeXmlAttr(item.kind)}" source="${escapeXmlAttr(item.source)}"${pathAttr}>${escapePromptData(`${item.summary}${noticeSuffix}`)}</item>`;
-  });
-  if (l2RemainingCount > 0) {
-    lines.push(
-      `  <l2-stock remaining="${l2RemainingCount}">另有 ${l2RemainingCount} 条历史经验留存 L2，按需调用 memory_search(query) 检索或 memory_read(id) 精读。</l2-stock>`,
-    );
-  }
-  return `<memory-index hint="use memory_read(id) or memory_search(query) for L2 detail">\n${lines.join("\n")}\n</memory-index>`;
 }
 
 function formatRecentCheckpointsXml(
@@ -811,7 +793,7 @@ type AssembledPromptEnvelope = {
  * Single canonical prompt & token budget assembler shared by live AgentTurnDriver execution
  * and read-only ContextWindowTelemetry so token budgets and prefix boundaries never drift.
  */
-export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromptEnvelope {
+function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromptEnvelope {
   const hardRulesXml = formatHardRulesXml(spec.hardRules, {
     includeDetail: spec.includeRuleDetails,
   });

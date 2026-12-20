@@ -114,8 +114,8 @@ type CompactionSessionStoreView = SqliteExecutorTarget & {
   listTopics(): readonly CompactionTopicRecord[];
 };
 
-export const IDLE_MS = 30 * 60_000;
-export const DAILY_CONSOLIDATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const IDLE_MS = 30 * 60_000;
+const DAILY_CONSOLIDATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MIN_DELAY_MS = 5_000;
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 3_600_000;

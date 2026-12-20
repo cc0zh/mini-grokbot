@@ -199,7 +199,6 @@ const contextPeerSessionSchema = z.strictObject({
   usedTokens: z.int().nonnegative(),
   contextWindow: z.int().positive(),
 });
-export type ContextPeerSession = z.infer<typeof contextPeerSessionSchema>;
 
 export const deskContextTelemetrySchema = z.strictObject({
   footprint: z.strictObject({

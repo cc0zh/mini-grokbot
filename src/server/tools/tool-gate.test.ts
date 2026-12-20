@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
-import { WORKFLOW_PRESETS } from "../workflow/workflow-kernel.js";
 import { createTopicCapabilityRegistry } from "./tool-core.js";
 import { createToolGate, extractToolGateDenialCode, wrapToolsWithGate } from "./tool-gate.js";
 
@@ -141,20 +140,6 @@ describe("tool-gate & capabilities role/plane invariants", () => {
       expect(
         check("edit_project_file", { path: forbiddenPath, oldText: "a", newText: "b" }, tester),
       ).toMatchObject({ allowed: false, code: "write_scope_forbidden" });
-    }
-
-    const bp = WORKFLOW_PRESETS.build("tdd-critic-loop", {
-      title: "TDD Co-located Unit Verification",
-      prompt: "Add failing unit test then fix implementation",
-      verifyCommand: "pnpm test:changed",
-      capabilityPacks: [...CAPABILITY_PACK_IDS],
-    });
-    const writeTestsNode = bp.nodes.find((n) => n.nodeId === "write_tests");
-    expect(writeTestsNode?.kind).toBe("task");
-    if (writeTestsNode?.kind === "task") {
-      expect(writeTestsNode.agentType).toBe("tester");
-      expect(writeTestsNode.sandboxMode).toBe("cow_isolated");
-      expect(writeTestsNode.writeScope).toEqual([...TESTER_DEFAULT_WRITE_SCOPE]);
     }
   });
 

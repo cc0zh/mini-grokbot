@@ -1,10 +1,16 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { httpEndpoints } from "../../shared/http.js";
 import type { DeskCreateScheduleBody } from "../../shared/schedule-protocol.js";
-import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
+import {
+  modelTransport,
+  sseText,
+  sseToolCall,
+  readWireMsgText as wireText,
+} from "../http/openai-stream-fixture.js";
 import {
   captureDatabase,
   createTurnProject,
@@ -388,4 +394,74 @@ it("retries lazy schedule DDL after rollback of the outer transaction or a savep
   } finally {
     db.close();
   }
+});
+
+it("rejects an invalid cadence, rolls back schedule events and fences a late delete", async () => {
+  const gate = () => {
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { ready, release };
+  };
+  let topicId = "";
+  const ready = gate(),
+    resume = gate();
+  const updates: string[] = [];
+  const responses: unknown[] = [];
+  const fx = createTurnService(
+    modelTransport(async ({ results }) => {
+      if (results.length) responses.push(JSON.parse(wireText(results.at(-1))));
+      if (results.length < 2)
+        return sseToolCall("manage_schedule", {
+          action: "create",
+          topicId,
+          kind: "recurring",
+          taskPrompt: "inspect",
+          cronExpr: results.length ? "every:1h" : "nonsense",
+        });
+      ready.release();
+      await resume.ready;
+      return sseToolCall("manage_schedule", {
+        action: "delete",
+        scheduleId: schedules.list()[0]?.id,
+      });
+    }),
+  );
+  topicId = fx.desk.createTopic({ title: "schedule" }).id;
+  const schedules = getScheduleStore(fx.store);
+  fx.events.subscribe(({ event, data }) => {
+    if (event === "desk.updated" && data.reason === "schedule_updated") updates.push(data.reason);
+  });
+  expect(() =>
+    fx.store.transaction(() => {
+      schedules.change(
+        { store: fx.store, emitUpdate: fx.events.emitUpdate },
+        {
+          action: "create",
+          topicId,
+          kind: "recurring",
+          taskPrompt: "inspect",
+          cronExpr: "every:1h",
+        },
+      );
+      expect(schedules.list()).toHaveLength(1);
+      throw new Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(schedules.list()).toHaveLength(0);
+  expect(updates).toHaveLength(0);
+  await fx.send("secretary", { text: "schedule a patrol" });
+  await ready.ready;
+  expect(responses).toMatchObject([
+    { ok: false, code: "invalid_schedule_cadence" },
+    { ok: true, schedule: { topicId, status: "active" } },
+  ]);
+  const before = schedules.list();
+  expect(before).toHaveLength(1);
+  fx.store.mailbox.bumpThreadEpoch("secretary");
+  resume.release();
+  await nextTurn();
+  expect(schedules.list()).toEqual(before);
+  expect(updates).toHaveLength(1);
 });

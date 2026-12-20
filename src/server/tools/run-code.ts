@@ -28,7 +28,7 @@ import { type ToolGate, wrapToolsWithGate } from "./tool-gate.js";
 
 type PtcMode = "parallel" | "sequential";
 
-export interface PtcTool {
+interface PtcTool {
   readonly name: string;
   readonly hidden?: boolean;
   readonly executionMode?: PtcMode;
@@ -57,7 +57,7 @@ interface ChildRecord {
   status: "completed" | "failed" | "outcome_unknown";
 }
 
-export interface PtcExecution {
+interface PtcExecution {
   readonly valueJson?: string;
   readonly error?: PtcError;
   readonly console: string;
@@ -545,7 +545,7 @@ function ptcCatalog(all: readonly ToolSignature[], allowed: ReadonlySet<string>)
   };
 }
 
-export interface PtcProgramInput {
+interface PtcProgramInput {
   readonly code: string;
   readonly parentToolCallId: string;
   readonly tools: readonly PtcTool[];
