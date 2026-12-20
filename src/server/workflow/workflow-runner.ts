@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import type { RunOwnerKind } from "../../shared/session-protocol.js";
 import type {
@@ -19,6 +18,7 @@ import type { DeskEventBus } from "../infra/desk-events.js";
 import type { ScopedLiveHandles } from "../infra/live-handles.js";
 import { escapeXmlAttr } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
+import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import { createKeyedAsyncMutex } from "../infra/timers.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import { type SkillAssignmentTracker, SkillPolicy } from "../session/session-skills.js";
@@ -143,7 +143,7 @@ type WorkflowRunner = {
 };
 
 /* -------------------------------------------------------------------------- */
-/* Private Workflow Concurrency & Abort Queue (Shared per DatabaseSync)       */
+/* Private Workflow Concurrency & Abort Queue (Shared per SqliteDatabase)       */
 /* -------------------------------------------------------------------------- */
 
 class WorkflowQueue {
@@ -214,9 +214,9 @@ class WorkflowQueue {
   }
 }
 
-const queuesByDb = new WeakMap<DatabaseSync, WorkflowQueue>();
+const queuesByDb = new WeakMap<SqliteDatabase, WorkflowQueue>();
 
-function getWorkflowQueueForDb(db: DatabaseSync): WorkflowQueue {
+function getWorkflowQueueForDb(db: SqliteDatabase): WorkflowQueue {
   let queue = queuesByDb.get(db);
   if (!queue) {
     queue = new WorkflowQueue();

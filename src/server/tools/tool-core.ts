@@ -890,12 +890,3 @@ export function bindWorkerToolsForTopic(
       : instantiateTool(tool, context);
   });
 }
-
-export function getToolSchemaMeta(tool: DefinedTool) {
-  return {
-    name: tool.descriptor.id,
-    label: tool.descriptor.label,
-    description: tool.description,
-    parameters: tool.parameters,
-  };
-}

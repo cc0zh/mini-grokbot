@@ -13,9 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePatch } from "diff";
 import { describe, expect, it } from "vitest";
+import { createStoreFixture } from "../http/turn-service-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
-import { createSessionStore } from "../session/session-store.js";
 import {
   insertCheckpoint,
   prepareCheckpointDiffAssets,
@@ -48,7 +48,7 @@ describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, ST
       const sandbox = join(root, "branch");
       mkdirSync(ws);
       mkdirSync(sandbox);
-      const topic = createSessionStore(db).createTopic({
+      const topic = createStoreFixture(db).createTopic({
         title: "Diff preview",
         workspacePath: ws,
         capabilityPackIds: ["project_fs"],
@@ -214,7 +214,7 @@ describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, ST
       writeFileSync(join(wsDir, "local.sqlite"), "sqlite-bytes", "utf8");
       writeFileSync(join(wsDir, "src", "main.ts"), "export const step = 1;\n", "utf8");
 
-      const store = createSessionStore(db);
+      const store = createStoreFixture(db);
       const topic = store.createTopic({
         title: "WAL Topic",
         workspacePath: wsDir,
@@ -315,7 +315,7 @@ describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, ST
     mkdirSync(join(ws, "dist"), { recursive: true });
     const db = openDatabase(":memory:");
     try {
-      const store = createSessionStore(db);
+      const store = createStoreFixture(db);
       const snapshots = getSnapshotStore(db);
       const topic = store.createTopic({
         title: "Branch provenance & DDL checks",

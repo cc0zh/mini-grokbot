@@ -24,6 +24,7 @@ import {
   type DeskQueuedUpdate,
   escapePromptData,
   escapeXmlAttr,
+  formatMemoryIndexXml,
   type MemorySummaryItem,
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
@@ -87,25 +88,6 @@ function formatHardRulesXml(
     return `  <rule id="${escapeXmlAttr(rule.id)}" scope="${escapeXmlAttr(rule.scope)}"${topicAttr} source="owner">${escapePromptData(body)}</rule>`;
   });
   return `<hard-rules priority="must-follow">\n${lines.join("\n")}\n</hard-rules>`;
-}
-
-function formatMemoryIndexXml(
-  memoryIndex?: readonly MemorySummaryItem[],
-  l2RemainingCount = 0,
-): string {
-  const items = memoryIndex ?? [];
-  if (items.length === 0 && l2RemainingCount <= 0) return "";
-  const lines = items.map((item) => {
-    const pathAttr = item.relPath ? ` path="${escapeXmlAttr(item.relPath)}"` : "";
-    const noticeSuffix = item.livenessNotice ? ` ${item.livenessNotice}` : "";
-    return `  <item id="${escapeXmlAttr(item.id)}" scope="${escapeXmlAttr(item.scope)}" kind="${escapeXmlAttr(item.kind)}" source="${escapeXmlAttr(item.source)}"${pathAttr}>${escapePromptData(`${item.summary}${noticeSuffix}`)}</item>`;
-  });
-  if (l2RemainingCount > 0) {
-    lines.push(
-      `  <l2-stock remaining="${l2RemainingCount}">另有 ${l2RemainingCount} 条历史经验留存 L2，按需调用 memory_search(query) 检索或 memory_read(id) 精读。</l2-stock>`,
-    );
-  }
-  return `<memory-index hint="use memory_read(id) or memory_search(query) for L2 detail">\n${lines.join("\n")}\n</memory-index>`;
 }
 
 function formatRecentCheckpointsXml(
@@ -770,13 +752,19 @@ export function formatDeskUpdatesEnvelope(
   ].join("\n");
 }
 
-interface PromptEnvelopeSpec {
-  readonly systemPrompt: string;
-  readonly tools: readonly {
-    name: string;
-    description: string;
-    parameters: unknown;
-  }[];
+type ForbiddenDynamicTurnFields = {
+  readonly situation?: never;
+  readonly silentUpdates?: never;
+  readonly stateReminder?: never;
+  readonly ptcReminder?: never;
+  readonly staleReads?: never;
+  readonly recentCheckpoints?: never;
+  readonly currentDate?: never;
+  readonly currentTask?: never;
+  readonly currentText?: never;
+};
+
+export interface FrozenPromptPrefixSpec extends ForbiddenDynamicTurnFields {
   readonly hardRules?: {
     global: readonly MemoryItem[];
     topic: readonly MemoryItem[];
@@ -784,12 +772,34 @@ interface PromptEnvelopeSpec {
   readonly includeRuleDetails: boolean;
   readonly memoryIndexXml?: string;
   readonly availableSkillsXml?: string;
+}
+
+export function buildFrozenCatalogPrefix(spec: FrozenPromptPrefixSpec): {
+  readonly hardRulesXml: string;
+  readonly memoryIndexXml: string;
+  readonly availableSkillsXml: string;
+  readonly prefix: string;
+} {
+  const hardRulesXml = formatHardRulesXml(spec.hardRules, {
+    includeDetail: spec.includeRuleDetails,
+  });
+  const memoryIndexXml = spec.memoryIndexXml?.trim() ?? "";
+  const availableSkillsXml = spec.availableSkillsXml?.trim() ?? "";
+  return {
+    hardRulesXml,
+    memoryIndexXml,
+    availableSkillsXml,
+    prefix: [hardRulesXml, memoryIndexXml, availableSkillsXml].filter(Boolean).join("\n"),
+  };
+}
+
+interface PromptEnvelopeSpec {
+  readonly prefixSpec: FrozenPromptPrefixSpec;
   readonly handoffSummary?: string | null;
   readonly history: readonly Message[];
   readonly roleLabels: { user: string; assistant: string };
   readonly tailBlocks: readonly string[];
   readonly replayReceipts?: readonly ToolReceiptReplayRow[];
-  readonly contextWindow: number;
   readonly stablePrefix?: string | undefined;
   readonly model?: HistoryModelMeta;
   readonly vision?: VisionHydrationOptions;
@@ -807,20 +817,14 @@ type AssembledPromptEnvelope = {
   readonly hasUntrustedWrapper: boolean;
 };
 
-/**
- * Single canonical prompt & token budget assembler shared by live AgentTurnDriver execution
- * and read-only ContextWindowTelemetry so token budgets and prefix boundaries never drift.
- */
-export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromptEnvelope {
-  const hardRulesXml = formatHardRulesXml(spec.hardRules, {
-    includeDetail: spec.includeRuleDetails,
-  });
-  const memoryIndexXml = spec.memoryIndexXml?.trim() ?? "";
-  const availableSkillsXml = spec.availableSkillsXml?.trim() ?? "";
+function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromptEnvelope {
+  const {
+    hardRulesXml,
+    memoryIndexXml,
+    availableSkillsXml,
+    prefix: currentPrefix,
+  } = buildFrozenCatalogPrefix(spec.prefixSpec);
   const handoffXml = formatHandoffAnchorXml(spec.handoffSummary);
-  const currentPrefix = [hardRulesXml, memoryIndexXml, availableSkillsXml]
-    .filter(Boolean)
-    .join("\n");
   const stablePrefix = spec.stablePrefix ?? currentPrefix;
   const delta =
     stablePrefix === currentPrefix
@@ -930,11 +934,11 @@ export function buildSecretaryUserPrompt(input: {
 
   const envelope = assemblePromptEnvelope({
     stablePrefix: input.stablePrefix,
-    systemPrompt: input.systemPrompt,
-    tools: input.tools,
-    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
-    includeRuleDetails: false,
-    ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
+    prefixSpec: {
+      ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+      includeRuleDetails: false,
+      ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
+    },
     ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
     history: input.history,
     roleLabels: { user: "user", assistant: "secretary" },
@@ -946,7 +950,6 @@ export function buildSecretaryUserPrompt(input: {
       ...expanded.skillBlocks,
       requestSection,
     ],
-    contextWindow: input.contextWindow,
     ...(input.model ? { model: input.model } : {}),
     ...(input.vision ? { vision: input.vision } : {}),
   });
@@ -1037,12 +1040,12 @@ export function buildWorkerUserPrompt(input: {
 
   const envelope = assemblePromptEnvelope({
     stablePrefix: input.stablePrefix,
-    systemPrompt: input.systemPrompt,
-    tools: input.tools,
-    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
-    includeRuleDetails: true,
-    ...(memoryIndexXml ? { memoryIndexXml } : {}),
-    ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
+    prefixSpec: {
+      ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+      includeRuleDetails: true,
+      ...(memoryIndexXml ? { memoryIndexXml } : {}),
+      ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
+    },
     ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
     history: input.history,
     roleLabels: { user: "user", assistant: "worker" },
@@ -1057,7 +1060,6 @@ export function buildWorkerUserPrompt(input: {
       taskSection,
     ],
     ...(input.replayReceipts ? { replayReceipts: input.replayReceipts } : {}),
-    contextWindow: input.contextWindow,
     ...(input.model ? { model: input.model } : {}),
     ...(input.vision ? { vision: input.vision } : {}),
   });

@@ -1,12 +1,16 @@
-import type { DatabaseSync, SQLOutputValue, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 
+export type { SQLInputValue, SQLOutputValue, StatementSync };
 export type Row = Record<string, SQLOutputValue>;
+
+declare const ENCODED_SQL_TEXT_BRAND: unique symbol;
+export type EncodedSqlText = string & { readonly [ENCODED_SQL_TEXT_BRAND]: "EncodedSqlText" };
 
 const stmtCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
 
 export const nowIso = (): string => new Date().toISOString();
 
-export const encodeText = (text: string): string => JSON.stringify(text);
+export const encodeText = (text: string): EncodedSqlText => JSON.stringify(text) as EncodedSqlText;
 
 export function decodeText(value: SQLOutputValue | undefined): string {
   if (value === null || value === undefined) return "";

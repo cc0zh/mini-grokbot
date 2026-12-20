@@ -5,18 +5,22 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type { MemoryKind, MemoryScope } from "../../shared/memory-protocol.js";
-import { checkpointText, modelTransport, sseText } from "../http/openai-stream-fixture.js";
-import { createTurnProject, createTurnTempDir } from "../http/turn-service-fixture.js";
+import {
+  checkpointText,
+  modelTransport,
+  readWireMsgText,
+  sseText,
+} from "../http/openai-stream-fixture.js";
+import {
+  createStoreFixture,
+  createTurnProject,
+  createTurnTempDir,
+} from "../http/turn-service-fixture.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
+import { formatMemoryIndexXml } from "../infra/prompt-xml.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
-import {
-  buildWorkerUserPrompt,
-  PromptSegments,
-  WORKER_SYSTEM_PROMPT,
-} from "../session/session-prompts.js";
-import { createSessionStore } from "../session/session-store.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { getMemoryStore, MemoryStore, MemoryTextGuard } from "./memory.js";
 
@@ -57,18 +61,6 @@ interface MemoryV0BenchmarkSpec {
 
 function sha256Text(text: string): string {
   return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
-}
-
-function extractUserTexts(
-  historyMessages: ReturnType<typeof buildWorkerUserPrompt>["historyMessages"],
-): string[] {
-  return historyMessages
-    .filter((m) => m.role === "user")
-    .map((m) =>
-      typeof m.content === "string"
-        ? m.content
-        : m.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
-    );
 }
 
 describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role surfaces & Position-2 freeze", () => {
@@ -186,7 +178,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
 
     const db = openDatabase(":memory:");
     try {
-      const store = createSessionStore(db);
+      const store = createStoreFixture(db);
       const mem = getMemoryStore(store);
       const topic = store.createTopic({
         title: "Batch Rollback",
@@ -300,7 +292,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
 
     const db = openDatabase(":memory:");
     try {
-      const store = createSessionStore(db);
+      const store = createStoreFixture(db);
       const mem = getMemoryStore(store);
       store.ensureSecretarySession();
 
@@ -504,7 +496,7 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
         taskText: "BENCH_OVERFLOW_TURN_1 容量基准",
         freeze: true,
       });
-      const pos2Turn1 = PromptSegments.formatMemoryIndexXml(
+      const pos2Turn1 = formatMemoryIndexXml(
         resolvedTurn1.memoryIndex,
         resolvedTurn1.l2RemainingCount,
       );
@@ -532,12 +524,9 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
         taskText: "BENCH_OVERFLOW_TURN_2 次轮零漂移",
         freeze: true,
       });
-      expect(
-        PromptSegments.formatMemoryIndexXml(
-          resolvedTurn2.memoryIndex,
-          resolvedTurn2.l2RemainingCount,
-        ),
-      ).toBe(pos2Turn1);
+      expect(formatMemoryIndexXml(resolvedTurn2.memoryIndex, resolvedTurn2.l2RemainingCount)).toBe(
+        pos2Turn1,
+      );
 
       // C26: Human delete writes tombstone blocking re-insertion; owner recreate clears tombstone
       const resumeId = idByKey.get("exp_resume_qps") ?? "";
@@ -601,10 +590,17 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
   it("enforces role surfaces, desk CRUD & 3 read-only mirrors, managed_memory_mirror write guard, memory_rule_write redaction, handoff pending items, and Position-2 zero drift", async () => {
     const globalMemDir = createTurnTempDir();
     const wsB = createTurnTempDir();
+    const workerWireFirstUserBlocks: string[] = [];
     const fx = await createTurnProject(
-      modelTransport(({ user }) =>
-        sseText(user.includes("<context-compaction>") ? checkpointText("保留待定事项 #1") : "ok"),
-      ),
+      modelTransport(({ secretary, messages, user }) => {
+        if (!secretary && !user.includes("<context-compaction>")) {
+          const firstUser = messages.find((m) => m.role === "user");
+          workerWireFirstUserBlocks.push(firstUser ? readWireMsgText(firstUser) : "");
+        }
+        return sseText(
+          user.includes("<context-compaction>") ? checkpointText("保留待定事项 #1") : "ok",
+        );
+      }),
       {
         topicTitle: "面试准备",
         files: { "tracked.ts": "export const x = 1;\n" },
@@ -793,28 +789,11 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     if (workerRes.status !== 201) return;
     const worker = workerRes.data;
 
-    const l1Turn1 = memory.resolveWorkerL1(fx.store, {
-      threadId: worker.id,
-      topicId: topicA.id,
-      workspacePath: wsA,
-      taskText: "检索并精读历史压测经验后给出复盘结论。",
-      freeze: true,
-    });
-    const promptTurn1 = buildWorkerUserPrompt({
-      history: [],
-      hardRules: l1Turn1.hardRules,
-      memoryIndex: l1Turn1.memoryIndex,
-      l2RemainingCount: l1Turn1.l2RemainingCount,
-      currentTask: "检索并精读历史压测经验后给出复盘结论。",
-      systemPrompt: WORKER_SYSTEM_PROMPT,
-      tools: [],
-      contextWindow: 128_000,
-    });
-    const pos2Turn1 = extractUserTexts(promptTurn1.historyMessages)[0] ?? "";
+    const baselineWireLen = workerWireFirstUserBlocks.length;
+    await fx.sendAndWait(worker.id, "检索并精读历史压测经验后给出复盘结论。");
+    const pos2Turn1 = workerWireFirstUserBlocks[baselineWireLen] ?? "";
     expect(pos2Turn1).toContain('<hard-rules priority="must-follow">');
     expect(pos2Turn1).toContain("<memory-index");
-    expect(promptTurn1.promptMessage).not.toContain("<hard-rules");
-    expect(promptTurn1.promptMessage).not.toContain("<memory-index");
 
     fx.store.transaction(() => {
       expect(
@@ -825,24 +804,8 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
         }).ok,
       ).toBe(true);
     });
-    const l1Turn2 = memory.resolveWorkerL1(fx.store, {
-      threadId: worker.id,
-      topicId: topicA.id,
-      workspacePath: wsA,
-      taskText: "次轮追问前缀零漂移验证",
-      freeze: true,
-    });
-    const promptTurn2 = buildWorkerUserPrompt({
-      history: [],
-      hardRules: l1Turn2.hardRules,
-      memoryIndex: l1Turn2.memoryIndex,
-      l2RemainingCount: l1Turn2.l2RemainingCount,
-      currentTask: "次轮追问前缀零漂移验证",
-      systemPrompt: WORKER_SYSTEM_PROMPT,
-      tools: [],
-      contextWindow: 128_000,
-    });
-    expect(extractUserTexts(promptTurn2.historyMessages)[0] ?? "").toBe(pos2Turn1);
+    await fx.sendAndWait(worker.id, "次轮追问前缀零漂移验证");
+    expect(workerWireFirstUserBlocks[baselineWireLen + 1] ?? "").toBe(pos2Turn1);
 
     // writeTopicRuleForWorker: create with secret redaction, idempotent whitespace update, readonly/injection blocks
     const epoch = fx.store.transaction(() => fx.store.mailbox.getThreadEpoch(worker.id));
@@ -899,5 +862,28 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       expect(postRuleMirror.content).toContain("统一通过环境变量或密钥托管注入。");
       expect(postRuleMirror.content).not.toContain(rawInlineSecret);
     }
+
+    // Rolled-back outer transaction must discard queued mirror file writes and memory_updated SSE broadcasts
+    let rolledBackEvents = 0;
+    const unsub = fx.events.subscribe(({ event, data }) => {
+      if (event === "desk.updated" && data.reason === "memory_updated") rolledBackEvents += 1;
+    });
+    const beforeMirror = readFileSync(path.join(wsA, ".desk", "memory", "RULES.md"), "utf8");
+    expect(() =>
+      fx.store.transaction(() => {
+        const res = memory.createFromDesk(memDeps, {
+          scope: "topic",
+          topicId: topicA.id,
+          kind: "rule",
+          summary: "回滚事务中的临时规则绝不可落盘或广播",
+          detail: "外层事务抛错后应丢弃 afterCommit 副作用。",
+        });
+        expect(res.status).toBe(201);
+        throw new Error("abort outer memory tx");
+      }),
+    ).toThrow("abort outer memory tx");
+    unsub();
+    expect(rolledBackEvents).toBe(0);
+    expect(readFileSync(path.join(wsA, ".desk", "memory", "RULES.md"), "utf8")).toBe(beforeMirror);
   });
 });

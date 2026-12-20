@@ -588,7 +588,7 @@ interface TranscriptMessageLocation {
   readonly createdAt: string;
 }
 
-export type TranscriptSearchPage = {
+type TranscriptSearchPage = {
   readonly ok: true;
   readonly total: number;
   readonly by_month: Readonly<Record<string, number>>;

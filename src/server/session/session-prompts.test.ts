@@ -3,10 +3,8 @@ import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { deskActions } from "../../shared/http.js";
 import type { Message } from "../../shared/session-protocol.js";
-import { buildContextWindowTelemetry } from "../http/context-telemetry.js";
 import { checkpointText } from "../http/openai-stream-fixture.js";
 import { createTurnProject, createTurnService } from "../http/turn-service-fixture.js";
-import { DeskEventBus } from "../infra/desk-events.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import {
   bindSecretaryTools,
@@ -14,7 +12,6 @@ import {
   createTopicCapabilityRegistry,
   defineToolSet,
 } from "../tools/tool-core.js";
-import { SessionCompaction } from "./session-compaction.js";
 import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
@@ -239,7 +236,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     expect(serializedHistory).toContain("Parser inspected.");
   });
 
-  it("hydrates CAS image attachments, prioritizes active workflows when >16 topics exist, and computes additive context telemetry", () => {
+  it("hydrates CAS image attachments, prioritizes active workflows when >16 topics exist, and computes additive context telemetry", async () => {
     const sha = "a".repeat(64);
     const pngBytes = new Uint8Array([137, 80, 78, 71]);
     const inMemoryCas = {
@@ -345,33 +342,16 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       }),
     ).toContain("ws_1");
 
-    const registry = createTopicCapabilityRegistry(() => ["project_fs"], promptPolicyView);
-    const service = createTurnService(modelTransport(() => sseTextResponse("ok")));
-    service.store.ensureSecretarySession();
-    const compaction = new SessionCompaction(service.store, new DeskEventBus().emitUpdate);
-    const telemetry = buildContextWindowTelemetry({
-      compaction,
-      tools: promptTools,
-      env: { OPENAI_CONTEXT_WINDOW: "64000", OPENAI_MODEL: "gpt-unit" },
-      capabilityRegistry: registry,
-      collected: {
-        current: {
-          kind: "dispatcher",
-          threadId: "secretary",
-          name: "秘书",
-          sessionKind: "secretary",
-          topicId: null,
-          topicTitle: null,
-          situation,
-          hardRules: { global: [], topic: [] },
-          handoffSummary: null,
-          history: [],
-          hasActiveRun: false,
-        },
-        peers: [],
+    const service = createTurnService(
+      modelTransport(() => sseTextResponse("ok")),
+      {
+        env: { OPENAI_CONTEXT_WINDOW: "64000", OPENAI_MODEL: "gpt-unit" },
       },
-    });
-    compaction.close();
+    );
+    const session = await service.session("secretary");
+    const telemetry = session.contextTelemetry;
+    expect(telemetry).toBeDefined();
+    if (!telemetry) return;
     expect(telemetry.contextWindow).toBe(64_000);
     const segmentSum = telemetry.segments.reduce((acc, s) => acc + s.tokens, 0);
     expect(telemetry.usedTokens).toBe(segmentSum);

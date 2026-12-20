@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   CLOSED_ENTRY_INJECTION_MS,
@@ -16,7 +15,7 @@ import {
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { decodeText, encodeText, sqlEnumList, stmt } from "../infra/sql-primitives.js";
-import type { SqliteExecutor } from "../infra/sqlite-executor.js";
+import type { SqliteDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import type { Clock } from "../infra/timers.js";
 
 const closeReasons = workingStateCloseReasonSchema.options;
@@ -215,9 +214,8 @@ export const WORKING_STATE_DDL = `
 
 `;
 
-export function migrateWorkingState(db: DatabaseSync) {
-  const columns = db
-    .prepare("PRAGMA table_info(working_state_entries)")
+export function migrateWorkingState(db: SqliteDatabase) {
+  const columns = stmt(db, "PRAGMA table_info(working_state_entries)")
     .all()
     .map((r) => r.name)
     .join(",");

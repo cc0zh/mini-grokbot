@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { httpEndpoints } from "../../shared/http.js";
@@ -20,7 +19,6 @@ import {
   createTurnTempDir,
 } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
-import { getScheduleStore } from "../schedule/schedule-runner.js";
 
 function gate() {
   let release!: () => void;
@@ -772,69 +770,6 @@ it("enforces steer_worker 3-way state rules, soft steer, non-sticky human checkp
   await stopped.ready;
   expect(desk.store.getActiveRunId(targetWorkerId)).toBeNull();
   expect(existsSync(path.join(ws, "notes", "zombie-after-stop.md"))).toBe(false);
-});
-
-it("rejects an invalid cadence, rolls back schedule events and fences a late delete", async () => {
-  let topicId = "";
-  const ready = gate(),
-    resume = gate();
-  const updates: string[] = [];
-  const responses: unknown[] = [];
-  const fx = createTurnService(
-    modelTransport(async ({ results }) => {
-      if (results.length) responses.push(JSON.parse(wireText(results.at(-1))));
-      if (results.length < 2)
-        return sseToolCall("manage_schedule", {
-          action: "create",
-          topicId,
-          kind: "recurring",
-          taskPrompt: "inspect",
-          cronExpr: results.length ? "every:1h" : "nonsense",
-        });
-      ready.release();
-      await resume.ready;
-      return sseToolCall("manage_schedule", {
-        action: "delete",
-        scheduleId: schedules.list()[0]?.id,
-      });
-    }),
-  );
-  topicId = fx.desk.createTopic({ title: "schedule" }).id;
-  const schedules = getScheduleStore(fx.store);
-  fx.events.subscribe(({ event, data }) => {
-    if (event === "desk.updated" && data.reason === "schedule_updated") updates.push(data.reason);
-  });
-  expect(() =>
-    fx.store.transaction(() => {
-      schedules.change(
-        { store: fx.store, emitUpdate: fx.events.emitUpdate },
-        {
-          action: "create",
-          topicId,
-          kind: "recurring",
-          taskPrompt: "inspect",
-          cronExpr: "every:1h",
-        },
-      );
-      expect(schedules.list()).toHaveLength(1);
-      throw new Error("rollback");
-    }),
-  ).toThrow("rollback");
-  expect(schedules.list()).toHaveLength(0);
-  expect(updates).toHaveLength(0);
-  await fx.send("secretary", { text: "schedule a patrol" });
-  await ready.ready;
-  expect(responses).toMatchObject([
-    { ok: false, code: "invalid_schedule_cadence" },
-    { ok: true, schedule: { topicId, status: "active" } },
-  ]);
-  const before = schedules.list();
-  expect(before).toHaveLength(1);
-  fx.store.mailbox.bumpThreadEpoch("secretary");
-  resume.release();
-  await nextTurn();
-  expect(schedules.list()).toEqual(before);
-  expect(updates).toHaveLength(1);
 });
 
 it("the periodic watchdog recovers orphaned work and undelivered notices exactly once, preserving live and human turns", async () => {

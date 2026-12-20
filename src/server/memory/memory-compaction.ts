@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   MAX_MEMORY_SUMMARY_CHARS,
@@ -15,7 +14,11 @@ import {
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
-import type { SqliteDatabase, SqliteExecutorTarget } from "../infra/sqlite-executor.js";
+import {
+  getSqliteExecutor,
+  type SqliteDatabase,
+  type SqliteExecutorTarget,
+} from "../infra/sqlite-executor.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
@@ -115,8 +118,8 @@ type CompactionSessionStoreView = SqliteExecutorTarget & {
   listTopics(): readonly CompactionTopicRecord[];
 };
 
-export const IDLE_MS = 30 * 60_000;
-export const DAILY_CONSOLIDATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const IDLE_MS = 30 * 60_000;
+const DAILY_CONSOLIDATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MIN_DELAY_MS = 5_000;
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 3_600_000;
@@ -1288,7 +1291,7 @@ function batchFromRow(row: Row): MemoryCompactionBatchRecord {
 }
 
 function recordCompactionBatch(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     readonly id?: string;
     readonly topicId: string | null;
@@ -1341,7 +1344,7 @@ function recordCompactionBatch(
 }
 
 function getCompactionBatchById(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   batchId: string,
 ): MemoryCompactionBatchRecord | null {
   const row = stmt(db, "SELECT * FROM memory_compaction_batches WHERE id = ?").get(batchId) as
@@ -1351,7 +1354,7 @@ function getCompactionBatchById(
 }
 
 function markCompactionBatchRolledBack(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   batchId: string,
 ): MemoryCompactionBatchRecord | null {
   const ts = nowIso();
@@ -1366,7 +1369,7 @@ function markCompactionBatchRolledBack(
 }
 
 function recordCompactionDeadLetter(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   input: {
     topicId: string | null;
     fromRowid: number;
@@ -1410,7 +1413,7 @@ function recordCompactionDeadLetter(
 }
 
 function listCompactionDeadLetters(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string | null,
   limit = 50,
 ): MemoryCompactionDeadLetterRecord[] {
@@ -1943,8 +1946,10 @@ export function createMemoryCompactionRunner(
       return { executed: false, reason: result.kind };
     const outcome = commit(prepared, result, signal);
     if (outcome.executed && !outcome.noop) {
-      memory.syncScopeMirrors(mirrorDeps, scopeOf(topicId), topicId);
-      events.emitUpdate("memory_updated", { topicId });
+      getSqliteExecutor(store).afterCommit(() => {
+        memory.syncScopeMirrors(mirrorDeps, scopeOf(topicId), topicId);
+        events.emitUpdate("memory_updated", { topicId });
+      });
     }
     return outcome;
   }
@@ -2023,8 +2028,11 @@ export function createMemoryCompactionRunner(
         };
       });
       if (txRes.ok) {
-        memory.syncScopeMirrors(mirrorDeps, scopeOf(txRes.batch.topicId), txRes.batch.topicId);
-        events.emitUpdate("memory_updated", { topicId: txRes.batch.topicId });
+        const rolledTopicId = txRes.batch.topicId;
+        getSqliteExecutor(store).afterCommit(() => {
+          memory.syncScopeMirrors(mirrorDeps, scopeOf(rolledTopicId), rolledTopicId);
+          events.emitUpdate("memory_updated", { topicId: rolledTopicId });
+        });
       }
       return txRes;
     },

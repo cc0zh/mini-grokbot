@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
 import {
@@ -49,12 +48,14 @@ import {
   encodeText,
   nowIso,
   type Row,
+  type SQLOutputValue,
   sqlEnumList,
   stmt,
 } from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
   registerSchemaDdl,
+  type SqliteDatabase,
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
@@ -282,9 +283,9 @@ const MEMORY_CORE_DDL = `
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
     topic_id TEXT REFERENCES topics(id),
     kind TEXT NOT NULL CHECK (kind IN (${memoryKinds})),
-    summary TEXT NOT NULL CHECK (length(trim(summary)) > 0 AND instr(summary, char(0)) = 0),
-    detail TEXT NOT NULL CHECK (instr(detail, char(0)) = 0),
-    keywords TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL CHECK (json_type(summary) = 'text' AND length(trim(summary)) > 2 AND instr(summary, char(0)) = 0),
+    detail TEXT NOT NULL CHECK (json_type(detail) = 'text' AND instr(detail, char(0)) = 0),
+    keywords TEXT NOT NULL DEFAULT '' CHECK (keywords = '' OR json_type(keywords) = 'text'),
     rel_path TEXT CHECK (rel_path IS NULL OR (length(trim(rel_path)) > 0 AND instr(rel_path, char(0)) = 0)),
     file_sha256 TEXT CHECK (file_sha256 IS NULL OR length(file_sha256) = 64),
     dirty_reason TEXT CHECK (dirty_reason IS NULL OR dirty_reason IN (${memoryDirtyReasons})),
@@ -321,7 +322,7 @@ const MEMORY_CORE_DDL = `
     fingerprint TEXT NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
     topic_id TEXT NOT NULL DEFAULT '',
-    summary_excerpt TEXT NOT NULL,
+    summary_excerpt TEXT NOT NULL CHECK (json_type(summary_excerpt) = 'text'),
     created_at TEXT NOT NULL,
     PRIMARY KEY (scope, topic_id, fingerprint)
   ) STRICT;
@@ -390,7 +391,7 @@ const CONSOLIDATION_JOURNAL_DDL = `
     topic_id TEXT REFERENCES topics(id) ON DELETE CASCADE,
     from_rowid INTEGER NOT NULL CHECK (from_rowid >= 0),
     to_rowid INTEGER NOT NULL CHECK (to_rowid >= from_rowid),
-    error_summary TEXT NOT NULL CHECK (length(trim(error_summary)) > 0),
+    error_summary TEXT NOT NULL CHECK (json_type(error_summary) = 'text' AND length(trim(error_summary)) > 2),
     raw_output_sha256 TEXT NOT NULL CHECK (length(raw_output_sha256) = 64),
     attempts INTEGER NOT NULL CHECK (attempts >= 1),
     created_at TEXT NOT NULL
@@ -404,10 +405,9 @@ const MEMORY_SCHEMA_DDL = MEMORY_CORE_DDL + CONSOLIDATION_JOURNAL_DDL;
 
 // Upgrade only the known topic-only journal. The outer module transaction
 // checks the resulting shape and all foreign keys before publishing it.
-function prepareMemorySchema(db: DatabaseSync) {
+function prepareMemorySchema(db: SqliteDatabase) {
   const shape = (name: string) =>
-    db
-      .prepare("SELECT name FROM pragma_table_info(?)")
+    stmt(db, "SELECT name FROM pragma_table_info(?)")
       .all(name)
       .map((row) => row.name)
       .join(",");
@@ -1058,7 +1058,7 @@ const clampDetail = (text: string, maxChars = MAX_MEMORY_DETAIL_CHARS): string =
 };
 
 function syncMemoryFtsRow(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   memoryId: string,
   keywords: string,
   summary: string,
@@ -1079,7 +1079,7 @@ function syncMemoryFtsRow(
 }
 
 function insertMemoryRow(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   item: MemoryItem,
   extra?: {
     readonly keywords?: string;
@@ -1169,7 +1169,7 @@ export interface SettledLedgerEntry {
   readonly evidence: boolean;
 }
 
-function queryHasForegroundActivity(db: DatabaseSync): boolean {
+function queryHasForegroundActivity(db: SqliteDatabase): boolean {
   return Boolean(
     stmt(
       db,
@@ -1180,7 +1180,7 @@ function queryHasForegroundActivity(db: DatabaseSync): boolean {
   );
 }
 
-function querySettledTurns(db: DatabaseSync, topicId: string | null): SettledMainlineTurnSlice[] {
+function querySettledTurns(db: SqliteDatabase, topicId: string | null): SettledMainlineTurnSlice[] {
   const rows = stmt(
     db,
     `SELECT u.position AS start,a.position AS finish,r.thread_id,r.id AS run_id,r.input_message_id,r.owner_kind,r.ended_at,
@@ -1231,7 +1231,7 @@ function querySettledTurns(db: DatabaseSync, topicId: string | null): SettledMai
 }
 
 function querySettledLedger(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   topicId: string | null,
   nowMs: number,
 ): SettledLedgerEntry[] {
@@ -1305,7 +1305,7 @@ export class MemoryStore {
     this.executor.ensureModuleDdl("memory", MEMORY_SCHEMA_DDL);
   }
 
-  private get db(): DatabaseSync {
+  private get db(): SqliteDatabase {
     return this.executor.db;
   }
 
@@ -2448,8 +2448,10 @@ export class MemoryStore {
       }),
     );
     if (!res.ok) return { status: 404, code: res.code };
-    this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
-    deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
+    this.executor.afterCommit(() => {
+      this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
+      deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
+    });
     return { status: 201, data: res.item };
   }
 
@@ -2467,8 +2469,10 @@ export class MemoryStore {
       }),
     );
     if (!updated) return { status: 404, code: "memory_not_found" };
-    this.syncScopeMirrors(deps, updated.scope, updated.topicId);
-    deps.emitUpdate("memory_updated", { topicId: updated.topicId });
+    this.executor.afterCommit(() => {
+      this.syncScopeMirrors(deps, updated.scope, updated.topicId);
+      deps.emitUpdate("memory_updated", { topicId: updated.topicId });
+    });
     return { status: 200, data: updated };
   }
 
@@ -2478,8 +2482,10 @@ export class MemoryStore {
   ): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
     const res = deps.store.transaction(() => this.deleteOwner(memoryId));
     if (!res.ok) return { status: 404, code: res.code };
-    this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
-    deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
+    this.executor.afterCommit(() => {
+      this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
+      deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
+    });
     return {
       status: 200,
       data: {
@@ -2601,8 +2607,12 @@ export class MemoryStore {
 
     if (!txRes.committed) return { ok: false, code: "stale_epoch" };
     if (!txRes.value.ok) return txRes.value;
-    this.syncScopeMirrors(deps, "topic", input.topicId);
-    deps.emitUpdate("memory_updated", { topicId: input.topicId });
+    const { value } = txRes;
+    this.executor.afterCommit(() => {
+      if (!value.ok) return;
+      this.syncScopeMirrors(deps, "topic", input.topicId);
+      deps.emitUpdate("memory_updated", { topicId: input.topicId });
+    });
     return {
       ok: true,
       action: txRes.value.action,

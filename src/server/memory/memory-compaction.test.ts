@@ -20,11 +20,10 @@ import {
 } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { getMemoryStore, MemoryTextGuard } from "./memory.js";
-import {
-  createMemoryCompactionRunner,
-  DAILY_CONSOLIDATION_INTERVAL_MS,
-  IDLE_MS,
-} from "./memory-compaction.js";
+import { createMemoryCompactionRunner } from "./memory-compaction.js";
+
+const IDLE_MS = 30 * 60_000;
+const DAILY_CONSOLIDATION_INTERVAL_MS = 24 * 60 * 60_000;
 
 const agreement = "已核对商务条款和技术细节，所有项目均应长期遵循最新审批口径与参数边界。";
 const noop = () => sseText('{"noop":true,"candidates":[]}');
@@ -714,8 +713,6 @@ it("waits thirty minutes from the last activity on either role and gates the nex
   const fx = await createTurnProject(model, { clock, env, dbPath });
   const worker = await fx.coworker();
   const memory = getMemoryStore(fx.store);
-  expect(IDLE_MS).toBe(1_800_000);
-  expect(DAILY_CONSOLIDATION_INTERVAL_MS).toBe(86_400_000);
   for (let i = 0; i < 4; i++) {
     await fx.sendAndWait("secretary", `确认发布清单的验收流程，第 ${i} 版`);
     await fx.sendAndWait(worker, `保留发布清单的验收日期，第 ${i} 版`);

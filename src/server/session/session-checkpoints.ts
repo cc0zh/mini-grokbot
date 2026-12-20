@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { AgentType } from "../../shared/agent-primitives.js";
 import type {
   DeskDiscardForkResponse,
@@ -20,7 +19,8 @@ import {
 import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import type { ScopedLiveHandles } from "../infra/live-handles.js";
-import { decodeText, stmt } from "../infra/sql-primitives.js";
+import { decodeText, type SQLOutputValue, stmt } from "../infra/sql-primitives.js";
+import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import type { MemoryStore } from "../memory/memory.js";
 import {
@@ -79,7 +79,7 @@ function formatCutSnippet(
 }
 
 function expandKeptWithCompletedTurnReplies(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   threadId: string,
   seedIds: readonly string[],
 ): { keptIds: Set<string>; anchorMessageId: string | null } {
@@ -104,7 +104,7 @@ function expandKeptWithCompletedTurnReplies(
 }
 
 function resolveCheckpointKeptMessageIds(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   workspacePath: string,
   target: Checkpoint,
 ): { keptIds: Set<string>; anchorMessageId: string | null } {
@@ -138,7 +138,7 @@ function resolveCheckpointKeptMessageIds(
 }
 
 function computeTopicConsistentCut(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   workspacePath: string,
   targetCheckpoint: Checkpoint,
 ): RewindThreadCut[] {
@@ -205,7 +205,7 @@ function computeTopicConsistentCut(
 }
 
 function previewCheckpointRewind(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   workspacePath: string | null | undefined,
   checkpointId: string,
   precomputedManifest?: Record<string, WorkspaceManifestEntry>,

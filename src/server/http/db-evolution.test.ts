@@ -494,6 +494,73 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
       });
       const shifted = store.mailbox.shiftHumanTurn(worker.id);
       expect(shifted?.text).toBe(specialBody);
+
+      // Every decodeText free-text column across domains must reject unencoded raw strings at the SQLite CHECK layer
+      getMemoryStore(db);
+      getScheduleStore(db);
+      const rootSnap = getSnapshotStore(db).ensureRootSnapshot({
+        topicId: topic.id,
+        baseManifest: {},
+      });
+      getWorkflowStore(db);
+      const now = new Date().toISOString();
+      for (const badPayload of ["raw-unencoded-plain-string", "12345"]) {
+        const rejectedRawStatements: ReadonlyArray<readonly [string, () => unknown]> = [
+          [
+            "messages.text",
+            () =>
+              stmt(
+                db,
+                "INSERT INTO messages (thread_id, id, position, role, sender_kind, text, created_at, run_id) VALUES (?, 'm-raw', 999, 'user', 'user', ?, ?, NULL)",
+              ).run(worker.id, badPayload, now),
+          ],
+          [
+            "memory_tombstones.summary_excerpt",
+            () =>
+              stmt(
+                db,
+                "INSERT INTO memory_tombstones (fingerprint, scope, topic_id, summary_excerpt, created_at) VALUES ('fp-raw', 'topic', ?, ?, ?)",
+              ).run(topic.id, badPayload, now),
+          ],
+          [
+            "memory_compaction_dead_letters.error_summary",
+            () =>
+              stmt(
+                db,
+                "INSERT INTO memory_compaction_dead_letters (id, topic_id, from_rowid, to_rowid, error_summary, raw_output_sha256, attempts, created_at) VALUES ('dlq-raw', ?, 1, 2, ?, ?, 1, ?)",
+              ).run(topic.id, badPayload, "0".repeat(64), now),
+          ],
+          [
+            "schedules.task_prompt",
+            () =>
+              stmt(
+                db,
+                "INSERT INTO schedules (id, topic_id, kind, cron_expr, task_prompt, status, created_at, updated_at) VALUES ('sch-raw', ?, 'recurring', 'every 30m', ?, 'active', ?, ?)",
+              ).run(topic.id, badPayload, now, now),
+          ],
+          [
+            "workflow_runs.title",
+            () =>
+              stmt(
+                db,
+                "INSERT INTO workflow_runs (id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at) VALUES ('wf-raw', ?, ?, ?, '{}', 'running', ?, ?)",
+              ).run(topic.id, rootSnap.id, badPayload, now, now),
+          ],
+          [
+            "checkpoints.intent_summary",
+            () =>
+              stmt(
+                db,
+                "INSERT INTO checkpoints (id, topic_id, kind, intent_summary, created_at) VALUES ('cp-raw', ?, 'manual', ?, ?)",
+              ).run(topic.id, badPayload, now),
+          ],
+        ];
+        for (const [label, badInsert] of rejectedRawStatements) {
+          expect(badInsert, `${label} must reject unencoded payload ${badPayload}`).toThrow(
+            /malformed JSON|CHECK constraint failed/,
+          );
+        }
+      }
     } finally {
       db.close();
     }

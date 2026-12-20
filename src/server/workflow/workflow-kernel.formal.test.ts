@@ -16,6 +16,7 @@ import {
   type WorkflowVerifyGatePredicate,
   workflowBlueprintSchema,
 } from "../../shared/workflow-protocol.js";
+import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import type { WorkspaceManifest, WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
@@ -1541,5 +1542,19 @@ describe("WorkflowKernel, VerifyGate & AutoDisjointMerge property-based verifica
       },
       shrinkDagSample,
     );
+
+    const bp = WORKFLOW_PRESETS.build("tdd-critic-loop", {
+      title: "TDD Co-located Unit Verification",
+      prompt: "Add failing unit test then fix implementation",
+      verifyCommand: "pnpm test:changed",
+      capabilityPacks: [...CAPABILITY_PACK_IDS],
+    });
+    const writeTestsNode = bp.nodes.find((n) => n.nodeId === "write_tests");
+    assert.equal(writeTestsNode?.kind, "task");
+    if (writeTestsNode?.kind === "task") {
+      assert.equal(writeTestsNode.agentType, "tester");
+      assert.equal(writeTestsNode.sandboxMode, "cow_isolated");
+      assert.deepEqual(writeTestsNode.writeScope, [...TESTER_DEFAULT_WRITE_SCOPE]);
+    }
   });
 });

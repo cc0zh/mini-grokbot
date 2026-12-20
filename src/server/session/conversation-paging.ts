@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import {
   type ConversationRead,
   type ConversationSearch,
@@ -10,7 +9,7 @@ import {
 } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { decodeText, encodeText, type Row, stmt } from "../infra/sql-primitives.js";
-import type { SqliteExecutor } from "../infra/sqlite-executor.js";
+import type { SqliteDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 
 export const TRANSCRIPT_INDEX_DDL = `
   CREATE TABLE IF NOT EXISTS session_message_media (
@@ -98,13 +97,13 @@ function* searchTokens(text: string, column: SearchColumn) {
   }
 }
 
-export function prepareTranscriptIndex(db: DatabaseSync) {
+export function prepareTranscriptIndex(db: SqliteDatabase) {
   for (const column of ["words", "chars"] as const) {
     db.function(`transcript_${column}`, { deterministic: true }, (value) =>
       Array.from(searchTokens(decodeText(value), column), ({ token }) => token).join(" "),
     );
   }
-  const columns = db.prepare("PRAGMA table_info(messages_fts)").all();
+  const columns = stmt(db, "PRAGMA table_info(messages_fts)").all();
   if (columns.length === 1 && columns[0]?.name === "text") {
     // Only the derived index is disposable. DDL, trigger replacement and backfill
     // run under the same BEGIN IMMEDIATE as the rest of the session migration.

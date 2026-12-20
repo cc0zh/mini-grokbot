@@ -1,12 +1,13 @@
-import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
+  type ChildProcess,
   type ExecArgvErrorCode,
   isPathInsideActivatedSkillScripts,
   resolveExecArgv,
+  sanitizeChildEnv,
   spawnSafeChild,
   TOOL_OUTPUT_SPILL_MAX_BYTES,
 } from "../infra/exec-argv.js";
@@ -36,22 +37,6 @@ const ABORT_EXIT_GRACE_MS = 5_000;
 const DEFAULT_MAX_CONCURRENT_EXECS = 2;
 const MAX_EXEC_COMBINED_LINES = 1_850;
 const MAX_EXEC_COMBINED_BYTES = 44 * 1024;
-
-const SENSITIVE_ENV_KEY_RE =
-  /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
-const HOST_INSTANCE_ENV_KEY_RE = /^(?:DESK_|OPENAI_)/i;
-const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
-  "OPENAI_API_KEY",
-  "DESK_ACCESS_TOKEN",
-  "ACCESS_TOKEN",
-  "ANTHROPIC_API_KEY",
-  "GEMINI_API_KEY",
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "AI_MODE",
-  "DB_PATH",
-  "PORT",
-]);
 
 const BUNDLED_NODE_CLI_REL_PATHS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   npm: ["node_modules", "npm", "bin", "npm-cli.js"],
@@ -114,28 +99,6 @@ function isPathInsideExecRoot(
     if (isInsideCanonicalDir(realpathSync.native(mount.targetRealPath), targetReal)) return true;
   }
   return false;
-}
-
-function buildSanitizedExecEnv(baseEnv: NodeJS.ProcessEnv, projectRoot: string): NodeJS.ProcessEnv {
-  const sanitized: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined) continue;
-    const upperKey = key.toUpperCase();
-    if (
-      EXPLICIT_BLOCKED_ENV_KEYS.has(upperKey) ||
-      HOST_INSTANCE_ENV_KEY_RE.test(upperKey) ||
-      SENSITIVE_ENV_KEY_RE.test(key)
-    ) {
-      continue;
-    }
-    sanitized[key] = value;
-  }
-  sanitized.DESK_PROJECT_ROOT = projectRoot;
-  sanitized.CI = "1";
-  sanitized.GIT_TERMINAL_PROMPT = "0";
-  sanitized.PAGER = "cat";
-  sanitized.PYTHONUTF8 = "1";
-  return sanitized;
 }
 
 function isTokenRelativeSafe(
@@ -800,21 +763,28 @@ export async function runProjectScript(input: {
   return new Promise<ProjectExecResult>((resolve) => {
     let child: ChildProcess;
     try {
-      const childEnv = buildSanitizedExecEnv(
+      const baseSanitized = sanitizeChildEnv(
         input.env ? { ...process.env, ...input.env } : process.env,
-        rootDir,
       );
-      if (resolved.extraNodePath) {
-        childEnv.NODE_PATH = childEnv.NODE_PATH
-          ? `${resolved.extraNodePath}${path.delimiter}${childEnv.NODE_PATH}`
-          : resolved.extraNodePath;
-      }
+      const nextNodePath = resolved.extraNodePath
+        ? baseSanitized.NODE_PATH
+          ? `${resolved.extraNodePath}${path.delimiter}${baseSanitized.NODE_PATH}`
+          : resolved.extraNodePath
+        : baseSanitized.NODE_PATH;
       child = spawnSafeChild(resolved.execBin, resolved.execArgs, {
         cwd: cwdResolved.execCwd,
         detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: childEnv,
+        env: baseSanitized,
+        extraSafeEnv: {
+          DESK_PROJECT_ROOT: rootDir,
+          CI: "1",
+          GIT_TERMINAL_PROMPT: "0",
+          PAGER: "cat",
+          PYTHONUTF8: "1",
+          ...(nextNodePath !== undefined ? { NODE_PATH: nextNodePath } : {}),
+        },
       });
     } catch (err) {
       permit.release();

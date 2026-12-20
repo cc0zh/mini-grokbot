@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { DeskTurnToolReceipt } from "../../shared/http.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
@@ -12,7 +11,14 @@ import {
   isMultiFileReadTool,
   isTreeHashExecTool,
 } from "../infra/exec-argv.js";
-import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
+import {
+  decodeText,
+  encodeText,
+  nowIso,
+  type SQLOutputValue,
+  stmt,
+} from "../infra/sql-primitives.js";
+import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { SnapshotReadSet, WorkspaceManifest } from "../infra/workspace-manifest.js";
 import type { InspectReceiptInput } from "../tools/tool-core.js";
 import {
@@ -859,7 +865,7 @@ function collectWrittenFileRow(state: SliceCollectorState, row: Record<string, u
 }
 
 function collectInheritedReadSlices(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   fallbackBlobDir: string | null,
   input: CollectInheritedReadSlicesInput,
 ): InheritedReadSlice[] {
@@ -1003,13 +1009,13 @@ function mapReceiptRow(row: Record<string, unknown>): ToolReceiptReplayRow {
   };
 }
 
-export function getReceiptById(db: DatabaseSync, receiptId: string): ToolReceiptReplayRow | null {
+export function getReceiptById(db: SqliteDatabase, receiptId: string): ToolReceiptReplayRow | null {
   const row = stmt(db, "SELECT * FROM tool_receipts WHERE receipt_id = ?").get(receiptId);
   return row ? mapReceiptRow(row as Record<string, unknown>) : null;
 }
 
 export function createReceiptStore(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   fallbackBlobDir: string | null,
   threadReads: {
     getInheritedFileReads(threadId: string): Record<string, InheritedFileReadBaseline>;

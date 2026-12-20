@@ -212,7 +212,11 @@
         "src/server/**",
         "!src/server/**/*.test.*",
         "!src/server/**/*.spec.*",
-        "!src/server/**/*fixture*"
+        "!src/server/**/*fixture*",
+        "!src/server/infra/web-fetch-guard.ts",
+        "!src/server/session/session-driver.ts",
+        "!src/server/infra/timers.ts",
+        "!src/server/infra/vitest-setup.ts"
       ],
       "linter": {
         "rules": {
@@ -222,8 +226,67 @@
               "options": {
                 "deniedGlobals": {
                   "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
-                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。",
+                  "fetch": "NO_BARE_FETCH — 禁止直接调用全局 fetch；外部 HTTP 请求必须调用 src/server/infra/web-fetch-guard.ts 的 guardedWebFetch()，模型推理传输请走注入的 llmFetch。",
+                  "setTimeout": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。",
+                  "setInterval": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                 }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "object": "vi",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "vi",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "object": "globalThis",
+                    "property": "fetch",
+                    "message": "NO_BARE_FETCH — 禁止直接调用全局 fetch；外部 HTTP 请求必须调用 src/server/infra/web-fetch-guard.ts 的 guardedWebFetch()，模型推理传输请走注入的 llmFetch。"
+                  },
+                  {
+                    "object": "globalThis",
+                    "property": "setTimeout",
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
+                  },
+                  {
+                    "object": "globalThis",
+                    "property": "setInterval",
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
+                  }
+                ]
               }
             }
           }
@@ -457,6 +520,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -540,6 +620,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -623,6 +720,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -700,6 +814,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -777,6 +908,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -854,6 +1002,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -927,6 +1092,23 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  },
+                  {
+                    "group": ["node:timers", "node:timers/**", "timers", "timers/**"],
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
                   }
                 ]
               }
@@ -1211,6 +1393,755 @@
                       "**/schedule/**/*fixture*"
                     ],
                     "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/infra/**",
+        "!src/server/infra/**/*.test.*",
+        "!src/server/infra/**/*.spec.*",
+        "!src/server/infra/**/*fixture*",
+        "!src/server/infra/vitest-setup.ts",
+        "!src/server/infra/exec-argv.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/vitest-setup.*",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**",
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "INFRA_ISOLATION — src/server/infra/ cannot depend on workspace, tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "node:child_process",
+                      "node:child_process/**",
+                      "child_process",
+                      "child_process/**"
+                    ],
+                    "message": "NO_RAW_CHILD_PROCESS — 禁止直接导入 child_process；子进程执行必须调用 src/server/infra/exec-argv.ts 的 spawnSafeChild()（内置 shell:false 与敏感环境变量脱敏）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/infra/web-fetch-guard.ts", "src/server/session/session-driver.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。",
+                  "setTimeout": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。",
+                  "setInterval": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
+                }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "object": "vi",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "vi",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "object": "globalThis",
+                    "property": "setTimeout",
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
+                  },
+                  {
+                    "object": "globalThis",
+                    "property": "setInterval",
+                    "message": "NO_RAW_TIMER — 禁止在服务端生产模块直接调用 setTimeout/setInterval；请通过注入的 Clock.timer()/sleep() 或 src/server/infra/timers.ts 的 startUnrefTimer() 调度，避免挂起进程并保持虚拟时钟确定性。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/infra/**",
+        "!src/server/infra/**/*.test.*",
+        "!src/server/infra/**/*.spec.*",
+        "!src/server/infra/**/*fixture*",
+        "!src/server/infra/vitest-setup.ts",
+        "!src/server/infra/sqlite-executor.ts",
+        "!src/server/infra/sql-primitives.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": [
+                      "vitest",
+                      "vitest/**",
+                      "@vitest/**",
+                      "**/vitest-setup.*",
+                      "**/*.test.*",
+                      "**/*.spec.*",
+                      "**/*fixture*",
+                      "**/*fixture*/**"
+                    ],
+                    "message": "PROD_NO_TEST_IMPORTS — Production cannot import Vitest, tests, specs or fixtures. Move test wiring into a co-located *.test.ts(x) or *fixture* file."
+                  },
+                  {
+                    "group": ["**/web/**"],
+                    "message": "SERVER_ISOLATION — Server modules cannot depend on src/web/. Keep transport contracts in src/shared/ and UI code in src/web/."
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**",
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**"
+                    ],
+                    "message": "INFRA_ISOLATION — src/server/infra/ cannot depend on workspace, tools, memory, session, workflow, schedule, http. Inject a narrow interface from src/server/http/ or move orchestration there."
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": ["node:sqlite", "node:sqlite/**"],
+                    "message": "NO_RAW_NODE_SQLITE — 禁止业务模块直接导入 node:sqlite；连接与事务请调用 src/server/infra/sqlite-executor.ts 的 openDatabase()/SqliteDatabase，预编译语句与自由文本绑定请调用 src/server/infra/sql-primitives.ts 的 stmt()/encodeText()。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/infra/**/*.test.*", "src/server/infra/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**",
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**",
+                      "!**/http/*fixture*"
+                    ],
+                    "message": "TEST_DOMAIN_DAG — src/server/infra/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/workspace/**/*.test.*", "src/server/workspace/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "**/tools/**",
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**",
+                      "!**/http/*fixture*"
+                    ],
+                    "message": "TEST_DOMAIN_DAG — src/server/workspace/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/tools/**/*.test.*", "src/server/tools/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "**/memory/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**",
+                      "!**/http/*fixture*"
+                    ],
+                    "message": "TEST_DOMAIN_DAG — src/server/tools/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/memory/**/*.test.*", "src/server/memory/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "**/tools/**",
+                      "**/session/**",
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**",
+                      "!**/http/*fixture*"
+                    ],
+                    "message": "TEST_DOMAIN_DAG — src/server/memory/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/session/**/*.test.*", "src/server/session/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": [
+                      "**/workflow/**",
+                      "**/schedule/**",
+                      "**/http/**",
+                      "!**/http/*fixture*"
+                    ],
+                    "message": "TEST_DOMAIN_DAG — src/server/session/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/workflow/**/*.test.*", "src/server/workflow/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": ["**/schedule/**", "**/http/**", "!**/http/*fixture*"],
+                    "message": "TEST_DOMAIN_DAG — src/server/workflow/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  },
+                  {
+                    "group": ["**/sqlite-executor*"],
+                    "message": "TEST_PUBLIC_SEAM_ONLY — 上层与前端测试禁止直接导入 sqlite-executor 裸写数据库表；请通过 createTurnService / createDeskFixture / deskActions 公开协议构造测试状态。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/schedule/**/*.test.*", "src/server/schedule/**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "vitest": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  "@vitest/*": {
+                    "importNames": ["vi"],
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  }
+                },
+                "patterns": [
+                  {
+                    "group": ["@vitest/**", "vitest/**"],
+                    "importNamePattern": "vi(test)?",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["vitest"],
+                    "importNamePattern": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "group": ["**/quickjs-worker*"],
+                    "message": "WORKER_ENTRY_ISOLATION — quickjs-worker 是零导出的独立线程入口（仅由 new URL 动态拉起），禁止在任何模块中静态导入；请在 run-code.ts 或 shared/session-protocol.ts 定义契约。"
+                  },
+                  {
+                    "group": [
+                      "**/workspace/**/*fixture*",
+                      "**/tools/**/*fixture*",
+                      "**/memory/**/*fixture*",
+                      "**/session/**/*fixture*",
+                      "**/workflow/**/*fixture*",
+                      "**/schedule/**/*fixture*"
+                    ],
+                    "message": "FIXTURE_DOMAIN_BOUNDARY — 禁止在业务子域内定义或跨层导入测试夹具；服务端测试夹具必须收敛至 src/server/http/ 或 src/server/infra/。"
+                  },
+                  {
+                    "group": ["**/workflow/**", "**/http/**", "!**/http/*fixture*"],
+                    "message": "TEST_DOMAIN_DAG — src/server/schedule/ 测试文件禁止反向导入上层或平行域业务实现模块；跨域状态准备请走 src/server/http/turn-service-fixture.ts，上层业务断言请归位至对应上层域测试。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/server/infra/timers.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "NO_BARE_FETCH — 禁止直接调用全局 fetch；外部 HTTP 请求必须调用 src/server/infra/web-fetch-guard.ts 的 guardedWebFetch()，模型推理传输请走注入的 llmFetch。",
+                  "require": "Use static ESM imports so Biome can enforce the src/ domain boundaries.",
+                  "vi": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                }
+              }
+            }
+          },
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "object": "vi",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "vitest",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "vi",
+                    "message": "NO_VITEST_VI — 禁止使用 vi.mock/spyOn/fn/stubGlobal/useFakeTimers；请通过 createTurnService(llmFetch) 注入模型传输层，通过 createDeterministicVirtualClock() 注入确定性时钟。"
+                  },
+                  {
+                    "property": "toHaveBeenCalled",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledTimes",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "toHaveBeenCalledWith",
+                    "message": "NO_PROCESS_ASSERTION"
+                  },
+                  {
+                    "property": "skipIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "property": "runIf",
+                    "message": "NO_FOCUSED_OR_SKIPPED_TEST"
+                  },
+                  {
+                    "object": "globalThis",
+                    "property": "fetch",
+                    "message": "NO_BARE_FETCH — 禁止直接调用全局 fetch；外部 HTTP 请求必须调用 src/server/infra/web-fetch-guard.ts 的 guardedWebFetch()，模型推理传输请走注入的 llmFetch。"
                   }
                 ]
               }

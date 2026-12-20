@@ -65,6 +65,25 @@ export interface FrozenSessionL1Memory {
   readonly frozenAt: string;
 }
 
+export function formatMemoryIndexXml(
+  memoryIndex?: readonly MemorySummaryItem[],
+  l2RemainingCount = 0,
+): string {
+  const items = memoryIndex ?? [];
+  if (items.length === 0 && l2RemainingCount <= 0) return "";
+  const lines = items.map((item) => {
+    const pathAttr = item.relPath ? ` path="${escapeXmlAttr(item.relPath)}"` : "";
+    const noticeSuffix = item.livenessNotice ? ` ${item.livenessNotice}` : "";
+    return `  <item id="${escapeXmlAttr(item.id)}" scope="${escapeXmlAttr(item.scope)}" kind="${escapeXmlAttr(item.kind)}" source="${escapeXmlAttr(item.source)}"${pathAttr}>${escapePromptData(`${item.summary}${noticeSuffix}`)}</item>`;
+  });
+  if (l2RemainingCount > 0) {
+    lines.push(
+      `  <l2-stock remaining="${l2RemainingCount}">另有 ${l2RemainingCount} 条历史经验留存 L2，按需调用 memory_search(query) 检索或 memory_read(id) 精读。</l2-stock>`,
+    );
+  }
+  return `<memory-index hint="use memory_read(id) or memory_search(query) for L2 detail">\n${lines.join("\n")}\n</memory-index>`;
+}
+
 export type DeskQueuedUpdateKind =
   | "worker_done"
   | "worker_waiting_user"
