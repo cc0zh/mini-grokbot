@@ -10,15 +10,14 @@
   },
   "references": [
     {
-      "path": "./tsconfig/server/http.json"
+      "path": "./tsconfig.shared.json"
     }
   ],
-  "include": [],
+  "include": ["src/server/**/*.ts"],
   "exclude": [
     "src/server/**/*.test.*",
     "src/server/**/*.spec.*",
     "src/server/**/*fixture*",
     "src/server/infra/vitest-setup.ts"
-  ],
-  "files": []
+  ]
 }

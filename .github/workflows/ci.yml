@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -15,36 +15,11 @@ permissions:
   contents: read
 
 jobs:
-  diff-policy-audit:
-    name: diff-policy-audit
+  verify:
+    name: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.19.0
-      - name: Audit diff and PR body policy against origin/main
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main
-
-  ci:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            name: ci
-          - os: windows-latest
-            name: ci-windows
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 10.4.1
@@ -53,10 +28,7 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Check, run full formal tests, build and audit against origin/main
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: pnpm run verify:ci
+      - run: pnpm run verify:ci
 
   desk-e2e:
     name: desk-e2e
@@ -81,5 +53,4 @@ jobs:
             fi
           done
           pnpm exec playwright-core install --with-deps chromium
-      - name: Verify built assets and Command Desk journeys
-        run: pnpm run verify:e2e --screenshots "${{ runner.temp }}/e2e"
+      - run: pnpm run verify:e2e

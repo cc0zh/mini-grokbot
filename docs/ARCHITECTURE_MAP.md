@@ -1,6 +1,6 @@
-# Architecture Map (3-Zone Physical Runtime & Deep Domain Modules)
+# Architecture Map
 
-本文档记录本地单机 **Durable Multi-Agent Execution Runtime** 的核心不变量与三物理区职责边界（内部文件切分随深模块合拢演进，不锁定具体内部文件名）。
+本文档记录本地单机 **Durable Multi-Agent Execution Runtime** 的运行边界。内部模块可以随产品重构合并或拆分；验证关注可观察行为和安全不变量，而不是固定目录数量或工具清单。
 
 ## 1. 核心运行时不变量
 
@@ -13,7 +13,7 @@
 
 `src/shared/` 保存 Zod Schema、`httpEndpoints` 与 `deskSseEvents` 等纯契约，不依赖 Node 或任一端。浏览器工作台 `src/web/` 通过这些契约发起 HTTP 请求并订阅 SSE。
 
-服务端只在以下八个子目录放置代码。每层可导入本域、表中更低层和共享契约，同层子域相互独立。
+服务端按职责划分为若干可演进的目录；跨域装配集中在 `http/`，但目录切分不是产品契约。
 
 | 层级 | 目录                     | 职责                                              |
 | ---- | ------------------------ | ------------------------------------------------- |
@@ -24,7 +24,7 @@
 | 5    | `workflow/`、`schedule/` | 工作流 DAG、定时触发与探测                        |
 | 6    | `http/`                  | HTTP 与 SSE、`desk-runtime.ts` 顶层装配与跨域编排 |
 
-Biome 的目录规则同时检查依赖方向和生产代码对测试资产的导入。TypeScript 项目引用按上述依赖方向连接 `tsconfig/server/` 下的八个子项目，编译时也会拒绝使用内联 `import()` 类型引用越界。共享与浏览器项目单独检查。Desk 的业务测试在 `src/web/` 使用真实 DOM，通过 HTTP 测试 fixture 调用 `createService` 和 `app.request`。`dom-test-fixture.ts` 只处理浏览器环境。
+Biome 检查三物理区的生产依赖边界、循环依赖和少量高危能力出口。TypeScript 使用一个服务端项目配置，保留 `strict`、`noUncheckedIndexedAccess` 和 `exactOptionalPropertyTypes`。Desk 测试可使用真实 DOM 和 HTTP 服务夹具。
 
 ### 会话压缩、工作态与原文调页
 
@@ -56,7 +56,7 @@ Biome 的目录规则同时检查依赖方向和生产代码对测试资产的�
 
 ## 3. 验证边界
 
-`pnpm test`、`pnpm test:unit` 和 `pnpm test:changed` 直接执行源码。单个服务使用独立的 SQLite 内存库、临时工作区与模型传输。事故回放显式推进该服务的时钟。常规套件探索小界限，`pnpm run verify:ci` 用 `FORMAL_FULL=1` 扩展搜索范围并构建和审计。真实服务监听、静态文件、鉴权缓存头和 Chromium 交互由 `pnpm run verify:e2e` 在构建后验证。
+`pnpm test`、`pnpm test:unit` 和 `pnpm test:changed` 直接执行源码。单个服务使用独立的 SQLite 内存库、临时工作区与模型传输。真实服务监听、静态文件、鉴权和 Chromium 交互由 `pnpm run verify:e2e` 在构建后验证。`pnpm run verify:ci` 只组合 `check`、`test` 和 `build`，不执行差异审计或文档仪式检查。
 
 项目用例从 `src/server/http/turn-service-fixture.ts` 导入 `createTurnProject`，用 `openai-stream-fixture.ts` 的 `modelTransport` 提供模型响应。以下三行会写入初始文件、通过内存 HTTP 请求创建主题和同事，并等待真实回合落库。
 

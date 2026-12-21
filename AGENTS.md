@@ -1,29 +1,27 @@
-# Mini-Grokbot 开发约定
+# Mini-Grokbot 开发导航
 
-架构概览见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)。
+架构概览见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)。代码按运行环境分为三个物理区：
 
-## 依赖方向
+- `src/shared/`：跨端协议、Schema 和纯工具。
+- `src/server/`：SQLite、工作区、工具、会话、工作流、调度和 HTTP 装配。
+- `src/web/`：浏览器工作台与状态投影。
 
-`shared ← infra ← workspace ← {tools, memory} ← session ← {workflow, schedule} ← http`
+生产代码应只依赖适合自身运行环境的代码。Biome 保留这条物理边界、循环依赖检查、浮动 Promise、聚焦测试检查，以及网络、子进程、SQLite 和计时器的安全出口。测试可以选择最贴近行为的夹具和 Vitest 能力，不需要遵守已经废除的目录矩阵或测试仪式。
 
-箭头指向可依赖的下层，同层子域禁止互导，`src/server/` 根目录不放文件。跨域装配归 `src/server/http/`，跨域测试状态准备统一经 `src/server/http/turn-service-fixture.ts`，Desk 交互测试在 `src/web/` 走内存服务公开接口。
-
-## 核心规则与自动强制器（Rule -> Enforcer）
-
-| 约束规则                                                                                                                               | 自动强制器（Enforcer）                                                                                                                                                     |
-| -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 三物理区与八域单向依赖（含同目录测试反向越层拦截、零 Barrel、零抑制注释、零 `vi.*`）                                                   | `pnpm run lint`（Biome `*_ISOLATION`、`TEST_DOMAIN_DAG`、`noNodejsModules`、`noBarrelFile`）+ `tsc -b` + `audit:diff`                                                      |
-| 底层安全与确定性原语单一出口（`guardedWebFetch`、脱敏 `spawnSafeChild`、`SqliteExecutor`/`EncodedSqlText`、`Clock`/`startUnrefTimer`） | `pnpm run lint`（Biome `NO_BARE_FETCH`、`NO_RAW_CHILD_PROCESS`、`NO_RAW_NODE_SQLITE`、`NO_RAW_TIMER`）+ SQLite `STRICT`/`CHECK(json_type='text')` + `db-evolution.test.ts` |
-| 工具顺序与角色权限独立核准，秘书工具清单由冻结目录生成。四段式推理前缀跨轮字节恒定，动态态势仅追加尾部                                 | `defineToolSet`、`registry.formal.test.ts`、`FrozenPromptPrefixSpec`、`session-prompts.test.ts`、`context-telemetry.test.ts`                                               |
-| 核心回合纪元围栏、事务提交后副作用（`afterCommit`）、回执落库与 CAS/`rewind_journal` 崩溃恢复一致性                                    | `SqliteExecutor.afterCommit` + `src/server/session/*.formal.test.ts` & `src/server/workspace/workspace-stage.formal.test.ts`                                               |
-
-## 常用验证命令
+## 常用命令
 
 ```bash
-pnpm run check       # Biome 边界与规范检查、AGENTS.md 校验、TypeScript 分区编译检查
-pnpm test:changed    # 增量关联测试
-pnpm test:unit       # 源码测试与小界限形式化探索
-pnpm run trace       # 独立虚拟时钟回放全部已收录事故轨迹
-pnpm run verify:ci   # check、全状态空间测试、生产构建与差异审计
-pnpm run verify:e2e  # 构建、静态托管与鉴权检查、Chromium 主链路冒烟
+pnpm run check       # Biome + TypeScript
+pnpm test            # 全部源码测试
+pnpm test:changed    # 按改动选择相关测试；--dry 只打印计划
+pnpm run build       # 生产 TypeScript 与 Vite 构建
+pnpm run verify:e2e  # 构建后运行真实 Chromium 主链路
+pnpm run verify:ci   # check、test、build 的简洁组合
 ```
+
+## 开发提示
+
+- 先阅读调用方和现有测试，再选择最小的内部改写；行为不变量比文件布局重要。
+- 外部 HTTP 通过 `src/server/infra/web-fetch-guard.ts` 或注入的模型传输；子进程、SQLite 和服务端计时器分别走 `exec-argv.ts`、`sqlite-executor.ts`/`sql-primitives.ts`、`timers.ts`。
+- HTTP 测试可使用 `src/server/http/turn-service-fixture.ts` 的真实服务夹具。浏览器测试使用 `src/web/dom-test-fixture.ts` 或公开 HTTP 接口。
+- 不要提交 `dist/`、`.mgb-tmp/`、`.desk/`、`.vitest/` 或临时 SQLite 文件。

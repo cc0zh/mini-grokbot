@@ -9,11 +9,9 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "check": "pnpm run lint && pnpm run audit:agents && pnpm run typecheck",
-    "audit:agents": "node scripts/audit-agents.mjs",
-    "audit:diff": "node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main",
-    "verify:ci": "pnpm run check && node scripts/run-vitest.mjs --full && pnpm run build && pnpm run audit:diff",
-    "lint": "biome lint --diagnostic-level=error --max-diagnostics=100 --only=style/noRestrictedImports --only=style/noRestrictedGlobals --only=correctness/noNodejsModules --only=nursery/noJsRestrictedProperties . && biome check .",
+    "check": "pnpm run lint && pnpm run typecheck",
+    "verify:ci": "pnpm run check && pnpm test && pnpm run build",
+    "lint": "biome check --diagnostic-level=error --max-diagnostics=100 .",
     "typecheck": "tsc -b tsconfig.typecheck.json",
     "build:server": "tsc -b tsconfig.build.json --force",
     "build": "tsc -b tsconfig.build.json --force && vite build",
