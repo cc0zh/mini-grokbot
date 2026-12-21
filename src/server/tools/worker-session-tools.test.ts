@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ZodError } from "zod";
-import { MEMORY_TOOLS, WORKER_TOOLS } from "./worker-session-tools.js";
+import { MEMORY_TOOLS, SESSION_TOOLS, WORKER_TOOLS } from "./worker-session-tools.js";
 
 function requireWorkerSessionTool(id: string) {
-  const tool = [...MEMORY_TOOLS, ...WORKER_TOOLS].find((t) => t.descriptor.id === id);
+  const tool = [...SESSION_TOOLS, ...MEMORY_TOOLS, ...WORKER_TOOLS].find(
+    (t) => t.descriptor.id === id,
+  );
   if (!tool) throw new Error(`Missing worker session tool: ${id}`);
   return tool;
 }
@@ -13,6 +15,21 @@ const spawnSubagentTool = requireWorkerSessionTool("spawn_subagent");
 
 describe("worker-session-tools", () => {
   const memoryCtx = { toolHandlers: { memory_search: (input: unknown) => input } };
+
+  it("reports unavailable for unbound session tools and rejects caller-selected threads", async () => {
+    for (const [id, input] of [
+      ["conversation_search", { query: "original" }],
+      ["conversation_read", { message_id: "m1" }],
+      ["working_state", { action: "list" }],
+    ] as const) {
+      const tool = requireWorkerSessionTool(id);
+      expect(await tool.execute({}, input)).toMatchObject({
+        isError: true,
+        details: { ok: false, code: "unavailable" },
+      });
+      await expect(tool.execute({}, { ...input, threadId: "other" })).rejects.toThrow(ZodError);
+    }
+  });
 
   it("normalizes memory_search arguments, validates bounds, and reports unavailable handlers", async () => {
     const emptyRes = await memorySearchTool.execute(memoryCtx, {});

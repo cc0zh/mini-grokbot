@@ -12,12 +12,13 @@ import {
 import type { approvalDispatchPayloadSchema } from "../../shared/attention-protocol.js";
 import type { ScheduleKind } from "../../shared/schedule-protocol.js";
 import type {
+  ConversationRead,
+  ConversationSearch,
   PtcStorePort,
   SessionKind,
   TaskLifecycleMode,
   TaskTodo,
-  TranscriptPagingPort,
-  WorkingStatePort,
+  WorkingStateCommand,
 } from "../../shared/session-protocol.js";
 import type { ActivateSkillInput } from "../../shared/skill-protocol.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
@@ -193,6 +194,9 @@ export interface ToolHandlerInputMap {
   readonly ask: WorkerAskInput;
   readonly spawn_subagent: SpawnSubagentInput;
   readonly session_stats: { threadId: string };
+  readonly conversation_search: ConversationSearch;
+  readonly conversation_read: ConversationRead;
+  readonly working_state: WorkingStateCommand;
   readonly session_activity: { threadId: string; limit?: number | undefined };
   readonly session_read: {
     threadId: string;
@@ -627,8 +631,6 @@ export interface PtcHostPort {
 
 export interface ToolContext {
   ptc?: PtcHostPort;
-  transcript?: TranscriptPagingPort;
-  workingState?: WorkingStatePort;
   topicId?: string | null;
   workspacePath?: string | null;
   executionRootDir?: string | null;

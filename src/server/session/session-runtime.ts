@@ -964,6 +964,14 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
       await workflowRunner.handleWorkerTurnSettled(threadId, status);
     };
 
+    const transcriptHandlers = (threadId: string) => {
+      const transcript = store.sessions.transcript(threadId);
+      return {
+        conversation_search: transcript.search,
+        conversation_read: transcript.read,
+      } satisfies TypedToolHandlerMap;
+    };
+
     const createControlTools = (
       turn: TurnToolBindingTurnMeta,
       gate: ControlPlaneTurnGate,
@@ -1003,6 +1011,8 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
         );
 
       return Object.freeze({
+        ...transcriptHandlers(turn.threadId),
+        working_state: store.workingState.forRun(turn.threadId, turn.runId, turn.epoch).execute,
         create_topic: (args) => {
           if (!hooks.isTurnLive(turnFence)) return { ok: false, code: "stale_epoch" };
           return fence(
@@ -1241,7 +1251,6 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
 
       const rawHooks: DataTurnRuntimeHooks = {
         ptcStore: store.ptc.forRun(worker.id, turn.runId, turn.epoch),
-        transcript: store.sessions.transcript(worker.id),
         onExecStart,
         onExecEnd,
         listSnapshotFiles: (snapshotId) =>
@@ -1335,6 +1344,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
       };
 
       const toolHandlers = Object.freeze({
+        ...transcriptHandlers(worker.id),
         memory_search: (args) =>
           memory
             ? memory.searchForAgent(store, {
@@ -1544,8 +1554,6 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               plane: "control",
               sessionKind,
               actorTopicId: loaded.actorTopicId,
-              transcript: store.sessions.transcript(turn.threadId),
-              workingState: store.workingState.forRun(turn.threadId, turn.runId, turn.epoch),
               toolHandlers: controlTools,
             },
             prepareFailureEvidence: ({ evidence }) => evidence,

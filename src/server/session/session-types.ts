@@ -21,12 +21,10 @@ import type {
   TaskLifecycleMode,
   TaskTodo,
   Topic,
-  TranscriptPagingPort,
   VerificationStatus,
   WorkerReceipt,
   WorkerSession,
   WorkerState,
-  WorkingStatePort,
 } from "../../shared/session-protocol.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { DeskQueuedUpdate, MemorySummaryItem } from "../infra/prompt-xml.js";
@@ -343,7 +341,6 @@ export interface DeskSituationSnapshot {
 
 export interface DataTurnRuntimeHooks {
   readonly ptcStore?: PtcStorePort;
-  readonly transcript?: TranscriptPagingPort;
   listSnapshotFiles?(snapshotId: string): unknown;
   readSnapshotFile?(input: {
     readonly snapshotId: string;
@@ -362,8 +359,6 @@ export interface DataTurnRuntimeHooks {
 export type TurnToolBindingSpec =
   | {
       plane: "control";
-      readonly workingState?: WorkingStatePort;
-      readonly transcript?: TranscriptPagingPort;
       sessionKind: "secretary";
       actorTopicId: string | null;
       toolHandlers: TypedToolHandlerMap;

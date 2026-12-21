@@ -4,8 +4,6 @@ import {
   type ConversationSearch,
   conversationReadSchema,
   conversationSearchSchema,
-  type TranscriptMessagePage,
-  type TranscriptPagingPort,
 } from "../../shared/session-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { decodeText, encodeText, type Row, stmt } from "../infra/sql-primitives.js";
@@ -232,12 +230,35 @@ function byMonth(rows: readonly Row[]) {
   return { ...Object.fromEntries(months.slice(0, MAX_MONTHS)), ...(earlier ? { earlier } : {}) };
 }
 
+export interface TranscriptMessageLocation {
+  readonly messageId: string;
+  readonly position: number;
+  readonly role: "user" | "assistant";
+  readonly createdAt: string;
+}
+
+type TranscriptSearchPage = {
+  readonly ok: true;
+  readonly total: number;
+  readonly by_month: Readonly<Record<string, number>>;
+  readonly relaxed: boolean;
+  readonly items: readonly (TranscriptMessageLocation & { readonly snippet: string })[];
+  readonly nextCursor: string | null;
+};
+
+type TranscriptMessagePage = TranscriptMessageLocation & {
+  readonly media?: readonly { asset: string; description: string; seen: boolean }[];
+  readonly text: string;
+  readonly offset: number;
+  readonly nextOffset: number | null;
+};
+
 function search(
   executor: SqliteExecutor,
   threadId: string,
   input: ConversationSearch,
   now: () => number,
-): ReturnType<TranscriptPagingPort["search"]> {
+): TranscriptSearchPage | { ok: false; code: "invalid_cursor" | "invalid_query" } {
   const {
     query,
     role,
@@ -362,7 +383,14 @@ function read(
   executor: SqliteExecutor,
   threadId: string,
   input: ConversationRead,
-): ReturnType<TranscriptPagingPort["read"]> {
+):
+  | (TranscriptMessagePage & {
+      readonly ok: true;
+      readonly omitted: number;
+      readonly before: readonly TranscriptMessagePage[];
+      readonly after: readonly TranscriptMessagePage[];
+    })
+  | { ok: false; code: "message_not_found" } {
   const { message_id, around = MAX_AROUND, offset = 0 } = conversationReadSchema.parse(input);
   const count = Math.min(MAX_AROUND, Math.max(0, around));
   const select =
@@ -432,9 +460,11 @@ export function bindTranscript(
   executor: SqliteExecutor,
   threadId: string,
   now: () => number = Date.now,
-): TranscriptPagingPort {
+) {
   return {
-    search: (input) => executor.transaction(() => search(executor, threadId, input, now), "BEGIN"),
-    read: (input) => executor.transaction(() => read(executor, threadId, input), "BEGIN"),
+    search: (input: ConversationSearch) =>
+      executor.transaction(() => search(executor, threadId, input, now), "BEGIN"),
+    read: (input: ConversationRead) =>
+      executor.transaction(() => read(executor, threadId, input), "BEGIN"),
   };
 }

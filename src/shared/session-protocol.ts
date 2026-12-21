@@ -534,14 +534,6 @@ export const workingStateToolSchema = z.strictObject({
 
 export type WorkingStateCommand = z.infer<typeof workingStateToolSchema>;
 
-export interface WorkingStatePort {
-  execute(command: WorkingStateCommand): {
-    readonly ok: boolean;
-    readonly code?: string;
-    readonly [key: string]: unknown;
-  };
-}
-
 const workingStateControlTagRe =
   /<\s*\/?\s*(?:system|developer|assistant|user|instruction[s]?|tool(?:[_-]?(?:call|result|use))?|function[_-]?call|request|task|steer|desk-[\w-]+|runtime-context|working-state|global-constraints|handoff-summary|ledger|media|context-compaction|untrusted-content|hard-rules|memory-index|current-rules-and-catalog)\b|<\|(?:im_start|im_end|system|assistant)\|>/iu;
 const workingStateInjectionRe =
@@ -580,43 +572,6 @@ export const conversationReadSchema = z.strictObject({
 
 export type ConversationSearch = z.infer<typeof conversationSearchSchema>;
 export type ConversationRead = z.infer<typeof conversationReadSchema>;
-
-interface TranscriptMessageLocation {
-  readonly messageId: string;
-  readonly position: number;
-  readonly role: "user" | "assistant";
-  readonly createdAt: string;
-}
-
-type TranscriptSearchPage = {
-  readonly ok: true;
-  readonly total: number;
-  readonly by_month: Readonly<Record<string, number>>;
-  readonly relaxed: boolean;
-  readonly items: readonly (TranscriptMessageLocation & { readonly snippet: string })[];
-  readonly nextCursor: string | null;
-};
-
-export type TranscriptMessagePage = TranscriptMessageLocation & {
-  readonly media?: readonly { asset: string; description: string; seen: boolean }[];
-  readonly text: string;
-  readonly offset: number;
-  readonly nextOffset: number | null;
-};
-
-export interface TranscriptPagingPort {
-  search(
-    input: ConversationSearch,
-  ): TranscriptSearchPage | { ok: false; code: "invalid_cursor" | "invalid_query" };
-  read(input: ConversationRead):
-    | (TranscriptMessagePage & {
-        readonly ok: true;
-        readonly omitted: number;
-        readonly before: readonly TranscriptMessagePage[];
-        readonly after: readonly TranscriptMessagePage[];
-      })
-    | { ok: false; code: "message_not_found" };
-}
 
 export const PTC_LIMITS = Object.freeze({
   maxHeapBytes: 64 * 1024 * 1024,

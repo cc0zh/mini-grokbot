@@ -1085,11 +1085,7 @@ function bindGatedTurnTools(params: {
     });
     const bound = bindSecretaryTools(definedTools, {
       signal: request.signal,
-      ...(request.threadId === "secretary" && toolSpec.workingState
-        ? { workingState: toolSpec.workingState }
-        : {}),
-      ...(toolSpec.transcript ? { transcript: toolSpec.transcript } : {}),
-      toolHandlers: toolSpec.toolHandlers,
+      toolHandlers: request.threadId === "secretary" ? toolSpec.toolHandlers : {},
     });
     return {
       tools: wrapToolsWithGate(bound, gate, riskOf),
@@ -1142,7 +1138,6 @@ function bindGatedTurnTools(params: {
   const ptc = createPtcDispatcher(definedTools, gate, toolSpec.ptcStore, isTurnStale);
   const dataContext: ToolContext = {
     ptc: ptc.host,
-    ...(toolSpec.transcript ? { transcript: toolSpec.transcript } : {}),
     topicId: toolSpec.topic.id,
     workspacePath: toolSpec.topic.workspacePath,
     executionRootDir,

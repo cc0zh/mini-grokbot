@@ -4,7 +4,6 @@ import {
   CLOSED_ENTRY_INJECTION_MS,
   failsWorkingStateContentReview,
   type WorkingStateCommand,
-  type WorkingStatePort,
   workingStateCloseReasonSchema,
   workingStateEntryIdSchema,
   workingStateKindSchema,
@@ -491,9 +490,13 @@ export function createWorkingStateProjection(executor: SqliteExecutor, clock: Cl
     });
   }
 
-  function forRun(threadId: string, runId: string, epoch: number): WorkingStatePort {
+  function forRun(threadId: string, runId: string, epoch: number) {
     return {
-      execute(raw) {
+      execute(raw: WorkingStateCommand): {
+        readonly ok: boolean;
+        readonly code?: string;
+        readonly [key: string]: unknown;
+      } {
         return executor.transaction(() => {
           const run = stmt(
             db,
