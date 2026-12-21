@@ -18,11 +18,11 @@ import {
   type SessionCompaction,
 } from "../session/session-compaction.js";
 import {
+  buildSecretarySystemPrompt,
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
   hydrateUserMessageContent,
   PromptSegments,
-  SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "../session/session-prompts.js";
 import type {
@@ -96,7 +96,9 @@ function project(
   const source = compaction.telemetrySource(data.threadId, modelId);
   const { history, stablePrefix, reminders: stateReminder } = source;
   const dispatcher = data.kind === "dispatcher";
-  const systemPrompt = dispatcher ? SECRETARY_SYSTEM_PROMPT : WORKER_SYSTEM_PROMPT;
+  const systemPrompt = dispatcher
+    ? buildSecretarySystemPrompt(registry.policyView)
+    : WORKER_SYSTEM_PROMPT;
   const tools = dispatcher
     ? bindSecretaryTools(input.tools)
     : bindWorkerToolsForTopic(

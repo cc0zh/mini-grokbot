@@ -77,11 +77,11 @@ import {
   type SessionCompaction,
 } from "./session-compaction.js";
 import {
+  buildSecretarySystemPrompt,
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
   formatToolDetail,
   hydrateUserMessageContent,
-  SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./session-prompts.js";
 import type {
@@ -1202,6 +1202,7 @@ function bindGatedTurnTools(params: {
 }
 
 function assembleEnvelopeForSpec(params: {
+  secretarySystemPrompt: string;
   stateReminder?: string | undefined;
   stablePrefix?: string | undefined;
   request: AgentTurnExecutionRequest;
@@ -1213,7 +1214,7 @@ function assembleEnvelopeForSpec(params: {
   const { request, promptSpec, tools, model, vision } = params;
   const modelMeta = { api: model.api, provider: model.provider, id: model.id };
   if (promptSpec.plane === "control") {
-    const systemPrompt = SECRETARY_SYSTEM_PROMPT;
+    const systemPrompt = params.secretarySystemPrompt;
     const assembled = buildSecretaryUserPrompt({
       stateReminder: params.stateReminder,
       stablePrefix: params.stablePrefix,
@@ -1310,6 +1311,7 @@ export function createAgentTurnDriver({
   llmFetch?: typeof fetch | undefined;
   retryRandom?: (() => number) | undefined;
 }): AgentTurnDriver {
+  const secretarySystemPrompt = buildSecretarySystemPrompt(capabilityRegistry.policyView);
   const webProvider = createWebCapabilityProvider(env, webCapabilityOptions);
   let paidLlmCalls = 0;
 
@@ -1446,7 +1448,7 @@ export function createAgentTurnDriver({
                 workflowRunId: data.worker.workflowRunId,
               },
             );
-      const system = data.kind === "dispatcher" ? SECRETARY_SYSTEM_PROMPT : WORKER_SYSTEM_PROMPT;
+      const system = data.kind === "dispatcher" ? secretarySystemPrompt : WORKER_SYSTEM_PROMPT;
       return compaction.manual(
         compactionFrame(
           data.threadId,
@@ -1574,6 +1576,7 @@ export function createAgentTurnDriver({
       });
       const reminders = compaction?.reminders(request.threadId, request.handoffSummary);
       const assembled = assembleEnvelopeForSpec({
+        secretarySystemPrompt,
         stateReminder: reminders?.text,
         stablePrefix: compaction?.frozenPrefix(request.threadId),
         request,

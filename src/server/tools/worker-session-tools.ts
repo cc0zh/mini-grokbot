@@ -437,17 +437,23 @@ const todoWriteTool = defineTool({
   },
 });
 
-export const WORKER_SESSION_TOOLS: readonly DefinedTool[] = Object.freeze([
-  workingStateTool,
+export const SESSION_TOOLS: readonly DefinedTool[] = Object.freeze([
   sessionStatsTool,
   sessionActivityTool,
   sessionReadTool,
   conversationSearchTool,
   conversationReadTool,
+  workingStateTool,
   inspectReceiptTool,
+]);
+
+export const MEMORY_TOOLS: readonly DefinedTool[] = Object.freeze([
   memorySearchTool,
   memoryReadTool,
   memoryRuleWriteTool,
+]);
+
+export const WORKER_TOOLS: readonly DefinedTool[] = Object.freeze([
   askTool,
   spawnSubagentTool,
   activateSkillTool,

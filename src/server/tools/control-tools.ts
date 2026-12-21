@@ -283,7 +283,7 @@ const listTopicsTool = defineHandlerTool({
   unavailableResult: [],
 });
 
-export const CONTROL_TOOLS: readonly DefinedTool[] = Object.freeze([
+export const DISPATCH_TOOLS: readonly DefinedTool[] = Object.freeze([
   createTopicTool,
   dispatchWorkerTool,
   dispatchWorkflowTool,
@@ -293,6 +293,9 @@ export const CONTROL_TOOLS: readonly DefinedTool[] = Object.freeze([
   stopWorkerTool,
   dismissCoworkerTool,
   getWorkerReceiptTool,
+]);
+
+export const DESK_TOOLS: readonly DefinedTool[] = Object.freeze([
   replyWorkerAskTool,
   manageScheduleTool,
   listTopicsTool,

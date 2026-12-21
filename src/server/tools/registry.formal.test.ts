@@ -9,71 +9,49 @@ import {
 import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
-import { createTopicCapabilityRegistry } from "./tool-core.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "./tool-core.js";
 import { createToolGate } from "./tool-gate.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
-const EXPECTED_36_TOOL_IDS = [
-  "create_topic",
-  "dispatch_worker",
-  "dispatch_workflow",
-  "cancel_workflow",
-  "resume_workflow",
-  "steer_worker",
-  "stop_worker",
-  "dismiss_coworker",
-  "get_worker_receipt",
-  "session_stats",
-  "session_activity",
-  "session_read",
-  "conversation_search",
-  "conversation_read",
-  "working_state",
-  "inspect_receipt",
-  "reply_worker_ask",
-  "manage_schedule",
-  "list_topics",
-  "memory_search",
-  "memory_read",
-  "memory_rule_write",
-  "web_search",
-  "web_fetch",
-  "list_project_files",
-  "read_project_file",
-  "write_project_file",
-  "edit_project_file",
-  "grep_project_files",
-  "find_project_files",
-  "run_project_script",
-  "run_code",
-  "ask",
-  "spawn_subagent",
-  "activate_skill",
-  "todo_write",
-] as const;
-
-const EXPECTED_20_SECRETARY_TOOLS = [
-  "create_topic",
-  "dispatch_worker",
-  "dispatch_workflow",
-  "cancel_workflow",
-  "resume_workflow",
-  "steer_worker",
-  "stop_worker",
-  "dismiss_coworker",
-  "get_worker_receipt",
-  "session_stats",
-  "session_activity",
-  "session_read",
-  "conversation_search",
-  "conversation_read",
-  "working_state",
-  "inspect_receipt",
-  "reply_worker_ask",
-  "manage_schedule",
-  "list_topics",
-  "memory_search",
+// Independent approval of catalog order and role access. Each tool is reviewed once.
+const EXPECTED_CATALOG = [
+  ["create_topic", "control"],
+  ["dispatch_worker", "control"],
+  ["dispatch_workflow", "control"],
+  ["cancel_workflow", "control"],
+  ["resume_workflow", "control"],
+  ["steer_worker", "control"],
+  ["stop_worker", "control"],
+  ["dismiss_coworker", "control"],
+  ["get_worker_receipt", "control"],
+  ["session_stats", "control"],
+  ["session_activity", "control"],
+  ["session_read", "control"],
+  ["conversation_search", "shared"],
+  ["conversation_read", "shared"],
+  ["working_state", "control"],
+  ["inspect_receipt", "shared"],
+  ["reply_worker_ask", "control"],
+  ["manage_schedule", "control"],
+  ["list_topics", "control"],
+  ["memory_search", "shared"],
+  ["memory_read", "worker"],
+  ["memory_rule_write", "worker"],
+  ["web_search", "worker"],
+  ["web_fetch", "worker"],
+  ["list_project_files", "worker"],
+  ["read_project_file", "worker"],
+  ["write_project_file", "worker"],
+  ["edit_project_file", "worker"],
+  ["grep_project_files", "worker"],
+  ["find_project_files", "worker"],
+  ["run_project_script", "worker"],
+  ["run_code", "worker"],
+  ["ask", "worker"],
+  ["spawn_subagent", "worker"],
+  ["activate_skill", "worker"],
+  ["todo_write", "worker"],
 ] as const;
 
 function pickSubset<T>(rng: PbtRng, items: readonly T[]): T[] {
@@ -112,12 +90,27 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     }
   });
 
-  it("1. locks exact 36 tool definitions, 20 secretary tools, and retired tool absence", () => {
-    expect(ALL_DEFINED_TOOLS).toHaveLength(36);
-    expect([...ALL_TOOL_POLICY_VIEW.allToolIds]).toEqual([...EXPECTED_36_TOOL_IDS]);
-    expect(new Set(ALL_TOOL_POLICY_VIEW.allToolIds).size).toBe(36);
-    expect([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]).toEqual([...EXPECTED_20_SECRETARY_TOOLS]);
-    expect(ALL_TOOL_POLICY_VIEW.secretaryControlToolIds).toHaveLength(16);
+  it("rejects duplicate registrations before a second definition can mask the first", () => {
+    const [first] = ALL_DEFINED_TOOLS;
+    assert(first);
+    expect(() => defineToolSet([first, first])).toThrow(/Duplicate tool registration/);
+  });
+
+  it("preserves the approved catalog order, role boundaries and retired tool absence", () => {
+    const policy = ALL_TOOL_POLICY_VIEW;
+    expect(ALL_DEFINED_TOOLS.map((tool) => tool.descriptor.id)).toEqual(
+      EXPECTED_CATALOG.map(([id]) => id),
+    );
+    expect(policy.allToolIds).toEqual(EXPECTED_CATALOG.map(([id]) => id));
+    expect(policy.secretaryToolIds).toEqual(
+      EXPECTED_CATALOG.filter(([, role]) => role !== "worker").map(([id]) => id),
+    );
+    expect(policy.secretaryControlToolIds).toEqual(
+      EXPECTED_CATALOG.filter(([, role]) => role === "control").map(([id]) => id),
+    );
+    expect(policy.workerToolIds).toEqual(
+      EXPECTED_CATALOG.filter(([, role]) => role !== "control").map(([id]) => id),
+    );
 
     // Retired tools must never reappear
     for (const retired of ["memory_upsert", "update_task_progress"]) {
@@ -142,7 +135,7 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     }
   });
 
-  it("2. enforces strict readonly role write prohibition across all 36 production tools (even in cow_isolated sandbox)", () => {
+  it("enforces readonly role write prohibition across all production tools, including cow_isolated", () => {
     const fullRegistry = createTopicCapabilityRegistry(
       () => [...CAPABILITY_PACK_IDS],
       ALL_TOOL_POLICY_VIEW,
@@ -195,7 +188,7 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     }
   });
 
-  it("3. i4-production-registry-monotonic-attenuation", async () => {
+  it("i4-production-registry-monotonic-attenuation", async () => {
     interface Sample {
       readonly idx: number;
       readonly evalDepth: number;

@@ -14,7 +14,7 @@
 | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 三物理区与八域单向依赖（含同目录测试反向越层拦截、零 Barrel、零抑制注释、零 `vi.*`）                                                   | `pnpm run lint`（Biome `*_ISOLATION`、`TEST_DOMAIN_DAG`、`noNodejsModules`、`noBarrelFile`）+ `tsc -b` + `audit:diff`                                                      |
 | 底层安全与确定性原语单一出口（`guardedWebFetch`、脱敏 `spawnSafeChild`、`SqliteExecutor`/`EncodedSqlText`、`Clock`/`startUnrefTimer`） | `pnpm run lint`（Biome `NO_BARE_FETCH`、`NO_RAW_CHILD_PROCESS`、`NO_RAW_NODE_SQLITE`、`NO_RAW_TIMER`）+ SQLite `STRICT`/`CHECK(json_type='text')` + `db-evolution.test.ts` |
-| 四段式推理前缀字节恒定（排序工具、零插值角色提示词、冻结规则与 L1 目录；回合动态态势仅追加尾部）                                       | `FrozenPromptPrefixSpec` 窄类型（编译期拒收动态字段）+ `src/server/session/session-prompts.test.ts` & `src/server/http/context-telemetry.test.ts`                          |
+| 工具顺序与角色权限独立核准，秘书工具清单由冻结目录生成。四段式推理前缀跨轮字节恒定，动态态势仅追加尾部                                 | `defineToolSet`、`registry.formal.test.ts`、`FrozenPromptPrefixSpec`、`session-prompts.test.ts`、`context-telemetry.test.ts`                                               |
 | 核心回合纪元围栏、事务提交后副作用（`afterCommit`）、回执落库与 CAS/`rewind_journal` 崩溃恢复一致性                                    | `SqliteExecutor.afterCommit` + `src/server/session/*.formal.test.ts` & `src/server/workspace/workspace-stage.formal.test.ts`                                               |
 
 ## 常用验证命令

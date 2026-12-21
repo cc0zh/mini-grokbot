@@ -13,12 +13,12 @@ import {
   defineToolSet,
 } from "../tools/tool-core.js";
 import {
+  buildSecretarySystemPrompt,
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
   formatDeskDispatchEnvelope,
   hydrateUserMessageContent,
   PromptSegments,
-  SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./session-prompts.js";
 import type { DeskSituationSnapshot } from "./session-types.js";
@@ -86,9 +86,22 @@ function assertWireAlternation(wireMsgs: readonly WireMessage[], label: string):
 }
 
 describe("session-prompts prefix immutability, telemetry, orphan receipt replay & rolling handoff", () => {
-  it("keeps the secretary prompt in sync with its exact control tool list", () => {
-    const line = /你仅能使用以下控制面工具：([^。]+)。/.exec(SECRETARY_SYSTEM_PROMPT);
-    expect(line?.[1]?.split("、")).toEqual([...ALL_TOOL_POLICY_VIEW.secretaryToolIds]);
+  it("lists only mounted secretary tools in catalog order, even for a reduced registry", () => {
+    for (const { tools, policyView } of [
+      { tools: ALL_DEFINED_TOOLS, policyView: ALL_TOOL_POLICY_VIEW },
+      { tools: promptTools, policyView: promptPolicyView },
+    ]) {
+      const line = /你仅能使用以下控制面工具：([^。]+)。/.exec(
+        buildSecretarySystemPrompt(policyView),
+      );
+      const names = line?.[1]?.split("、");
+      expect(names).toEqual(policyView.secretaryToolIds);
+      expect(names?.toSorted()).toEqual(
+        bindSecretaryTools(tools)
+          .map((tool) => tool.name)
+          .sort(),
+      );
+    }
   });
 
   it("sorts Position-0 tool bindings deterministically and strips write/coworker-only tools for readonly, depth-2, and scout roles", () => {
@@ -322,7 +335,7 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       history: secHistory,
       situation,
       currentText: "请汇总现状",
-      systemPrompt: SECRETARY_SYSTEM_PROMPT,
+      systemPrompt: buildSecretarySystemPrompt(ALL_TOOL_POLICY_VIEW),
       tools: [],
       contextWindow: 128_000,
     });

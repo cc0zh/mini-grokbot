@@ -262,6 +262,7 @@ function createToolPolicyRegistryView(
 
   for (const raw of descriptors) {
     const entry = Object.freeze({ ...raw });
+    if (byId.has(entry.id)) throw new Error(`Duplicate tool registration: ${entry.id}`);
     byId.set(entry.id, entry);
     allToolIds.push(entry.id);
     if (entry.controlPlaneGroup === "control") secretaryControlToolIds.push(entry.id);

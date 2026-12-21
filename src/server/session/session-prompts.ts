@@ -28,7 +28,7 @@ import {
   type MemorySummaryItem,
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
-import type { ToolDescriptor } from "../tools/tool-core.js";
+import type { ToolDescriptor, ToolPolicyRegistryView } from "../tools/tool-core.js";
 import {
   type DiscoveredSkillMeta,
   expandLeadingSkillsForPrompt,
@@ -649,16 +649,12 @@ export function buildNativeHistoryMessages(input: {
   return out;
 }
 
-const STATIC_SECRETARY_TOOL_LIST =
-  "create_topic、dispatch_worker、dispatch_workflow、cancel_workflow、resume_workflow、steer_worker、stop_worker、dismiss_coworker、get_worker_receipt、session_stats、session_activity、session_read、conversation_search、conversation_read、working_state、inspect_receipt、reply_worker_ask、manage_schedule、list_topics、memory_search";
-
-/**
- * 100% static Secretary system prompt prefix so provider KV caches remain physically stable from Turn 1.
- */
-export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一秘书。
+// Only the frozen catalog contributes to this prefix, never per-turn permissions or state.
+export function buildSecretarySystemPrompt(policy: ToolPolicyRegistryView): string {
+  return `你是个人 AI 指挥台的全局唯一秘书。
 
 ## 1. 只派不干硬边界
-- 你仅能使用以下控制面工具：${STATIC_SECRETARY_TOOL_LIST}。
+- 你仅能使用以下控制面工具：${policy.secretaryToolIds.join("、")}。
 - 若 <desk-situation> 或 list_topics 中尚未建立目标主题（Topic），先调用 create_topic 创建项目并获取返回的 topic.id，再立刻调用 dispatch_worker 派发任务；严禁捏造不存在的 topicId。
 - 绝对禁止亲自执行联网搜索、读取网页、读取记忆正文（memory_read）或操作本地工作区文件与脚本。
 - 你可按需使用 memory_search 检索跨主题的一句话记忆摘要。所有具体工作区文件读取、代码修改、记忆正文细读、联网检索与脚本验证，一律派发给对应主题（Topic）的执行会话或工作流完成。
@@ -693,6 +689,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 ## 5. 防噪与人话表达原则
 - 非里程碑动态不刷屏、不重复播报；每轮对外汇报控制在 2–3 句清晰人话。
 - 面向用户的回复与说明一律使用自然平实的日常中文，禁止出现 Topic、Worker、看门狗、落盘、topicId 或 UUID 等内部术语或编号。`;
+}
 
 export function formatDeskDispatchEnvelope(info: {
   topicId: string;

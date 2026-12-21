@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { ZodError } from "zod";
-import { WORKER_SESSION_TOOLS } from "./worker-session-tools.js";
+import { MEMORY_TOOLS, WORKER_TOOLS } from "./worker-session-tools.js";
 
 function requireWorkerSessionTool(id: string) {
-  const tool = WORKER_SESSION_TOOLS.find((t) => t.descriptor.id === id);
+  const tool = [...MEMORY_TOOLS, ...WORKER_TOOLS].find((t) => t.descriptor.id === id);
   if (!tool) throw new Error(`Missing worker session tool: ${id}`);
   return tool;
 }
