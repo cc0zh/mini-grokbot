@@ -293,5 +293,12 @@ describe("governance/image-policy magic bytes, dimension caps & explicit vision 
     const composed = ImagePolicy.composeTextWithAttachments("核对截图", valid);
     expect(ImagePolicy.extractAttachmentSha256s(composed)).toEqual([shaA, shaB]);
     expect(MAX_MESSAGE_ATTACHMENTS).toBe(4);
+
+    const four = ["c", "d", "e", "f"].map((prefix) => prefix.repeat(64));
+    const composedFour = ImagePolicy.composeTextWithAttachments("四张截图", four);
+    expect(ImagePolicy.extractAttachmentSha256s(composedFour)).toEqual(four);
+    expect(composedFour.match(/\[attachment:/g)).toHaveLength(MAX_MESSAGE_ATTACHMENTS);
+    const mixed = ImagePolicy.composeTextWithAttachments(composed, [shaA, ...four]);
+    expect(ImagePolicy.extractAttachmentSha256s(mixed)).toEqual([shaA, shaB, ...four.slice(0, 2)]);
   });
 });

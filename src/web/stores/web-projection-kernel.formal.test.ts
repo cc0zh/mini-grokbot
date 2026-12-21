@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AttentionItem } from "../../shared/attention-protocol.js";
-import type { DeskSessionSnapshot, DeskSnapshot } from "../../shared/http.js";
-import type { Run } from "../../shared/session-protocol.js";
+import type { DeskSnapshot } from "../../shared/http.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import {
   collectVisibleWorkflows,
@@ -13,6 +12,11 @@ import {
   resolveChoiceShortcutAction,
   type SessionSyncRequestMeta,
 } from "./desk-projection.js";
+import {
+  makeSessionSnapshot,
+  secretaryFixture,
+  workerFixture,
+} from "./session-snapshot-fixture.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
@@ -128,18 +132,7 @@ function makeDeskSnapshot(params: {
   openCards: readonly CardId[];
 }): DeskSnapshot {
   return {
-    secretary: {
-      id: "secretary",
-      sessionKind: "secretary",
-      name: "秘书",
-      agentType: "general",
-      topicId: null,
-      parentThreadId: null,
-      workerState: null,
-      handoffSummary: null,
-      createdAt: "2026-12-15T00:00:00.000Z",
-      updatedAt: "2026-12-15T00:00:00.000Z",
-    },
+    secretary: secretaryFixture(),
     topics: [
       {
         id: "t-1",
@@ -151,50 +144,7 @@ function makeDeskSnapshot(params: {
         archivedAt: null,
         createdAt: "2026-12-15T00:00:00.000Z",
         updatedAt: "2026-12-15T00:00:00.000Z",
-        workers: [
-          {
-            id: "A",
-            name: "Worker A",
-            sessionKind: "coworker",
-            agentType: "worker",
-            topicId: "t-1",
-            parentThreadId: "secretary",
-            workflowRunId: null,
-            workflowNodeId: null,
-            workerState: "done",
-            lastReceipt: null,
-            taskMeta: null,
-            handoffSummary: null,
-            depth: 1,
-            activeSnapshotId: null,
-            allowedPacks: null,
-            activeRunId: null,
-            dismissedAt: null,
-            createdAt: "2026-12-15T00:00:00.000Z",
-            updatedAt: "2026-12-15T00:00:00.000Z",
-          },
-          {
-            id: "B",
-            name: "Worker B",
-            sessionKind: "coworker",
-            agentType: "worker",
-            topicId: "t-1",
-            parentThreadId: "secretary",
-            workflowRunId: null,
-            workflowNodeId: null,
-            workerState: "done",
-            lastReceipt: null,
-            taskMeta: null,
-            handoffSummary: null,
-            depth: 1,
-            activeSnapshotId: null,
-            allowedPacks: null,
-            activeRunId: null,
-            dismissedAt: null,
-            createdAt: "2026-12-15T00:00:00.000Z",
-            updatedAt: "2026-12-15T00:00:00.000Z",
-          },
-        ],
+        workers: ["A", "B"].map((id) => ({ ...workerFixture(id), activeRunId: null })),
         workflowRuns: [makeWorkflowSummary(params.wfVersion)],
       },
     ],
@@ -202,72 +152,6 @@ function makeDeskSnapshot(params: {
     schedules: [],
     runtime: { aiMode: "live", modelId: "test-model" },
     supportsVision: false,
-    eventCursor: params.cursor,
-    eventEpoch: params.epoch,
-  };
-}
-
-function makeSessionSnapshot(params: {
-  threadId: ThreadKey;
-  msgCount: number;
-  latestRunId: RunKey | null;
-  latestRunStatus: "running" | "completed";
-  epoch: string;
-  cursor: number;
-}): DeskSessionSnapshot {
-  const latestRun: Run | null = params.latestRunId
-    ? params.latestRunStatus === "running"
-      ? {
-          id: params.latestRunId,
-          inputMessageId: "m-0",
-          ownerKind: "human",
-          status: "running",
-          startedAt: "2026-12-15T00:00:00.000Z",
-        }
-      : {
-          id: params.latestRunId,
-          inputMessageId: "m-0",
-          ownerKind: "human",
-          status: "completed",
-          startedAt: "2026-12-15T00:00:00.000Z",
-          endedAt: "2026-12-15T00:00:05.000Z",
-        }
-    : null;
-  return {
-    session: {
-      id: params.threadId,
-      name: `Worker ${params.threadId}`,
-      sessionKind: "coworker",
-      agentType: "worker",
-      topicId: "t-1",
-      parentThreadId: "secretary",
-      workflowRunId: null,
-      workflowNodeId: null,
-      workerState: params.latestRunStatus === "running" ? "running" : "done",
-      lastReceipt: null,
-      taskMeta: null,
-      handoffSummary: null,
-      depth: 1,
-      activeSnapshotId: null,
-      allowedPacks: null,
-      dismissedAt: null,
-      createdAt: "2026-12-15T00:00:00.000Z",
-      updatedAt: "2026-12-15T00:00:00.000Z",
-    },
-    topic: null,
-    messages: Array.from({ length: params.msgCount }, (_, i) => ({
-      id: `${params.threadId}-m-${i}`,
-      author: "user" as const,
-      senderKind: "user" as const,
-      text: `msg ${i}`,
-      createdAt: `2026-12-15T00:00:${String(i).padStart(2, "0")}.000Z`,
-    })),
-    runs: latestRun ? [latestRun] : [],
-    toolReceipts: [],
-    subagents: [],
-    attentionItems: [],
-    latestRun,
-    availableSkills: [],
     eventCursor: params.cursor,
     eventEpoch: params.epoch,
   };

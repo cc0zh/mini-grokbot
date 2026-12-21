@@ -41,6 +41,32 @@
   },
   "overrides": [
     {
+      "includes": ["**/*.test.*", "**/*.spec.*"],
+      "linter": {
+        "rules": {
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "object": "vi",
+                    "property": "mock",
+                    "message": "Cross-module mocking is forbidden; use dependency injection."
+                  },
+                  {
+                    "object": "vi",
+                    "property": "doMock",
+                    "message": "Cross-module mocking is forbidden; use dependency injection."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "includes": [
         "src/shared/**",
         "!src/shared/**/*.test.*",

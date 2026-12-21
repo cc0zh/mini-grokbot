@@ -139,7 +139,9 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     }
 
     it("falls back to the feature branch diff for a clean checkout", () => {
-      expect(collectGitChangedFiles(undefined, checkout()).files).toEqual(["src/a.ts"]);
+      const repo = checkout();
+      expect(collectGitChangedFiles(undefined, repo).files).toEqual(["src/a.ts"]);
+      expectDryBase(repo, "HEAD (merge-base ");
     });
 
     it("keeps non-ASCII staged and untracked paths intact with --base", () => {
@@ -239,6 +241,18 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     expect(collectCowSandboxChangedFiles(makeDir()).files).toEqual(["package.json"]);
   });
 
+  function expectDryBase(root: string, label: string) {
+    const script = path.join(root, "scripts", "test-changed.mjs");
+    if (root !== REPO_ROOT) cpSync(TEST_CHANGED_SCRIPT, script);
+    const dry = spawnSync(process.execPath, [script, "--dry", "--base", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(dry.status, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain(`[test:changed] 基准：${label}`);
+    expect(dry.stdout).toContain('"verification":"dry_run"');
+  }
+
   it("enforces CLI --base validation and --dry contract", () => {
     expect(parseCliArgs(["--", "--dry", "--base", "origin/main"])).toEqual({
       ok: true,
@@ -265,12 +279,7 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       );
     }
 
-    const dry = spawnSync(process.execPath, [TEST_CHANGED_SCRIPT, "--dry", "--base", "HEAD"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    expect(dry.status).toBe(0);
-    expect(dry.stdout).toContain("[test:changed] 基准：HEAD");
-    expect(dry.stdout).toContain('"verification":"dry_run"');
+    expectDryBase(makeDir(), "cow_isolated (full fallback)");
+    expectDryBase(REPO_ROOT, existsSync(path.join(REPO_ROOT, ".git")) ? "HEAD" : "cow_isolated");
   });
 });

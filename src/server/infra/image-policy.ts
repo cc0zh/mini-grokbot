@@ -290,7 +290,9 @@ function composeTextWithAttachments(
   for (const raw of verifiedSha256s) {
     const sha = raw.trim().toLowerCase();
     if (!SHA256_HEX_REGEX.test(sha) || existing.has(sha)) continue;
-    if (existing.size + tagsToAppend.length >= MAX_MESSAGE_ATTACHMENTS) break;
+    // `existing` also tracks tags appended during this pass. Counting it and
+    // `tagsToAppend` together drops the third and fourth distinct images.
+    if (existing.size >= MAX_MESSAGE_ATTACHMENTS) break;
     existing.add(sha);
     tagsToAppend.push(formatAttachmentTag(sha));
   }

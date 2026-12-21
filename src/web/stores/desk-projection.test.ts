@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AttentionItem } from "../../shared/attention-protocol.js";
-import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/http.js";
+import type { DeskSnapshot, DeskTopicView } from "../../shared/http.js";
 import type { Message, TaskMeta, TaskTodo, WorkerState } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
@@ -44,6 +44,7 @@ import {
   parseUnifiedDiffLines,
   stripInternalTaskJargon,
 } from "./parsers.js";
+import { makeSessionSnapshot } from "./session-snapshot-fixture.js";
 
 function makeRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -457,29 +458,12 @@ describe("src/web/stores projection, parsers, message-formatters, and image-norm
         if (i >= count - 2 && rng() > 0.4) rewoundIds.push(msg.id);
       }
 
-      const sessionSnapshot = {
-        session: {
-          id: "secretary",
-          name: "Secretary",
-          sessionKind: "secretary",
-          agentType: "general",
-          topicId: null,
-          parentThreadId: null,
-          workerState: null,
-          handoffSummary: null,
-          createdAt: "2026-01-01T00:00:00.000Z",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-        },
-        topic: null,
+      const sessionSnapshot = makeSessionSnapshot({
+        threadId: "secretary",
         messages,
-        runs: [],
-        toolReceipts: [],
-        subagents: [],
-        attentionItems: [],
-        latestRun: null,
-        eventCursor: 1,
-        eventEpoch: "ep-1",
-      } as unknown as DeskSessionSnapshot;
+        cursor: 1,
+        epoch: "ep-1",
+      });
 
       const blocks = projectStreamBlocks({
         activeThreadId: "secretary",
@@ -806,13 +790,8 @@ describe("src/web/stores projection, parsers, message-formatters, and image-norm
       type: "begin_session_sync",
       req: reqMeta,
     });
-    const failedSession = {
-      session: {
-        id: "secretary",
-        sessionKind: "secretary",
-        handoffSummary: null,
-      },
-      topic: null,
+    const failedSession = makeSessionSnapshot({
+      threadId: "secretary",
       messages: [
         {
           id: "msg-u1",
@@ -822,21 +801,6 @@ describe("src/web/stores projection, parsers, message-formatters, and image-norm
           createdAt: "2026-12-15T10:00:00.000Z",
         },
       ],
-      runs: [
-        {
-          id: "run-fail-1",
-          inputMessageId: "msg-u1",
-          ownerKind: "human",
-          status: "failed",
-          reason: "model_config",
-          detail: "redacted detail",
-          startedAt: "2026-12-15T10:00:00.100Z",
-          endedAt: "2026-12-15T10:00:00.500Z",
-        },
-      ],
-      toolReceipts: [],
-      subagents: [],
-      attentionItems: [],
       latestRun: {
         id: "run-fail-1",
         inputMessageId: "msg-u1",
@@ -847,9 +811,9 @@ describe("src/web/stores projection, parsers, message-formatters, and image-norm
         startedAt: "2026-12-15T10:00:00.100Z",
         endedAt: "2026-12-15T10:00:00.500Z",
       },
-      eventCursor: 2,
-      eventEpoch: "ep-1",
-    } as unknown as DeskSessionSnapshot;
+      cursor: 2,
+      epoch: "ep-1",
+    });
     proj = reduceDeskProjection(proj, {
       type: "receive_session_response",
       req: reqMeta,
