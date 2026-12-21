@@ -257,7 +257,7 @@ const deskSnapshotSchema = z.strictObject({
   eventEpoch: id,
 });
 
-const deskSessionSnapshotSchema = z.strictObject({
+export const deskSessionSnapshotSchema = z.strictObject({
   session: z.union([secretarySessionSchema, workerSessionSchema]),
   topic: topicSchema.nullable(),
   messages: z.array(z.union([userMessageSchema, assistantMessageSchema])),

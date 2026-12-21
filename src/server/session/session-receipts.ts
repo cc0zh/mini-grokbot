@@ -722,7 +722,9 @@ function indexDirectReadCandidates(
       diskTextByPath.set(relPath, diskText);
     }
     if (diskText === null) continue;
-    const rawBlob = readBlobText(state.blobDir, String(row.output_blob_id));
+    const rawBlob = row.output_blob_id
+      ? readBlobText(state.blobDir, String(row.output_blob_id))
+      : decodeText(row.replay_text as SQLOutputValue | undefined);
     if (!rawBlob) continue;
     const content = extractInspectableText(rawBlob, false).replaceAll("\r\n", "\n");
     if (!content) continue;
@@ -783,7 +785,9 @@ function scheduleExplicitFileItems(
 }
 
 function collectGrepReadRow(state: SliceCollectorState, row: Record<string, unknown>): void {
-  const rawBlob = readBlobText(state.blobDir, String(row.output_blob_id));
+  const rawBlob = row.output_blob_id
+    ? readBlobText(state.blobDir, String(row.output_blob_id))
+    : decodeText(row.replay_text as SQLOutputValue | undefined);
   const grouped = parseGrepMatchesByPath(rawBlob);
   if (grouped.size === 0) return;
   const recordedShaMap = parseGrepShaMap(String(row.file_sha256));
@@ -904,9 +908,9 @@ function collectInheritedReadSlices(
   const includeWritten = Boolean(input.includeWrittenFiles);
   const selectByThread = stmt(
     db,
-    `SELECT receipt_id, thread_id, run_id, tool_name, target_path, file_sha256, output_blob_id, args_json
+    `SELECT receipt_id, thread_id, run_id, tool_name, target_path, file_sha256, output_blob_id, args_json, replay_text
      FROM tool_receipts
-     WHERE thread_id = ? AND ok = 1 AND folded = 0 AND output_blob_id <> ''
+     WHERE thread_id = ? AND ok = 1 AND folded = 0
      ORDER BY rowid DESC`,
   );
   const explicitFileRows: Array<Record<string, unknown>> = [];
@@ -1102,6 +1106,7 @@ export function createReceiptStore(
       runId: string;
       workspacePath: string | null;
       executionRootDir?: string | null;
+      persistWorkspaceFiles?: boolean;
       executions: readonly ToolExecutionCapture[];
     }): Array<{
       readonly receiptId: string;
@@ -1121,7 +1126,10 @@ export function createReceiptStore(
       readonly createdAt: string;
     }> {
       if (input.executions.length === 0) return [];
-      const blobDir = resolveBlobDir(input.workspacePath, fallbackBlobDir);
+      const blobDir =
+        input.persistWorkspaceFiles === false
+          ? null
+          : resolveBlobDir(input.workspacePath, fallbackBlobDir);
       const execRoot = input.executionRootDir ?? input.workspacePath;
       const runShort = input.runId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) || "run";
       const insert = stmt(
@@ -1141,7 +1149,7 @@ export function createReceiptStore(
         const byteLen = Buffer.byteLength(exec.rawOutput, "utf8");
         const lineCount =
           inspectable.length === 0 ? 0 : inspectable.replace(/\r\n/g, "\n").split("\n").length;
-        const outputBlobId = writeBlobText(blobDir, inspectable);
+        const outputBlobId = blobDir ? writeBlobText(blobDir, inspectable) : "";
         const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, execRoot, exec.rawOutput);
         const fileSha256 = resolveRecordedExecutionFileSha({
           exec,
@@ -1312,7 +1320,7 @@ export function createReceiptStore(
       const rec = getReceiptById(db, input.receiptId);
       if (!rec) return { ok: false, code: "receipt_not_found" };
       const blobDir = resolveBlobDir(workspacePath, fallbackBlobDir);
-      const raw = readBlobText(blobDir, rec.outputBlobId);
+      const raw = rec.outputBlobId ? readBlobText(blobDir, rec.outputBlobId) : rec.replayText;
       if (raw === null) return { ok: false, code: "blob_not_found" };
       const allLines = raw.length === 0 ? [] : raw.replace(/\r\n/g, "\n").split("\n");
       const sliced = input.grep

@@ -524,8 +524,11 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
         taskText: "BENCH_OVERFLOW_TURN_2 次轮零漂移",
         freeze: true,
       });
-      expect(formatMemoryIndexXml(resolvedTurn2.memoryIndex, resolvedTurn2.l2RemainingCount)).toBe(
-        pos2Turn1,
+      expect(
+        formatMemoryIndexXml(resolvedTurn2.memoryIndex, resolvedTurn2.l2RemainingCount),
+      ).not.toBe(pos2Turn1);
+      expect(resolvedTurn2.memoryIndex.some((item) => item.summary.includes("中途新写入"))).toBe(
+        true,
       );
 
       // C26: Human delete writes tombstone blocking re-insertion; owner recreate clears tombstone
@@ -805,7 +808,8 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
       ).toBe(true);
     });
     await fx.sendAndWait(worker.id, "次轮追问前缀零漂移验证");
-    expect(workerWireFirstUserBlocks[baselineWireLen + 1] ?? "").toBe(pos2Turn1);
+    expect(workerWireFirstUserBlocks[baselineWireLen + 1] ?? "").not.toBe(pos2Turn1);
+    expect(workerWireFirstUserBlocks[baselineWireLen + 1] ?? "").toContain("中途新增经验");
 
     // writeTopicRuleForWorker: create with secret redaction, idempotent whitespace update, readonly/injection blocks
     const epoch = fx.store.transaction(() => fx.store.mailbox.getThreadEpoch(worker.id));

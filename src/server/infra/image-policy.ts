@@ -247,7 +247,7 @@ function extractAttachmentSha256s(
   text: string,
   maxCount = MAX_MESSAGE_ATTACHMENTS,
 ): readonly string[] {
-  if (!text.includes("[attachment:")) return [];
+  if (!text.toLowerCase().includes("[attachment:")) return [];
   const re = new RegExp(ATTACHMENT_TAG_SOURCE, "gi");
   const seen = new Set<string>();
   const out: string[] = [];

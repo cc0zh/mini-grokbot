@@ -1167,6 +1167,30 @@ export class MemoryStore {
     return this.executor.db;
   }
 
+  private invalidatePromptCaches(scope: MemoryScope, topicId: string | null): void {
+    this.executor.afterCommit(() => {
+      const hasThreads = stmt(
+        this.db,
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads' LIMIT 1",
+      ).get();
+      if (!hasThreads) return;
+      if (scope === "topic" && topicId) {
+        stmt(
+          this.db,
+          `UPDATE threads
+           SET meta_json = json_remove(meta_json, '$.frozenL1Memory', '$.frozenPromptPrefix')
+           WHERE topic_id = ?`,
+        ).run(topicId);
+      } else if (scope === "global") {
+        stmt(
+          this.db,
+          `UPDATE threads
+           SET meta_json = json_remove(meta_json, '$.frozenL1Memory', '$.frozenPromptPrefix')`,
+        ).run();
+      }
+    });
+  }
+
   seedInitialTopicMemory(input: {
     topicId: string;
     memoryDoc: string;
@@ -1181,7 +1205,7 @@ export class MemoryStore {
     );
     if (cnt > 0) return null;
     const ts = input.createdAt ?? nowIso();
-    return insertMemoryRow(
+    const created = insertMemoryRow(
       this.db,
       memoryItemSchema.parse({
         id: randomUUID(),
@@ -1198,6 +1222,8 @@ export class MemoryStore {
         updatedAt: ts,
       }),
     );
+    this.invalidatePromptCaches("topic", input.topicId);
+    return created;
   }
 
   getById(id: string): MemoryItem | null {
@@ -1353,6 +1379,7 @@ export class MemoryStore {
         ...(input.fileSha256 !== undefined ? { fileSha256: input.fileSha256 } : {}),
       },
     );
+    this.invalidatePromptCaches(input.scope, topicId);
     return { ok: true, item };
   }
 
@@ -1443,6 +1470,7 @@ export class MemoryStore {
       ).run(created.id, ts, supersededTarget.id);
       supersededTarget = this.getById(supersededTarget.id);
     }
+    this.invalidatePromptCaches("topic", input.topicId);
     return { ok: true, item: created, supersededItem: supersededTarget };
   }
 
@@ -1493,6 +1521,7 @@ export class MemoryStore {
       updated.detail,
       existing.relPath,
     );
+    this.invalidatePromptCaches(existing.item.scope, existing.item.topicId);
     return updated;
   }
 
@@ -1528,6 +1557,7 @@ export class MemoryStore {
     ).run(ts, memoryId);
     stmt(this.db, "DELETE FROM memory_items WHERE id = ?").run(memoryId);
     stmt(this.db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
+    this.invalidatePromptCaches(existing.scope, existing.topicId);
     return { ok: true, item: existing, restoredIds, tombstoneFingerprint };
   }
 
@@ -1536,6 +1566,8 @@ export class MemoryStore {
       dirtyReason,
       memoryId,
     );
+    const item = this.getById(memoryId);
+    if (item) this.invalidatePromptCaches(item.scope, item.topicId);
   }
 
   private incrementAppearances(memoryIds: readonly string[]): void {
@@ -1681,6 +1713,8 @@ export class MemoryStore {
       }
     }
 
+    this.invalidatePromptCaches(input.topicId === null ? "global" : "topic", input.topicId);
+
     return { createdItems, priorRecords: [...priorMap.values()] };
   }
 
@@ -1729,6 +1763,7 @@ export class MemoryStore {
       stmt(this.db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(createdId);
       deletedCount += Number(del.changes);
     }
+    this.invalidatePromptCaches("global", null);
     return { deletedCount, restoredIds };
   }
 

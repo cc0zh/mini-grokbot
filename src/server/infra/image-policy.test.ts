@@ -156,6 +156,14 @@ describe("governance/image-policy magic bytes, dimension caps & explicit vision 
     }
   });
 
+  it("extracts uppercase attachment tags with the same case-insensitive rules as prompt parsing", () => {
+    const sha = "a".repeat(64);
+    expect(ImagePolicy.extractAttachmentSha256s(`[ATTACHMENT: ${sha}]`)).toEqual([sha]);
+    expect(ImagePolicy.composeTextWithAttachments(`[ATTACHMENT: ${sha}]`, [sha])).toBe(
+      `[ATTACHMENT: ${sha}]`,
+    );
+  });
+
   it("rejects oversized dimensions (>2000px or >32MP), >3.5MB raw payloads, 0-dim, SOF3, and forged headers while routing SVG as text", () => {
     const overW = ImagePolicy.inspectRasterImage(makePngHeaderBytes(MAX_IMAGE_DIMENSION + 10, 200));
     expect(overW.ok).toBe(false);

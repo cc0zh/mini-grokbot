@@ -82,10 +82,11 @@ it("freezes the actual four-part request and reuses it byte for byte in a single
   const shared = checkpoints[0];
   expect(texts(first)).toContain("保留初始约束");
   expect(texts(third)).toContain("本回合新增的规则");
-  expect(JSON.stringify(third?.messages?.slice(0, 3))).toBe(
+  expect(JSON.stringify(third?.messages?.slice(0, 3))).not.toBe(
     JSON.stringify(first?.messages?.slice(0, 3)),
   );
-  expect(JSON.stringify(third?.messages?.slice(0, -3))).toBe(
+  expect(JSON.stringify(third?.messages?.slice(0, 3))).toContain("本回合新增的规则");
+  expect(JSON.stringify(third?.messages?.slice(0, -3))).not.toBe(
     JSON.stringify(second?.messages?.slice(0, -1)),
   );
   expect(JSON.stringify(shared?.tools)).toEqual(JSON.stringify(first?.tools));
@@ -114,10 +115,9 @@ it("freezes the actual four-part request and reuses it byte for byte in a single
   expect(JSON.stringify(main[4]?.messages?.slice(0, -3))).toEqual(
     JSON.stringify(main[3]?.messages?.slice(0, -1)),
   );
-  for (const body of main) {
-    expect(body.tools).toEqual(first?.tools);
-    expect(body.messages?.slice(0, 3)).toEqual(first?.messages?.slice(0, 3));
-  }
+  for (const body of main) expect(body.tools).toEqual(first?.tools);
+  expect(main[1]?.messages?.slice(0, 3)).toEqual(first?.messages?.slice(0, 3));
+  expect(main[2]?.messages?.slice(0, 3)).not.toEqual(first?.messages?.slice(0, 3));
   expect(checkpoints).toHaveLength(1);
 });
 

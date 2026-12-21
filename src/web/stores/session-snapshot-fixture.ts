@@ -6,6 +6,7 @@ import {
 } from "../../shared/session-protocol.js";
 
 const createdAt = "2026-12-15T00:00:00.000Z";
+const fixtureMessageBaseMs = Date.parse(createdAt);
 export const secretaryFixture = () =>
   secretarySessionSchema.parse({
     id: "secretary",
@@ -76,7 +77,7 @@ export function makeSessionSnapshot({
         author: "user" as const,
         senderKind: "user" as const,
         text: `msg ${i}`,
-        createdAt: `2026-12-15T00:00:${String(i).padStart(2, "0")}.000Z`,
+        createdAt: new Date(fixtureMessageBaseMs + i * 1_000).toISOString(),
       })),
     runs: run ? [run] : [],
     toolReceipts: [],

@@ -882,7 +882,7 @@ it("cancels model transport at turn start, guards the entire pass and resumes wi
   expect(memory.getWatermark(fx.topicId).compactedSeq).toBe(2);
 });
 
-it("rejects an invalidated claim in any field and grounds confirmed memories in live human sources without changing a frozen L1", async () => {
+it("rejects an invalidated claim in any field and refreshes frozen L1 after committed memory changes", async () => {
   const dbPath = path.join(createTurnTempDir(), "evidence.db");
   const prompts: string[] = [];
   const workers: WireReq[] = [];
@@ -1009,9 +1009,9 @@ it("rejects an invalidated claim in any field and grounds confirmed memories in 
   fx.close();
   const restart = createTurnService(model, { dbPath });
   await restart.sendAndWait(worker, "再核对一次文档的验收日期");
-  expect(new Set(workers.map(prefix)).size).toBe(1);
+  expect(new Set(workers.map(prefix)).size).toBe(2);
   expect(workers).toHaveLength(3);
-  expect(JSON.stringify(workers)).not.toContain(convention);
+  expect(JSON.stringify(workers)).toContain(convention);
   const fresh = await restart.createWorker({ topicId, name: "new" });
   await restart.sendAndWait(fresh.id, "请查验发布清单和文档约定");
   const current = JSON.stringify(workers.at(-1)?.messages?.slice(0, 3));

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -570,6 +570,35 @@ describe("session-receipts CAS read-set seeding, pagination & freshness invarian
       });
       expect(generousSlices.map((s) => s.path)).not.toContain("src/written.ts");
       expect(generousSlices.map((s) => s.path)).toContain("src/grep-only.ts");
+    });
+  });
+
+  it("keeps read-only turn receipts in SQLite while preserving inspection from replay_text", () => {
+    withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
+      const [recorded] = store.receipts.recordTurnExecutions({
+        threadId,
+        runId,
+        workspacePath: wsDir,
+        persistWorkspaceFiles: false,
+        executions: [
+          {
+            seq: 1,
+            toolCallId: "readonly-receipt",
+            toolName: "inspect_receipt",
+            args: { receipt_id: "r" },
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify({ output: "SQLite-only receipt" }),
+          },
+        ],
+      });
+      expect(recorded?.outputBlobId).toBe("");
+      expect(existsSync(path.join(wsDir, ".desk", "blobs"))).toBe(false);
+      const inspected = store.receipts.inspect({ receiptId: recorded?.receiptId ?? "" }, wsDir);
+      expect(inspected).toMatchObject({
+        ok: true,
+        content: expect.stringContaining("SQLite-only receipt"),
+      });
     });
   });
 });

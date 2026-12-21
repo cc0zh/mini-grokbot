@@ -33,7 +33,7 @@ import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-m
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-runner.js";
 import type { NormalizedDispatchWorkerInput } from "../tools/control-tools.js";
-import type { ToolHandlerInputMap, TypedToolHandlerMap } from "../tools/tool-core.js";
+import type { ToolHandlerInputMap, TypedToolHandlerMap, WorkerPolicy } from "../tools/tool-core.js";
 import { createWorkflowRunner } from "../workflow/workflow-runner.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import {
@@ -109,6 +109,10 @@ import {
 
 const DEFAULT_POLL_MS = 15_000;
 const DEFAULT_STALL_MS = 120_000;
+
+function canPersistWorkspaceArtifacts(policy: WorkerPolicy): boolean {
+  return policy.sandboxMode !== "readonly_shared" && !policy.writeScope?.length;
+}
 
 class TaskWatchdog {
   private timer: UnrefTimer | null = null;
@@ -1535,6 +1539,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
 
           const baselineManifest =
             capabilities.captureWorkspaceCheckpoint &&
+            canPersistWorkspaceArtifacts(loaded.policy) &&
             !loaded.activeSnapshot &&
             loaded.worker.depth < 2 &&
             isBoundWorkspaceDir(loaded.topic.workspacePath)
@@ -1632,6 +1637,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
                   runId: turn.runId,
                   workspacePath: loaded.topic.workspacePath,
                   executionRootDir: loaded.executionRootDir,
+                  persistWorkspaceFiles: canPersistWorkspaceArtifacts(loaded.policy),
                   executions: toolExecutions,
                 });
               }
@@ -1662,6 +1668,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
                   runId: turn.runId,
                   workspacePath: loaded.topic.workspacePath,
                   executionRootDir: loaded.executionRootDir,
+                  persistWorkspaceFiles: canPersistWorkspaceArtifacts(loaded.policy),
                   executions: [capture],
                 });
               });
@@ -1739,6 +1746,8 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
           let finalReceipt = synthesized.receipt;
           if (
             capabilities.captureWorkspaceCheckpoint &&
+            prepared.toolSpec.plane === "data" &&
+            canPersistWorkspaceArtifacts(prepared.toolSpec.policy) &&
             prepared.internalState.baselineManifest &&
             worker.depth < 2
           ) {
