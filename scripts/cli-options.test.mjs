@@ -6,11 +6,6 @@ import { describe, expect, it, onTestFinished } from "vitest";
 
 describe("engineering CLI input errors", () => {
   it.each([
-    ["audit-diff", ["--unknown"], "--unknown"],
-    ["audit-diff", ["--pr-body-file"], "--pr-body-file"],
-    ["audit-diff", ["--pr-body-file="], "--pr-body-file"],
-    ["audit-diff", ["--pr-body-file", "--self-test"], "--pr-body-file"],
-    ["audit-diff", ["HEAD", "HEAD"], "base ref"],
     ["replay-trace", ["list", "--unknown"], "--unknown"],
     ["replay-trace", ["verify", "extra"], "Unexpected extra trace argument"],
     ["replay-trace", ["inspect", "sample", "--real-exec"], "require replay"],

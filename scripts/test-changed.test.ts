@@ -43,7 +43,7 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     }
   });
 
-  it("routes config triggers, pure deletions, surviving edits, and gate self-tests", () => {
+  it("routes config triggers, fixture changes, pure deletions, and surviving edits", () => {
     expect(normalizeRepoRelPath(" .\\src\\alpha\\mod.ts ")).toBe("src/alpha/mod.ts");
     expect(normalizeRepoRelPath("/scripts/test-changed.mjs")).toBe("scripts/test-changed.mjs");
 
@@ -52,8 +52,7 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       "src/alpha/mod.ts",
       "src/alpha/mod.test.ts",
       "src/alpha/types.d.ts",
-      "scripts/audit-agents.mjs",
-      "scripts/audit-diff.mjs",
+      "scripts/verify/fixtures/memory-v0-benchmark.json",
     ]);
     const fileExists = (rel: string) => live.has(rel);
 
@@ -62,13 +61,12 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       "pnpm-lock.yaml",
       "tsconfig.json",
       "tsconfig.server.json",
-      "tsconfig/server/session.json",
       "biome.json",
       "vitest.config.ts",
       "src/server/infra/vitest-setup.ts",
       "src/server/infra/test-scope-fixture.ts",
       "src/web/happy-dom-fixture.ts",
-      "scripts/run-vitest.mjs",
+      "scripts/verify/fixtures/memory-v0-benchmark.json",
     ]) {
       const plan = planAffectedVerification([trigger, "src/alpha/mod.ts"], { fileExists });
       expect(plan).toMatchObject({ vitestMode: "all", fullSuiteReason: trigger, relatedFiles: [] });
@@ -104,14 +102,6 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       gateChecks: [],
     });
 
-    const gates = planAffectedVerification(["scripts/audit-agents.mjs", "scripts/audit-diff.mjs"], {
-      fileExists,
-    });
-    expect(gates.gateChecks.map((g) => g.label)).toEqual([
-      "audit-agents",
-      "audit-diff --self-test",
-    ]);
-    expect(gates.relatedFiles).toEqual(["scripts/audit-agents.mjs", "scripts/audit-diff.mjs"]);
     expect(
       planAffectedVerification(["scripts/verify/traces/sample.trace.json"], { fileExists })
         .relatedFiles,

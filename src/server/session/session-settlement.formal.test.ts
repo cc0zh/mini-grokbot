@@ -463,13 +463,19 @@ const askRelayConfigs: readonly ExploreConfig[] = IS_FORMAL_FULL
 /* 2. Verification and retry state space        */
 /* -------------------------------------------------------------------------- */
 
-function passed(command: string, tree: string, args?: string[]): ObservedScriptRun {
+function passed(
+  command: string,
+  tree: string,
+  args?: string[],
+  verificationResult?: ObservedScriptRun["verificationResult"],
+): ObservedScriptRun {
   return {
     command,
     ...(args && { args }),
     ok: true,
     exitCode: 0,
     timedOut: false,
+    ...(verificationResult ? { verificationResult } : {}),
     postExecTreeSha256: tree,
   };
 }
@@ -607,6 +613,13 @@ it("requires successful static and test evidence for the same final tree across 
   ]) {
     expect(synthesize([passed(command, tree)], tree).treeVerified, command).toBe(false);
   }
+  expect(synthesize([passed("npm", tree, ["ci"])], tree).treeVerified).toBe(false);
+  expect(
+    synthesize([passed("pnpm", tree, ["test:changed", "--dry"], "dry_run")], tree).treeVerified,
+  ).toBe(false);
+  expect(synthesize([passed("pnpm", tree, ["test:changed"], "no_tests")], tree).treeVerified).toBe(
+    false,
+  );
   for (const scripts of [
     [check, test],
     [passed('pnpm.cmd --filter "app one" run "verify:ci"', tree)],

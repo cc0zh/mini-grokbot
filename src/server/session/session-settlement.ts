@@ -112,6 +112,8 @@ type VerificationCommandClassification = {
   readonly satisfiesTests: boolean;
 };
 
+type VerificationResult = "executed" | "dry_run" | "no_tests";
+
 const DEFAULT_VERIFICATION_RETRY_BUDGET = 2;
 const MAX_VERIFICATION_RETRY_BUDGET = 3;
 const DEFAULT_MAX_CALLBACK_AUTO_RETRIES = 1;
@@ -190,7 +192,7 @@ const PACKAGE_EXECUTORS = new Set(["pnpm", "npm", "yarn", "bun", "npx", "bunx"])
 const PACKAGE_MANAGERS = new Set(["pnpm", "npm", "yarn", "bun"]);
 const PM_VALUE_FLAGS = new Set(["--dir", "-c", "--prefix", "--filter", "-f", "--cwd"]);
 const PM_WRAPPER_SUBS = new Set(["run", "exec"]);
-const UNIFIED_FULL_GATE_SCRIPTS = new Set(["verify:ci", "ci"]);
+const UNIFIED_FULL_GATE_SCRIPTS = new Set(["verify:ci"]);
 const UNIFIED_STATIC_SCRIPTS = new Set(["check", "check:all", "static-check"]);
 const TYPECHECK_TOKEN_RE = /^(?:tsc|typecheck(?::.+)?)$/i;
 const LINT_ARCH_TOKEN_RE = /^(?:biome|eslint|oxlint|lint(?::.+)?|arch:check)$/i;
@@ -266,6 +268,14 @@ function extractPmTargetTokens(argv: readonly string[]): string[] {
 function classifyNodeInvocation(
   argv: readonly string[],
 ): Omit<VerificationCommandClassification, "isSubstantive"> {
+  if (argv.some((arg) => arg === "--dry" || arg === "--dry-run")) {
+    return {
+      satisfiesStaticCheck: false,
+      satisfiesTypecheck: false,
+      satisfiesLintOrArch: false,
+      satisfiesTests: false,
+    };
+  }
   if (argv.includes("--test")) {
     return {
       satisfiesStaticCheck: false,
@@ -323,6 +333,15 @@ function classifyVerificationCommand(
   const base = normalizeBaseCmd(bin);
   if (!isSubstantiveInvocation(base, argv)) return NONE_CLASSIFICATION;
   if (PACKAGE_EXECUTORS.has(base)) {
+    if (argv.some((arg) => arg === "--dry" || arg === "--dry-run")) {
+      return {
+        isSubstantive: true,
+        satisfiesStaticCheck: false,
+        satisfiesTypecheck: false,
+        satisfiesLintOrArch: false,
+        satisfiesTests: false,
+      };
+    }
     const pmTokens = extractPmTargetTokens(argv);
     const head = pmTokens[0];
     return head
@@ -344,7 +363,14 @@ function classifyVerificationCommand(
 }
 
 function isPassingScriptRun(run: ObservedScriptRun): boolean {
-  return run.ok && run.exitCode === 0 && !run.timedOut && !run.blockedCode;
+  return (
+    run.ok &&
+    run.exitCode === 0 &&
+    !run.timedOut &&
+    !run.blockedCode &&
+    run.verificationResult !== "dry_run" &&
+    run.verificationResult !== "no_tests"
+  );
 }
 
 function formatScriptLabel(command: string, args?: readonly string[]): string {
@@ -354,6 +380,8 @@ function formatScriptLabel(command: string, args?: readonly string[]): string {
 
 function formatObservedScriptNote(run: ObservedScriptRun): string {
   const label = formatScriptLabel(run.command, run.args);
+  if (run.verificationResult === "dry_run") return `${label}: dry_run (未执行测试)`;
+  if (run.verificationResult === "no_tests") return `${label}: no_tests (没有匹配测试)`;
   if (isPassingScriptRun(run)) return `${label}: ok (exit 0)`;
   if (run.timedOut) return `${label}: timeout`;
   if (run.blockedCode) return `${label}: blocked (${run.blockedCode})`;
@@ -904,6 +932,7 @@ function parseScriptRunFromReceipt(row: ToolReceiptReplayRow): ObservedScriptRun
   let exitCode: number | null = row.ok ? 0 : null;
   let timedOut = false;
   let blockedCode: string | undefined;
+  let verificationResult: VerificationResult | undefined;
   let ok = row.ok;
   let postExecTreeSha256 = /^[0-9a-f]{64}$/i.test(row.fileSha256) ? row.fileSha256 : undefined;
   const trimmed = row.replayText.trim();
@@ -914,6 +943,13 @@ function parseScriptRunFromReceipt(row: ToolReceiptReplayRow): ObservedScriptRun
       timedOut = out.timedOut === true;
       if (typeof out.code === "string") blockedCode = out.code;
       if (typeof out.ok === "boolean") ok = out.ok && !timedOut && !blockedCode;
+      if (
+        out.verificationResult === "executed" ||
+        out.verificationResult === "dry_run" ||
+        out.verificationResult === "no_tests"
+      ) {
+        verificationResult = out.verificationResult;
+      }
       if (typeof out.postExecTreeSha256 === "string" && out.postExecTreeSha256.length > 0) {
         postExecTreeSha256 = out.postExecTreeSha256;
       }
@@ -927,6 +963,7 @@ function parseScriptRunFromReceipt(row: ToolReceiptReplayRow): ObservedScriptRun
     exitCode,
     timedOut,
     ...(blockedCode ? { blockedCode } : {}),
+    ...(verificationResult ? { verificationResult } : {}),
     seq: row.seq,
     ...(postExecTreeSha256 ? { postExecTreeSha256 } : {}),
   };

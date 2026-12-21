@@ -261,6 +261,7 @@ export interface ObservedScriptRun {
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly blockedCode?: string;
+  readonly verificationResult?: "executed" | "dry_run" | "no_tests";
   readonly seq?: number;
   readonly postExecTreeSha256?: string;
 }

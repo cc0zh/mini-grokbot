@@ -987,6 +987,8 @@ function recordObservedScriptRun(
     timedOut?: unknown;
     code?: unknown;
     postExecTreeSha256?: unknown;
+    stdout?: unknown;
+    verificationResult?: unknown;
   };
   const exitCode = typeof rec.exitCode === "number" ? rec.exitCode : null;
   const timedOut = rec.timedOut === true;
@@ -996,6 +998,30 @@ function recordObservedScriptRun(
     typeof rec.postExecTreeSha256 === "string" && rec.postExecTreeSha256.length > 0
       ? rec.postExecTreeSha256
       : undefined;
+  let verificationResult: "executed" | "dry_run" | "no_tests" | undefined;
+  if (
+    rec.verificationResult === "executed" ||
+    rec.verificationResult === "dry_run" ||
+    rec.verificationResult === "no_tests"
+  ) {
+    verificationResult = rec.verificationResult;
+  } else if (typeof rec.stdout === "string") {
+    for (const line of rec.stdout.split(/\r?\n/).reverse()) {
+      try {
+        const parsed = JSON.parse(line) as { verification?: unknown };
+        if (
+          parsed.verification === "executed" ||
+          parsed.verification === "dry_run" ||
+          parsed.verification === "no_tests"
+        ) {
+          verificationResult = parsed.verification;
+          break;
+        }
+      } catch {
+        // Tool output is allowed to contain ordinary test logs around the marker.
+      }
+    }
+  }
   collector.opSeq += 1;
   collector.scriptRuns.push({
     command,
@@ -1004,6 +1030,7 @@ function recordObservedScriptRun(
     exitCode,
     timedOut,
     ...(blockedCode ? { blockedCode } : {}),
+    ...(verificationResult ? { verificationResult } : {}),
     seq: collector.opSeq,
     ...(postExecTreeSha256 ? { postExecTreeSha256 } : {}),
   });

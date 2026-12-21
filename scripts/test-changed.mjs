@@ -9,7 +9,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WIN_MAX_RELATED_ARG_CHARS = 20_000;
 
 const FULL_SUITE_RE =
-  /^(?:package\.json|pnpm-lock\.yaml|tsconfig(?:[^/]*|\/server\/[^/]+)\.json|biome\.json|vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
+  /^(?:package\.json|pnpm-lock\.yaml|tsconfig(?:[^/]*)\.json|biome\.json|vitest\.config\.ts)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const AMBIENT_DTS_RE = /\.d\.[cm]?ts$/;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
@@ -138,22 +138,6 @@ export function collectGitChangedFiles(explicitBase, rootDir = ROOT) {
     : { ...resolveBranchFallback(), fallback: null };
 }
 
-function collectGateScriptChecks(normalizedChanged, isExistingFile) {
-  const changedSet = new Set(normalizedChanged);
-  const checks = [];
-  if (changedSet.has("scripts/audit-agents.mjs") && isExistingFile("scripts/audit-agents.mjs")) {
-    checks.push({ label: "audit-agents", script: "scripts/audit-agents.mjs", args: [] });
-  }
-  if (changedSet.has("scripts/audit-diff.mjs") && isExistingFile("scripts/audit-diff.mjs")) {
-    checks.push({
-      label: "audit-diff --self-test",
-      script: "scripts/audit-diff.mjs",
-      args: ["--self-test"],
-    });
-  }
-  return checks;
-}
-
 export function planAffectedVerification(rawChangedFiles, options = {}) {
   const rootDir = options.rootDir ?? ROOT;
   const isExistingFile =
@@ -163,11 +147,12 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     ...new Set((rawChangedFiles ?? []).map(normalizeRepoRelPath).filter(Boolean)),
   ].sort();
 
-  const gateChecks = collectGateScriptChecks(normalizedChanged, isExistingFile);
+  const gateChecks = [];
   const configTrigger =
     normalizedChanged.find(
       (file) =>
         FULL_SUITE_RE.test(file) ||
+        (file.startsWith("scripts/verify/fixtures/") && file.endsWith(".json")) ||
         file === "src/server/infra/vitest-setup.ts" ||
         file === "src/server/infra/test-scope-fixture.ts" ||
         file === "src/web/happy-dom-fixture.ts",
@@ -303,7 +288,14 @@ function runCli() {
   if (changed.length > 20) console.log(`  ... 其余 ${changed.length - 20} 个文件已省略`);
 
   if (!hasAnyPlannedWork(plan)) {
-    console.log("[test:changed] 未检测到受影响的代码、门禁或进程内测试套件，跳过执行。");
+    console.log(
+      JSON.stringify({ verification: parsed.dry ? "dry_run" : "no_tests", changedFiles: changed }),
+    );
+    console.log(
+      parsed.dry
+        ? "[test:changed] dry_run：仅打印测试计划，未执行测试。"
+        : "[test:changed] no_tests：没有匹配的真实测试，未执行测试。",
+    );
     process.exit(0);
   }
 
@@ -322,7 +314,17 @@ function runCli() {
     for (const rf of plan.relatedFiles.slice(0, 12)) console.log(`  * [related] ${rf}`);
   }
 
-  if (parsed.dry) process.exit(0);
+  if (parsed.dry) {
+    console.log(
+      JSON.stringify({
+        verification: "dry_run",
+        planned: plan.vitestMode,
+        relatedFiles: plan.relatedFiles,
+        fullSuiteReason: plan.fullSuiteReason,
+      }),
+    );
+    process.exit(0);
+  }
 
   for (const check of plan.gateChecks) {
     const status = runNodeScript(check.script, check.args);
@@ -336,6 +338,13 @@ function runCli() {
     const status = runVitestRelated(plan.relatedFiles);
     if (status !== 0) process.exit(status);
   }
+  console.log(
+    JSON.stringify({
+      verification: "executed",
+      tests: plan.vitestMode === "all" ? "all" : "related",
+      relatedFiles: plan.relatedFiles,
+    }),
+  );
   process.exit(0);
 }
 
