@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { modelTransport, sseText } from "../http/openai-stream-fixture.js";
 import { createTurnProject } from "../http/turn-service-fixture.js";
+import { ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
+import { resolveWorkerPolicy, type WorkerToolResolutionOptions } from "../tools/tool-core.js";
 import { computeManifestTreeSha256, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
 import { DispatchPolicy } from "./session-policies.js";
 import {
@@ -527,7 +529,12 @@ describe("session-settlement bounded state-space model checking", () => {
       pass: valid,
       stale: valid,
     };
-    function settle(receipt: ReturnType<typeof synthesize>, attempt: number, budget: number) {
+    function settle(
+      receipt: ReturnType<typeof synthesize>,
+      attempt: number,
+      budget: number,
+      options: WorkerToolResolutionOptions = {},
+    ) {
       return resolveEmpiricalSettlementOutcome({
         store,
         topic,
@@ -535,7 +542,12 @@ describe("session-settlement bounded state-space model checking", () => {
         env: { DESK_VERIFICATION_RETRY_BUDGET: String(budget) },
         turn: { runId: "formal", ownerKind: "secretary", empiricalFollowUpAttempt: attempt },
         prepared: {
-          toolSpec: { plane: "data", topic, toolHandlers: {} },
+          toolSpec: {
+            plane: "data",
+            topic,
+            toolHandlers: {},
+            policy: resolveWorkerPolicy(ALL_TOOL_POLICY_VIEW, topic.capabilityPackIds, options),
+          },
           replayReceipts: [],
           internalState: { baselineManifest: null, workflowRunId: null },
         },
@@ -545,6 +557,24 @@ describe("session-settlement bounded state-space model checking", () => {
         hasAskRequest: false,
         toolExecutions: [],
       });
+    }
+
+    for (const options of [
+      { allowedPacks: [] },
+      { agentType: "reviewer" },
+      { sandboxMode: "readonly_shared" },
+    ] as const) {
+      for (const scripts of [evidence.none, evidence.fail]) {
+        const receipt = synthesize(scripts, tree, ["app.ts"]);
+        const result = settle(receipt, 0, 2, options);
+        expect(result.followUp.shouldFollowUp).toBe(false);
+        expect(result.retryBudget).toBe(0);
+        expect(result.finalReceipt).toMatchObject({
+          status: "done",
+          verificationStatus: scripts.length ? "failed" : "unverified",
+          treeVerified: false,
+        });
+      }
     }
 
     for (const [kind, scripts] of Object.entries(evidence)) {

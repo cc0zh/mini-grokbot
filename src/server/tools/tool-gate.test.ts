@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
-import { createTopicCapabilityRegistry } from "./tool-core.js";
+import { createTopicCapabilityRegistry, resolveWorkerPolicy } from "./tool-core.js";
 import { createToolGate, extractToolGateDenialCode, wrapToolsWithGate } from "./tool-gate.js";
 
 type GateableTool<TArgs = unknown> = {
@@ -35,6 +35,26 @@ function createMountedRegistry(topicId: string) {
 }
 
 describe("tool-gate & capabilities role/plane invariants", () => {
+  it("honors live revocation without expanding a turn's original grant on remount", () => {
+    let mounted: readonly (typeof CAPABILITY_PACK_IDS)[number][] = ["project_fs"];
+    const registry = createTopicCapabilityRegistry(() => mounted, POLICY_VIEW);
+    const gate = createToolGate({
+      ...resolveWorkerPolicy(POLICY_VIEW, mounted),
+      runId: "run",
+      threadId: "worker",
+      topicId: "topic",
+      capabilityRegistry: registry,
+    });
+    expect(gate.evaluate("read_project_file", "read", {}).allowed).toBe(true);
+    mounted = ["project_exec"];
+    for (const name of ["read_project_file", "run_project_script"]) {
+      expect(gate.evaluate(name, riskOf(name), {})).toMatchObject({
+        allowed: false,
+        code: "capability_not_mounted",
+      });
+    }
+  });
+
   it("reports denial codes for invalid role, topic, depth, scope and delegated writes", () => {
     function check(
       toolName: string,

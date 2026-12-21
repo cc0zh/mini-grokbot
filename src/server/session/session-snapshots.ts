@@ -15,6 +15,7 @@ import type {
   ForkPromoteStrategy,
   SnapshotStatus,
 } from "../../shared/workspace-protocol.js";
+import { isReadOnlyAgentType } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { DEFAULT_TREE_HASH_EXEC_TOOL_ID } from "../infra/exec-argv.js";
 import type {
@@ -148,10 +149,7 @@ export function isSnapshotPromotionReadonlyBlocked(
     const worker = store.getWorkerSession(curId);
     if (!worker) break;
     const isReusedWorkflowSlotOwner = step === 0 && worker.workflowRunId !== null;
-    if (
-      !isReusedWorkflowSlotOwner &&
-      (worker.agentType === "scout" || worker.agentType === "reviewer")
-    ) {
+    if (!isReusedWorkflowSlotOwner && isReadOnlyAgentType(worker.agentType)) {
       return true;
     }
     if (step > 0 && worker.activeSnapshotId) {

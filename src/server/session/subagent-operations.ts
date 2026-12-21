@@ -7,18 +7,24 @@ import type {
 import type { AttentionItemType } from "../../shared/attention-protocol.js";
 import type { RunOwnerKind, Topic, WorkerSession } from "../../shared/session-protocol.js";
 import type { WorkflowVerifyGatePredicate } from "../../shared/workflow-protocol.js";
-import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
+import {
+  isReadOnlyAgentType,
+  resolveSubagentRole,
+  TESTER_DEFAULT_WRITE_SCOPE,
+} from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../infra/exec-argv.js";
 import type { ScopedLiveHandles } from "../infra/live-handles.js";
 import { type DeskQueuedUpdate, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { createKeyedAsyncMutex } from "../infra/timers.js";
+import { ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import type {
   AwaitedSubagentStatus,
   SpawnSubagentInput,
   SpawnSubagentResult,
 } from "../tools/tool-core.js";
+import { resolveWorkerPolicy } from "../tools/tool-core.js";
 import {
   SnapshotMergePolicy,
   type SnapshotRecord,
@@ -66,7 +72,7 @@ type WorkflowRunLookupRecord = {
   };
 };
 
-type WorkflowRunLookup = {
+export type WorkflowRunLookup = {
   getById(runId: string): WorkflowRunLookupRecord | null;
   findByWorkerThreadId(threadId: string): WorkflowRunLookupRecord | null;
 };
@@ -109,57 +115,40 @@ const INHERITED_READS_OPEN =
   '<inherited-file-reads note="以上文件切片已在前序会话读取且当前哈希未变，可直接参考，编辑前或怀疑变更时再重读">';
 const INHERITED_READS_CLOSE = "</inherited-file-reads>";
 
-function isReadOnlyAgentType(agentType: AgentType | undefined): boolean {
-  return agentType === "scout" || agentType === "reviewer";
-}
-
-function resolveWorkflowNodeSandboxMode(
-  ctx: { readonly workflows?: WorkflowRunLookup | undefined },
-  workerId: string,
-  workflowRunId: string | null,
-  fallbackMode: SnapshotSandboxMode | undefined,
-): {
-  workflowRunId: string | null;
-  workflowNodeId: string | null;
-  sandboxMode: SnapshotSandboxMode | undefined;
-  writeScope: readonly string[] | null;
-  skills: readonly string[] | null;
-} {
+export function resolveWorkerContext(
+  store: SessionStore,
+  worker: WorkerSession,
+  topic: Topic,
+  snapshots?: SnapshotStore,
+  workflows?: WorkflowRunLookup,
+) {
+  const activeSnapshot = worker.activeSnapshotId
+    ? (snapshots?.getById(worker.activeSnapshotId) ?? null)
+    : null;
+  const workflowRunId = worker.workflowRunId ?? activeSnapshot?.workflowRunId ?? null;
   const run = workflowRunId
-    ? (ctx.workflows?.getById(workflowRunId) ?? null)
-    : (ctx.workflows?.findByWorkerThreadId(workerId) ?? null);
-  if (!run) {
-    return {
-      workflowRunId,
-      workflowNodeId: null,
-      sandboxMode: fallbackMode,
-      writeScope: null,
-      skills: null,
-    };
-  }
-  const runningNs = Object.values(run.nodeStates).find(
-    (ns) => ns.workerSessionId === workerId && ns.status === "running",
-  );
-  const wfNode = runningNs
-    ? run.blueprint.nodes.find((n) => n.nodeId === runningNs.nodeId)
-    : undefined;
-  const sandboxMode =
-    wfNode?.kind === "task" && wfNode.sandboxMode === "readonly_shared"
-      ? "readonly_shared"
-      : fallbackMode;
-  const writeScope =
-    wfNode?.kind === "task" && wfNode.writeScope && wfNode.writeScope.length > 0
-      ? wfNode.writeScope
-      : null;
-  const skills =
-    wfNode?.kind === "task" && wfNode.skills && wfNode.skills.length > 0 ? wfNode.skills : null;
-  return {
-    workflowRunId: run.id,
-    workflowNodeId: runningNs?.nodeId ?? null,
-    sandboxMode,
-    writeScope,
-    skills,
-  };
+    ? workflows?.getById(workflowRunId)
+    : workflows?.findByWorkerThreadId(worker.id);
+  const running =
+    run &&
+    Object.values(run.nodeStates).find(
+      (node) => node.workerSessionId === worker.id && node.status === "running",
+    );
+  const node = running && run?.blueprint.nodes.find((n) => n.nodeId === running.nodeId);
+  const task = node?.kind === "task" ? node : undefined;
+  const policy = resolveWorkerPolicy(ALL_TOOL_POLICY_VIEW, topic.capabilityPackIds, {
+    sessionKind: worker.sessionKind,
+    agentType: worker.agentType,
+    callerDepth: worker.depth,
+    allowedPacks: worker.allowedPacks,
+    workflowRunId: run?.id ?? workflowRunId,
+    sandboxMode:
+      task?.sandboxMode === "readonly_shared" ? "readonly_shared" : activeSnapshot?.sandboxMode,
+    writeScope: task?.writeScope?.length
+      ? task.writeScope
+      : store.sessions.getExecutionConfig(worker.id).writeScope,
+  });
+  return { policy, activeSnapshot, workflowSkills: task?.skills?.length ? task.skills : null };
 }
 
 function clampResearchReport(rawText: string, maxChars = SCOUT_REPORT_MAX_CHARS): string {
@@ -507,8 +496,6 @@ interface AwaitedSubagentOutcome {
 
 export const ScoutHandoff = Object.freeze({
   DESK_UPDATE_REPORT_MAX_CHARS,
-  isReadOnlyAgentType,
-  resolveWorkflowNodeSandboxMode,
   clampResearchReport,
   resolveCallbackAllowances: resolveCallbackDispatchAllowancesInTx,
   evaluateCallbackDispatch: evaluateControlCallbackDispatchInTx,
@@ -518,24 +505,12 @@ export const ScoutHandoff = Object.freeze({
 
 const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
 const AUTH_FORK_ERROR_CODES = new Set(["depth_limit_exceeded", "capability_pack_escalation"]);
-const READONLY_AGENT_SET = new Set<AgentType>(["scout", "reviewer"]);
 
 function failSpawn(
   code: Extract<SpawnSubagentResult, { accepted: false }>["code"],
   reason: string,
 ): SpawnSubagentResult {
   return { accepted: false, code, reason };
-}
-
-function resolveSubagentRole(input: SpawnSubagentInput): {
-  agentType: Exclude<WorkerSession["agentType"], "general">;
-  mode: "scout" | "subworker";
-} {
-  const rawType = input.agentType ?? (input.mode === "subworker" ? "worker" : "scout");
-  const agentType: Exclude<WorkerSession["agentType"], "general"> =
-    rawType === "general" ? "worker" : rawType;
-  const mode = input.mode ?? (READONLY_AGENT_SET.has(agentType) ? "scout" : "subworker");
-  return { agentType, mode };
 }
 
 function validateVerifyCommandInput(
@@ -615,7 +590,7 @@ export function createSubagentOperations(deps: {
   readonly emitUpdate: DeskEventBus["emitUpdate"];
   readonly snapshots?: SnapshotStore | undefined;
   readonly skillSessions?: SkillAssignmentTracker | undefined;
-  readonly workflows?: Pick<WorkflowRunLookup, "findByWorkerThreadId"> | undefined;
+  readonly workflows?: WorkflowRunLookup | undefined;
   isClosed?(): boolean;
   drainMailbox(targetThreadId?: string): void;
   runGuarded(label: string, fn: () => Promise<unknown>): void;
@@ -836,13 +811,14 @@ export function createSubagentOperations(deps: {
         ok: true;
         parent: WorkerSession;
         topic: Topic;
+        wait: boolean;
         allowedPacks: readonly CapabilityPackId[];
         agentType: Exclude<WorkerSession["agentType"], "general">;
         mode: "scout" | "subworker";
       }
     | { ok: false; result: SpawnSubagentResult } => {
-    const { agentType, mode } = resolveSubagentRole(input);
-    if (READONLY_AGENT_SET.has(agentType) && mode === "subworker") {
+    const { agentType, mode, wait } = resolveSubagentRole(input);
+    if (isReadOnlyAgentType(agentType) && mode === "subworker") {
       return {
         ok: false,
         result: failSpawn(
@@ -857,18 +833,9 @@ export function createSubagentOperations(deps: {
       if (!parent) return null;
       const topic = store.getTopic(parent.topicId);
       if (!topic) return null;
-      const parentSnap = parent.activeSnapshotId
-        ? (snapshots?.getById(parent.activeSnapshotId) ?? null)
-        : null;
-      const parentWorkflow =
-        parent.workflowRunId ??
-        parentSnap?.workflowRunId ??
-        workflows?.findByWorkerThreadId(parent.id)?.id ??
-        null;
       return {
         parent,
-        parentSnap,
-        parentWorkflow,
+        policy: resolveWorkerContext(store, parent, topic, snapshots, workflows).policy,
         topic,
         activeCount: countActiveChildrenInTx(store, topic.id, parent.id),
       };
@@ -877,8 +844,8 @@ export function createSubagentOperations(deps: {
     if (!loaded) {
       return { ok: false, result: failSpawn("parent_not_found", "Parent Co-Worker not found.") };
     }
-    const { parent, parentSnap, parentWorkflow, topic, activeCount } = loaded;
-    if (parentWorkflow !== null) {
+    const { parent, policy, topic, activeCount } = loaded;
+    if (policy.workflowRunId != null) {
       return {
         ok: false,
         result: failSpawn(
@@ -887,7 +854,7 @@ export function createSubagentOperations(deps: {
         ),
       };
     }
-    if (READONLY_AGENT_SET.has(parent.agentType)) {
+    if (isReadOnlyAgentType(parent.agentType)) {
       return {
         ok: false,
         result: failSpawn(
@@ -897,8 +864,8 @@ export function createSubagentOperations(deps: {
       };
     }
     if (
-      parentSnap?.sandboxMode === "readonly_shared" &&
-      (mode === "subworker" || !READONLY_AGENT_SET.has(agentType))
+      policy.sandboxMode === "readonly_shared" &&
+      (mode === "subworker" || !isReadOnlyAgentType(agentType))
     ) {
       return {
         ok: false,
@@ -929,7 +896,7 @@ export function createSubagentOperations(deps: {
     const capCheck = SnapshotMergePolicy.validateChildCapabilities({
       parentDepth: parent.depth,
       childDepth: parent.depth + 1,
-      parentPacks: parent.allowedPacks ?? topic.capabilityPackIds,
+      parentPacks: policy.allowedPacks,
       requestedPacks: input.packs ?? null,
     });
     if (!capCheck.ok) {
@@ -942,6 +909,7 @@ export function createSubagentOperations(deps: {
       parent,
       topic,
       allowedPacks: capCheck.allowedPacks,
+      wait,
       agentType,
       mode,
     };
@@ -1170,7 +1138,7 @@ export function createSubagentOperations(deps: {
     }
     if (
       parentSnap?.sandboxMode === "readonly_shared" ||
-      READONLY_AGENT_SET.has(liveParent.agentType)
+      isReadOnlyAgentType(liveParent.agentType)
     ) {
       dropChildSnapshot(childSnap.id);
       return buildSubagentNotice({
@@ -1421,8 +1389,7 @@ export function createSubagentOperations(deps: {
       snapshotId: provisioned.snapshotId,
       allowedPacks: checked.allowedPacks,
     };
-    const shouldWait = params.input.wait ?? READONLY_AGENT_SET.has(checked.agentType);
-    if (shouldWait) {
+    if (checked.wait) {
       return awaitSpawnedCompletion({
         parentId: checked.parent.id,
         childThreadId: provisioned.childThreadId,

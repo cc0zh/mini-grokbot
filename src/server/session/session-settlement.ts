@@ -817,6 +817,7 @@ function evaluateEmpiricalFollowUp(input: {
 
 function computeCompletionRetryBudget(input: {
   readonly emitParentNoticeOnDelegatedEnd: boolean;
+  readonly canRunProjectExec: boolean;
   readonly isHumanTurn: boolean;
   readonly isTopLevelSession: boolean;
   readonly isWorkflowNode: boolean;
@@ -840,7 +841,11 @@ function computeCompletionRetryBudget(input: {
     input.receiptStatus === "done" &&
     Boolean(input.unverified?.trim()) &&
     hasExecutableOrConfigChanges(input.changedFiles);
-  if (isDelegatedTopLevel && (isVerificationFailure || hasResidualUnverified)) {
+  if (
+    input.canRunProjectExec &&
+    isDelegatedTopLevel &&
+    (isVerificationFailure || hasResidualUnverified)
+  ) {
     const limit =
       input.maxVerificationRetries === undefined
         ? Math.max(0, input.maxRetries)
@@ -1097,23 +1102,6 @@ export function prepareFailureEmpiricalEvidence(params: {
   };
 }
 
-function isWorkerProjectExecAllowed(
-  topic: Topic,
-  worker: WorkerSession,
-  toolSpec: TurnToolBindingSpec,
-): boolean {
-  if (!topic.workspacePath || !topic.capabilityPackIds.includes("project_exec")) {
-    return false;
-  }
-  if (worker.allowedPacks !== null && !worker.allowedPacks.includes("project_exec")) {
-    return false;
-  }
-  if (toolSpec.plane === "data" && toolSpec.sandboxMode === "readonly_shared") {
-    return false;
-  }
-  return worker.agentType !== "scout" && worker.agentType !== "reviewer";
-}
-
 function reverifyReceiptAgainstHostTreeReadOnly(
   prepared: Pick<SettlementPreparedRef, "toolSpec">,
   topic: Topic,
@@ -1175,6 +1163,11 @@ export function resolveEmpiricalSettlementOutcome<
     }
   }
 
+  const canRunProjectExec = Boolean(
+    topic.workspacePath &&
+      prepared.toolSpec.plane === "data" &&
+      prepared.toolSpec.policy.canRunProjectExec,
+  );
   const hasActiveChildSubagents =
     capabilities.enforceEmpiricalVerification && worker.depth < 2
       ? store.transaction(
@@ -1192,7 +1185,7 @@ export function resolveEmpiricalSettlementOutcome<
     isTopLevelSession: worker.depth < 2,
     isWorkflowNode: Boolean(prepared.internalState.workflowRunId),
     hasActiveChildSubagents,
-    canRunProjectExec: isWorkerProjectExecAllowed(topic, worker, prepared.toolSpec),
+    canRunProjectExec,
     hasAskRequest: params.hasAskRequest,
     receiptStatus: finalReceipt.status,
     verificationStatus: finalReceipt.verificationStatus,
@@ -1208,6 +1201,7 @@ export function resolveEmpiricalSettlementOutcome<
   }
 
   if (
+    canRunProjectExec &&
     shouldForceVerificationFailureError({
       hasAskRequest: params.hasAskRequest,
       verificationStatus: finalReceipt.verificationStatus,
@@ -1247,6 +1241,7 @@ export function resolveEmpiricalSettlementOutcome<
       anomalies: prevAnomalies,
     });
     retryBudget = computeCompletionRetryBudget({
+      canRunProjectExec,
       emitParentNoticeOnDelegatedEnd: capabilities.emitParentNoticeOnDelegatedEnd,
       isHumanTurn: turn.ownerKind === "human",
       isTopLevelSession: worker.depth < 2,

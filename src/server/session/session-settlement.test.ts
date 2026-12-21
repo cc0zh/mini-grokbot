@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, it } from "vitest";
+import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import { deskActions } from "../../shared/http.js";
 import type { WorkerSession } from "../../shared/session-protocol.js";
 import {
@@ -43,11 +44,13 @@ type ModelTurn = Parameters<ModelReply>[0];
 
 async function dispatchChange({
   files,
+  capabilityPackIds,
   worker,
   retry,
   settled = (session) => session.workerState === "done",
 }: {
   files: Record<string, string>;
+  capabilityPackIds?: CapabilityPackId[];
   worker: ModelReply;
   retry?: (input: {
     workerId: string;
@@ -91,6 +94,7 @@ async function dispatchChange({
   });
   const fx = await createTurnProject(llmFetch, {
     files,
+    capabilityPackIds,
     topicTitle: "最终工作树验证",
     env: { DESK_VERIFICATION_RETRY_BUDGET: "2" },
   });
@@ -185,6 +189,25 @@ it.concurrent.for(["auto-verify", "verify-before-edit"])(
     expect(change.updates).toHaveLength(1);
   },
 );
+
+it.concurrent("keeps a file-only worker's change unverified without asking for an unavailable command", async () => {
+  const { receipt, last, workerTurns } = await dispatchChange({
+    files: calculatorFiles("broken"),
+    capabilityPackIds: ["project_fs"],
+    worker({ body, results }) {
+      expect(body.tools?.map((tool) => tool.function?.name)).not.toContain("run_project_script");
+      return fixDouble(results.length);
+    },
+  });
+  expect(workerTurns).toBe(1);
+  expect(receipt).toMatchObject({
+    status: "done",
+    changedFiles: ["calc.mjs"],
+    verificationStatus: "unverified",
+    treeVerified: false,
+  });
+  expect(last).toContain('retryBudget="0"');
+});
 
 it.concurrent("settles prose edits without requesting an extra verification turn", async () => {
   const { receipt, workerTurns } = await dispatchChange({

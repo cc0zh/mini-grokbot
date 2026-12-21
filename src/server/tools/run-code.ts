@@ -23,6 +23,7 @@ import {
   type PtcChildResult,
   type PtcHostPort,
   type ToolContext,
+  type WorkerPolicy,
 } from "./tool-core.js";
 import { type ToolGate, wrapToolsWithGate } from "./tool-gate.js";
 
@@ -1213,10 +1214,10 @@ export const runCodeTool: DefinedTool<typeof runCodeSchema> = Object.freeze({
   ...baseRunCodeTool,
   bindForWorker(
     allTools: readonly DefinedTool[],
-    allowedIds: ReadonlySet<string>,
+    policy: WorkerPolicy,
     context: ToolContext,
   ): AgentTool {
-    const catalog = ptcCatalog(allTools, allowedIds);
+    const catalog = ptcCatalog(allTools, policy.toolIds);
     const { descriptor } = baseRunCodeTool;
     return {
       name: descriptor.id,

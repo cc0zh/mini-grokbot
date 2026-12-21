@@ -1,8 +1,31 @@
-import { agentTypeSchema, type CapabilityPackId } from "../../shared/agent-primitives.js";
+import {
+  type AgentType,
+  agentTypeSchema,
+  type CapabilityPackId,
+} from "../../shared/agent-primitives.js";
 
 export const AGENT_TYPE_IDS = agentTypeSchema.options;
 export const MAX_ACTIVE_COWORKERS = 5;
 export const MAX_CALLER_DEPTH = 2;
+
+export function isReadOnlyAgentType(agentType: AgentType | undefined) {
+  return agentType === "scout" || agentType === "reviewer";
+}
+
+export function resolveSubagentRole(input: {
+  agentType?: AgentType | undefined;
+  mode?: "scout" | "subworker" | undefined;
+  wait?: boolean | undefined;
+}) {
+  const raw = input.agentType ?? (input.mode === "subworker" ? "worker" : "scout");
+  const agentType = raw === "general" ? "worker" : raw;
+  const readOnly = isReadOnlyAgentType(agentType);
+  return {
+    agentType,
+    mode: input.mode ?? (readOnly ? "scout" : "subworker"),
+    wait: input.wait ?? readOnly,
+  } as const;
+}
 
 export const TESTER_DEFAULT_WRITE_SCOPE = Object.freeze([
   "**/*.test.*",

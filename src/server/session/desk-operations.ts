@@ -37,7 +37,7 @@ import type {
 } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
-import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
+import { isReadOnlyAgentType, MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import { decodeText, type SQLOutputValue, stmt } from "../infra/sql-primitives.js";
@@ -69,7 +69,11 @@ import type {
   SessionEnvironment,
   TopicSummaryView,
 } from "./session-types.js";
-import { ScoutHandoff } from "./subagent-operations.js";
+import {
+  resolveWorkerContext,
+  ScoutHandoff,
+  type WorkflowRunLookup,
+} from "./subagent-operations.js";
 import { enqueueParentNotice } from "./worker-lifecycle.js";
 
 type TopicWorkflowSummaryItem = NonNullable<TopicSummaryView["workflows"]>[number];
@@ -724,7 +728,7 @@ function resolveSubagentMode(
   if (configuredMode === "scout" || configuredMode === "subworker") {
     return configuredMode;
   }
-  if (child.agentType === "scout" || child.agentType === "reviewer") return "scout";
+  if (isReadOnlyAgentType(child.agentType)) return "scout";
   if (!stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'snapshots'").get())
     return "scout";
   if (child.activeSnapshotId) {
@@ -1188,10 +1192,7 @@ function getSessionSnapshotOp(
         threadId: sub.id,
         name: sub.name,
         agentType: sub.agentType,
-        mode:
-          sub.agentType === "scout" || sub.agentType === "reviewer"
-            ? ("scout" as const)
-            : ("subworker" as const),
+        mode: isReadOnlyAgentType(sub.agentType) ? ("scout" as const) : ("subworker" as const),
         status: sub.workerState,
         snapshotId: sub.activeSnapshotId,
         summary: sub.lastReceipt?.summary ?? lastAssistant?.text.slice(0, 200) ?? "",
@@ -1287,6 +1288,7 @@ function buildWorkerData(
   topic: Topic,
   memory?: MemoryStore,
   snapshots?: SnapshotStore,
+  workflows?: WorkflowRunLookup,
 ): RawWorkerContextData {
   const taskMeta = store.tasks.get(worker.id);
   const history = store.sessions
@@ -1309,6 +1311,7 @@ function buildWorkerData(
     : [];
   return {
     kind: "worker",
+    policy: resolveWorkerContext(store, worker, topic, snapshots, workflows).policy,
     threadId: worker.id,
     name: worker.name,
     sessionKind: worker.sessionKind,
@@ -1335,6 +1338,7 @@ function resolveCurrentSessionContext(params: {
   situation: DeskSituationSnapshot;
   memory?: MemoryStore | undefined;
   snapshots?: SnapshotStore | undefined;
+  workflows?: WorkflowRunLookup | undefined;
 }): { current: RawSessionContextData; focusTopicId: string | null } | null {
   const {
     store,
@@ -1369,7 +1373,7 @@ function resolveCurrentSessionContext(params: {
   if (!topic) return null;
   return {
     focusTopicId: worker.topicId,
-    current: buildWorkerData(store, worker, topic, memory, snapshots),
+    current: buildWorkerData(store, worker, topic, memory, snapshots, params.workflows),
   };
 }
 
@@ -1381,6 +1385,7 @@ function collectSessionContextData(
     includePeers?: boolean;
     memory?: MemoryStore | undefined;
     snapshots?: SnapshotStore | undefined;
+    workflows?: WorkflowRunLookup | undefined;
   },
 ): CollectedSessionContextData | null {
   return store.transaction(() => {
@@ -1435,6 +1440,7 @@ function collectSessionContextData(
       situation,
       memory: options?.memory,
       snapshots: options?.snapshots,
+      workflows: options?.workflows,
     });
     if (!resolved) return null;
     const { current, focusTopicId } = resolved;
@@ -1492,7 +1498,16 @@ function collectSessionContextData(
       if (worker.id === current.threadId) {
         addPeer(current);
       } else {
-        addPeer(buildWorkerData(store, worker, topic, options?.memory));
+        addPeer(
+          buildWorkerData(
+            store,
+            worker,
+            topic,
+            options?.memory,
+            options?.snapshots,
+            options?.workflows,
+          ),
+        );
       }
     }
 
@@ -1875,7 +1890,7 @@ export function createDeskOperations(deps: {
   readonly env: SessionEnvironment;
   readonly defaultWorkspacesDir: string | null;
   readonly memory?: MemoryStore | undefined;
-  readonly workflows?: WorkflowSummaryReader | undefined;
+  readonly workflows?: (WorkflowSummaryReader & WorkflowRunLookup) | undefined;
   readonly schedules?: { list(): DeskSnapshot["schedules"] } | undefined;
   readonly snapshots?: SnapshotStore | undefined;
   readonly skillSessions?: SkillAssignmentTracker | undefined;
@@ -1940,6 +1955,7 @@ export function createDeskOperations(deps: {
         ...(input.includePeers !== undefined ? { includePeers: input.includePeers } : {}),
         memory,
         snapshots,
+        workflows,
       }),
     listTopicsSummary: () => listTopicsSummary(store, workflows),
     buildSituationSnapshot: () => buildSituationSnapshot(store, workflows),

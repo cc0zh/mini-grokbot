@@ -39,6 +39,7 @@ import type {
   ForkPromoteStrategy,
   RewindCheckpointMode,
 } from "../../shared/workspace-protocol.js";
+import { isReadOnlyAgentType } from "../infra/agent-catalog.js";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { isScriptExecTool } from "../infra/exec-argv.js";
@@ -52,11 +53,7 @@ import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { TraceStore } from "../infra/trace-store.js";
-import {
-  type CowReadonlyMount,
-  diffManifests,
-  type WorkspaceManifestEntry,
-} from "../infra/workspace-manifest.js";
+import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type {
   NormalizedDispatchWorkerInput,
@@ -119,13 +116,14 @@ import type {
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
   SessionEnvironment,
-  TurnToolBindingSpec,
   TurnToolBindingTurnMeta,
 } from "./session-types.js";
 import {
   createSubagentOperations,
+  resolveWorkerContext,
   ScoutHandoff,
   type ScoutHandoffTopicAllowance,
+  type WorkflowRunLookup,
 } from "./subagent-operations.js";
 import {
   admitHumanMessage,
@@ -587,33 +585,8 @@ function withFencedTurn<T, R>(
   return fenced.committed ? fenced.value : onStale;
 }
 
-type SessionWorkflowLookupRun = {
-  readonly id: string;
-  readonly nodeStates: Readonly<
-    Record<
-      string,
-      {
-        readonly nodeId: string;
-        readonly workerSessionId: string | null;
-        readonly status: string;
-      }
-    >
-  >;
-  readonly blueprint: {
-    readonly nodes: ReadonlyArray<{
-      readonly nodeId: string;
-      readonly kind: string;
-      readonly sandboxMode?: SnapshotSandboxMode | undefined;
-      readonly writeScope?: readonly string[] | undefined;
-      readonly skills?: readonly string[] | undefined;
-    }>;
-  };
-};
-
-type SessionWorkflowStoreView = {
+type SessionWorkflowStoreView = WorkflowRunLookup & {
   listSummariesByTopic(topicId: string, limit?: number): readonly WorkflowRunSummary[];
-  getById(runId: string): SessionWorkflowLookupRun | null;
-  findByWorkerThreadId(threadId: string): SessionWorkflowLookupRun | null;
   isUpstreamThread(params: {
     readonly runId: string;
     readonly topicId: string;
@@ -812,37 +785,6 @@ function resolveTopLevelHumanAskFields(
   if (worker.depth >= 2 || workflowRunId) return {};
   const humanAskEscalation = extractHumanAskEscalationFromEvidence(effectiveAsk);
   return humanAskEscalation ? { humanAskEscalation } : {};
-}
-
-function buildDataTurnToolSpec(
-  topic: Topic,
-  worker: WorkerSession,
-  executionRootDir: string | null,
-  readonlyMounts: readonly CowReadonlyMount[] | undefined,
-  sandboxMode: SnapshotSandboxMode | undefined,
-  workflowRunId: string | null,
-  workflowNodeId: string | null,
-  writeScope: readonly string[] | null,
-  dataTools: { toolHandlers: TypedToolHandlerMap; hooks: DataTurnRuntimeHooks },
-  activatedGlobalSkillDirs?: Set<string>,
-): TurnToolBindingSpec {
-  return {
-    plane: "data",
-    sessionKind: worker.sessionKind,
-    agentType: worker.agentType,
-    workflowRunId,
-    workflowNodeId,
-    ...(writeScope ? { writeScope } : {}),
-    topic,
-    toolHandlers: dataTools.toolHandlers,
-    executionRootDir,
-    ...(readonlyMounts ? { readonlyMounts } : {}),
-    ...(sandboxMode !== undefined ? { sandboxMode } : {}),
-    callerDepth: worker.depth,
-    ...(worker.allowedPacks !== null ? { allowedPacks: worker.allowedPacks } : {}),
-    ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
-    ...dataTools.hooks,
-  };
 }
 
 type SessionRoleFactoryOptions = {
@@ -1650,19 +1592,17 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
             if (!worker) throw new Error("worker_not_found");
             const topic = store.getTopic(worker.topicId);
             if (!topic) throw new Error("topic_not_found");
-            const activeSnapshot = worker.activeSnapshotId
-              ? (snapshots?.getById(worker.activeSnapshotId) ?? null)
-              : null;
+            const { activeSnapshot, policy, workflowSkills } = resolveWorkerContext(
+              store,
+              worker,
+              topic,
+              snapshots,
+              workflows,
+            );
             const snapshotExec = snapshots
               ? snapshots.resolveExecutionDir(activeSnapshot, topic.workspacePath)
               : { executionRootDir: topic.workspacePath };
-            const workflowContext = ScoutHandoff.resolveWorkflowNodeSandboxMode(
-              { workflows },
-              worker.id,
-              worker.workflowRunId ?? activeSnapshot?.workflowRunId ?? null,
-              snapshotExec.sandboxMode,
-            );
-            const execCfg = store.sessions.getExecutionConfig(worker.id);
+
             const taskMeta = store.tasks.get(worker.id);
             let clearedCompletedTodos = false;
             if (sessionKind === "coworker" && TodoPolicy.isTodoListAllDone(taskMeta?.todos)) {
@@ -1703,13 +1643,10 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               worker,
               topic,
               activeSnapshot,
-              workflowRunId: workflowContext.workflowRunId,
-              workflowNodeId: worker.workflowNodeId ?? workflowContext.workflowNodeId,
-              writeScope: workflowContext.writeScope ?? execCfg.writeScope ?? null,
-              workflowSkills: workflowContext.skills,
+              policy,
+              workflowSkills,
               executionRootDir: snapshotExec.executionRootDir,
               readonlyMounts: snapshotExec.readonlyMounts,
-              sandboxMode: workflowContext.sandboxMode,
               parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
               history,
               replayReceipts,
@@ -1746,7 +1683,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
             baselineManifest,
             observedScripts,
             dispatchedWorkers: [],
-            workflowRunId: loaded.workflowRunId,
+            workflowRunId: loaded.policy.workflowRunId ?? null,
             askRequest: null,
           };
           if (turn.ownerKind === "human") {
@@ -1769,7 +1706,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               topic: loaded.topic,
               parentThreadId: loaded.parentThreadId,
               executionRootDir: loaded.executionRootDir,
-              sandboxMode: loaded.sandboxMode,
+              sandboxMode: loaded.policy.sandboxMode,
             },
             dataSkills.skillCatalog,
             dataSkills.activatedGlobalSkillDirs,
@@ -1801,18 +1738,18 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               inputText: turn.inputText,
               ...dataSkills.promptFields,
             },
-            toolSpec: buildDataTurnToolSpec(
-              loaded.topic,
-              loaded.worker,
-              loaded.executionRootDir,
-              loaded.readonlyMounts,
-              loaded.sandboxMode,
-              loaded.workflowRunId,
-              loaded.workflowNodeId,
-              loaded.writeScope,
-              dataTools,
-              dataSkills.activatedGlobalSkillDirs,
-            ),
+            toolSpec: {
+              plane: "data",
+              topic: loaded.topic,
+              policy: loaded.policy,
+              executionRootDir: loaded.executionRootDir,
+              ...(loaded.readonlyMounts ? { readonlyMounts: loaded.readonlyMounts } : {}),
+              ...(dataSkills.activatedGlobalSkillDirs
+                ? { activatedGlobalSkillDirs: dataSkills.activatedGlobalSkillDirs }
+                : {}),
+              toolHandlers: dataTools.toolHandlers,
+              ...dataTools.hooks,
+            },
             prepareFailureEvidence: ({ toolExecutions, evidence }) =>
               prepareFailureEmpiricalEvidence({
                 store,
@@ -1857,7 +1794,11 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               defaultNotice,
               nowIso,
             }) => {
-              if (translated.inSessionFollowUp || loaded.worker.depth >= 2 || loaded.workflowRunId)
+              if (
+                translated.inSessionFollowUp ||
+                loaded.worker.depth >= 2 ||
+                loaded.policy.workflowRunId
+              )
                 return null;
               const resolved = resolveTurnParentNotice({
                 store,
@@ -1877,7 +1818,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
               if (
                 resolved &&
                 resolved.update.kind === "worker_done" &&
-                ScoutHandoff.isReadOnlyAgentType(loaded.worker.agentType)
+                isReadOnlyAgentType(loaded.worker.agentType)
               ) {
                 const report = ScoutHandoff.clampResearchReport(
                   translated.replyText,

@@ -32,7 +32,7 @@ import type {
 import { ptcStoreKeysBlock } from "../tools/run-code.js";
 import {
   bindSecretaryTools,
-  bindWorkerToolsForTopic,
+  bindWorkerTools,
   type DefinedTool,
   type TopicCapabilityRegistry,
 } from "../tools/tool-core.js";
@@ -96,19 +96,7 @@ function project(data: RawSessionContextData, input: TelemetryInput, modelId: st
     : WORKER_SYSTEM_PROMPT;
   const tools = dispatcher
     ? bindSecretaryTools(input.tools)
-    : bindWorkerToolsForTopic(
-        input.tools,
-        data.topic.id,
-        registry,
-        {},
-        {
-          sessionKind: data.sessionKind,
-          agentType: data.agentType,
-          callerDepth: data.worker.depth,
-          allowedPacks: data.worker.allowedPacks,
-          workflowRunId: data.worker.workflowRunId,
-        },
-      );
+    : bindWorkerTools(input.tools, data.policy);
   const system = createInitialSystemMessage(systemPrompt, tools.map(toToolDeclaration));
   if (!system) throw new Error("Missing system prompt");
   const vision = {
@@ -154,7 +142,7 @@ function project(data: RawSessionContextData, input: TelemetryInput, modelId: st
     const control = dispatcher
       ? descriptor?.controlPlaneGroup === "control"
       : descriptor?.capabilityPack === undefined;
-    const pack = registry.requiredPackForTool(tool.name);
+    const pack = descriptor?.capabilityPack;
     (control ? systemTools : capabilityTools).push({
       id: tool.name,
       label: `${descriptor?.label ?? tool.name} (${tool.name})`,

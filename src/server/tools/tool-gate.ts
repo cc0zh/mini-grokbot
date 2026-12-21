@@ -1,16 +1,14 @@
 import { createHash } from "node:crypto";
-import type {
-  AgentType,
-  CapabilityPackId,
-  SnapshotSandboxMode,
-} from "../../shared/agent-primitives.js";
+import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import type { SessionKind } from "../../shared/session-protocol.js";
-import { MAX_CALLER_DEPTH, TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
+import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { SnapshotMergePolicy } from "../workspace/snapshots.js";
-import type {
-  ToolDescriptor,
-  ToolPolicyRegistryView,
-  TopicCapabilityRegistry,
+import {
+  type ToolDescriptor,
+  type ToolPolicyRegistryView,
+  type TopicCapabilityRegistry,
+  toolRestriction,
+  type WorkerToolResolutionOptions,
 } from "./tool-core.js";
 
 type ToolRisk = ToolDescriptor["risk"];
@@ -95,18 +93,13 @@ export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode |
   return Object.hasOwn(DENIAL_FORMATTERS, rec.code) ? (rec.code as ToolGateDenialCode) : null;
 }
 
-type SharedToolPolicyOptions = {
+type SharedToolPolicyOptions = WorkerToolResolutionOptions & {
+  toolIds?: ReadonlySet<string>;
   trustLevel?: TrustLevel | undefined;
-  agentType?: AgentType | undefined;
-  workflowRunId?: string | null | undefined;
-  writeScope?: readonly string[] | null | undefined;
   actorTopicId?: string | null | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
   policyView?: ToolPolicyRegistryView | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
-  sandboxMode?: SnapshotSandboxMode | undefined;
-  callerDepth?: number | undefined;
-  allowedPacks?: readonly CapabilityPackId[] | null | undefined;
   onDecisionLog?: ((jsonLine: string) => void) | undefined;
 };
 
@@ -124,54 +117,6 @@ function extractTopicIdFromArgs(args: unknown): string | undefined {
 
 function asArgsRecord(args: unknown): Record<string, unknown> | null {
   return args && typeof args === "object" ? (args as Record<string, unknown>) : null;
-}
-
-function evaluateAgentTypeAndWorkflowPolicy(
-  meta: ToolDescriptor | undefined,
-  args: unknown,
-  agentType: AgentType | undefined,
-  workflowRunId: string | null | undefined,
-  writeScope: readonly string[] | null | undefined,
-): PolicyDecision {
-  if (workflowRunId && meta?.forbidInWorkflowNode === true) {
-    return {
-      allowed: false,
-      code: "workflow_nested_spawn_forbidden",
-      detail: `workflowRunId=${workflowRunId}`,
-    };
-  }
-  const effectiveAgentType: AgentType = agentType ?? "general";
-  if (meta?.allowedAgentTypes && !meta.allowedAgentTypes.includes(effectiveAgentType)) {
-    return {
-      allowed: false,
-      code: "agent_type_tool_forbidden",
-      detail: `agentType=${effectiveAgentType}`,
-    };
-  }
-  if (meta?.fileAccess === "write") {
-    const requiresDefaultTesterScope = Boolean(
-      meta.writeScopeGatedForAgentTypes?.includes(effectiveAgentType),
-    );
-    const effectiveScope =
-      writeScope && writeScope.length > 0
-        ? writeScope
-        : requiresDefaultTesterScope
-          ? TESTER_DEFAULT_WRITE_SCOPE
-          : null;
-    if (effectiveScope !== null) {
-      const rec = asArgsRecord(args);
-      const pathField = meta.detailField ?? "path";
-      const rawTarget = rec?.[pathField];
-      if (!SnapshotMergePolicy.matchesWriteScope(rawTarget, effectiveScope)) {
-        return {
-          allowed: false,
-          code: "write_scope_forbidden",
-          detail: `path=${String(rawTarget ?? "")}, scope=[${effectiveScope.join(", ")}]`,
-        };
-      }
-    }
-  }
-  return { allowed: true };
 }
 
 function evaluateDelegatedTrustPolicy(
@@ -221,42 +166,27 @@ function evaluateWorkerToolPolicy(
       return { allowed: false, code: "scope_forbidden", detail: `target ${rec.topicId}` };
     }
   }
-  if (!capabilityRegistry) {
-    if (
-      allowedPacks != null &&
-      meta?.capabilityPack &&
-      !allowedPacks.includes(meta.capabilityPack)
-    ) {
+  if (capabilityRegistry) {
+    if (!actorTopicId)
+      return { allowed: false, code: "cross_topic_denied", detail: "missing actor topicId" };
+    const target = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
+    if (target !== undefined && target !== actorTopicId) {
       return {
         allowed: false,
-        code: "capability_not_mounted",
-        detail: meta.capabilityPack,
+        code: "cross_topic_denied",
+        detail: `actor=${actorTopicId}, target=${target}`,
       };
     }
-    return { allowed: true };
   }
-  if (!actorTopicId) {
-    return { allowed: false, code: "cross_topic_denied", detail: "missing actor topicId" };
-  }
-  const explicitTarget = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
-  if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
-    return {
-      allowed: false,
-      code: "cross_topic_denied",
-      detail: `actor=${actorTopicId}, target=${explicitTarget}`,
-    };
-  }
-  const requiredPack = capabilityRegistry.requiredPackForTool(toolName);
-  if (requiredPack) {
-    const access = capabilityRegistry.assertAccess({
-      actorTopicId,
-      targetTopicId: explicitTarget ?? actorTopicId,
-      requiredPack,
-      allowedPacks,
-    });
-    if (!access.allowed) {
-      return { allowed: false, code: access.code, detail: requiredPack };
-    }
+  const pack = capabilityRegistry?.policyView.get(toolName)?.capabilityPack ?? meta?.capabilityPack;
+  if (
+    pack &&
+    ((allowedPacks != null && !allowedPacks.includes(pack)) ||
+      (capabilityRegistry &&
+        actorTopicId &&
+        !capabilityRegistry.resolveTopicPacks(actorTopicId).includes(pack)))
+  ) {
+    return { allowed: false, code: "capability_not_mounted", detail: pack };
   }
   return { allowed: true };
 }
@@ -287,43 +217,25 @@ function evaluateRoleToolPolicy(
           input.allowedPacks,
         );
   if (!baseDecision.allowed) return baseDecision;
-  if (input.sessionKind !== "secretary") {
-    if (meta?.coworkerOnly === true && input.sessionKind !== "coworker") {
+  const restriction = toolRestriction(input, policyView, input.toolName, input.risk);
+  if (restriction) return { allowed: false, ...restriction };
+  if (input.toolIds && !input.toolIds.has(input.toolName)) {
+    return { allowed: false, code: "capability_not_mounted" };
+  }
+  if (input.sessionKind !== "secretary" && meta?.fileAccess === "write") {
+    const scope = input.writeScope?.length
+      ? input.writeScope
+      : meta.writeScopeGatedForAgentTypes?.includes(input.agentType ?? "general")
+        ? TESTER_DEFAULT_WRITE_SCOPE
+        : null;
+    const target = asArgsRecord(input.args)?.[meta.detailField ?? "path"];
+    if (scope && !SnapshotMergePolicy.matchesWriteScope(target, scope)) {
       return {
         allowed: false,
-        code: "coworker_only_tool_forbidden",
-        detail: `sessionKind=${input.sessionKind}`,
+        code: "write_scope_forbidden",
+        detail: `path=${String(target ?? "")}, scope=[${scope.join(", ")}]`,
       };
     }
-    const roleDecision = evaluateAgentTypeAndWorkflowPolicy(
-      meta,
-      input.args,
-      input.agentType,
-      input.workflowRunId,
-      input.writeScope,
-    );
-    if (!roleDecision.allowed) return roleDecision;
-  }
-  if (input.callerDepth !== undefined) {
-    const depthOk = policyView
-      ? policyView.isAllowedAtDepth(input.toolName, input.callerDepth)
-      : Number.isInteger(input.callerDepth) &&
-        input.callerDepth >= 0 &&
-        input.callerDepth <= MAX_CALLER_DEPTH;
-    if (!depthOk) {
-      return {
-        allowed: false,
-        code: "caller_depth_forbidden",
-        detail: `depth=${input.callerDepth}`,
-      };
-    }
-  }
-  if (input.sandboxMode === "readonly_shared" && (meta?.risk ?? input.risk) === "write") {
-    return {
-      allowed: false,
-      code: "readonly_sandbox_write_forbidden",
-      detail: "readonly_shared",
-    };
   }
   if (input.trustLevel === "delegated") {
     return evaluateDelegatedTrustPolicy(input.sessionKind, meta, input.args, actorTopicId);
@@ -398,7 +310,6 @@ export function createToolGate(
   context: SharedToolPolicyOptions & {
     runId: string;
     threadId: string;
-    sessionKind?: SessionKind | undefined;
     topicId?: string | undefined;
     maxDelegatedMutations?: number | undefined;
     maxIdenticalErrorStreak?: number | undefined;
@@ -472,21 +383,14 @@ export function createToolGate(
 
       const meta = policyView?.get(toolName);
       const policyDecision = evaluateRoleToolPolicy({
+        ...context,
         sessionKind,
         toolName,
         args,
         risk,
-        agentType: context.agentType,
-        workflowRunId: context.workflowRunId,
-        writeScope: context.writeScope,
         trustLevel,
         actorTopicId,
-        capabilityRegistry: context.capabilityRegistry,
         policyView,
-        resolveTargetTopicId: context.resolveTargetTopicId,
-        sandboxMode: context.sandboxMode,
-        callerDepth: context.callerDepth,
-        allowedPacks: context.allowedPacks,
       });
       if (!policyDecision.allowed) {
         return deny(toolName, risk, policyDecision.code, idempotencyKey, policyDecision.detail);

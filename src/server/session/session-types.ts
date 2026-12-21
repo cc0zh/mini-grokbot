@@ -1,10 +1,6 @@
 import type { Api, ProviderId } from "@earendil-works/pi-ai";
 import type { z } from "zod";
-import type {
-  AgentType,
-  CapabilityPackId,
-  SnapshotSandboxMode,
-} from "../../shared/agent-primitives.js";
+import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
 import type {
   approvalDispatchPayloadSchema,
   needDecisionPayloadSchema,
@@ -34,7 +30,7 @@ import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionDistillResult,
 } from "../memory/memory-compaction.js";
-import type { TypedToolHandlerMap } from "../tools/tool-core.js";
+import type { TypedToolHandlerMap, WorkerPolicy } from "../tools/tool-core.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
@@ -366,18 +362,11 @@ export type TurnToolBindingSpec =
     }
   | ({
       plane: "data";
-      sessionKind?: "coworker" | "subagent";
-      agentType?: AgentType;
-      workflowRunId?: string | null;
-      workflowNodeId?: string | null;
-      writeScope?: readonly string[];
+      policy: WorkerPolicy;
       topic: Topic;
       toolHandlers: TypedToolHandlerMap;
       executionRootDir?: string | null;
       readonlyMounts?: readonly CowReadonlyMount[];
-      sandboxMode?: SnapshotSandboxMode;
-      callerDepth?: number;
-      allowedPacks?: readonly CapabilityPackId[] | null;
       activatedGlobalSkillDirs?: Set<string>;
     } & DataTurnRuntimeHooks);
 
@@ -490,6 +479,7 @@ export interface RawWorkerContextData {
   agentType: AgentType;
   topic: Topic;
   worker: WorkerSession;
+  policy: WorkerPolicy;
   history: readonly Message[];
   hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   memoryIndex: readonly MemorySummaryItem[];

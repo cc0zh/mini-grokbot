@@ -3,11 +3,10 @@ import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
-import {
-  type AgentType,
-  CAPABILITY_PACK_IDS,
-  type CapabilityPackId,
-  type SnapshotSandboxMode,
+import type {
+  AgentType,
+  CapabilityPackId,
+  SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
 import type { approvalDispatchPayloadSchema } from "../../shared/attention-protocol.js";
 import type { ScheduleKind } from "../../shared/schedule-protocol.js";
@@ -22,7 +21,7 @@ import type {
 } from "../../shared/session-protocol.js";
 import type { ActivateSkillInput } from "../../shared/skill-protocol.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
-import { CAPABILITY_PACK_CATALOG, MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
+import { MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
 import type { AttachmentCasStore } from "../infra/attachment-cas.js";
 import {
   TOOL_OUTPUT_MAX_BYTES,
@@ -249,7 +248,6 @@ export interface ToolPolicyRegistryView {
   readonly secretaryToolSet: ReadonlySet<string>;
   readonly workerToolIds: readonly string[];
   readonly workerToolSet: ReadonlySet<string>;
-  readonly workerBuiltInToolIds: readonly string[];
   readonly get: (toolName: string) => ToolDescriptor | undefined;
   readonly isAllowedAtDepth: (toolName: string, depth: number) => boolean;
 }
@@ -262,7 +260,6 @@ function createToolPolicyRegistryView(
   const secretaryControlToolIds: string[] = [];
   const secretaryToolIds: string[] = [];
   const workerToolIds: string[] = [];
-  const workerBuiltInToolIds: string[] = [];
 
   for (const raw of descriptors) {
     const entry = Object.freeze({ ...raw });
@@ -274,7 +271,6 @@ function createToolPolicyRegistryView(
     if (entry.capabilityPack !== undefined || entry.workerBuiltIn === true) {
       workerToolIds.push(entry.id);
     }
-    if (entry.workerBuiltIn === true) workerBuiltInToolIds.push(entry.id);
   }
 
   return Object.freeze({
@@ -286,7 +282,6 @@ function createToolPolicyRegistryView(
     secretaryToolSet: new Set(secretaryToolIds),
     workerToolIds: Object.freeze(workerToolIds),
     workerToolSet: new Set(workerToolIds),
-    workerBuiltInToolIds: Object.freeze(workerBuiltInToolIds),
     get: (toolName: string) => byId.get(toolName),
     isAllowedAtDepth: (toolName: string, depth: number) => {
       if (!Number.isInteger(depth) || depth < 0 || depth > MAX_CALLER_DEPTH) return false;
@@ -300,6 +295,7 @@ function createToolPolicyRegistryView(
 const EMPTY_TOOL_POLICY_VIEW = createToolPolicyRegistryView([]);
 
 export interface WorkerToolResolutionOptions {
+  readonly writeScope?: readonly string[] | null | undefined;
   readonly sessionKind?: SessionKind | undefined;
   readonly sandboxMode?: SnapshotSandboxMode | undefined;
   readonly callerDepth?: number | undefined;
@@ -308,143 +304,78 @@ export interface WorkerToolResolutionOptions {
   readonly workflowRunId?: string | null | undefined;
 }
 
-type CapabilityPackEntry = {
-  readonly id: CapabilityPackId;
-  readonly description: string;
-  readonly tools: readonly string[];
-  readonly topicScoped: true;
-};
-
-export interface TopicCapabilityRegistry {
-  readonly policyView: ToolPolicyRegistryView;
-  listPacks(): readonly {
-    readonly id: CapabilityPackId;
-    readonly description: string;
-    readonly tools: readonly string[];
-    readonly topicScoped: true;
-  }[];
-  getPack(packId: CapabilityPackId): {
-    readonly id: CapabilityPackId;
-    readonly description: string;
-    readonly tools: readonly string[];
-    readonly topicScoped: true;
-  };
-  requiredPackForTool(toolName: string): CapabilityPackId | undefined;
-  resolveTopicPacks(topicId: string): readonly CapabilityPackId[];
-  resolveAllowedWorkerTools(
-    topicId: string,
-    options?: WorkerToolResolutionOptions,
-  ): readonly string[];
-  assertAccess(input: {
-    actorTopicId: string;
-    targetTopicId: string;
-    requiredPack: CapabilityPackId;
-    allowedPacks?: readonly CapabilityPackId[] | null | undefined;
-  }): { allowed: true } | { allowed: false; code: "cross_topic_denied" | "capability_not_mounted" };
-}
-
-function isToolPermittedByOptions(
-  policyView: ToolPolicyRegistryView,
-  entry: ToolDescriptor,
-  opt?: WorkerToolResolutionOptions,
-): boolean {
-  if (entry.coworkerOnly && opt?.sessionKind !== undefined && opt.sessionKind !== "coworker") {
-    return false;
+// Both discovery and execution apply these static constraints. Execution also
+// checks live mounts, the target, write paths, trust, and mutation budgets.
+export function toolRestriction(
+  options: WorkerToolResolutionOptions,
+  view: ToolPolicyRegistryView | undefined,
+  name: string,
+  risk?: ToolDescriptor["risk"],
+) {
+  const meta = view?.get(name);
+  const { sessionKind = "coworker", agentType = "general", workflowRunId, callerDepth } = options;
+  if (sessionKind !== "secretary") {
+    if (meta?.coworkerOnly && sessionKind !== "coworker")
+      return {
+        code: "coworker_only_tool_forbidden",
+        detail: `sessionKind=${sessionKind}`,
+      } as const;
+    if (workflowRunId && meta?.forbidInWorkflowNode)
+      return {
+        code: "workflow_nested_spawn_forbidden",
+        detail: `workflowRunId=${workflowRunId}`,
+      } as const;
+    if (meta?.allowedAgentTypes && !meta.allowedAgentTypes.includes(agentType))
+      return { code: "agent_type_tool_forbidden", detail: `agentType=${agentType}` } as const;
   }
-  if (opt?.callerDepth !== undefined && !policyView.isAllowedAtDepth(entry.id, opt.callerDepth)) {
-    return false;
-  }
-  if (opt?.sandboxMode === "readonly_shared" && entry.risk === "write") return false;
-  if (opt?.workflowRunId && entry.forbidInWorkflowNode) return false;
   if (
-    opt?.agentType &&
-    entry.allowedAgentTypes &&
-    !entry.allowedAgentTypes.includes(opt.agentType)
-  ) {
-    return false;
-  }
-  return true;
+    callerDepth !== undefined &&
+    !(view
+      ? view.isAllowedAtDepth(name, callerDepth)
+      : Number.isInteger(callerDepth) && callerDepth >= 0 && callerDepth <= MAX_CALLER_DEPTH)
+  )
+    return { code: "caller_depth_forbidden", detail: `depth=${callerDepth}` } as const;
+  if (options.sandboxMode === "readonly_shared" && (meta?.risk ?? risk) === "write")
+    return { code: "readonly_sandbox_write_forbidden", detail: "readonly_shared" } as const;
+  return null;
 }
+
+export function resolveWorkerPolicy(
+  view: ToolPolicyRegistryView,
+  mounted: readonly CapabilityPackId[],
+  options: WorkerToolResolutionOptions = {},
+) {
+  const allowedPacks = mounted.filter(
+    (pack) => options.allowedPacks == null || options.allowedPacks.includes(pack),
+  );
+  const tools = view.descriptors.filter(
+    (meta) =>
+      view.workerToolSet.has(meta.id) &&
+      (!meta.capabilityPack || allowedPacks.includes(meta.capabilityPack)) &&
+      !toolRestriction(options, view, meta.id),
+  );
+  return {
+    ...options,
+    allowedPacks,
+    toolIds: new Set(tools.map((tool) => tool.id)) as ReadonlySet<string>,
+    canRunProjectExec: tools.some((tool) => tool.scriptExecution),
+  } as const;
+}
+export type WorkerPolicy = ReturnType<typeof resolveWorkerPolicy>;
 
 export function createTopicCapabilityRegistry(
   getTopicPackIds: (topicId: string) => readonly CapabilityPackId[],
   policyView: ToolPolicyRegistryView = EMPTY_TOOL_POLICY_VIEW,
-): TopicCapabilityRegistry {
-  const packs = Object.freeze(
-    Object.fromEntries(
-      CAPABILITY_PACK_IDS.map((packId) => {
-        const meta = CAPABILITY_PACK_CATALOG[packId];
-        const tools = Object.freeze(
-          policyView.descriptors
-            .filter((entry) => entry.capabilityPack === packId)
-            .map((entry) => entry.id),
-        );
-        return [
-          packId,
-          Object.freeze({
-            id: meta.id,
-            description: meta.description,
-            tools,
-            topicScoped: true as const,
-          }),
-        ];
-      }),
-    ) as Record<CapabilityPackId, CapabilityPackEntry>,
-  );
-
-  const toolPackMap = new Map<string, CapabilityPackId>();
-  for (const entry of policyView.descriptors) {
-    if (entry.capabilityPack !== undefined) {
-      toolPackMap.set(entry.id, entry.capabilityPack);
-    }
-  }
-
+) {
   return {
     policyView,
-    listPacks: () => Object.values(packs),
-    getPack: (packId) => packs[packId],
-    requiredPackForTool: (toolName) => toolPackMap.get(toolName),
-    resolveTopicPacks: (topicId) => getTopicPackIds(topicId),
-    resolveAllowedWorkerTools(topicId, options) {
-      const mounted = getTopicPackIds(topicId);
-      const allowedSet =
-        options?.allowedPacks != null ? new Set<CapabilityPackId>(options.allowedPacks) : null;
-      const effectivePacks = allowedSet ? mounted.filter((p) => allowedSet.has(p)) : mounted;
-      const tools: string[] = [];
-      const tryAdd = (toolId: string) => {
-        const entry = policyView.get(toolId);
-        if (
-          entry &&
-          !tools.includes(toolId) &&
-          isToolPermittedByOptions(policyView, entry, options)
-        ) {
-          tools.push(toolId);
-        }
-      };
-      for (const packId of effectivePacks) {
-        const pack = packs[packId];
-        if (pack) {
-          for (const toolId of pack.tools) tryAdd(toolId);
-        }
-      }
-      for (const builtInId of policyView.workerBuiltInToolIds) tryAdd(builtInId);
-      return tools;
-    },
-    assertAccess({ actorTopicId, targetTopicId, requiredPack, allowedPacks }) {
-      if (!actorTopicId || !targetTopicId || actorTopicId !== targetTopicId) {
-        return { allowed: false, code: "cross_topic_denied" };
-      }
-      const mounted = getTopicPackIds(actorTopicId);
-      if (!mounted.includes(requiredPack)) {
-        return { allowed: false, code: "capability_not_mounted" };
-      }
-      if (allowedPacks != null && !allowedPacks.includes(requiredPack)) {
-        return { allowed: false, code: "capability_not_mounted" };
-      }
-      return { allowed: true };
+    resolveTopicPacks: getTopicPackIds,
+    resolveAllowedWorkerTools(topicId: string, options?: WorkerToolResolutionOptions) {
+      return [...resolveWorkerPolicy(policyView, getTopicPackIds(topicId), options).toolIds];
     },
   };
 }
+export type TopicCapabilityRegistry = ReturnType<typeof createTopicCapabilityRegistry>;
 
 const utf8ByteLength = (text: string): number => Buffer.byteLength(text, "utf8");
 
@@ -676,11 +607,7 @@ export interface DefinedTool<TSchema extends z.ZodType = z.ZodType> {
   readonly parameters: AgentTool["parameters"];
   readonly prepareArguments?: ((args: unknown) => unknown) | undefined;
   readonly bindForWorker?:
-    | ((
-        allTools: readonly DefinedTool[],
-        allowedIds: ReadonlySet<string>,
-        context: ToolContext,
-      ) => AgentTool)
+    | ((allTools: readonly DefinedTool[], policy: WorkerPolicy, context: ToolContext) => AgentTool)
     | undefined;
   execute(
     context: ToolContext,
@@ -877,19 +804,30 @@ export function bindWorkerToolsForTopic(
   context: ToolContext,
   options?: WorkerToolResolutionOptions,
 ): AgentTool[] {
-  const byId = new Map(tools.map((t) => [t.descriptor.id, t]));
-  const allowed = [...registry.resolveAllowedWorkerTools(topicId, options)]
-    .filter((id) => byId.has(id))
-    .sort((a, b) => a.localeCompare(b));
-  const allowedSet = new Set(allowed);
-  return allowed.map((id) => {
-    const tool = byId.get(id);
-    if (!tool) throw new Error(`Unknown tool binding requested: ${id}`);
-    if (tool.descriptor.controlPlaneGroup === "control") {
-      throw new Error(`Data-plane role (coworker) cannot bind secretary control tool: ${id}`);
-    }
-    return tool.bindForWorker
-      ? tool.bindForWorker(tools, allowedSet, context)
-      : instantiateTool(tool, context);
-  });
+  const policy = resolveWorkerPolicy(
+    registry.policyView,
+    registry.resolveTopicPacks(topicId),
+    options,
+  );
+  return bindWorkerTools(tools, policy, context);
+}
+
+export function bindWorkerTools(
+  tools: readonly DefinedTool[],
+  policy: WorkerPolicy,
+  context: ToolContext = {},
+): AgentTool[] {
+  return tools
+    .filter((tool) => policy.toolIds.has(tool.descriptor.id))
+    .sort((a, b) => a.descriptor.id.localeCompare(b.descriptor.id))
+    .map((tool) => {
+      if (tool.descriptor.controlPlaneGroup === "control") {
+        throw new Error(
+          `Data-plane role (coworker) cannot bind secretary control tool: ${tool.descriptor.id}`,
+        );
+      }
+      return tool.bindForWorker
+        ? tool.bindForWorker(tools, policy, context)
+        : instantiateTool(tool, context);
+    });
 }

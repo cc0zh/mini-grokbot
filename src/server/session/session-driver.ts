@@ -53,12 +53,11 @@ import {
 import { createPtcDispatcher, type PtcEvents, ptcStoreKeysBlock } from "../tools/run-code.js";
 import {
   bindSecretaryTools,
-  bindWorkerToolsForTopic,
+  bindWorkerTools,
   type DefinedTool,
   type ToolContext,
   type ToolPolicyRegistryView,
   type TopicCapabilityRegistry,
-  type WorkerToolResolutionOptions,
 } from "../tools/tool-core.js";
 import {
   createToolGate,
@@ -1052,7 +1051,7 @@ function resolveMagpieHeadersForRequest(
   const isSubagentLike =
     request.promptSpec.plane === "data" &&
     (request.promptSpec.sessionKind === "subagent" ||
-      Boolean(request.toolSpec.plane === "data" && request.toolSpec.workflowRunId));
+      Boolean(request.toolSpec.plane === "data" && request.toolSpec.policy.workflowRunId));
   return {
     "X-Magpie-Session": sessionPrefix,
     ...(isSubagentLike ? { "X-Magpie-Subagent": request.runId } : {}),
@@ -1115,25 +1114,16 @@ function bindGatedTurnTools(params: {
     toolSpec.executionRootDir && toolSpec.executionRootDir.length > 0
       ? toolSpec.executionRootDir
       : toolSpec.topic.workspacePath;
-  const toolOptions: WorkerToolResolutionOptions = {
-    ...(toolSpec.sessionKind !== undefined ? { sessionKind: toolSpec.sessionKind } : {}),
-    ...(toolSpec.sandboxMode !== undefined ? { sandboxMode: toolSpec.sandboxMode } : {}),
-    ...(toolSpec.callerDepth !== undefined ? { callerDepth: toolSpec.callerDepth } : {}),
-    ...(toolSpec.allowedPacks !== undefined ? { allowedPacks: toolSpec.allowedPacks } : {}),
-    agentType: toolSpec.agentType,
-    ...(toolSpec.workflowRunId !== undefined ? { workflowRunId: toolSpec.workflowRunId } : {}),
-  };
+
   const gate = createToolGate({
     runId: request.runId,
     threadId: request.threadId,
     trustLevel: request.trustLevel,
-    sessionKind: toolSpec.sessionKind,
-    ...(toolSpec.writeScope !== undefined ? { writeScope: toolSpec.writeScope } : {}),
+    ...toolSpec.policy,
     topicId: toolSpec.topic.id,
     capabilityRegistry,
     resolveTargetTopicId: toolSpec.resolveTargetTopicId,
     onDecisionLog: (line) => console.log(line),
-    ...toolOptions,
   });
   const stale = { ok: false, code: "stale_epoch" };
   const isTurnStale = () =>
@@ -1201,13 +1191,7 @@ function bindGatedTurnTools(params: {
     ...(toolSpec.onExecStart && { onExecStart: toolSpec.onExecStart.bind(toolSpec) }),
     ...(toolSpec.onExecEnd && { onExecEnd: toolSpec.onExecEnd.bind(toolSpec) }),
   };
-  const bound = bindWorkerToolsForTopic(
-    definedTools,
-    toolSpec.topic.id,
-    capabilityRegistry,
-    dataContext,
-    toolOptions,
-  );
+  const bound = bindWorkerTools(definedTools, toolSpec.policy, dataContext);
   const tools = wrapToolsWithGate(bound, gate, riskOf);
   ptc.bind(tools);
   return { tools, gate, ptcEvents: ptc.events };
@@ -1410,19 +1394,7 @@ export function createAgentTurnDriver({
       const tools =
         data.kind === "dispatcher"
           ? bindSecretaryTools(definedTools)
-          : bindWorkerToolsForTopic(
-              definedTools,
-              data.topic.id,
-              capabilityRegistry,
-              {},
-              {
-                sessionKind: data.sessionKind,
-                agentType: data.agentType,
-                callerDepth: data.worker.depth,
-                allowedPacks: data.worker.allowedPacks,
-                workflowRunId: data.worker.workflowRunId,
-              },
-            );
+          : bindWorkerTools(definedTools, data.policy);
       const system = data.kind === "dispatcher" ? secretarySystemPrompt : WORKER_SYSTEM_PROMPT;
       return compaction.manual(
         compactionFrame(

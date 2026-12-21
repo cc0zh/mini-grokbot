@@ -7,6 +7,7 @@ import {
   workingStateToolSchema,
 } from "../../shared/session-protocol.js";
 import { activateSkillInputSchema } from "../../shared/skill-protocol.js";
+import { isReadOnlyAgentType, resolveSubagentRole } from "../infra/agent-catalog.js";
 import {
   canonicalizeExecArgv,
   type ExecArgvErrorCode,
@@ -334,14 +335,10 @@ const spawnSubagentTool = defineTool({
   }),
   select: ({ toolHandlers }) => toolHandlers?.spawn_subagent,
   async execute(fn, parsed) {
-    const rawAgentType = parsed.agentType ?? (parsed.mode === "subworker" ? "worker" : "scout");
-    const isReadOnlyRole = rawAgentType === "scout" || rawAgentType === "reviewer";
-    const resolvedAgentType = rawAgentType === "general" ? "worker" : rawAgentType;
-    const resolvedMode = parsed.mode ?? (isReadOnlyRole ? "scout" : "subworker");
-    const resolvedWait = parsed.wait ?? isReadOnlyRole;
+    const role = resolveSubagentRole(parsed);
 
     if (parsed.verifyCommand !== undefined) {
-      if (resolvedMode === "scout" || isReadOnlyRole) {
+      if (role.mode === "scout" || isReadOnlyAgentType(role.agentType)) {
         return formatJsonToolResult({
           accepted: false,
           code: "invalid_command",
@@ -359,14 +356,12 @@ const spawnSubagentTool = defineTool({
     }
 
     const input: SpawnSubagentInput = {
-      mode: resolvedMode,
-      agentType: resolvedAgentType,
+      ...role,
       brief: parsed.brief,
       prompt: parsed.prompt,
       ...(parsed.packs !== undefined ? { packs: parsed.packs } : {}),
       ...(parsed.verifyCommand !== undefined ? { verifyCommand: parsed.verifyCommand } : {}),
       ...(parsed.writeScope !== undefined ? { writeScope: parsed.writeScope } : {}),
-      wait: resolvedWait,
     };
     return formatJsonToolResult(
       fn ? ((await fn(input)) as SpawnSubagentResult) : UNAVAILABLE_ACCEPTED,
