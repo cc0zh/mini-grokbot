@@ -201,6 +201,106 @@ it.for(["queued", "waiting", "secondMount", "closed", "rolledBack"])(
   },
 );
 
+it("does not broadcast workflow_updated when a workflow transition or cancellation transaction rolls back", async () => {
+  const fx = await project(() => sseText("ok"));
+  const { store, workflows, snapshots, env, desk, events, topicId, wait } = fx;
+  let resolveFirstSpawn!: (workerId: string) => void;
+  const firstSpawned = new Promise<string>((resolve) => {
+    resolveFirstSpawn = resolve;
+  });
+  let spawnedFirst = false;
+  const mounted = createWorkflowRunner({
+    store,
+    workflows,
+    snapshots,
+    env,
+    liveHandles: new LiveHandleRegistry(),
+    emitUpdate: events.emitUpdate,
+    isClosed: desk.isClosed,
+    drainMailbox: desk.drainMailbox,
+    runGuarded: desk.runGuarded,
+    spawnDelegatedTurn: async (workerId) => {
+      if (!spawnedFirst) {
+        spawnedFirst = true;
+        resolveFirstSpawn(workerId);
+      }
+    },
+  });
+
+  const dispatched1 = mounted.dispatch({
+    topicId,
+    blueprint: linear(task("step", "scout")),
+  });
+  expect(dispatched1.status).toBe(200);
+  if (dispatched1.status !== 200) return;
+  const run1Id = dispatched1.data.workflowRun.id;
+
+  const workerId = await firstSpawned;
+  expect(workflows.getById(run1Id)?.nodeStates.step?.workerSessionId).toBe(workerId);
+  await nextImmediate();
+
+  let workflowUpdatedCount = 0;
+  const unsub = events.subscribe(({ event, data }) => {
+    if (event === "desk.updated" && data.reason === "workflow_updated") {
+      workflowUpdatedCount += 1;
+    }
+  });
+  try {
+    // 1. Transition transaction rollback inside advanceRun must leave DB unchanged and emit 0 workflow_updated events
+    store.executor.db.exec(`
+      CREATE TEMP TRIGGER fail_wf_transition_update
+      BEFORE UPDATE ON workflow_runs
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_workflow_transition_rollback');
+      END;
+    `);
+    await expect(mounted.handleWorkerTurnSettled(workerId, "completed")).rejects.toThrow(
+      "injected_workflow_transition_rollback",
+    );
+    expect(workflows.getById(run1Id)?.status).toBe("running");
+    expect(workflows.getById(run1Id)?.nodeStates.step?.status).toBe("running");
+    expect(workflowUpdatedCount).toBe(0);
+
+    // Positive control: once the trigger is removed, committing the transition persists and broadcasts workflow_updated
+    store.executor.db.exec("DROP TRIGGER fail_wf_transition_update;");
+    await mounted.handleWorkerTurnSettled(workerId, "completed");
+    expect(workflows.getById(run1Id)?.status).toBe("completed");
+    expect(workflows.getById(run1Id)?.nodeStates.step?.status).toBe("passed");
+    expect(workflowUpdatedCount).toBeGreaterThan(0);
+
+    // 2. Outer transaction rollback around cancel must not commit or broadcast workflow_updated
+    const dispatched2 = mounted.dispatch({
+      topicId,
+      blueprint: linear(task("step2", "scout")),
+    });
+    expect(dispatched2.status).toBe(200);
+    if (dispatched2.status !== 200) return;
+    const run2Id = dispatched2.data.workflowRun.id;
+    await wait(() => Boolean(workflows.getById(run2Id)?.nodeStates.step2?.workerSessionId));
+    await nextImmediate();
+
+    workflowUpdatedCount = 0;
+    expect(() =>
+      store.transaction(() => {
+        expect(mounted.cancel({ workflowRunId: run2Id }).status).toBe(200);
+        throw new Error("abort_cancel_workflow_tx");
+      }),
+    ).toThrow("abort_cancel_workflow_tx");
+    expect(workflows.getById(run2Id)?.status).toBe("running");
+    expect(workflows.getById(run2Id)?.stoppedByUser).toBe(false);
+    expect(workflowUpdatedCount).toBe(0);
+
+    // Positive control: committed cancel persists and broadcasts workflow_updated
+    expect(mounted.cancel({ workflowRunId: run2Id }).status).toBe(200);
+    expect(workflows.getById(run2Id)?.status).toBe("cancelled");
+    expect(workflows.getById(run2Id)?.stoppedByUser).toBe(true);
+    expect(workflowUpdatedCount).toBe(1);
+  } finally {
+    unsub();
+    mounted.close();
+  }
+});
+
 it.concurrent("seeds parallel branches from a scout, limits receipt access and promotes only the chosen branch", async () => {
   const requests: Array<{ user: string; system: string; tools: string }> = [];
   const inspected: unknown[] = [];

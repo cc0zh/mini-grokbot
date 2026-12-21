@@ -655,10 +655,12 @@ export function createWorkflowRunner(options: {
       });
     });
     if (created) {
-      emitUpdate("attention_updated", {
-        topicId: run.topicId,
-        attentionItemId: created.id,
-      });
+      store.afterCommit(() =>
+        emitUpdate("attention_updated", {
+          topicId: run.topicId,
+          attentionItemId: created.id,
+        }),
+      );
     }
   };
 
@@ -682,7 +684,7 @@ export function createWorkflowRunner(options: {
       summary,
       candidateBranchKeys: [snap.branchKey],
     });
-    emitUpdate("workflow_updated", { topicId: run.topicId });
+    store.afterCommit(() => emitUpdate("workflow_updated", { topicId: run.topicId }));
     deliverBoundaryNotice(wfStore, run.id, "waiting_human", summary);
   };
 
@@ -727,7 +729,7 @@ export function createWorkflowRunner(options: {
     if (status !== "failed") {
       dropRunSnapshots(run, new Set(detail?.winningSnapshotId ? [detail.winningSnapshotId] : []));
     }
-    emitUpdate("workflow_updated", { topicId: run.topicId });
+    store.afterCommit(() => emitUpdate("workflow_updated", { topicId: run.topicId }));
     if (status === "completed") {
       deliverBoundaryNotice(wfStore, run.id, "completed", summarizeCompletedReport(wfStore, run));
     } else if (status === "failed") {
@@ -790,7 +792,7 @@ export function createWorkflowRunner(options: {
         });
       });
       dropRunSnapshots(run);
-      emitUpdate("workflow_updated", { topicId: run.topicId });
+      store.afterCommit(() => emitUpdate("workflow_updated", { topicId: run.topicId }));
       return [];
     }
     if (decision.decision === "suspend_human_compare") {
@@ -808,7 +810,7 @@ export function createWorkflowRunner(options: {
         joinNodeId: joinNode.nodeId,
         candidateBranchKeys: decision.candidateBranchKeys,
       });
-      emitUpdate("workflow_updated", { topicId: run.topicId });
+      store.afterCommit(() => emitUpdate("workflow_updated", { topicId: run.topicId }));
       deliverBoundaryNotice(wfStore, run.id, "waiting_human", decision.reason);
       return [];
     }
@@ -836,7 +838,7 @@ export function createWorkflowRunner(options: {
         });
       });
       dropRunSnapshots(run, new Set(decision.winningSnapshotIds));
-      emitUpdate("workflow_updated", { topicId: run.topicId });
+      store.afterCommit(() => emitUpdate("workflow_updated", { topicId: run.topicId }));
       deliverBoundaryNotice(
         wfStore,
         run.id,
@@ -1682,8 +1684,10 @@ export function createWorkflowRunner(options: {
         }
         return wfStore.getSummaryById(run.id) as WorkflowRunSummary;
       });
-      emitUpdate("attention_updated", { topicId: run.topicId });
-      emitUpdate("workflow_updated", { topicId: run.topicId });
+      store.afterCommit(() => {
+        emitUpdate("attention_updated", { topicId: run.topicId });
+        emitUpdate("workflow_updated", { topicId: run.topicId });
+      });
       deliverBoundaryNotice(
         wfStore,
         run.id,

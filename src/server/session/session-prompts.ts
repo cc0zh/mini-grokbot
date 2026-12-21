@@ -509,7 +509,7 @@ export function hydrateUserMessageContent(
   text: string,
   vision?: VisionHydrationOptions,
 ): (TextContent | ImageContent)[] {
-  if (!vision || !text.includes("[attachment:")) {
+  if (!vision || !ImagePolicy.hasAttachmentTagHint(text)) {
     return [{ type: "text", text }];
   }
   const seen = new Set<string>();

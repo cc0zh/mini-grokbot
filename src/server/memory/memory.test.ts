@@ -890,4 +890,144 @@ describe("MemoryStore deep module: DDL, FTS5 retrieval, liveness, mirrors, role 
     expect(rolledBackEvents).toBe(0);
     expect(readFileSync(path.join(wsA, ".desk", "memory", "RULES.md"), "utf8")).toBe(beforeMirror);
   });
+
+  it("invalidates frozen memory and prompt prefix caches only after commit and never on rollback", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const store = createStoreFixture(db);
+      const memory = getMemoryStore(store);
+      store.ensureSecretarySession();
+
+      const topicA = store.createTopic({
+        title: "Cache Topic A",
+        capabilityPackIds: ["topic_memory"],
+        autoDispatch: true,
+      });
+      const topicB = store.createTopic({
+        title: "Cache Topic B",
+        capabilityPackIds: ["topic_memory"],
+        autoDispatch: true,
+      });
+      const workerA = store.createWorkerSession({ topicId: topicA.id, name: "Worker A" });
+      const workerB = store.createWorkerSession({ topicId: topicB.id, name: "Worker B" });
+
+      const seedFrozenCaches = (threadId: string, topicId: string, label: string) => {
+        const epoch = store.mailbox.getThreadEpoch(threadId);
+        store.sessions.setFrozenL1Memory(threadId, {
+          items: [
+            {
+              id: `mem_${label}`,
+              scope: "topic",
+              topicId,
+              kind: "experience",
+              summary: `frozen-${label}`,
+              source: "owner",
+              status: "active",
+              updatedAt: "2026-12-22T00:00:00.000Z",
+            },
+          ],
+          l2RemainingCount: 0,
+          byteLength: 32,
+          frozenAt: "2026-12-22T00:00:00.000Z",
+        });
+        store.sessions.freezePrefix(threadId, epoch, `frozen-prefix-${label}`);
+        expect(store.sessions.getFrozenL1Memory(threadId)?.items[0]?.summary).toBe(
+          `frozen-${label}`,
+        );
+        expect(store.sessions.frozenPrefix(threadId)).toBe(`frozen-prefix-${label}`);
+      };
+
+      seedFrozenCaches(workerA.id, topicA.id, "A1");
+      seedFrozenCaches(workerB.id, topicB.id, "B1");
+
+      // (b) Rollback must neither clear caches prematurely inside the tx nor after rollback
+      const beforeRollbackCreate: {
+        l1: ReturnType<typeof store.sessions.getFrozenL1Memory>;
+        prefix: string | undefined;
+      } = { l1: null, prefix: undefined };
+      expect(() =>
+        store.transaction(() => {
+          const created = memory.createOwner({
+            scope: "topic",
+            topicId: topicA.id,
+            kind: "rule",
+            summary: "回滚规则不得提前清空缓存",
+            detail: "事务未提交时冻结记忆与提示词前缀必须保持原样。",
+          });
+          expect(created.ok).toBe(true);
+          beforeRollbackCreate.l1 = store.sessions.getFrozenL1Memory(workerA.id);
+          beforeRollbackCreate.prefix = store.sessions.frozenPrefix(workerA.id);
+          throw new Error("rollback_memory_invalidation");
+        }),
+      ).toThrow("rollback_memory_invalidation");
+      expect(beforeRollbackCreate.l1?.items[0]?.summary).toBe("frozen-A1");
+      expect(beforeRollbackCreate.prefix).toBe("frozen-prefix-A1");
+      expect(store.sessions.getFrozenL1Memory(workerA.id)?.items[0]?.summary).toBe("frozen-A1");
+      expect(store.sessions.frozenPrefix(workerA.id)).toBe("frozen-prefix-A1");
+      expect(store.sessions.getFrozenL1Memory(workerB.id)?.items[0]?.summary).toBe("frozen-B1");
+      expect(store.sessions.frozenPrefix(workerB.id)).toBe("frozen-prefix-B1");
+
+      // (a) Committed topic memory mutation clears target topic caches while sparing other topics
+      const committedTopicRule = store.transaction(() =>
+        memory.createOwner({
+          scope: "topic",
+          topicId: topicA.id,
+          kind: "rule",
+          summary: "提交后的主题规则应失效对应线程缓存",
+          detail: "提交成功后清除 frozenL1Memory 与 frozenPromptPrefix。",
+        }),
+      );
+      expect(committedTopicRule.ok).toBe(true);
+      expect(store.sessions.getFrozenL1Memory(workerA.id)).toBeNull();
+      expect(store.sessions.frozenPrefix(workerA.id)).toBeUndefined();
+      expect(store.sessions.getFrozenL1Memory(workerB.id)?.items[0]?.summary).toBe("frozen-B1");
+      expect(store.sessions.frozenPrefix(workerB.id)).toBe("frozen-prefix-B1");
+
+      // Delete commit also clears caches, whereas rolled-back delete preserves them
+      seedFrozenCaches(workerA.id, topicA.id, "A2");
+      if (committedTopicRule.ok) {
+        const beforeRollbackDelete: {
+          l1: ReturnType<typeof store.sessions.getFrozenL1Memory>;
+          prefix: string | undefined;
+        } = { l1: null, prefix: undefined };
+        expect(() =>
+          store.transaction(() => {
+            expect(memory.deleteOwner(committedTopicRule.item.id).ok).toBe(true);
+            beforeRollbackDelete.l1 = store.sessions.getFrozenL1Memory(workerA.id);
+            beforeRollbackDelete.prefix = store.sessions.frozenPrefix(workerA.id);
+            throw new Error("rollback_delete_invalidation");
+          }),
+        ).toThrow("rollback_delete_invalidation");
+        expect(beforeRollbackDelete.l1?.items[0]?.summary).toBe("frozen-A2");
+        expect(beforeRollbackDelete.prefix).toBe("frozen-prefix-A2");
+        expect(store.sessions.getFrozenL1Memory(workerA.id)?.items[0]?.summary).toBe("frozen-A2");
+        expect(store.sessions.frozenPrefix(workerA.id)).toBe("frozen-prefix-A2");
+
+        store.transaction(() => {
+          expect(memory.deleteOwner(committedTopicRule.item.id).ok).toBe(true);
+        });
+        expect(store.sessions.getFrozenL1Memory(workerA.id)).toBeNull();
+        expect(store.sessions.frozenPrefix(workerA.id)).toBeUndefined();
+      }
+
+      // Global memory commit invalidates caches across all topics
+      seedFrozenCaches(workerA.id, topicA.id, "A3");
+      store.transaction(() => {
+        expect(
+          memory.createOwner({
+            scope: "global",
+            kind: "rule",
+            summary: "全局记忆提交应失效所有线程缓存",
+            detail: "跨主题线程的冻结缓存统一失效。",
+          }).ok,
+        ).toBe(true);
+      });
+      expect(store.sessions.getFrozenL1Memory(workerA.id)).toBeNull();
+      expect(store.sessions.frozenPrefix(workerA.id)).toBeUndefined();
+      expect(store.sessions.getFrozenL1Memory(workerB.id)).toBeNull();
+      expect(store.sessions.frozenPrefix(workerB.id)).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
 });

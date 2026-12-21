@@ -310,6 +310,54 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     ).toBe(true);
   });
 
+  it("hydrates four uppercase [ATTACHMENT: ...] tags into four images without dropping references", () => {
+    const entries = [
+      { sha: "a".repeat(64), bytes: new Uint8Array([137, 80, 78, 71, 1]) },
+      { sha: "b".repeat(64), bytes: new Uint8Array([137, 80, 78, 71, 2]) },
+      { sha: "c".repeat(64), bytes: new Uint8Array([137, 80, 78, 71, 3]) },
+      { sha: "d".repeat(64), bytes: new Uint8Array([137, 80, 78, 71, 4]) },
+    ] as const;
+    const bySha = new Map<string, { readonly mimeType: "image/png"; readonly bytes: Uint8Array }>(
+      entries.map((entry) => [entry.sha, { mimeType: "image/png", bytes: entry.bytes }]),
+    );
+    const attachmentCas = { get: (sha: string) => bySha.get(sha) ?? null };
+    const promptText = [
+      `Compare four screenshots:`,
+      `[ATTACHMENT: ${entries[0].sha.toUpperCase()}]`,
+      `[ATTACHMENT: ${entries[1].sha}]`,
+      `[Attachment:${entries[2].sha.toUpperCase()}]`,
+      `[ATTACHMENT:   ${entries[3].sha}  ]`,
+    ].join("\n");
+
+    const hydrated = hydrateUserMessageContent(promptText, {
+      supportsVision: true,
+      attachmentCas,
+    });
+    expect(hydrated).toHaveLength(5);
+    expect(hydrated[0]?.type).toBe("text");
+    const hydratedText = hydrated[0]?.type === "text" ? hydrated[0].text : "";
+    for (const entry of entries) {
+      expect(hydratedText).toContain(`[attachment: ${entry.sha}]`);
+    }
+    const images = hydrated.slice(1);
+    expect(images).toHaveLength(4);
+    expect(images).toEqual(
+      entries.map((entry) => ({
+        type: "image",
+        mimeType: "image/png",
+        data: Buffer.from(entry.bytes).toString("base64"),
+      })),
+    );
+
+    const blind = hydrateUserMessageContent(promptText, {
+      supportsVision: false,
+      attachmentCas,
+    });
+    expect(blind).toHaveLength(1);
+    const blindText = blind[0]?.type === "text" ? blind[0].text : "";
+    expect(blindText.match(/omitted \(vision disabled or missing\)/g)).toHaveLength(4);
+  });
+
   it("hydrates CAS image attachments, prioritizes active workflows when >16 topics exist, and computes additive context telemetry", async () => {
     const sha = "a".repeat(64);
     const pngBytes = new Uint8Array([137, 80, 78, 71]);

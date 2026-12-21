@@ -243,11 +243,15 @@ function formatOmittedAttachmentNotice(sha256: string): string {
   return `[Image attachment:${sha256.slice(0, 12)} omitted (vision disabled or missing)]`;
 }
 
+function hasAttachmentTagHint(text: string): boolean {
+  return text.toLowerCase().includes("[attachment:");
+}
+
 function extractAttachmentSha256s(
   text: string,
   maxCount = MAX_MESSAGE_ATTACHMENTS,
 ): readonly string[] {
-  if (!text.toLowerCase().includes("[attachment:")) return [];
+  if (!hasAttachmentTagHint(text)) return [];
   const re = new RegExp(ATTACHMENT_TAG_SOURCE, "gi");
   const seen = new Set<string>();
   const out: string[] = [];
@@ -316,6 +320,7 @@ export const ImagePolicy = Object.freeze({
   resolveVisionSupport,
   formatAttachmentTag,
   formatOmittedAttachmentNotice,
+  hasAttachmentTagHint,
   extractAttachmentSha256s,
   filterValidCasAttachments,
   composeTextWithAttachments,
