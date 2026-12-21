@@ -2004,6 +2004,17 @@ export class MemoryStore {
     }
   }
 
+  private afterMutation(
+    deps: MemoryMutationDeps,
+    scope: MemoryScope,
+    topicId: string | null,
+  ): void {
+    this.executor.afterCommit(() => {
+      this.syncScopeMirrors(deps, scope, topicId);
+      deps.emitUpdate("memory_updated", { topicId });
+    });
+  }
+
   private evaluateRecordLiveness(
     store: MemoryTopicStoreView,
     record: StoredMemoryRecord,
@@ -2292,10 +2303,7 @@ export class MemoryStore {
       }),
     );
     if (!res.ok) return { status: 404, code: res.code };
-    this.executor.afterCommit(() => {
-      this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
-      deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
-    });
+    this.afterMutation(deps, res.item.scope, res.item.topicId);
     return { status: 201, data: res.item };
   }
 
@@ -2313,10 +2321,7 @@ export class MemoryStore {
       }),
     );
     if (!updated) return { status: 404, code: "memory_not_found" };
-    this.executor.afterCommit(() => {
-      this.syncScopeMirrors(deps, updated.scope, updated.topicId);
-      deps.emitUpdate("memory_updated", { topicId: updated.topicId });
-    });
+    this.afterMutation(deps, updated.scope, updated.topicId);
     return { status: 200, data: updated };
   }
 
@@ -2326,10 +2331,7 @@ export class MemoryStore {
   ): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
     const res = deps.store.transaction(() => this.deleteOwner(memoryId));
     if (!res.ok) return { status: 404, code: res.code };
-    this.executor.afterCommit(() => {
-      this.syncScopeMirrors(deps, res.item.scope, res.item.topicId);
-      deps.emitUpdate("memory_updated", { topicId: res.item.topicId });
-    });
+    this.afterMutation(deps, res.item.scope, res.item.topicId);
     return {
       status: 200,
       data: {
@@ -2452,11 +2454,7 @@ export class MemoryStore {
     if (!txRes.committed) return { ok: false, code: "stale_epoch" };
     if (!txRes.value.ok) return txRes.value;
     const { value } = txRes;
-    this.executor.afterCommit(() => {
-      if (!value.ok) return;
-      this.syncScopeMirrors(deps, "topic", input.topicId);
-      deps.emitUpdate("memory_updated", { topicId: input.topicId });
-    });
+    this.afterMutation(deps, "topic", input.topicId);
     return {
       ok: true,
       action: txRes.value.action,
