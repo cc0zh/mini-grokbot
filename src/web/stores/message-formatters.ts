@@ -1,4 +1,3 @@
-import type { AttentionItem } from "../../shared/attention-protocol.js";
 import type { DeskTurnToolReceipt } from "../../shared/http.js";
 import type { UserMessage } from "../../shared/session-protocol.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
@@ -460,41 +459,6 @@ export function extractWorkspaceFilePaths(text: string): readonly string[] {
 }
 
 const REC_MARKER_RE = /^(?:推荐[:：]\s*)|[（([]\s*(?:推荐|Recommended)\s*[）)\]]/gi;
-
-export function resolveDecision(item: AttentionItem | null, stored?: string) {
-  const payload = item?.payload;
-  const options =
-    payload && "options" in payload && Array.isArray(payload.options)
-      ? payload.options.filter((opt) => typeof opt === "string" && opt.trim())
-      : [];
-  const recommendedIdx = resolveRecommendedDecisionIndex(
-    options,
-    item?.type === "NEED_DECISION" ? item.payload.suggestedAction : undefined,
-  );
-  const selectedOpt =
-    stored && options.includes(stored) ? stored : (options[Math.max(recommendedIdx, 0)] ?? "");
-  return { options, recommendedIdx, selectedOpt };
-}
-
-export function resolveRecommendedDecisionIndex(
-  options: readonly string[],
-  suggestedAction?: unknown,
-): number {
-  if (options.length === 0) return -1;
-  if (typeof suggestedAction === "string" && suggestedAction.trim()) {
-    const hint = suggestedAction.trim().toLowerCase();
-    const exactMatched = options.findIndex((opt) => opt.trim().toLowerCase() === hint);
-    if (exactMatched >= 0) return exactMatched;
-    const fuzzyMatched = options.findIndex((opt) => {
-      const low = opt.trim().toLowerCase();
-      return low.includes(hint) || hint.includes(low);
-    });
-    if (fuzzyMatched >= 0) return fuzzyMatched;
-  }
-  return options.findIndex((opt) =>
-    /(?:^推荐[:：]|[（([]\s*(?:推荐|Recommended)\s*[）)\]])/i.test(opt.trim()),
-  );
-}
 
 export function stripRedundantRecommendedTag(text: string): string {
   const cleaned = text.replace(REC_MARKER_RE, "").trim();

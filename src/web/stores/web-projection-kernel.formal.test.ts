@@ -546,7 +546,7 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       next.stepBudget += 1;
       if (
         action.item.id !== shortcut.items[0]?.id ||
-        action.note !== "Opt1" ||
+        action.answer.note !== "Opt1" ||
         resolveChoiceShortcutAction({ ...shortcut, composerDraftEmpty: false }) ||
         resolveChoiceShortcutAction({ ...shortcut, busyActionId: action.item.id })
       ) {

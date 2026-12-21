@@ -2,6 +2,7 @@ import type { Api, ProviderId } from "@earendil-works/pi-ai";
 import type { z } from "zod";
 import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
 import type {
+  AskRequest,
   approvalDispatchPayloadSchema,
   needDecisionPayloadSchema,
   readyForReviewPayloadSchema,
@@ -243,18 +244,6 @@ export interface DispatchedWorkerRecord {
   brief?: string;
   prompt: string;
   dispatchedPrompt?: string;
-}
-
-export interface WorkerAsk {
-  readonly askId: string;
-  readonly question: string;
-  readonly options: readonly string[];
-  readonly receiptIds: readonly string[];
-  readonly recommendedIndex: number | null;
-}
-
-export interface AskRequest extends WorkerAsk {
-  readonly route: "secretary_relay" | "human_attention";
 }
 
 export interface ObservedFileMutation {

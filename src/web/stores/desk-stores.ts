@@ -1,7 +1,9 @@
 import { createContext, useContext, useSyncExternalStore } from "react";
-import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
+import {
+  type AttentionItem,
+  answerDecision,
+  type DecisionAnswer,
+  decisionAnswerSchema,
 } from "../../shared/attention-protocol.js";
 import type {
   DeskContextTelemetry,
@@ -548,7 +550,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       if (autoResolvedSet.has(attId)) continue;
       autoResolvedSet.add(attId);
       void api
-        .resolveAttention(attId, "resolve")
+        .act("resolve_attention", { attentionId: attId, decision: "resolve" })
         .then(refreshDeskAndSession)
         .catch(() => {
           autoResolvedSet.delete(attId);
@@ -766,14 +768,14 @@ export function createDeskStores(request: typeof fetch, credential: string) {
 
   async function resolveAttentionAction(
     item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
+    input: DecisionAnswer,
   ): Promise<boolean> {
     feedback.setBusyAction(item.id);
     feedback.setBannerError("");
     try {
-      await api.resolveAttention(item.id, decision, note);
-      settledChoices = [...settledChoices, buildSettledChoiceRecord(item, decision, note)];
+      const answer = decisionAnswerSchema.parse(input);
+      await api.act("resolve_attention", { ...answer, attentionId: item.id });
+      settledChoices = [...settledChoices, buildSettledChoiceRecord(item, answer)];
       commitSessionView();
       await refreshDeskAndSession();
       return true;
@@ -805,7 +807,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
           ? null
           : view.attention.composerTargetDecision;
       if (targetDecision && text) {
-        return await resolveAttentionAction(targetDecision, "resolve", text);
+        return await resolveAttentionAction(targetDecision, answerDecision(text));
       }
       const activeThreadId = view.activeThreadId;
       const res = await api.sendMessage(activeThreadId, {

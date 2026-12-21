@@ -49,7 +49,7 @@ import {
   requestDispatchApproval,
   resolveResumePlan,
   resumeDecisionWorker,
-  settleHumanAttentionAskRelayInTx,
+  settleAttentionInTx,
 } from "./session-decisions.js";
 import { AttentionPolicy, DispatchPolicy } from "./session-policies.js";
 import type { SkillAssignmentTracker } from "./session-skills.js";
@@ -274,15 +274,14 @@ function enqueueCanceledDispatchNotice(
 
 function resolveAttentionItemOp(
   ctx: AttentionResolutionDeps,
-  { attentionId, decision, note: rawNote }: Omit<DeskActionOf<"resolve_attention">, "action">,
+  answer: Omit<DeskActionOf<"resolve_attention">, "action">,
 ): ResolveAttentionResult {
   const { store } = ctx;
-  const note = rawNote?.trim();
   return store.transaction<ResolveAttentionResult>(() => {
-    const item = store.getAttentionItem(attentionId);
+    const item = store.getAttentionItem(answer.attentionId);
     if (!item) return { status: 404, code: "attention_not_found" };
     if (item.status !== "open") return { status: 409, code: "attention_not_open" };
-    const plan = resolveResumePlan(store, item, decision, note);
+    const plan = resolveResumePlan(store, item, answer);
     if (plan.kind === "error") return plan.result;
     let workerId = item.workerSessionId;
     let launch: { workerSessionId: string; task: string } | undefined;
@@ -300,28 +299,9 @@ function resolveAttentionItemOp(
         store.tasks.update([], workerId, { bounce: true, note: plan.bounceNote });
       workerId = dispatch.workerSessionId;
       launch = { workerSessionId: workerId, task: dispatch.dispatchedPrompt ?? plan.task };
-    } else if (
-      item.type === "READY_FOR_REVIEW" &&
-      decision === "resolve" &&
-      workerId &&
-      store.getTopic(item.topicId)
-    ) {
-      store.tasks.update([], workerId, {
-        markDone: true,
-        note: note ? `验收通过：${note}` : "用户已验收通过",
-      });
     }
-    settleHumanAttentionAskRelayInTx(
-      store,
-      item,
-      decision,
-      plan.kind === "resume" ? plan.answer : note,
-    );
-    const status =
-      decision === "cancel" || decision === "dismiss" || decision === "reject"
-        ? "dismissed"
-        : "resolved";
-    const attentionItem = store.resolveAttentionItem(attentionId, status);
+    const status = settleAttentionInTx(store, item, answer);
+    const attentionItem = store.resolveAttentionItem(item.id, status);
     if (!attentionItem) return { status: 404, code: "attention_not_found" };
     const data = {
       attentionItem,

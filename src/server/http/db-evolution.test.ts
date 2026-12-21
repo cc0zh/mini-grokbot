@@ -605,6 +605,13 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           name: "持久化会话同事",
         });
         workerId = worker.id;
+        // Simulate a pre-envelope v1 database, including an encoded NUL and index zero.
+        stage1Db.exec("ALTER TABLE worker_ask_relays DROP COLUMN payload_json");
+        stage1Db
+          .prepare(`INSERT INTO worker_ask_relays (ask_id, target_thread_id, worker_session_id,
+          topic_id, status, question, options_json, receipt_ids_json, recommended_index, answer, created_at, updated_at)
+          VALUES ('old', 'secretary', ?, ?, 'answered', ?, '["A","B"]', '["r1"]', 0, ?, 't', 't')`)
+          .run(workerId, topicId, encodeText("旧\0问题"), encodeText("答复"));
         const started = sessions1.startRun({
           threadId: worker.id,
           submissionId: "sub-disk-1",
@@ -641,6 +648,19 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
       const stage2bDb = openDatabase(diskDbPath);
       try {
         const sessions2 = createSessionStore(stage2bDb);
+        expect(sessions2.mailbox.listWorkerAskRelays(workerId, false)).toMatchObject([
+          {
+            askId: "old",
+            status: "answered",
+            answer: "答复",
+            spec: {
+              question: "旧\0问题",
+              options: ["A", "B"],
+              receiptIds: ["r1"],
+              recommendedIndex: 0,
+            },
+          },
+        ]);
         expect(sessions2.getTopic(topicId)?.title).toBe("存量持久化演进项目");
         const msgs = sessions2.listMessages(workerId);
         expect(msgs).toHaveLength(2);

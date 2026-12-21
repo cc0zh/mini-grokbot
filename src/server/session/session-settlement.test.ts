@@ -614,7 +614,7 @@ it.concurrent("auto-cancels an interrupted ask and allows the next worker turn",
   await send(workerId, "提问后模型中断");
   expect(store.getLatestRun(workerId)?.status).toBe("failed");
   expect(store.mailbox.listWorkerAskRelays(workerId, false)).toMatchObject([
-    { status: "canceled", question: "需要确认部署目标环境" },
+    { status: "canceled", spec: { question: "需要确认部署目标环境" } },
   ]);
   expect(store.mailbox.listWorkerAskRelays(workerId, true)).toEqual([]);
   expect(await send(workerId, "继续当前任务")).toBe("继续执行。");
@@ -800,7 +800,7 @@ it.concurrent("maps a direct human ask's recommended_index to the suggested opti
   );
   expect(card?.payload).toMatchObject({ options, suggestedAction: options[1] });
   expect(store.mailbox.listWorkerAskRelays(workerId)).toMatchObject([
-    { status: "escalated_human", recommendedIndex: 1, attentionItemId: card?.id },
+    { status: "escalated_human", spec: { recommendedIndex: 1 }, attentionItemId: card?.id },
   ]);
 });
 
@@ -898,7 +898,7 @@ async function relayRecommendation(
   expect(card?.payload).toMatchObject({ options });
   const relays = store.mailbox.listWorkerAskRelays(workerId, false);
   expect(relays).toMatchObject([{ status: "escalated_human", attentionItemId: card?.id }]);
-  return { notice, payload: card?.payload, index: relays[0]?.recommendedIndex };
+  return { notice, payload: card?.payload, index: relays[0]?.spec.recommendedIndex };
 }
 
 it.concurrent("inherits recommended_index zero through worker_ask, session_read and human escalation", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AttentionItem } from "../../shared/attention-protocol.js";
+import { resolveRecommendedDecisionIndex } from "../../shared/attention-protocol.js";
 import type { DeskSnapshot, DeskTopicView } from "../../shared/http.js";
 import type { Message, TaskMeta, TaskTodo, WorkerState } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
@@ -31,7 +32,6 @@ import {
   formatToolReceiptDisplay,
   normalizeMarkdownTables,
   parseWorkspaceFileRef,
-  resolveRecommendedDecisionIndex,
   stripProtocolIds,
 } from "./message-formatters.js";
 import {

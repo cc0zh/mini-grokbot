@@ -17,9 +17,12 @@ import {
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
+import {
+  type AttentionItem,
+  answerDecision,
+  attentionSummary,
+  type ResolveAttention,
+  resolveDecision,
 } from "../../shared/attention-protocol.js";
 import type { DeskTopicView, StageSubagentSummary } from "../../shared/http.js";
 import type {
@@ -53,7 +56,6 @@ import {
   formatToolReceiptDisplay,
   normalizeMarkdownTables,
   parseWorkspaceFileRef,
-  resolveDecision,
   stripProtocolIds,
 } from "../stores/message-formatters.js";
 import {
@@ -1458,19 +1460,7 @@ function LiveStreamTail({
 }
 
 function summarizeInboxItemText(item: AttentionItem): string {
-  const p = item.payload as {
-    needs_user_input?: string;
-    question?: string;
-    summary?: string;
-    task?: string;
-  };
-  const raw =
-    p.needs_user_input?.trim() ||
-    p.question?.trim() ||
-    p.summary?.trim() ||
-    p.task?.trim() ||
-    "需要人工确认";
-  return stripProtocolIds(stripInternalTaskJargon(raw));
+  return stripProtocolIds(stripInternalTaskJargon(attentionSummary(item)));
 }
 
 function toWorkflowInboxEntry(
@@ -1529,11 +1519,7 @@ function toInboxEntry(
   workflowsById: ReadonlyMap<string, WorkflowRunSummary>,
   projectTitle: string,
   busy: boolean,
-  onResolveAttention: (
-    item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
-  ) => void,
+  onResolveAttention: ResolveAttention,
   onJump: (item: AttentionItem) => void,
 ): DecisionInboxEntry {
   const wfId = (item.payload as { workflowRunId?: string }).workflowRunId;
@@ -1549,9 +1535,9 @@ function toInboxEntry(
       projectTitle,
       summary,
       primaryLabel: "重试",
-      onPrimary: () => onResolveAttention(item, "approve"),
+      onPrimary: () => onResolveAttention(item, { decision: "approve" }),
       secondaryLabel: "忽略",
-      onSecondary: () => onResolveAttention(item, "dismiss"),
+      onSecondary: () => onResolveAttention(item, { decision: "dismiss" }),
       onJump: () => onJump(item),
       busy,
     };
@@ -1564,9 +1550,9 @@ function toInboxEntry(
       projectTitle,
       summary,
       primaryLabel: "执行本次",
-      onPrimary: () => onResolveAttention(item, "approve"),
+      onPrimary: () => onResolveAttention(item, { decision: "approve" }),
       secondaryLabel: "跳过",
-      onSecondary: () => onResolveAttention(item, "cancel"),
+      onSecondary: () => onResolveAttention(item, { decision: "cancel" }),
       onJump: () => onJump(item),
       busy,
     };
@@ -1581,7 +1567,7 @@ function toInboxEntry(
     ...(firstOpt
       ? {
           primaryLabel: `选：${firstOpt.slice(0, 14)}`,
-          onPrimary: () => onResolveAttention(item, "resolve", firstOpt),
+          onPrimary: () => onResolveAttention(item, answerDecision(firstOpt)),
         }
       : {}),
     onJump: () => onJump(item),
@@ -1725,9 +1711,9 @@ export function StreamTimeline() {
     }
   }, [locatedTurn, streamBlocks]);
 
-  const handleResolveAttention = useCallback(
-    (item: AttentionItem, decision: DeskResolveAttentionDecision, note?: string) => {
-      void stores.resolveAttentionAction(item, decision, note);
+  const handleResolveAttention = useCallback<ResolveAttention>(
+    (item, answer) => {
+      void stores.resolveAttentionAction(item, answer);
     },
     [stores],
   );

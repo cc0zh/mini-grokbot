@@ -2,7 +2,6 @@ import { createParser, type EventSourceMessage } from "eventsource-parser";
 import type { z } from "zod";
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import type { RasterImageMimeType } from "../../shared/attachment-schemas.js";
-import type { DeskResolveAttentionDecision } from "../../shared/attention-protocol.js";
 import {
   type ActionEndpoint,
   type ActionMap,
@@ -263,16 +262,6 @@ export function createDeskApi(
         ...(options?.note ? { note: options.note } : {}),
         ...(options?.revertMemoryIds ? { revertMemoryIds: [...options.revertMemoryIds] } : {}),
       }).then((value) => deskRewindCheckpointResponseSchema.parse(value)),
-    resolveAttention: (
-      attentionId: string,
-      decision: DeskResolveAttentionDecision,
-      note?: string,
-    ) =>
-      act("resolve_attention", {
-        attentionId,
-        decision,
-        ...(note?.trim() ? { note: note.trim() } : {}),
-      }),
     subscribeEvents(handlers: DeskEventStreamHandlers): () => void {
       const controller = new AbortController();
       const { signal } = controller;

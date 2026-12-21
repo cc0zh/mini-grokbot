@@ -18,6 +18,7 @@ import {
   MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
 } from "../../shared/attachment-schemas.js";
+import { resolveDecision } from "../../shared/attention-protocol.js";
 import type { ContextSegmentId, DeskContextTelemetry, DeskTopicView } from "../../shared/http.js";
 import type { PublicSkillMeta, SkillOrigin } from "../../shared/skill-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
@@ -37,7 +38,6 @@ import {
   reconcileAttachmentSlotUpdate,
   VISION_DISABLED_TOOLTIP,
 } from "../stores/image-normalizer.js";
-import { resolveDecision } from "../stores/message-formatters.js";
 import { Icon } from "../ui/icons.js";
 import { DropdownMenu, Popover } from "../ui/overlays.js";
 

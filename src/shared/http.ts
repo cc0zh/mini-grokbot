@@ -7,7 +7,7 @@ import {
   MAX_MESSAGE_ATTACHMENTS,
   sha256HexSchema,
 } from "./attachment-schemas.js";
-import { attentionItemSchema, deskResolveAttentionDecisionSchema } from "./attention-protocol.js";
+import { attentionItemSchema, decisionAnswerSchema } from "./attention-protocol.js";
 import {
   deskCreateMemoryBodySchema,
   deskDeleteMemoryResponseSchema,
@@ -546,11 +546,7 @@ const operations = {
       }),
     },
     resolve_attention: {
-      payload: z.strictObject({
-        attentionId: id,
-        decision: deskResolveAttentionDecisionSchema,
-        note: z.string().trim().max(500).optional(),
-      }),
+      payload: decisionAnswerSchema.extend({ attentionId: id }),
       responseSchema: deskResolveAttentionResponseSchema,
     },
     stop_worker: {

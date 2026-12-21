@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
-import { attentionItemSchema } from "../../shared/attention-protocol.js";
+import { attentionItemSchema, normalizeWorkerAsk } from "../../shared/attention-protocol.js";
 import type { RunOwnerKind } from "../../shared/session-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import { modelTransport, sseText, sseToolCall } from "../http/openai-stream-fixture.js";
@@ -631,10 +631,12 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                     assert.equal(zombieTodo?.code, "stale_epoch");
                     assert.deepEqual(
                       await Promise.resolve(
-                        z.toolHandlers.ask?.({
-                          question: `ZOMBIE_ASK_${step.nonce}`,
-                          mustAskHuman: true,
-                        }),
+                        z.toolHandlers.ask?.(
+                          normalizeWorkerAsk({
+                            question: `ZOMBIE_ASK_${step.nonce}`,
+                            must_ask_human: true,
+                          }),
+                        ),
                       ),
                       { accepted: false, route: "human_attention", code: "stale_epoch" },
                     );

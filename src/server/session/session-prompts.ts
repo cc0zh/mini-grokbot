@@ -9,6 +9,7 @@ import type {
   UserMessage,
 } from "@earendil-works/pi-ai";
 import { ATTACHMENT_TAG_SOURCE, MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
+import { formatAskNotice } from "../../shared/attention-protocol.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
 import {
   DESK_DISPATCH_END_MARKER,
@@ -248,13 +249,7 @@ export const PromptSegments = Object.freeze({
   buildSituationXml,
 });
 
-type DeskUpdateFormatItem = DeskQueuedUpdate & {
-  changedFiles?: readonly string[];
-  verification?: string | null;
-  unverified?: string | null;
-};
-
-function formatDeskUpdateAttrs(u: DeskUpdateFormatItem): string {
+function formatDeskUpdateAttrs(u: DeskQueuedUpdate): string[] {
   const attrs = [
     `kind="${escapeXmlAttr(u.kind)}"`,
     `topicId="${escapeXmlAttr(u.topicId)}"`,
@@ -275,21 +270,12 @@ function formatDeskUpdateAttrs(u: DeskUpdateFormatItem): string {
   if (u.verifiedTreeSha256) {
     attrs.push(`verifiedTreeSha256="${escapeXmlAttr(u.verifiedTreeSha256)}"`);
   }
-  if (u.askId) attrs.push(`askId="${escapeXmlAttr(u.askId)}"`);
-  if (u.recommendedIndex != null) attrs.push(`recommendedIndex="${String(u.recommendedIndex)}"`);
-  if (u.receiptIds?.length) attrs.push(`receiptIds="${escapeXmlAttr(u.receiptIds.join(","))}"`);
-  return attrs.join(" ");
+  return attrs;
 }
 
-function formatDeskUpdateBodyLines(u: DeskUpdateFormatItem): string[] {
+function formatDeskUpdateBodyLines(u: DeskQueuedUpdate): string[] {
   const primaryText = u.report && u.report.trim().length > 0 ? u.report.trim() : u.summary;
   const bodyLines = [primaryText];
-  if (u.kind === "worker_ask" && u.decisionOptions?.length) {
-    const formatted = u.decisionOptions
-      .map((opt, idx) => `[${idx}] ${opt}${u.recommendedIndex === idx ? "（推荐）" : ""}`)
-      .join(" | ");
-    bodyLines.push(`可选项：${formatted}`);
-  }
   if (u.kind === "worker_waiting_user" && u.needsUserInput) {
     bodyLines.push(`待拍板问题：${u.needsUserInput}`);
   }
@@ -312,11 +298,15 @@ function formatDeskUpdateBodyLines(u: DeskUpdateFormatItem): string[] {
   return bodyLines;
 }
 
-function formatDeskUpdateEntryXml(u: DeskUpdateFormatItem): string {
+function formatDeskUpdateEntryXml(u: DeskQueuedUpdate): string {
   const source = u.kind === "worker_done" ? "worker_receipt" : u.kind;
   const attrs = formatDeskUpdateAttrs(u);
   const bodyLines = formatDeskUpdateBodyLines(u);
-  return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyLines.join("\n"))}\n  </update>`;
+  const ask = formatAskNotice(u);
+  for (const [key, value] of Object.entries(ask.attrs))
+    attrs.push(`${key}="${escapeXmlAttr(value)}"`);
+  if (u.kind === "worker_ask" && ask.line) bodyLines.splice(1, 0, ask.line);
+  return `  <update ${attrs.join(" ")}>\n    ${wrapUntrustedContent(source, bodyLines.join("\n"))}\n  </update>`;
 }
 
 function formatHandoffAnchorXml(rawSummary: string | null | undefined): string {
@@ -711,13 +701,7 @@ function summarizeSingleUpdate(u: DeskQueuedUpdate): string {
   }
 }
 
-export function formatDeskUpdatesEnvelope(
-  updates: readonly (DeskQueuedUpdate & {
-    changedFiles?: readonly string[];
-    verification?: string | null;
-    unverified?: string | null;
-  })[],
-): string {
+export function formatDeskUpdatesEnvelope(updates: readonly DeskQueuedUpdate[]): string {
   const summary =
     updates.length === 1 && updates[0]
       ? summarizeSingleUpdate(updates[0])

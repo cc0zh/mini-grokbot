@@ -17,10 +17,37 @@ import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
   formatDeskDispatchEnvelope,
+  formatDeskUpdatesEnvelope,
   hydrateUserMessageContent,
   PromptSegments,
 } from "./session-prompts.js";
 import type { DeskSituationSnapshot } from "./session-types.js";
+
+it("renders persisted v1 and current ask notices identically without trusting XML", () => {
+  const common = {
+    kind: "worker_ask" as const,
+    topicId: "t",
+    topicTitle: "T",
+    workerSessionId: "w",
+    workerName: null,
+    summary: "<Q>",
+    blocker: null,
+    wakeSecretary: true,
+    timestamp: "t",
+    askId: 'a"',
+  };
+  const options = ["<A>", "B"],
+    receiptIds = ['r"&'];
+  const legacy = { ...common, decisionOptions: options, receiptIds, recommendedIndex: 0 };
+  const current = {
+    ...common,
+    spec: { question: common.summary, options, receiptIds, recommendedIndex: 0 },
+  };
+  const xml = formatDeskUpdatesEnvelope([current]);
+  expect(xml).toBe(formatDeskUpdatesEnvelope([legacy]));
+  expect(xml).toContain('receiptIds="r&quot;&amp;"');
+  expect(xml).toContain("[0] &lt;A&gt;（推荐）");
+});
 
 function pickPromptTools(ids: readonly string[]) {
   const idSet = new Set(ids);

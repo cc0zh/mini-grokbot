@@ -1,6 +1,9 @@
-import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
+import {
+  type AttentionItem,
+  answerDecision,
+  type DecisionAnswer,
+  decisionEcho,
+  resolveDecision,
 } from "../../shared/attention-protocol.js";
 import type {
   DeskSessionSnapshot,
@@ -22,7 +25,6 @@ import type {
 } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
-import { resolveDecision } from "./message-formatters.js";
 import {
   type ParsedDeskDispatch,
   type ParsedDeskUpdates,
@@ -1237,24 +1239,13 @@ export function collectVisibleCheckpoints(
 
 export function buildSettledChoiceRecord(
   item: AttentionItem,
-  decision: DeskResolveAttentionDecision,
-  note?: string,
+  answer: DecisionAnswer,
 ): SettledChoiceRecord {
-  const label =
-    item.type === "NEED_DECISION"
-      ? `已答复分歧：${note?.trim() || "采用默认方案"}`
-      : item.type === "STALLED_OR_ERROR"
-        ? decision === "approve"
-          ? "已触发异常重试"
-          : "已忽略本次异常"
-        : decision === "approve"
-          ? "已确认执行本次派发"
-          : "已跳过本次派发";
   return {
     id: `${item.id}-${Date.now()}`,
     threadId: item.workerSessionId ?? "secretary",
     topicId: item.topicId,
-    label,
+    label: decisionEcho(item, answer),
     detail: typeof item.payload.summary === "string" ? item.payload.summary : "",
     createdAt: new Date().toISOString(),
   };
@@ -1431,8 +1422,7 @@ export function resolveChoiceShortcutAction(params: {
   readonly targetTagName: string | null;
 }): {
   readonly item: AttentionItem;
-  readonly decision: "resolve";
-  readonly note: string;
+  readonly answer: DecisionAnswer;
 } | null {
   if (!params.composerDraftEmpty || params.busyActionId !== null) return null;
   const target = pickShortcutTarget(params.items, params.focusedItemId, params.customNoteById);
@@ -1441,11 +1431,11 @@ export function resolveChoiceShortcutAction(params: {
   const { options, selectedOpt } = resolveDecision(target, params.selectedOptById[target.id]);
   if (params.key >= "1" && params.key <= "9") {
     const picked = options[Number(params.key) - 1];
-    return picked ? { item: target, decision: "resolve", note: picked } : null;
+    return picked ? { item: target, answer: answerDecision(picked) } : null;
   }
   if (params.key !== "Enter" || IGNORED_ENTER_TAGS.has(params.targetTagName ?? "")) return null;
 
-  return selectedOpt ? { item: target, decision: "resolve", note: selectedOpt } : null;
+  return selectedOpt ? { item: target, answer: answerDecision(selectedOpt) } : null;
 }
 
 type DockedTodoStepStatus = "pending" | "active" | "done" | "failed" | "unfinished";

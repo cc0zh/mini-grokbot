@@ -1,20 +1,19 @@
 "use client";
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
+import {
+  type AttentionItem,
+  answerDecision,
+  attentionSummary,
+  type ResolveAttention,
+  resolveDecision,
 } from "../../shared/attention-protocol.js";
 import type { DeskTopicView } from "../../shared/http.js";
 import {
   resolveChoiceShortcutAction,
   type SettledChoiceRecord,
 } from "../stores/desk-projection.js";
-import {
-  resolveDecision,
-  stripProtocolIds,
-  stripRedundantRecommendedTag,
-} from "../stores/message-formatters.js";
+import { stripProtocolIds, stripRedundantRecommendedTag } from "../stores/message-formatters.js";
 import { stripInternalTaskJargon } from "../stores/parsers.js";
 import { Badge, Button } from "../ui/controls.js";
 import { Icon } from "../ui/icons.js";
@@ -112,20 +111,6 @@ export function DecisionInbox({
   );
 }
 
-function extractDecisionText(item: AttentionItem): string {
-  const p = item.payload as {
-    needs_user_input?: string;
-    question?: string;
-    summary?: string;
-  };
-  return (
-    p.needs_user_input?.trim() ||
-    p.question?.trim() ||
-    p.summary?.trim() ||
-    "执行遇到分歧，需要你的决定"
-  );
-}
-
 function shouldIgnoreQuickShortcut(target: EventTarget | null): boolean {
   if (document.querySelector('[role="dialog"]')) return true;
   if (!(target instanceof HTMLElement)) return false;
@@ -158,14 +143,10 @@ function NeedDecisionCard({
   readonly onSelectOpt: (opt: string) => void;
   readonly onChangeCustomNote: (note: string) => void;
   readonly onFocusCard: () => void;
-  readonly onResolve: (
-    item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
-  ) => void;
+  readonly onResolve: ResolveAttention;
 }) {
   const { options: rawOptions, recommendedIdx, selectedOpt } = resolveDecision(item, stored);
-  const summary = extractDecisionText(item);
+  const summary = attentionSummary(item, "执行遇到分歧，需要你的决定");
   const effectiveNote = customNote.trim() || selectedOpt;
 
   return (
@@ -228,7 +209,7 @@ function NeedDecisionCard({
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.nativeEvent.isComposing && effectiveNote && !busy) {
               e.preventDefault();
-              onResolve(item, "resolve", effectiveNote);
+              onResolve(item, answerDecision(effectiveNote));
             }
           }}
           placeholder="补充说明或直接填写自定义决定（也可直接在下方主输入框发送）…"
@@ -240,7 +221,7 @@ function NeedDecisionCard({
           loading={busy}
           disabled={!effectiveNote || busy}
           data-testid="resolve-decision-btn"
-          onClick={() => onResolve(item, "resolve", effectiveNote)}
+          onClick={() => onResolve(item, answerDecision(effectiveNote))}
         >
           确认答复
         </Button>
@@ -258,11 +239,7 @@ function StalledAnomalyBar({
   readonly item: AttentionItem;
   readonly topicTitle: string;
   readonly busy: boolean;
-  readonly onResolve: (
-    item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
-  ) => void;
+  readonly onResolve: ResolveAttention;
 }) {
   const summary =
     typeof item.payload.summary === "string" ? item.payload.summary : "后台任务停滞或异常中断";
@@ -284,7 +261,7 @@ function StalledAnomalyBar({
             size="xs"
             loading={busy}
             data-testid={`retry-attention-${item.id}`}
-            onClick={() => onResolve(item, "approve")}
+            onClick={() => onResolve(item, { decision: "approve" })}
           >
             重试
           </Button>
@@ -293,7 +270,7 @@ function StalledAnomalyBar({
             size="xs"
             disabled={busy}
             data-testid={`dismiss-attention-${item.id}`}
-            onClick={() => onResolve(item, "dismiss")}
+            onClick={() => onResolve(item, { decision: "dismiss" })}
           >
             忽略
           </Button>
@@ -312,11 +289,7 @@ function ApprovalDispatchBar({
   readonly item: AttentionItem;
   readonly topicTitle: string;
   readonly busy: boolean;
-  readonly onResolve: (
-    item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
-  ) => void;
+  readonly onResolve: ResolveAttention;
 }) {
   const p = item.payload as {
     task?: string;
@@ -342,7 +315,7 @@ function ApprovalDispatchBar({
           size="xs"
           loading={busy}
           data-testid={`approve-dispatch-${item.id}`}
-          onClick={() => onResolve(item, "approve")}
+          onClick={() => onResolve(item, { decision: "approve" })}
         >
           执行本次
         </Button>
@@ -351,7 +324,7 @@ function ApprovalDispatchBar({
           size="xs"
           disabled={busy}
           data-testid={`cancel-dispatch-${item.id}`}
-          onClick={() => onResolve(item, "cancel")}
+          onClick={() => onResolve(item, { decision: "cancel" })}
         >
           跳过
         </Button>
@@ -391,11 +364,7 @@ export function ActiveChoiceRail({
   readonly topics: readonly DeskTopicView[];
   readonly busyActionId: string | null;
   readonly composerDraftEmpty?: boolean | undefined;
-  readonly onResolveAttention: (
-    item: AttentionItem,
-    decision: DeskResolveAttentionDecision,
-    note?: string,
-  ) => void;
+  readonly onResolveAttention: ResolveAttention;
 }) {
   const topicMap = new Map(topics.map((t) => [t.id, t.title]));
   const isEmpty = items.length === 0;
@@ -441,7 +410,7 @@ export function ActiveChoiceRail({
       if (!action) return;
       event.preventDefault();
       shortcutBusyRef.current = true;
-      onResolveAttention(action.item, action.decision, action.note);
+      onResolveAttention(action.item, action.answer);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

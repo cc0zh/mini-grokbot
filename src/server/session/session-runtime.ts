@@ -269,7 +269,7 @@ function clearUntouchedStaleTodosOnSettle(params: {
   readonly workerId: string;
   readonly sessionKind: string;
   readonly initialUnfinishedSignature: string;
-  readonly askRequest: unknown;
+  readonly askRequest: PreparedRoleTurn["internalState"]["askRequest"];
   readonly receiptStatus: string | undefined;
   readonly inSessionFollowUp: unknown;
 }): void {
@@ -1796,7 +1796,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
           return {
             replyText: synthesized.replyText,
             receipt: settled.finalReceipt,
-            ...(!nested && effectiveAsk?.askId ? { ask: effectiveAsk } : {}),
+            ...(!nested && effectiveAsk ? { ask: effectiveAsk } : {}),
             escalated: nested || synthesized.escalated,
             childDispatches: [],
             createdAttentionId: null,

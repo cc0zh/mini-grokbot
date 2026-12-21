@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   type AttentionItem,
-  type DeskResolveAttentionDecision,
-  isValidRecommendation,
+  askError,
+  askNotice,
+  type DecisionAnswer,
+  decisionText,
+  escalatedSpec,
+  humanDecision,
   type ReplyWorkerAskInput,
   type WorkerAskInput,
 } from "../../shared/attention-protocol.js";
@@ -17,12 +21,7 @@ import type {
   SessionTurnEngineHooks,
   TranslatedRoleTurn,
 } from "./session-turn-engine.js";
-import type {
-  ApprovalDispatchPayload,
-  AskRequest,
-  DispatchWorkerResult,
-  WorkerAsk,
-} from "./session-types.js";
+import type { ApprovalDispatchPayload, DispatchWorkerResult } from "./session-types.js";
 
 export type DecisionHooks = Pick<
   SessionTurnEngineHooks,
@@ -42,25 +41,13 @@ export function handleWorkerAskOp(
 ) {
   const parent = parentThreadId ?? worker.parentThreadId;
   const route = decideAskRoute({
-    mustAskHuman: Boolean(input.mustAskHuman),
-    hasSecretaryOwner: Boolean(parentThreadId || worker.parentThreadId),
+    mustAskHuman: input.mustAskHuman,
+    hasSecretaryOwner: Boolean(parent),
   });
-  const options = input.options ?? [];
-  if (
-    input.recommendedIndex !== undefined &&
-    !isValidRecommendation(input.recommendedIndex, options)
-  ) {
-    return { accepted: false, route, code: "invalid_recommended_index" };
-  }
+  const error = askError(input.spec);
+  if (error) return { ...error, route };
   const askId = `ask_${randomUUID().slice(0, 8)}`;
-  const ask: AskRequest = {
-    question: input.question,
-    options: [...options],
-    receiptIds: [...(input.receiptIds ?? [])],
-    recommendedIndex: input.recommendedIndex ?? null,
-    askId,
-    route,
-  };
+  const ask = { askId, route, spec: input.spec };
   const fenced = store.fencedTransaction(fence, () => {
     // Direct asks stay private until the worker's settlement transaction commits.
     if (route === "secretary_relay")
@@ -78,33 +65,8 @@ export function handleWorkerAskOp(
   return { accepted: true, route, askId };
 }
 
-export function humanDecision(ask: WorkerAsk, note = ask.question) {
-  const { options, recommendedIndex } = ask;
-  const suggestedAction =
-    recommendedIndex != null && isValidRecommendation(recommendedIndex, options)
-      ? options[recommendedIndex]
-      : undefined;
-  return {
-    type: "NEED_DECISION" as const,
-    payload: {
-      kind: "user_decision" as const,
-      summary: `[${ask.askId}] ${note}`,
-      needs_user_input: ask.question,
-      ...(options.length ? { options: [...options] } : {}),
-      ...(suggestedAction !== undefined ? { suggestedAction } : {}),
-    },
-  };
-}
-
-export function pendingAskSummary({
-  askId,
-  question,
-  options,
-  receiptIds,
-  recommendedIndex,
-  status,
-}: StoredWorkerAskRelay) {
-  return { askId, question, options, receiptIds, recommendedIndex, status };
+export function pendingAskSummary({ askId, spec, status }: StoredWorkerAskRelay) {
+  return { askId, ...spec, status };
 }
 
 export function resolveTurnParentNotice(params: {
@@ -130,7 +92,6 @@ export function resolveTurnParentNotice(params: {
       workerSessionId: threadId,
       topicId: prepared.topicId,
       workerEpoch: settledEpoch,
-      receiptIds: [],
       status: "escalated_human",
       attentionItemId,
     });
@@ -148,13 +109,8 @@ export function resolveTurnParentNotice(params: {
       topicTitle: prepared.topicTitle ?? prepared.topicId,
       workerSessionId: threadId,
       workerName: prepared.workerName,
-      summary: ask.question,
+      ...askNotice(ask),
       blocker: null,
-      needsUserInput: ask.question,
-      decisionOptions: ask.options,
-      ...(ask.recommendedIndex != null ? { recommendedIndex: ask.recommendedIndex } : {}),
-      askId: ask.askId,
-      receiptIds: ask.receiptIds,
       timestamp: params.nowIso,
     },
   };
@@ -237,9 +193,8 @@ export function handleReplyWorkerAskOp(
       workerSessionId: worker.id,
       topicId: worker.topicId,
     } as const;
-    const { attentionItemId: _, answer: _answer, ...relay } = target;
     if (answer) {
-      store.mailbox.upsertWorkerAskRelay({ ...relay, status: "answered", answer });
+      store.mailbox.upsertWorkerAskRelay({ ...target, status: "answered", answer });
       store.updateWorkerState(worker.id, "running");
       return {
         ...result,
@@ -247,22 +202,10 @@ export function handleReplyWorkerAskOp(
         resumePrompt: `[秘书回复 #${target.askId}] ${answer}`,
       };
     }
-    const override = input.recommendedIndex;
-    const candidate = override ?? relay.recommendedIndex;
-    if (
-      override !== undefined &&
-      override !== -1 &&
-      !isValidRecommendation(override, relay.options)
-    ) {
-      return reject("invalid_recommended_index");
-    }
-    const recommendedIndex =
-      candidate !== null &&
-      isValidRecommendation(candidate, relay.options) &&
-      relay.options[candidate]
-        ? candidate
-        : null;
-    const ask = { ...relay, recommendedIndex };
+    const spec = escalatedSpec(target.spec, input);
+    const error = askError(spec);
+    if (error) return reject(error.code);
+    const ask = { ...target, spec };
     const created = store.createAttentionItem({
       ...humanDecision(ask, input.escalationNote),
       topicId: worker.topicId,
@@ -313,20 +256,34 @@ function canResumeHumanDecisionInTx(
   );
 }
 
-export function settleHumanAttentionAskRelayInTx(
+export function settleAttentionInTx(
   store: SessionStore,
   item: AttentionItem,
-  decision: DeskResolveAttentionDecision,
-  resolvedAnswer?: string,
-): number {
-  if (item.type !== "NEED_DECISION") return 0;
-  const answered = decision === "resolve";
-  return store.mailbox.settleWorkerAskRelayByAttentionItem({
-    attentionItemId: item.id,
-    workerSessionId: item.workerSessionId,
-    status: answered ? "answered" : "canceled",
-    ...(answered && resolvedAnswer ? { answer: resolvedAnswer } : {}),
-  });
+  answer: DecisionAnswer,
+) {
+  const { decision, note } = answer;
+  const workerId = item.workerSessionId;
+  if (
+    item.type === "READY_FOR_REVIEW" &&
+    decision === "resolve" &&
+    workerId &&
+    store.getTopic(item.topicId)
+  ) {
+    store.tasks.update([], workerId, {
+      markDone: true,
+      note: note?.trim() ? `验收通过：${note.trim()}` : "用户已验收通过",
+    });
+  }
+  if (item.type === "NEED_DECISION" && workerId) {
+    store.mailbox.settleWorkerAskRelayByAttentionItem({
+      attentionItemId: item.id,
+      workerSessionId: workerId,
+      ...(decision === "resolve"
+        ? { status: "answered", answer: decisionText(item, answer) }
+        : { status: "canceled" }),
+    });
+  }
+  return decision === "approve" || decision === "resolve" ? "resolved" : "dismissed";
 }
 
 function extractApprovalTaskText(payload: ApprovalDispatchPayload, note?: string): string {
@@ -378,13 +335,11 @@ export function requestDispatchApproval(
 export function resolveResumePlan(
   store: SessionStore,
   item: AttentionItem,
-  decision: DeskResolveAttentionDecision,
-  note?: string,
+  response: DecisionAnswer,
 ):
   | {
       kind: "resume";
       task: string;
-      answer?: string;
       bounceNote?: string;
       dispatchExtra?: Partial<DispatchWorkerInput>;
     }
@@ -395,12 +350,13 @@ export function resolveResumePlan(
         | { status: 404; code: "topic_not_found" };
     }
   | { kind: "close" } {
+  const { decision, note } = response;
   if (item.type === "NEED_DECISION" && decision === "resolve" && item.workerSessionId) {
     if (!canResumeHumanDecisionInTx(store, item.workerSessionId, item.id)) {
       return { kind: "error", result: { status: 409, code: "attention_not_open" } };
     }
-    const answer = note || (item.payload.options?.[0] ?? "请按推荐方案继续推进并完成主题任务。");
-    return { kind: "resume", task: `【用户拍板决定】${answer}`, answer };
+    const answer = decisionText(item, response);
+    return { kind: "resume", task: `【用户拍板决定】${answer}` };
   }
   if (item.type === "STALLED_OR_ERROR" && decision === "approve") {
     return {
@@ -423,7 +379,7 @@ export function resolveResumePlan(
   if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {
     if (!store.getTopic(item.topicId))
       return { kind: "error", result: { status: 404, code: "topic_not_found" } };
-    const rejectNote = note || "验收未通过，请结合反馈修正并重新验证。";
+    const rejectNote = note?.trim() || "验收未通过，请结合反馈修正并重新验证。";
     return {
       kind: "resume",
       task: `【用户打回重做】${rejectNote}`,

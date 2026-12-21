@@ -11,6 +11,7 @@ import {
   attentionItemSchema,
   attentionItemStatusSchema,
   attentionItemTypeSchema,
+  type WorkerAsk,
 } from "../../shared/attention-protocol.js";
 import type { DeskSendMessageResponse, SecretaryRewindResult } from "../../shared/http.js";
 import {
@@ -79,7 +80,7 @@ import {
 } from "./conversation-paging.js";
 import type { SegmentMedia } from "./session-compaction.js";
 import { createReceiptStore } from "./session-receipts.js";
-import type { AttentionPayloadMap, InheritedFileReadBaseline, WorkerAsk } from "./session-types.js";
+import type { AttentionPayloadMap, InheritedFileReadBaseline } from "./session-types.js";
 import {
   createWorkingStateProjection,
   migrateWorkingState,
@@ -167,6 +168,8 @@ const attentionStatuses = sqlEnumList(attentionItemStatusSchema.options);
 const mailboxKinds = sqlEnumList(MAILBOX_SIGNAL_KINDS);
 const askRelayStatuses = sqlEnumList(WORKER_ASK_RELAY_STATUSES);
 const { running, completed, failed } = runStatusSchema.enum;
+const relayPayloadColumn =
+  "payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(payload_json) = 'object')";
 
 const SESSION_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS topics (
@@ -344,6 +347,7 @@ const SESSION_SCHEMA_DDL = `
     receipt_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(receipt_ids_json) = 'array'),
     recommended_index INTEGER CHECK (recommended_index IS NULL OR recommended_index >= 0),
     answer TEXT NOT NULL DEFAULT '' CHECK (answer = '' OR json_type(answer) = 'text'),
+    ${relayPayloadColumn},
     attention_item_id TEXT REFERENCES attention_items(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -406,6 +410,15 @@ const SESSION_SCHEMA_DDL = `
 registerSchemaDdl("sessions", SESSION_SCHEMA_DDL, (db) => {
   prepareTranscriptIndex(db);
   migrateWorkingState(db);
+  // Keep the v1 columns for existing databases. The JSON envelope is authoritative after upgrade.
+  const columns = stmt(db, "PRAGMA table_info(worker_ask_relays)").all();
+  if (columns.length && !columns.some((c) => c.name === "payload_json")) {
+    db.exec(`ALTER TABLE worker_ask_relays ADD COLUMN ${relayPayloadColumn};
+      UPDATE worker_ask_relays SET payload_json = json_object(
+        'spec', json_object('question', json(question), 'options', json(options_json),
+                            'receiptIds', json(receipt_ids_json), 'recommendedIndex', recommended_index),
+        'answer', json(coalesce(nullif(answer, ''), '""')));`);
+  }
 });
 
 /* -------------------------------------------------------------------------- */
@@ -1387,17 +1400,13 @@ export function createSessionStore(
         db,
         `INSERT INTO worker_ask_relays (
          ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch, status,
-         question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         question, payload_json, attention_item_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, '""', ?, ?, ?, ?)
        ON CONFLICT(ask_id) DO UPDATE SET
          target_thread_id = excluded.target_thread_id,
          worker_epoch = excluded.worker_epoch,
          status = excluded.status,
-         question = excluded.question,
-         options_json = excluded.options_json,
-         receipt_ids_json = excluded.receipt_ids_json,
-         recommended_index = excluded.recommended_index,
-         answer = excluded.answer,
+         payload_json = excluded.payload_json,
          attention_item_id = excluded.attention_item_id,
          updated_at = excluded.updated_at`,
       ).run(
@@ -1407,11 +1416,7 @@ export function createSessionStore(
         input.topicId,
         input.workerEpoch,
         input.status,
-        encodeText(input.question),
-        JSON.stringify(input.options),
-        JSON.stringify(input.receiptIds),
-        input.recommendedIndex,
-        encodeText(input.answer ?? ""),
+        JSON.stringify({ spec: input.spec, answer: input.answer }),
         input.attentionItemId ?? null,
         ts,
         ts,
@@ -1437,7 +1442,7 @@ export function createSessionStore(
       const byItem = stmt(
         db,
         `UPDATE worker_ask_relays
-       SET status = ?, answer = ?, updated_at = ?
+       SET status = ?, payload_json = json_set(payload_json, '$.answer', json(?)), updated_at = ?
        WHERE attention_item_id = ? AND worker_session_id = ? AND status = 'escalated_human'`,
       ).run(
         input.status,
@@ -1453,25 +1458,24 @@ export function createSessionStore(
       const rows = stmt(
         db,
         `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
+                status, payload_json, attention_item_id, created_at
          FROM worker_ask_relays WHERE worker_session_id = ?
          AND (? = 0 OR status IN ('pending_secretary', 'escalated_human')) ORDER BY rowid`,
       ).all(workerSessionId, Number(onlyOpen));
       return rows.map((row) => {
-        const decodedAnswer = decodeText(row.answer);
+        const { spec, answer }: Pick<WorkerAskRelay, "spec" | "answer"> = JSON.parse(
+          String(row.payload_json),
+        );
         return {
           id: Number(row.id),
           targetThreadId: String(row.target_thread_id),
           askId: String(row.ask_id),
           workerSessionId: String(row.worker_session_id),
           topicId: String(row.topic_id),
-          question: decodeText(row.question),
-          options: JSON.parse(String(row.options_json ?? "[]")) as readonly string[],
-          receiptIds: JSON.parse(String(row.receipt_ids_json ?? "[]")) as readonly string[],
-          recommendedIndex: row.recommended_index == null ? null : Number(row.recommended_index),
+          spec,
           workerEpoch: Number(row.worker_epoch ?? 0),
           status: String(row.status) as WorkerAskRelay["status"],
-          ...(decodedAnswer ? { answer: decodedAnswer } : {}),
+          ...(answer ? { answer } : {}),
           ...(row.attention_item_id ? { attentionItemId: String(row.attention_item_id) } : {}),
           createdAt: String(row.created_at),
         };

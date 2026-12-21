@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentType } from "../../shared/agent-primitives.js";
+import { type AskRequest, askSummary, humanDecision } from "../../shared/attention-protocol.js";
 import {
   type DeskBlockedToolAttempt,
   type DeskRunFinishedStatus,
@@ -27,7 +28,7 @@ import {
   isBoundWorkspaceDir,
   scanWorkspaceManifest,
 } from "../workspace/workspace-fs.js";
-import { humanDecision, type ParentNoticePayload, pendingAskSummary } from "./session-decisions.js";
+import { type ParentNoticePayload, pendingAskSummary } from "./session-decisions.js";
 import {
   type AttentionMutationPlan,
   AttentionPolicy,
@@ -39,7 +40,6 @@ import {
 import type { SessionStore } from "./session-store.js";
 import type {
   AgentTurnExecutionResult,
-  AskRequest,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
   ObservedFileMutation,
@@ -1457,22 +1457,21 @@ function buildWaitingUserReceiptOutcome(params: {
   ask: EmpiricalTurnEvidence["askRequest"];
 }): SynthesizedWorkerTurnOutcome | null {
   if (!params.ask) return null;
-  const a = params.ask;
-  const optionsSuffix = a.options.length > 0 ? `（可选：${a.options.join(" / ")}）` : "";
+  const { question, detail } = askSummary(params.ask);
   return {
-    replyText: params.finalReply || a.question,
+    replyText: params.finalReply || question,
     escalated: true,
     receipt: workerReceiptSchema.parse({
       status: "waiting_user",
       summary: TextSanitizationPolicy.sanitizePlainText(
-        `[${params.topicTitle}] ${a.question}`,
+        `[${params.topicTitle}] ${question}`,
         MAX_WORKER_RECEIPT_SUMMARY,
         "等待协调回复",
       ),
       needs_user_input: TextSanitizationPolicy.sanitizePlainText(
-        `${a.question}${optionsSuffix}`,
+        detail,
         MAX_WORKER_RECEIPT_SUMMARY,
-        a.question,
+        question,
       ),
       ...params.receiptEvidence,
     }),
@@ -1890,13 +1889,12 @@ function omitEmptyFields<T extends Record<string, unknown>>(raw: T): T {
 
 function buildReceiptAttentionPayload(
   receipt: WorkerReceipt,
-  input: Pick<TurnCompletionReductionInput, "checkpointId" | "ask" | "originalTask">,
+  input: Pick<TurnCompletionReductionInput, "checkpointId" | "originalTask">,
 ): ReceiptAttentionPayload {
   return omitEmptyFields({
     ...receipt,
     originalTask: input.originalTask,
     checkpointId: input.checkpointId ?? undefined,
-    options: input.ask?.options.length ? [...input.ask.options] : undefined,
   }) as ReceiptAttentionPayload;
 }
 
@@ -1923,7 +1921,6 @@ function buildParentNoticeFromCompletion(
       summary: receipt.summary,
       blocker: receipt.blocker ?? null,
       needsUserInput: receipt.needs_user_input,
-      decisionOptions: input.ask?.options,
       changedFiles: receipt.changedFiles,
       verification: receipt.verification,
       verificationStatus: receipt.verificationStatus,

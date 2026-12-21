@@ -92,11 +92,13 @@ describe("session policy invariants", () => {
         currentTreeSha256: null,
         dispatchedWorkers: [],
         askRequest: {
-          question: "使用哪种会话存储？",
-          options: ["SQLite", "Memory"],
-          receiptIds: [],
           askId: "ask_storage",
-          recommendedIndex: null,
+          spec: {
+            question: "使用哪种会话存储？",
+            options: ["SQLite", "Memory"],
+            receiptIds: [],
+            recommendedIndex: null,
+          },
           route: "human_attention",
         },
       },

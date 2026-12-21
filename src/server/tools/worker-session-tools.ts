@@ -5,11 +5,7 @@ import {
   type CapabilityPackId,
   capabilityPackIdSchema,
 } from "../../shared/agent-primitives.js";
-import {
-  isValidRecommendation,
-  normalizeWorkerAsk,
-  workerAskSchema,
-} from "../../shared/attention-protocol.js";
+import { askError, normalizeWorkerAsk, workerAskSchema } from "../../shared/attention-protocol.js";
 import {
   conversationReadSchema,
   conversationSearchSchema,
@@ -271,15 +267,10 @@ const askTool = defineTool({
   schema: workerAskSchema,
   select: ({ toolHandlers }) => toolHandlers?.ask,
   async execute(fn, p) {
-    const options = p.options ?? [];
-    if (p.recommended_index !== undefined && !isValidRecommendation(p.recommended_index, options)) {
-      return formatJsonToolResult({
-        accepted: false,
-        code: "invalid_recommended_index",
-        reason: `recommended_index (${p.recommended_index}) is out of bounds for options (${options.length})`,
-      });
-    }
-    return formatJsonToolResult(fn ? await fn(normalizeWorkerAsk(p)) : UNAVAILABLE_ACCEPTED);
+    const input = normalizeWorkerAsk(p);
+    return formatJsonToolResult(
+      askError(input.spec) ?? (fn ? await fn(input) : UNAVAILABLE_ACCEPTED),
+    );
   },
 });
 

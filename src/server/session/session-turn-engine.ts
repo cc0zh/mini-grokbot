@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { AskRequest } from "../../shared/attention-protocol.js";
 import type { DeskSendMessageBody, DeskSendMessageResponse } from "../../shared/http.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
@@ -52,7 +53,6 @@ import type { SessionStore, StoredParentNoticeItem } from "./session-store.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionResult,
-  AskRequest,
   DeskToolActivityEvent,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,

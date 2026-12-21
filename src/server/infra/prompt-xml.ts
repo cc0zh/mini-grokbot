@@ -1,3 +1,4 @@
+import type { WorkerAsk } from "../../shared/attention-protocol.js";
 import type {
   MemoryKind,
   MemoryScope,
@@ -96,7 +97,7 @@ export type DeskQueuedUpdateKind =
   | "workflow_completed"
   | "workflow_failed";
 
-export interface DeskQueuedUpdate {
+export interface DeskQueuedUpdate extends Partial<WorkerAsk> {
   kind: DeskQueuedUpdateKind;
   wakeSecretary: boolean;
   targetSessionId?: string | null;
@@ -110,9 +111,6 @@ export interface DeskQueuedUpdate {
   blocker: string | null;
   reason?: string | null;
   needsUserInput?: string | null;
-  decisionOptions?: readonly string[];
-  recommendedIndex?: number | null;
-  askId?: string | null;
   receiptIds?: readonly string[];
   retryBudget?: number;
   checkpointId?: string | null;
