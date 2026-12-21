@@ -233,6 +233,7 @@ function buildSituationSnapshot(
 
 type ResolveAttentionResult =
   | { status: 200; data: DeskResolveAttentionResponse }
+  | { status: 400; code: "invalid_request" }
   | { status: 404; code: "attention_not_found" | "topic_not_found" }
   | { status: 409; code: "attention_not_open" | "worker_human_busy" | "worker_running" };
 
@@ -288,7 +289,7 @@ function resolveAttentionItemOp(
     if (plan.kind === "resume") {
       const dispatch = dispatchWorker(store, {
         topicId: item.topicId,
-        prompt: plan.task,
+        prompt: plan.task ?? "请继续完成此前中断的主题任务。",
         ...(workerId ? { workerSessionId: workerId } : {}),
         requestedBy: "secretary",
         approvalConfirmed: true,
@@ -298,9 +299,12 @@ function resolveAttentionItemOp(
       if (workerId && plan.bounceNote)
         store.tasks.update([], workerId, { bounce: true, note: plan.bounceNote });
       workerId = dispatch.workerSessionId;
-      launch = { workerSessionId: workerId, task: dispatch.dispatchedPrompt ?? plan.task };
+      launch = {
+        workerSessionId: workerId,
+        task: dispatch.dispatchedPrompt ?? plan.task ?? "请继续完成此前中断的主题任务。",
+      };
     }
-    const status = settleAttentionInTx(store, item, answer);
+    const status = settleAttentionInTx(store, item, answer, plan);
     const attentionItem = store.resolveAttentionItem(item.id, status);
     if (!attentionItem) return { status: 404, code: "attention_not_found" };
     const data = {

@@ -260,6 +260,7 @@ export function settleAttentionInTx(
   store: SessionStore,
   item: AttentionItem,
   answer: DecisionAnswer,
+  plan?: AttentionResolutionPlan,
 ) {
   const { decision, note } = answer;
   const workerId = item.workerSessionId;
@@ -278,13 +279,27 @@ export function settleAttentionInTx(
     store.mailbox.settleWorkerAskRelayByAttentionItem({
       attentionItemId: item.id,
       workerSessionId: workerId,
-      ...(decision === "resolve"
+      ...((plan?.relayChange ?? (decision === "resolve" ? "answer" : "cancel")) === "answer"
         ? { status: "answered", answer: decisionText(item, answer) }
         : { status: "canceled" }),
     });
   }
-  return decision === "approve" || decision === "resolve" ? "resolved" : "dismissed";
+  return (
+    plan?.attentionStatus ??
+    (decision === "approve" || decision === "resolve" ? "resolved" : "dismissed")
+  );
 }
+
+type AttentionResolutionPlan = {
+  readonly kind: "resume" | "close";
+  readonly attentionStatus: "resolved" | "dismissed";
+  readonly relayChange: "answer" | "cancel" | "none";
+  readonly workerAction: "resume" | "none";
+  readonly postCommit: "launch_worker" | "none";
+  readonly task?: string;
+  readonly bounceNote?: string;
+  readonly dispatchExtra?: Partial<DispatchWorkerInput>;
+};
 
 function extractApprovalTaskText(payload: ApprovalDispatchPayload, note?: string): string {
   const candidates = [payload.prompt, payload.taskPrompt, payload.task];
@@ -337,31 +352,45 @@ export function resolveResumePlan(
   item: AttentionItem,
   response: DecisionAnswer,
 ):
-  | {
-      kind: "resume";
-      task: string;
-      bounceNote?: string;
-      dispatchExtra?: Partial<DispatchWorkerInput>;
-    }
+  | AttentionResolutionPlan
   | {
       kind: "error";
       result:
+        | { status: 400; code: "invalid_request" }
         | { status: 409; code: "attention_not_open" }
         | { status: 404; code: "topic_not_found" };
-    }
-  | { kind: "close" } {
+    } {
   const { decision, note } = response;
+  const validDecision =
+    (item.type === "NEED_DECISION" && decision === "resolve") ||
+    (item.type === "STALLED_OR_ERROR" && (decision === "approve" || decision === "dismiss")) ||
+    (item.type === "APPROVAL_DISPATCH" && (decision === "approve" || decision === "cancel")) ||
+    (item.type === "READY_FOR_REVIEW" && (decision === "resolve" || decision === "reject"));
+  if (!validDecision) {
+    return { kind: "error", result: { status: 400, code: "invalid_request" } };
+  }
   if (item.type === "NEED_DECISION" && decision === "resolve" && item.workerSessionId) {
     if (!canResumeHumanDecisionInTx(store, item.workerSessionId, item.id)) {
       return { kind: "error", result: { status: 409, code: "attention_not_open" } };
     }
     const answer = decisionText(item, response);
-    return { kind: "resume", task: `【用户拍板决定】${answer}` };
+    return {
+      kind: "resume",
+      task: `【用户拍板决定】${answer}`,
+      attentionStatus: "resolved",
+      relayChange: "answer",
+      workerAction: "resume",
+      postCommit: "launch_worker",
+    };
   }
   if (item.type === "STALLED_OR_ERROR" && decision === "approve") {
     return {
       kind: "resume",
       task: item.payload.originalTask?.trim() || "请继续完成此前中断的主题任务。",
+      attentionStatus: "resolved",
+      relayChange: "none",
+      workerAction: "resume",
+      postCommit: "launch_worker",
     };
   }
   if (item.type === "APPROVAL_DISPATCH" && decision === "approve") {
@@ -374,6 +403,10 @@ export function resolveResumePlan(
         lifecycleMode: item.payload.lifecycleMode ?? "ephemeral",
         originSessionId: item.payload.originSessionId || undefined,
       },
+      attentionStatus: "resolved",
+      relayChange: "none",
+      workerAction: "resume",
+      postCommit: "launch_worker",
     };
   }
   if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {
@@ -384,9 +417,19 @@ export function resolveResumePlan(
       kind: "resume",
       task: `【用户打回重做】${rejectNote}`,
       bounceNote: `打回重做：${rejectNote}`,
+      attentionStatus: "dismissed",
+      relayChange: "none",
+      workerAction: "resume",
+      postCommit: "launch_worker",
     };
   }
-  return { kind: "close" };
+  return {
+    kind: "close",
+    attentionStatus: item.type === "READY_FOR_REVIEW" ? "resolved" : "dismissed",
+    relayChange: "none",
+    workerAction: "none",
+    postCommit: "none",
+  };
 }
 
 export function persistAttentionPlanInTx(

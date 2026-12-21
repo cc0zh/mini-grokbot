@@ -804,6 +804,65 @@ it.concurrent("maps a direct human ask's recommended_index to the suggested opti
   ]);
 });
 
+it.concurrent("rejects approve on NEED_DECISION without settling the card or relay", async () => {
+  const fx = await relayProject(({ secretary, results }) =>
+    secretary || results.length ? sseText("已收到。") : askRecommendation(0, true),
+  );
+  const workerId = await fx.coworker();
+  await fx.send(workerId, "请选择方案");
+  await fx.wait(() => fx.cards().some((item) => item.type === "NEED_DECISION"));
+  const card = fx.cards().find((item) => item.type === "NEED_DECISION");
+  if (!card) throw new Error("Missing open decision");
+  const beforeRelay = fx.store.mailbox.listWorkerAskRelays(workerId, false);
+  const beforeWorker = fx.store.getWorkerSession(workerId);
+  const response = await fx.action({
+    action: "resolve_attention",
+    attentionId: card.id,
+    decision: "approve",
+  });
+  expect(response.status).toBe(400);
+  expect(fx.store.getAttentionItem(card.id)?.status).toBe("open");
+  expect(fx.store.mailbox.listWorkerAskRelays(workerId, false)).toEqual(beforeRelay);
+  expect(fx.store.getWorkerSession(workerId)?.workerState).toBe(beforeWorker?.workerState);
+});
+
+it.concurrent.each(["direct", "relay"])(
+  "falls back to option zero for an empty %s answer",
+  async (route) => {
+    let workerId = "";
+    const launches: string[] = [];
+    const fx = await relayProject(({ secretary, messages, results }) => {
+      const user = extractLastUserDecoded(messages);
+      if (results.length) return sseText("已提交。");
+      if (secretary) {
+        if (user.includes("worker_ask")) return escalate(workerId);
+        return sseText("收到。");
+      }
+      if (user.includes("请选择方案")) return askRecommendation(1, route === "direct");
+      launches.push(user);
+      return sseText("已执行。");
+    });
+    workerId = await fx.coworker();
+    await fx.send(workerId, "请选择方案");
+    await fx.wait(() => fx.cards().some((item) => item.type === "NEED_DECISION"));
+    const card = fx.cards().find((item) => item.type === "NEED_DECISION");
+    if (!card) throw new Error("Missing open decision");
+    expect(
+      (
+        await fx.action({
+          action: "resolve_attention",
+          attentionId: card.id,
+          decision: "resolve",
+          note: "",
+        })
+      ).status,
+    ).toBe(200);
+    await fx.wait(() => fx.store.getWorkerSession(workerId)?.workerState === "done");
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toContain("保守方案");
+  },
+);
+
 it.concurrent.each(["direct", "relay", "approval"])(
   "refreshes and accepts exactly one resolution for %s",
   async (route) => {
