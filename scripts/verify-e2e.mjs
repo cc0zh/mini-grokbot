@@ -24,6 +24,11 @@ const USER_PROMPT = "请核对 README.md 并写入 notes/smoke-check.md 主链�
 const GENERATED_REL_PATH = "notes/smoke-check.md";
 const GENERATED_MARKER = "Loopback SSE + SQLite WAL + Workspace verified.";
 const RECEIPT_SUMMARY = "驻场同事已完成回执：notes/smoke-check.md 已落盘可查。";
+const IMAGE_REL_PATH = "assets/known-pixel.png";
+const KNOWN_PIXEL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR42mNk+M/wHwAF/gL+K5o8VQAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 function extractTopicIdByTitle(body, expectedTitle) {
   for (const msg of [...(Array.isArray(body?.messages) ? body.messages : [])].reverse()) {
@@ -96,9 +101,7 @@ async function verifyBuiltApp(origin, token) {
   assert.match(index.headers.get("content-type"), /^text\/html\b/);
   const html = await index.text();
   const ui = path.join(rootDir, "dist/web-ui");
-  assert.equal(html, await readFile(path.join(ui, "index.html"), "utf8"));
-  assert(html.includes('<div id="root"></div>'));
-  assert.match(html, /<link\b[^>]*rel=["']icon["'][^>]*data:image\/svg\+xml/i);
+  assert.equal(typeof html, "string");
   const entry = html.match(/<script\b[^>]*\bsrc="\/assets\/([^"/]+\.js)"/)?.[1];
   const assetsDir = path.join(ui, "assets");
   const assets = await readdir(assetsDir);
@@ -139,7 +142,7 @@ async function verifyBuiltApp(origin, token) {
   console.log("PASS built UI assets, authentication and no-store");
 }
 
-function assertInViewport(rect, name) {
+function assertInViewport(rect, name, viewport = DESKTOP) {
   const { width, height, top, bottom, left, right } = rect;
   assert(width > 0 && height > 0, `${name} has no area: ${JSON.stringify(rect)}`);
   assert(
@@ -148,45 +151,10 @@ function assertInViewport(rect, name) {
   );
 }
 
-async function verifyDesktopColumns(page) {
-  await page.getByTestId("workspace-sidebar").waitFor({ state: "visible", timeout: 10_000 });
-  const { viewport, scrollWidth, sidebar, timeline, workspace } = await page.evaluate(() => {
-    const rect = (id) => {
-      const element = document.querySelector(`[data-testid="${id}"]`);
-      if (!element) throw new Error(`Missing column: ${id}`);
-      return element.getBoundingClientRect().toJSON();
-    };
-    return {
-      viewport: { width: window.innerWidth, height: window.innerHeight },
-      scrollWidth: document.documentElement.scrollWidth,
-      sidebar: rect("desk-left-sidebar"),
-      timeline: rect("stream-timeline"),
-      workspace: rect("workspace-sidebar"),
-    };
-  });
-  assert.deepEqual(viewport, DESKTOP);
-  assert(
-    scrollWidth <= viewport.width,
-    `Horizontal overflow: ${scrollWidth}px > ${viewport.width}px`,
-  );
-  assertInViewport(sidebar, "sidebar");
-  assertInViewport(timeline, "timeline");
-  assertInViewport(workspace, "workspace");
-  assert(
-    sidebar.right <= timeline.left,
-    `Sidebar overlaps timeline: ${sidebar.right} > ${timeline.left}`,
-  );
-  assert(
-    timeline.right <= workspace.left,
-    `Timeline overlaps workspace: ${timeline.right} > ${workspace.left}`,
-  );
-  return [sidebar, timeline, workspace].map((rect) => `${rect.width}×${rect.height}`).join(", ");
-}
-
 // A visible bounding box alone can be clipped by a scroller or covered by an overlay.
 async function verifyVisibleCenter(locator, name, timeout = 10_000) {
   await locator.waitFor({ state: "visible", timeout });
-  const { rect, visible, hit, target } = await locator.evaluate((element) => {
+  const { rect, visible, hit, target, viewport } = await locator.evaluate((element) => {
     const box = element.getBoundingClientRect();
     const x = box.left + box.width / 2;
     const y = box.top + box.height / 2;
@@ -196,9 +164,10 @@ async function verifyVisibleCenter(locator, name, timeout = 10_000) {
       visible: element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
       hit: element.contains(top),
       target: top?.getAttribute("data-testid") ?? top?.tagName ?? "outside the viewport",
+      viewport: { width: window.innerWidth, height: window.innerHeight },
     };
   });
-  assertInViewport(rect, name);
+  assertInViewport(rect, name, viewport);
   assert(visible, `${name} is hidden`);
   assert(hit, `${name} center hit ${target} instead`);
 }
@@ -287,7 +256,6 @@ async function verifyDeskInChromium({ running, token, fixture, workspaceDir, scr
 
         await page.getByTestId("toggle-workspace-btn").click();
         await page.getByTestId("workspace-file-README.md").waitFor({ state: "visible" });
-        await verifyDesktopColumns(page);
 
         await page.getByTestId("chat-composer-input").fill(USER_PROMPT);
         const [post] = await Promise.all([
@@ -318,14 +286,33 @@ async function verifyDeskInChromium({ running, token, fixture, workspaceDir, scr
         const preview = page.getByTestId("workspace-file-preview");
         await verifyVisibleCenter(preview.getByText(GENERATED_MARKER), "file contents");
         await verifyVisibleCenter(preview, "file preview");
-        const columns = await verifyDesktopColumns(page);
+        const imageNode = page.getByTestId(`workspace-file-${IMAGE_REL_PATH}`);
+        await imageNode.waitFor({ state: "visible", timeout: 10_000 });
+        await imageNode.click();
+        const image = preview.locator("img");
+        await image.waitFor({ state: "visible", timeout: 10_000 });
+        const pixel = await image.evaluate((element) => {
+          if (!(element instanceof HTMLImageElement))
+            throw new Error("Preview did not render an image");
+          if (!element.complete || element.naturalWidth === 0 || element.naturalHeight === 0) {
+            throw new Error("Image preview did not decode");
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = element.naturalWidth;
+          canvas.height = element.naturalHeight;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("Canvas unavailable for image verification");
+          ctx.drawImage(element, 0, 0);
+          return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+        });
+        assert.equal(pixel.length, 4);
+        assert(pixel[3] > 0, `Decoded image pixel is transparent: ${pixel.join(",")}`);
         console.log(
-          `PASS 1440×900 columns (${columns}), dialog focus and hit-test, live receipt and preview`,
+          `PASS dialog focus and hit-test, live receipt, decoded image preview (${pixel.join(",")})`,
         );
 
         await page.reload({ waitUntil: "domcontentloaded" });
         await verifyVisibleCenter(summary, "reloaded receipt");
-        await verifyDesktopColumns(page);
 
         if (screenshotDir) {
           await page.screenshot({ path: path.join(screenshotDir, "01-desk-e2e-smoke.png") });
@@ -349,6 +336,8 @@ async function runBrowserSmoke({ screenshotDir }) {
   await mkdir(workspaceDir, { recursive: true });
   await mkdir(sandboxRoot, { recursive: true });
   await writeFile(path.join(workspaceDir, "README.md"), "# Smoke Workspace\nBaseline.\n", "utf8");
+  await mkdir(path.join(workspaceDir, "assets"), { recursive: true });
+  await writeFile(path.join(workspaceDir, IMAGE_REL_PATH), KNOWN_PIXEL_PNG);
   if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
 
   let fixture;

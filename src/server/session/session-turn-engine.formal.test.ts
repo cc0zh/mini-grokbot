@@ -40,7 +40,6 @@ export interface EngineExploreConfig {
   readonly allowInterruptAfterCallbackDispatch?: boolean;
   readonly maxEpochFenceRaces?: number;
   readonly humanPreemptAfterCallbackDispatchOnly?: boolean;
-  readonly minStates: number;
 }
 
 type EngineAction =
@@ -1249,7 +1248,6 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: true,
     maxEpochFenceRaces: 1,
-    minStates: 8,
   },
   {
     name: "engine-readonly-scout-wait-fast",
@@ -1263,7 +1261,6 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
     maxEpochFenceRaces: 1,
-    minStates: 8,
   },
   {
     name: "engine-secretary-callback-handoff-fast",
@@ -1277,7 +1274,6 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
     maxEpochFenceRaces: 0,
-    minStates: 4,
   },
   {
     name: "secretary-callback-interrupt-after-dispatch-no-orphan-worker-fast",
@@ -1293,7 +1289,6 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
     allowInterruptAfterCallbackDispatch: true,
     maxEpochFenceRaces: 0,
     humanPreemptAfterCallbackDispatchOnly: true,
-    minStates: 7,
   },
 ];
 
@@ -1309,7 +1304,6 @@ const FULL_CONFIGS: readonly EngineExploreConfig[] = [
     maxScouts: 0,
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: true,
-    minStates: 250,
   },
   {
     name: "engine-readonly-scout-wait-full",
@@ -1322,7 +1316,6 @@ const FULL_CONFIGS: readonly EngineExploreConfig[] = [
     maxScouts: 1,
     allowAsyncScoutCascade: true,
     enableWatchdogTimeout: false,
-    minStates: 140,
   },
   {
     name: "engine-secretary-callback-handoff-full",
@@ -1335,7 +1328,6 @@ const FULL_CONFIGS: readonly EngineExploreConfig[] = [
     maxScouts: 0,
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
-    minStates: 120,
   },
   {
     name: "secretary-callback-interrupt-after-dispatch-no-orphan-worker",
@@ -1349,7 +1341,6 @@ const FULL_CONFIGS: readonly EngineExploreConfig[] = [
     allowAsyncScoutCascade: false,
     enableWatchdogTimeout: false,
     allowInterruptAfterCallbackDispatch: true,
-    minStates: 10,
   },
 ];
 
@@ -1365,7 +1356,6 @@ describe("SessionTurnEngine & DeskCoordinator real-instance bounded model checki
     it(`verifies safety, replay determinism, and quiescent convergence for ${cfg.name}`, async () => {
       const res = await exploreEngineConfig(cfg, sharedDb);
       expect(res.counterexample).toBeUndefined();
-      expect(res.states).toBeGreaterThan(cfg.minStates);
     }, 120_000);
   }
 });

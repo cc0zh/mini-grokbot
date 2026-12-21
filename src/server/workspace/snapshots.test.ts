@@ -40,6 +40,85 @@ import {
 const sha256 = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
 
 describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, STRICT DDL & VerifyGate predicates", () => {
+  it("replays a committed journal from disk and refuses startup when recovery remains impossible", () => {
+    const root = mkdtempSync(join(tmpdir(), "snapshot-disk-recovery-"));
+    const workspace = join(root, "workspace");
+    const dbPath = join(root, "desk.sqlite");
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, "README.md"), "baseline\n", "utf8");
+
+    const firstDb = openDatabase(dbPath);
+    const store = createStoreFixture(firstDb);
+    const topic = store.createTopic({
+      title: "Disk recovery",
+      workspacePath: workspace,
+      capabilityPackIds: ["project_fs"],
+      autoDispatch: true,
+    });
+    const checkpoint = insertCheckpoint(
+      firstDb,
+      prepareCheckpointDiffAssets({
+        topicId: topic.id,
+        workspacePath: workspace,
+        baselineManifest: {},
+        currentManifest: scanWorkspaceManifest(workspace),
+        kind: "manual",
+        intentSummary: "Disk recovery baseline",
+      }),
+    );
+    const stageDir = join(workspace, ".desk", ".rewind_stage_disk");
+    const stageAbs = join(stageDir, "state.txt");
+    const targetAbs = join(workspace, "state.txt");
+    mkdirSync(stageDir, { recursive: true });
+    writeFileSync(stageAbs, "recovered\n", "utf8");
+    const expectedSha = sha256("recovered\n");
+    recordRewindJournal(firstDb, {
+      id: "disk-journal-1",
+      topicId: topic.id,
+      checkpointId: checkpoint.id,
+      stageDir,
+      payload: {
+        workspacePath: workspace,
+        stagedWrites: [{ relPath: "state.txt", stageAbs, targetAbs, sha256: expectedSha }],
+        toDelete: [],
+      },
+    });
+    firstDb.close();
+
+    const reopened = openDatabase(dbPath);
+    try {
+      expect(reconcileWorkspaceJournalsAndStages(reopened, [workspace])).toBe(1);
+      expect(readFileSync(targetAbs, "utf8")).toBe("recovered\n");
+      expect(reopened.prepare("SELECT * FROM rewind_journal").all()).toHaveLength(0);
+
+      recordRewindJournal(reopened, {
+        id: "disk-journal-unrecoverable",
+        topicId: topic.id,
+        checkpointId: checkpoint.id,
+        stageDir: join(workspace, ".desk", ".rewind_stage_missing"),
+        payload: {
+          workspacePath: workspace,
+          stagedWrites: [
+            {
+              relPath: "missing.txt",
+              stageAbs: join(workspace, ".desk", ".rewind_stage_missing", "missing.txt"),
+              targetAbs: join(workspace, "missing.txt"),
+              sha256: "f".repeat(64),
+            },
+          ],
+          toDelete: [],
+        },
+      });
+      expect(() => reconcileWorkspaceJournalsAndStages(reopened, [workspace])).toThrow(
+        /refusing to continue/,
+      );
+      expect(reopened.prepare("SELECT * FROM rewind_journal").all()).toHaveLength(1);
+    } finally {
+      reopened.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("renders bounded, redacted snapshot previews with round-trippable hunks and line counts", () => {
     const root = mkdtempSync(join(tmpdir(), "snapshot-preview-"));
     const db = openDatabase(":memory:");

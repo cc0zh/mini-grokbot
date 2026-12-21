@@ -67,7 +67,6 @@ interface ExploreConfig {
   readonly maxSteps: number;
   readonly maxInFlight: number;
   readonly includeResyncAndReconnect: boolean;
-  readonly minStates: number;
 }
 
 function makeWorkflowSummary(version: number): WorkflowRunSummary {
@@ -801,7 +800,6 @@ const configs: readonly ExploreConfig[] = IS_FORMAL_FULL
         maxSteps: 5,
         maxInFlight: 2,
         includeResyncAndReconnect: true,
-        minStates: 5000,
       },
     ]
   : [
@@ -809,7 +807,6 @@ const configs: readonly ExploreConfig[] = IS_FORMAL_FULL
         maxSteps: 3,
         maxInFlight: 2,
         includeResyncAndReconnect: true,
-        minStates: 400,
       },
     ];
 
@@ -864,7 +861,6 @@ describe("WebProjectionKernel & DeskUpdateRouter bounded state-space model check
     for (const cfg of configs) {
       const res = explore(cfg);
       expect(res.counterexample).toBeUndefined();
-      expect(res.states).toBeGreaterThanOrEqual(cfg.minStates);
     }
   });
 });

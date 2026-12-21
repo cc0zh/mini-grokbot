@@ -605,6 +605,7 @@ function rollForwardRewindJournals(db: SqliteDatabase): number {
     "SELECT id, topic_id, checkpoint_id, stage_dir, payload_json FROM rewind_journal ORDER BY created_at ASC, rowid ASC",
   ).all();
   let rolled = 0;
+  const failures: string[] = [];
   for (const row of rows) {
     const id = String(row.id);
     const topicId = String(row.topic_id);
@@ -655,9 +656,13 @@ function rollForwardRewindJournals(db: SqliteDatabase): number {
         }
       }
       rolled += 1;
-    } catch {
-      // Leave journal row and stage directory intact for subsequent recovery attempts.
+    } catch (error) {
+      // Keep the journal and stage intact so a later explicit recovery can retry safely.
+      failures.push(`${id}: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Workspace recovery incomplete; refusing to continue: ${failures.join("; ")}`);
   }
   return rolled;
 }

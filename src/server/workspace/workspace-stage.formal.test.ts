@@ -949,11 +949,10 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             "rewind_journal must remain after apply fail",
           );
 
-          const firstRecovery = reconcileWorkspaceJournalsAndStages(db, [ws]);
-          assert.equal(
-            firstRecovery,
-            0,
-            "reconcileWorkspaceJournalsAndStages must NOT report success when FS apply still fails",
+          assert.throws(
+            () => reconcileWorkspaceJournalsAndStages(db, [ws]),
+            /refusing to continue/,
+            "recovery must fail closed when filesystem apply still fails",
           );
           const pendingAfterFailedRecovery = db
             .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
@@ -1009,10 +1008,10 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
               toDelete: [],
             },
           });
-          assert.equal(
-            reconcileWorkspaceJournalsAndStages(db, [ws]),
-            0,
-            "missing staged file with missing target & blob must NOT succeed",
+          assert.throws(
+            () => reconcileWorkspaceJournalsAndStages(db, [ws]),
+            /refusing to continue/,
+            "missing staged file with missing target & blob must fail closed",
           );
           const ghostCount = db
             .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")

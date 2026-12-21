@@ -238,9 +238,7 @@ function SelectionQuotePopover({
           onQuote(floating.draft);
           window.getSelection()?.removeAllRanges();
           setFloating(null);
-          document
-            .querySelector<HTMLTextAreaElement>('[data-testid="chat-composer-input"]')
-            ?.focus();
+          document.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息输入"]')?.focus();
         }}
         className="ui-sqp"
       >

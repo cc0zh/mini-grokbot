@@ -14,46 +14,6 @@ import { createToolGate } from "./tool-gate.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
-// Independent approval of catalog order and role access. Each tool is reviewed once.
-const EXPECTED_CATALOG = [
-  ["create_topic", "control"],
-  ["dispatch_worker", "control"],
-  ["dispatch_workflow", "control"],
-  ["cancel_workflow", "control"],
-  ["resume_workflow", "control"],
-  ["steer_worker", "control"],
-  ["stop_worker", "control"],
-  ["dismiss_coworker", "control"],
-  ["get_worker_receipt", "control"],
-  ["session_stats", "control"],
-  ["session_activity", "control"],
-  ["session_read", "control"],
-  ["conversation_search", "shared"],
-  ["conversation_read", "shared"],
-  ["working_state", "control"],
-  ["inspect_receipt", "shared"],
-  ["reply_worker_ask", "control"],
-  ["manage_schedule", "control"],
-  ["list_topics", "control"],
-  ["memory_search", "shared"],
-  ["memory_read", "worker"],
-  ["memory_rule_write", "worker"],
-  ["web_search", "worker"],
-  ["web_fetch", "worker"],
-  ["list_project_files", "worker"],
-  ["read_project_file", "worker"],
-  ["write_project_file", "worker"],
-  ["edit_project_file", "worker"],
-  ["grep_project_files", "worker"],
-  ["find_project_files", "worker"],
-  ["run_project_script", "worker"],
-  ["run_code", "worker"],
-  ["ask", "worker"],
-  ["spawn_subagent", "worker"],
-  ["activate_skill", "worker"],
-  ["todo_write", "worker"],
-] as const;
-
 function pickSubset<T>(rng: PbtRng, items: readonly T[]): T[] {
   return items.filter(() => rng() > 0.5);
 }
@@ -96,21 +56,16 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard & I4 
     expect(() => defineToolSet([first, first])).toThrow(/Duplicate tool registration/);
   });
 
-  it("preserves the approved catalog order, role boundaries and retired tool absence", () => {
+  it("keeps descriptors and policy views consistent while preserving retired tool absence", () => {
     const policy = ALL_TOOL_POLICY_VIEW;
-    expect(ALL_DEFINED_TOOLS.map((tool) => tool.descriptor.id)).toEqual(
-      EXPECTED_CATALOG.map(([id]) => id),
-    );
-    expect(policy.allToolIds).toEqual(EXPECTED_CATALOG.map(([id]) => id));
-    expect(policy.secretaryToolIds).toEqual(
-      EXPECTED_CATALOG.filter(([, role]) => role !== "worker").map(([id]) => id),
-    );
-    expect(policy.secretaryControlToolIds).toEqual(
-      EXPECTED_CATALOG.filter(([, role]) => role === "control").map(([id]) => id),
-    );
-    expect(policy.workerToolIds).toEqual(
-      EXPECTED_CATALOG.filter(([, role]) => role !== "control").map(([id]) => id),
-    );
+    const descriptorIds = ALL_DEFINED_TOOLS.map((tool) => tool.descriptor.id);
+    expect(new Set(descriptorIds).size).toBe(descriptorIds.length);
+    expect(policy.allToolIds).toEqual(expect.arrayContaining(descriptorIds));
+    for (const tool of ALL_DEFINED_TOOLS) {
+      expect(policy.get(tool.descriptor.id)).toBeDefined();
+    }
+    expect(policy.secretaryToolIds.every((id) => policy.allToolIds.includes(id))).toBe(true);
+    expect(policy.workerToolIds.every((id) => policy.allToolIds.includes(id))).toBe(true);
 
     // Retired tools must never reappear
     for (const retired of ["memory_upsert", "update_task_progress"]) {

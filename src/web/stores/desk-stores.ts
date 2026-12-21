@@ -952,11 +952,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     }
     setTimeout(() => {
       if (lifetime.signal.aborted || typeof document === "undefined") return;
-      document
-        .querySelector<HTMLTextAreaElement>(
-          '[data-testid="chat-composer-input"], [data-testid="desk-composer-input"]',
-        )
-        ?.focus();
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息输入"]')?.focus();
     }, 30);
   }
 

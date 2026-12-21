@@ -1787,6 +1787,7 @@ export const DeskComposer = memo(function DeskComposer() {
             ref={textareaRef}
             rows={2}
             data-testid="chat-composer-input"
+            aria-label="消息输入"
             value={draftCtl.draft}
             placeholder={placeholder}
             onCompositionStart={draftCtl.onCompositionStart}
