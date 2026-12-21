@@ -60,32 +60,7 @@ function DiffPreviewBody({ diff }: { readonly diff: BranchDiffPreview }) {
           二进制文件不支持文本行级 Diff，请参考门禁存根。
         </p>
       ) : (
-        <div
-          data-testid="branch-diff-lines"
-          data-quote-zone="diff"
-          data-quote-path={diff.data.path}
-          className="desk-wfp__diff-frame desk-scroll"
-        >
-          {visibleLines.map((line) => {
-            const quoteNum =
-              line.kind === "add" || line.kind === "del" || line.kind === "ctx"
-                ? line.newNum || line.oldNum
-                : "";
-            return (
-              <div
-                key={line.key}
-                data-diff-line={line.kind}
-                data-line-number={quoteNum || undefined}
-                className="desk-wfp__diff-line"
-              >
-                <span className="desk-wfp__ln tabular-nums">{line.oldNum}</span>
-                <span className="desk-wfp__ln tabular-nums">{line.newNum}</span>
-                <span className="desk-wfp__sig">{line.sigil}</span>
-                <span className="desk-wfp__tx">{line.text}</span>
-              </div>
-            );
-          })}
-        </div>
+        <DiffLineList path={diff.data.path} lines={visibleLines} />
       )}
       {truncated ? (
         <button
@@ -110,6 +85,43 @@ function DiffPreviewBody({ diff }: { readonly diff: BranchDiffPreview }) {
           <pre className="desk-wfp__verify-pre desk-scroll">{verify.content || "(无输出)"}</pre>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function DiffLineList({
+  path,
+  lines,
+}: {
+  readonly path: string;
+  readonly lines: ReadonlyArray<ReturnType<typeof parseUnifiedDiffLines>[number]>;
+}) {
+  return (
+    <div
+      data-testid="branch-diff-lines"
+      data-quote-zone="diff"
+      data-quote-path={path}
+      className="desk-wfp__diff-frame desk-scroll"
+    >
+      {lines.map((line) => {
+        const quoteNum =
+          line.kind === "add" || line.kind === "del" || line.kind === "ctx"
+            ? line.newNum || line.oldNum
+            : "";
+        return (
+          <div
+            key={line.key}
+            data-diff-line={line.kind}
+            data-line-number={quoteNum || undefined}
+            className="desk-wfp__diff-line"
+          >
+            <span className="desk-wfp__ln tabular-nums">{line.oldNum}</span>
+            <span className="desk-wfp__ln tabular-nums">{line.newNum}</span>
+            <span className="desk-wfp__sig">{line.sigil}</span>
+            <span className="desk-wfp__tx">{line.text}</span>
+          </div>
+        );
+      })}
     </div>
   );
 }

@@ -1205,6 +1205,51 @@ function readBoundedFile(absPath: string): BoundedFileRead {
   return { exists: true, isBinary: false, text };
 }
 
+/** Shared bounded text primitives used by snapshot summaries and file diffs. */
+export function readSnapshotTextLines(absPath: string): string[] | null {
+  const st = statSync(absPath, { throwIfNoEntry: false });
+  if (!st?.isFile() || st.size > MAX_DIFF_TEXT_BYTES) return null;
+  const bytes = readFilePrefix(absPath, MAX_DIFF_TEXT_BYTES);
+  if (bytes.includes(0)) return null;
+  const text = bytes.toString("utf8").replace(/\r\n/g, "\n");
+  const body = text.endsWith("\n") ? text.slice(0, -1) : text;
+  return body ? body.split("\n") : [];
+}
+
+export function snapshotLineDelta(
+  beforeLines: readonly string[] | null,
+  afterLines: readonly string[] | null,
+  change: CheckpointFileChange["change"],
+): { added: number; deleted: number } {
+  if (change === "added") return { added: afterLines?.length ?? 0, deleted: 0 };
+  if (change === "deleted") return { added: 0, deleted: beforeLines?.length ?? 0 };
+  if (!beforeLines || !afterLines) return { added: 0, deleted: 0 };
+  let prefix = 0;
+  const minLen = Math.min(beforeLines.length, afterLines.length);
+  while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
+  )
+    suffix += 1;
+  const remainingBefore = new Map<string, number>();
+  for (let i = prefix; i < beforeLines.length - suffix; i += 1) {
+    const line = beforeLines[i] ?? "";
+    remainingBefore.set(line, (remainingBefore.get(line) ?? 0) + 1);
+  }
+  let added = 0;
+  for (let i = prefix; i < afterLines.length - suffix; i += 1) {
+    const line = afterLines[i] ?? "";
+    const count = remainingBefore.get(line) ?? 0;
+    if (count > 0) remainingBefore.set(line, count - 1);
+    else added += 1;
+  }
+  let deleted = 0;
+  for (const count of remainingBefore.values()) deleted += count;
+  return { added, deleted };
+}
+
 function normalizeDiffText(text: string | null): string {
   // Snapshot stats ignore CRLF and a single final line terminator.
   const body = (text ?? "").replaceAll("\r\n", "\n").replace(/\n$/, "");

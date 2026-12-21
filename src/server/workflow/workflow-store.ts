@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import {
   type WorkflowBlueprint,
@@ -34,7 +33,12 @@ import {
 } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
 import { ensureCheckpointsDdl } from "../workspace/checkpoints.js";
-import { getSnapshotStore, type SnapshotRecord } from "../workspace/snapshots.js";
+import {
+  getSnapshotStore,
+  readSnapshotTextLines,
+  type SnapshotRecord,
+  snapshotLineDelta,
+} from "../workspace/snapshots.js";
 import {
   WorkflowKernel,
   type WorkflowRunRecord,
@@ -74,7 +78,6 @@ const WORKFLOW_SCHEMA_DDL = `
 
 registerSchemaDdl("workflows", WORKFLOW_SCHEMA_DDL);
 
-const MAX_DIFF_BLOB_BYTES = 256 * 1024;
 const DEFAULT_RUN_LIST_LIMIT = 50;
 const DEFAULT_SUMMARY_LIST_LIMIT = 20;
 
@@ -139,69 +142,19 @@ function clampLimit(limit: number | undefined, fallback: number): number {
   return Math.min(200, Math.max(1, Math.trunc(limit ?? fallback)));
 }
 
-function readTextLines(absPath: string): string[] | null {
-  if (!existsSync(absPath)) return null;
-  const st = statSync(absPath, { throwIfNoEntry: false });
-  if (!st?.isFile() || st.size > MAX_DIFF_BLOB_BYTES) return null;
-  const buf = readFileSync(absPath);
-  if (buf.includes(0)) return null;
-  const normalized = buf.toString("utf8").replace(/\r\n/g, "\n");
-  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
-  return trimmed.length === 0 ? [] : trimmed.split("\n");
-}
-
-function computeFileLineDelta(
-  beforeLines: readonly string[] | null,
-  afterLines: readonly string[] | null,
-  change: CheckpointFileChange["change"],
-): { added: number; deleted: number } {
-  if (change === "added") return { added: afterLines?.length ?? 0, deleted: 0 };
-  if (change === "deleted") return { added: 0, deleted: beforeLines?.length ?? 0 };
-  if (!beforeLines || !afterLines) return { added: 0, deleted: 0 };
-  let prefix = 0;
-  const minLen = Math.min(beforeLines.length, afterLines.length);
-  while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < minLen - prefix &&
-    beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
-  const beforeCounts = new Map<string, number>();
-  for (let i = prefix; i < beforeLines.length - suffix; i += 1) {
-    const line = beforeLines[i] ?? "";
-    beforeCounts.set(line, (beforeCounts.get(line) ?? 0) + 1);
-  }
-  let added = 0;
-  for (let i = prefix; i < afterLines.length - suffix; i += 1) {
-    const line = afterLines[i] ?? "";
-    const remaining = beforeCounts.get(line) ?? 0;
-    if (remaining > 0) beforeCounts.set(line, remaining - 1);
-    else added += 1;
-  }
-  let deleted = 0;
-  for (const remaining of beforeCounts.values()) {
-    deleted += remaining;
-  }
-  return { added, deleted };
-}
-
 function resolveAfterLines(
   blobsDir: string,
   sandboxDir: string | null,
   change: CheckpointFileChange,
 ): string[] | null {
   if (change.afterHash) {
-    const fromBlob = readTextLines(path.join(blobsDir, change.afterHash));
+    const fromBlob = readSnapshotTextLines(path.join(blobsDir, change.afterHash));
     if (fromBlob !== null) return fromBlob;
   }
   if (!sandboxDir) return null;
   const norm = normalizeWorkspaceRelPath(change.path);
   if (!norm.ok) return null;
-  return readTextLines(path.join(sandboxDir, ...norm.relPath.split("/")));
+  return readSnapshotTextLines(path.join(sandboxDir, ...norm.relPath.split("/")));
 }
 
 function computeWriteSetLineStats(
@@ -217,10 +170,10 @@ function computeWriteSetLineStats(
   let linesDeleted = 0;
   for (const change of writeSet) {
     const beforeLines = change.beforeHash
-      ? readTextLines(path.join(blobsDir, change.beforeHash))
+      ? readSnapshotTextLines(path.join(blobsDir, change.beforeHash))
       : null;
     const afterLines = resolveAfterLines(blobsDir, sandboxDir, change);
-    const delta = computeFileLineDelta(beforeLines, afterLines, change.change);
+    const delta = snapshotLineDelta(beforeLines, afterLines, change.change);
     linesAdded += delta.added;
     linesDeleted += delta.deleted;
   }

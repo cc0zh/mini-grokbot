@@ -469,9 +469,7 @@ export function createWorkflowRunner(options: {
   } = options;
 
   const queue = workflows ? getWorkflowQueueForDb(store.executor.db) : null;
-  const snapCtx = { store, snapshots, env };
-  const promoCtx = { store, snapshots, drainMailbox, isClosed, emitUpdate };
-  const mergeCtx = {
+  const workflowCtx = {
     store,
     snapshots,
     env,
@@ -479,7 +477,6 @@ export function createWorkflowRunner(options: {
     isClosed,
     emitUpdate,
   };
-  const verifyCtx = { store, snapshots, env };
 
   const saveRunTransition = (
     wfStore: WorkflowStore,
@@ -490,6 +487,39 @@ export function createWorkflowRunner(options: {
       store.afterCommit(() => queue.end(saved.id));
     }
     return saved;
+  };
+
+  const advanceRun = (
+    wfStore: WorkflowStore,
+    run: WorkflowRunRecord,
+    completedNodeId: string,
+    branchKey: string,
+    outcome: WorkflowNodeOutcome,
+    nowIso: string,
+    beforeSave?: () => void,
+    update?: { readonly workerSessionId?: string },
+  ): readonly WorkflowEffect[] => {
+    const adv = WorkflowKernel.advanceAfterNode({
+      blueprint: run.blueprint,
+      nodeStates: run.nodeStates,
+      edgeBounces: run.edgeBounces,
+      completedNodeId,
+      branchKey,
+      outcome,
+      nowIso,
+    });
+    store.transaction(() => {
+      beforeSave?.();
+      saveRunTransition(wfStore, {
+        runId: run.id,
+        nodeStates: adv.nodeStates,
+        edgeBounces: adv.edgeBounces,
+        status: adv.nextRunStatus,
+        updatedAt: nowIso,
+      });
+    });
+    emitUpdate("workflow_updated", { topicId: run.topicId, ...update });
+    return adv.effects;
   };
 
   const dropRunSnapshots = (
@@ -532,7 +562,7 @@ export function createWorkflowRunner(options: {
     if (!loaded) return;
     const { run, topicTitle } = loaded;
     const meta = BOUNDARY_NOTICE_META[boundary];
-    enqueueParentNotice(promoCtx, `workflow:${run.id}:${boundary}`, {
+    enqueueParentNotice(workflowCtx, `workflow:${run.id}:${boundary}`, {
       kind: meta.kind,
       wakeSecretary: extra?.wakeSecretary ?? true,
       targetSessionId: run.originSessionId ?? "secretary",
@@ -645,7 +675,7 @@ export function createWorkflowRunner(options: {
     winningSnapshotId: string | null | undefined,
   ): SnapshotRecord | null => {
     if (!winningSnapshotId || run.mergedCheckpointId) return null;
-    const ref = refreshSnapshotStateOp(snapCtx, winningSnapshotId);
+    const ref = refreshSnapshotStateOp(workflowCtx, winningSnapshotId);
     const snap = ref.ok
       ? ref.snapshot
       : store.transaction(() => snapshots?.getById(winningSnapshotId) ?? null, "BEGIN");
@@ -696,14 +726,14 @@ export function createWorkflowRunner(options: {
     run: WorkflowRunRecord,
     snapshotId: string,
   ): boolean => {
-    const ref = refreshSnapshotStateOp(snapCtx, snapshotId);
+    const ref = refreshSnapshotStateOp(workflowCtx, snapshotId);
     const snap = ref.ok
       ? ref.snapshot
       : store.transaction(() => snapshots?.getById(snapshotId) ?? null, "BEGIN");
     if (!snap || snap.sandboxMode === "readonly_shared" || snap.writeSet.length === 0) {
       return true;
     }
-    const promo = promoteSnapshotOp(promoCtx, {
+    const promo = promoteSnapshotOp(workflowCtx, {
       snapshotId,
       intentSummary: `工作流验证通过自动落盘：${run.title}`,
     });
@@ -767,7 +797,7 @@ export function createWorkflowRunner(options: {
       return [];
     }
     if (decision.decision === "promote_directly") {
-      const promo = mergeSnapshotsOp(mergeCtx, {
+      const promo = mergeSnapshotsOp(workflowCtx, {
         snapshotIds: decision.winningSnapshotIds,
         promoteToWorkspace: true,
         intentSummary: `工作流自动合流：${run.title}`,
@@ -800,7 +830,7 @@ export function createWorkflowRunner(options: {
       );
       return [];
     }
-    const mat = mergeSnapshotsOp(mergeCtx, {
+    const mat = mergeSnapshotsOp(workflowCtx, {
       snapshotIds: decision.sourceSnapshotIds,
       promoteToWorkspace: false,
       mergedBranchKey: "merged",
@@ -813,26 +843,14 @@ export function createWorkflowRunner(options: {
         reason: "合并中间快照失败，转人工裁决。",
       });
     }
-    const adv = WorkflowKernel.advanceAfterNode({
-      blueprint: run.blueprint,
-      nodeStates: run.nodeStates,
-      edgeBounces: run.edgeBounces,
-      completedNodeId: joinNode.nodeId,
-      branchKey: "main",
-      outcome: { kind: "join_settled", mergedSnapshotId: mat.snapshot.id },
+    return advanceRun(
+      wfStore,
+      run,
+      joinNode.nodeId,
+      "main",
+      { kind: "join_settled", mergedSnapshotId: mat.snapshot.id },
       nowIso,
-    });
-    store.transaction(() => {
-      saveRunTransition(wfStore, {
-        runId: run.id,
-        nodeStates: adv.nodeStates,
-        edgeBounces: adv.edgeBounces,
-        status: adv.nextRunStatus,
-        updatedAt: nowIso,
-      });
-    });
-    emitUpdate("workflow_updated", { topicId: run.topicId });
-    return adv.effects;
+    );
   };
 
   const buildSeededWorkflowTaskPrompt = (params: {
@@ -928,7 +946,7 @@ export function createWorkflowRunner(options: {
     const needsCowFork =
       node.sandboxMode !== "readonly_shared" && existing?.sandboxMode !== "cow_isolated";
     if (!needsCowFork) return baseSnapId;
-    const forked = forkSnapshotOp(snapCtx, {
+    const forked = forkSnapshotOp(workflowCtx, {
       topicId: run.topicId,
       parentSnapshotId: baseSnapId,
       branchKey,
@@ -957,7 +975,7 @@ export function createWorkflowRunner(options: {
     const reuseThreadId = slotThread || prevNodeState?.workerSessionId || null;
     const allowedPacks: readonly CapabilityPackId[] | null = node.capabilityPacks ?? null;
     const ts = new Date().toISOString();
-    const activeSnapshots = requireSnapshots(snapCtx);
+    const activeSnapshots = requireSnapshots(workflowCtx);
 
     const workerId = store.transaction(() => {
       let targetId = reuseThreadId;
@@ -1105,7 +1123,7 @@ export function createWorkflowRunner(options: {
     if (!gateNode || signal.aborted) return [];
 
     const snapId = effect.snapshotId ?? run.rootSnapshotId;
-    const refreshed = refreshSnapshotStateOp(snapCtx, snapId);
+    const refreshed = refreshSnapshotStateOp(workflowCtx, snapId);
     if (!refreshed.ok) return [];
 
     const workerInfo = resolveBranchWorkerForVerify(run, effect.branchKey, refreshed.snapshot);
@@ -1115,7 +1133,7 @@ export function createWorkflowRunner(options: {
     );
 
     const evalRes = await evaluateAndRunVerifyGate({
-      ctx: verifyCtx,
+      ctx: workflowCtx,
       gate: gateNode.gate,
       snapshot: refreshed.snapshot,
       workspacePath: refreshed.workspacePath,
@@ -1151,33 +1169,22 @@ export function createWorkflowRunner(options: {
             stderr: evalRes.stderr,
           };
 
-    const adv = WorkflowKernel.advanceAfterNode({
-      blueprint: latestRun.blueprint,
-      nodeStates: latestRun.nodeStates,
-      edgeBounces: latestRun.edgeBounces,
-      completedNodeId: gateNode.nodeId,
-      branchKey: effect.branchKey,
+    const activeSnapshots = requireSnapshots(workflowCtx);
+    return advanceRun(
+      wfStore,
+      latestRun,
+      gateNode.nodeId,
+      effect.branchKey,
       outcome,
       nowIso,
-    });
-    const activeSnapshots = requireSnapshots(snapCtx);
-    store.transaction(() => {
-      if (outcome.kind === "verify_passed") {
-        activeSnapshots.markStatus(evalRes.snapshot.id, "verified", {
-          verifyReceiptId: outcome.receiptId,
-          verifySummary: outcome.summary,
-        });
-      }
-      saveRunTransition(wfStore, {
-        runId: latestRun.id,
-        nodeStates: adv.nodeStates,
-        edgeBounces: adv.edgeBounces,
-        status: adv.nextRunStatus,
-        updatedAt: nowIso,
-      });
-    });
-    emitUpdate("workflow_updated", { topicId: latestRun.topicId });
-    return adv.effects;
+      outcome.kind === "verify_passed"
+        ? () =>
+            activeSnapshots.markStatus(evalRes.snapshot.id, "verified", {
+              verifyReceiptId: outcome.receiptId,
+              verifySummary: outcome.summary,
+            })
+        : undefined,
+    );
   };
 
   const collectJoinBranchResults = (
@@ -1209,7 +1216,7 @@ export function createWorkflowRunner(options: {
     const allStates = Object.values(run.nodeStates);
     const branches: WorkflowJoinBranchResult[] = [];
     for (const [branchKey, snap] of latestByBranch.entries()) {
-      const ref = refreshSnapshotStateOp(snapCtx, snap.id);
+      const ref = refreshSnapshotStateOp(workflowCtx, snap.id);
       const activeSnap = ref.ok ? ref.snapshot : snap;
       const bStates = allStates.filter((ns) => ns.branchKey === branchKey);
       const gateStates = bStates.filter((ns) => verifyIds.has(ns.nodeId));
@@ -1244,7 +1251,7 @@ export function createWorkflowRunner(options: {
         targetNode?.kind === "task" && targetNode.sandboxMode === "readonly_shared"
           ? "readonly_shared"
           : "cow_isolated";
-      const forked = forkSnapshotOp(snapCtx, {
+      const forked = forkSnapshotOp(workflowCtx, {
         topicId: run.topicId,
         parentSnapshotId: effect.fromSnapshotId ?? run.rootSnapshotId,
         branchKey: br.branchKey,
@@ -1450,7 +1457,7 @@ export function createWorkflowRunner(options: {
       let rootSandboxDir: string | null = null;
       const runId = randomUUID();
       const rootSnapId = randomUUID();
-      const activeSnapshots = requireSnapshots(snapCtx);
+      const activeSnapshots = requireSnapshots(workflowCtx);
 
       if (trimmedBaseSnapId) {
         const rawBase = store.transaction(
@@ -1463,7 +1470,7 @@ export function createWorkflowRunner(options: {
         if (rawBase.status === "dropped") {
           return { status: 409, code: "workflow_invalid_state" };
         }
-        const refreshedBase = refreshSnapshotStateOp(snapCtx, rawBase.id);
+        const refreshedBase = refreshSnapshotStateOp(workflowCtx, rawBase.id);
         const effectiveBase = refreshedBase.ok ? refreshedBase.snapshot : rawBase;
         baseManifest = effectiveBase.headManifest;
         parentSnapshotId = effectiveBase.id;
@@ -1562,7 +1569,7 @@ export function createWorkflowRunner(options: {
     promoteBranch(input) {
       if (!workflows) return { status: 404, code: "workflow_not_found" };
       const wfStore = workflows;
-      const activeSnapshots = requireSnapshots(snapCtx);
+      const activeSnapshots = requireSnapshots(workflowCtx);
       const run = store.transaction(() => wfStore.getById(input.workflowRunId), "BEGIN");
       if (!run) return { status: 404, code: "workflow_not_found" };
       if (run.status !== "waiting_human") return { status: 409, code: "workflow_invalid_state" };
@@ -1597,7 +1604,7 @@ export function createWorkflowRunner(options: {
         };
       }, "BEGIN");
 
-      const promo = promoteSnapshotOp(promoCtx, {
+      const promo = promoteSnapshotOp(workflowCtx, {
         snapshotId: branchSnap.id,
         intentSummary: `采纳工作流分支「${input.branchKey}」：${run.title}`,
         strategy: input.strategy ?? "adopt_branch_tree",
@@ -1732,7 +1739,7 @@ export function createWorkflowRunner(options: {
       if (!workflows || !queue) return { status: 404, code: "workflow_not_found" };
       const wfStore = workflows;
       const wfQueue = queue;
-      const activeSnapshots = requireSnapshots(snapCtx);
+      const activeSnapshots = requireSnapshots(workflowCtx);
       const run = store.transaction(() => wfStore.getById(input.workflowRunId), "BEGIN");
       if (!run) return { status: 404, code: "workflow_not_found" };
       if (run.status !== "failed") return { status: 409, code: "workflow_not_failed" };
@@ -1839,7 +1846,7 @@ export function createWorkflowRunner(options: {
             reviewText: lastAssistant ?? worker?.lastReceipt?.summary ?? "",
           };
         });
-        if (runningState.snapshotId) refreshSnapshotStateOp(snapCtx, runningState.snapshotId);
+        if (runningState.snapshotId) refreshSnapshotStateOp(workflowCtx, runningState.snapshotId);
 
         const hasReviewLoop = run.blueprint.edges.some(
           (e) =>
@@ -1877,29 +1884,17 @@ export function createWorkflowRunner(options: {
                 : {}),
             };
 
-        const adv = WorkflowKernel.advanceAfterNode({
-          blueprint: run.blueprint,
-          nodeStates: run.nodeStates,
-          edgeBounces: run.edgeBounces,
-          completedNodeId: runningState.nodeId,
-          branchKey: runningState.branchKey,
+        const effects = advanceRun(
+          wfStore,
+          run,
+          runningState.nodeId,
+          runningState.branchKey,
           outcome,
           nowIso,
-        });
-        store.transaction(() => {
-          saveRunTransition(wfStore, {
-            runId: run.id,
-            nodeStates: adv.nodeStates,
-            edgeBounces: adv.edgeBounces,
-            status: adv.nextRunStatus,
-            updatedAt: nowIso,
-          });
-        });
-        emitUpdate("workflow_updated", {
-          topicId: run.topicId,
-          workerSessionId: threadId,
-        });
-        await processWorkflowEffects(wfStore, wfQueue, run.id, adv.effects);
+          undefined,
+          { workerSessionId: threadId },
+        );
+        await processWorkflowEffects(wfStore, wfQueue, run.id, effects);
       });
     },
 
