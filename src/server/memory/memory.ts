@@ -2003,7 +2003,6 @@ export class MemoryStore {
       pendingMirrorResyncs.delete(key);
     }
   }
-
   private afterMutation(
     deps: MemoryMutationDeps,
     scope: MemoryScope,
