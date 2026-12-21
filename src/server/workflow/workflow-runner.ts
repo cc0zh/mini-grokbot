@@ -489,26 +489,36 @@ export function createWorkflowRunner(options: {
     return saved;
   };
 
-  const advanceRun = (
-    wfStore: WorkflowStore,
-    run: WorkflowRunRecord,
-    completedNodeId: string,
-    branchKey: string,
-    outcome: WorkflowNodeOutcome,
-    nowIso: string,
-    beforeSave?: () => void,
-    update?: { readonly workerSessionId?: string },
-  ): readonly WorkflowEffect[] => {
-    const adv = WorkflowKernel.advanceAfterNode({
-      blueprint: run.blueprint,
-      nodeStates: run.nodeStates,
-      edgeBounces: run.edgeBounces,
+  const advanceRun = (input: {
+    readonly wfStore: WorkflowStore;
+    readonly run: WorkflowRunRecord;
+    readonly completedNodeId: string;
+    readonly branchKey: string;
+    readonly outcome: WorkflowNodeOutcome;
+    readonly nowIso: string;
+    readonly beforeSave?: () => void;
+    readonly workerSessionId?: string;
+  }): readonly WorkflowEffect[] => {
+    const {
+      wfStore,
+      run,
       completedNodeId,
       branchKey,
       outcome,
       nowIso,
-    });
-    store.transaction(() => {
+      beforeSave,
+      workerSessionId,
+    } = input;
+    const effects = store.transaction(() => {
+      const adv = WorkflowKernel.advanceAfterNode({
+        blueprint: run.blueprint,
+        nodeStates: run.nodeStates,
+        edgeBounces: run.edgeBounces,
+        completedNodeId,
+        branchKey,
+        outcome,
+        nowIso,
+      });
       beforeSave?.();
       saveRunTransition(wfStore, {
         runId: run.id,
@@ -517,9 +527,15 @@ export function createWorkflowRunner(options: {
         status: adv.nextRunStatus,
         updatedAt: nowIso,
       });
+      return adv.effects;
     });
-    emitUpdate("workflow_updated", { topicId: run.topicId, ...update });
-    return adv.effects;
+    store.afterCommit(() =>
+      emitUpdate("workflow_updated", {
+        topicId: run.topicId,
+        ...(workerSessionId ? { workerSessionId } : {}),
+      }),
+    );
+    return effects;
   };
 
   const dropRunSnapshots = (
@@ -843,14 +859,14 @@ export function createWorkflowRunner(options: {
         reason: "合并中间快照失败，转人工裁决。",
       });
     }
-    return advanceRun(
+    return advanceRun({
       wfStore,
       run,
-      joinNode.nodeId,
-      "main",
-      { kind: "join_settled", mergedSnapshotId: mat.snapshot.id },
+      completedNodeId: joinNode.nodeId,
+      branchKey: "main",
+      outcome: { kind: "join_settled", mergedSnapshotId: mat.snapshot.id },
       nowIso,
-    );
+    });
   };
 
   const buildSeededWorkflowTaskPrompt = (params: {
@@ -1170,21 +1186,24 @@ export function createWorkflowRunner(options: {
           };
 
     const activeSnapshots = requireSnapshots(workflowCtx);
-    return advanceRun(
+    return advanceRun({
       wfStore,
-      latestRun,
-      gateNode.nodeId,
-      effect.branchKey,
+      run: latestRun,
+      completedNodeId: gateNode.nodeId,
+      branchKey: effect.branchKey,
       outcome,
       nowIso,
-      outcome.kind === "verify_passed"
-        ? () =>
-            activeSnapshots.markStatus(evalRes.snapshot.id, "verified", {
-              verifyReceiptId: outcome.receiptId,
-              verifySummary: outcome.summary,
-            })
-        : undefined,
-    );
+      ...(outcome.kind === "verify_passed"
+        ? {
+            beforeSave: () => {
+              activeSnapshots.markStatus(evalRes.snapshot.id, "verified", {
+                verifyReceiptId: outcome.receiptId,
+                verifySummary: outcome.summary,
+              });
+            },
+          }
+        : {}),
+    });
   };
 
   const collectJoinBranchResults = (
@@ -1884,16 +1903,15 @@ export function createWorkflowRunner(options: {
                 : {}),
             };
 
-        const effects = advanceRun(
+        const effects = advanceRun({
           wfStore,
           run,
-          runningState.nodeId,
-          runningState.branchKey,
+          completedNodeId: runningState.nodeId,
+          branchKey: runningState.branchKey,
           outcome,
           nowIso,
-          undefined,
-          { workerSessionId: threadId },
-        );
+          workerSessionId: threadId,
+        });
         await processWorkflowEffects(wfStore, wfQueue, run.id, effects);
       });
     },

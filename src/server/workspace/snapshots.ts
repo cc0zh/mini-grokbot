@@ -1208,9 +1208,12 @@ function readBoundedFile(absPath: string): BoundedFileRead {
 export function readSnapshotTextLines(absPath: string): string[] | null {
   const st = statSync(absPath, { throwIfNoEntry: false });
   if (!st?.isFile() || st.size > MAX_DIFF_TEXT_BYTES) return null;
-  const text = readFilePrefix(absPath, MAX_DIFF_TEXT_BYTES).toString("utf8").replace(/\r\n/g, "\n");
+  const text = readFilePrefix(absPath, Math.min(st.size, MAX_DIFF_TEXT_BYTES))
+    .toString("utf8")
+    .replace(/\r\n/g, "\n");
   if (text.includes("\0")) return null;
-  return text.endsWith("\n") ? text.slice(0, -1).split("\n") : text ? text.split("\n") : [];
+  const body = text.endsWith("\n") ? text.slice(0, -1) : text;
+  return body ? body.split("\n") : [];
 }
 export function snapshotLineDelta(
   beforeLines: readonly string[] | null,

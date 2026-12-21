@@ -28,6 +28,7 @@ import {
   evaluateVerifyGate,
   getSnapshotStore,
   prepareManifestTreeStage,
+  readSnapshotTextLines,
   SnapshotMergePolicy,
 } from "./snapshots.js";
 import {
@@ -173,6 +174,13 @@ describe("server/workspace/snapshots & checkpoints CAS staging, WAL journals, ST
         linesDeleted: 0,
         unifiedDiff: "",
       });
+      expect(preview("empty-final-newline", "", "\n")).toMatchObject({
+        linesAdded: 0,
+        linesDeleted: 0,
+        unifiedDiff: "",
+      });
+      writeFileSync(join(ws, "empty-lines"), "\r\n", "utf8");
+      expect(readSnapshotTextLines(join(ws, "empty-lines"))).toEqual([]);
       expect(preview("binary", "text", "\0bin")).toMatchObject({
         isBinary: true,
         unifiedDiff: "",

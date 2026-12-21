@@ -105,7 +105,15 @@ async function project(
   const promote = (workflowRunId: string, branchKey = "main") =>
     fx.perform("promote_workflow_branch", { workflowRunId, branchKey });
   const settled = async (id: string, status: string) => {
-    await fx.wait(() => workflows.getById(id)?.status !== "running");
+    await fx.wait(() => {
+      const run = workflows.getById(id);
+      if (!run || run.status === "running") return false;
+      return Object.values(run.nodeStates).every((node) => {
+        if (!node.workerSessionId) return node.status !== "running";
+        return store.getWorkerSession(node.workerSessionId)?.workerState !== "running";
+      });
+    });
+    await nextImmediate();
     const summary = workflows.getSummaryById(id);
     if (!summary) throw new Error("Missing workflow");
     expect(summary.status, JSON.stringify(summary.nodeStates)).toBe(status);
