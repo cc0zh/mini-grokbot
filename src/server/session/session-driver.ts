@@ -1139,6 +1139,7 @@ function bindGatedTurnTools(params: {
   };
   const ptc = createPtcDispatcher(definedTools, gate, toolSpec.ptcStore, isTurnStale);
   const dataContext: ToolContext = {
+    gate,
     ptc: ptc.host,
     topicId: toolSpec.topic.id,
     workspacePath: toolSpec.topic.workspacePath,

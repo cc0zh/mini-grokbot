@@ -1,7 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { TOOL_OUTPUT_MAX_BYTES, TOOL_OUTPUT_MAX_LINES } from "../infra/exec-argv.js";
 import { utf8ByteLength } from "../infra/prompt-xml.js";
-import { truncateToolOutputText } from "./tool-core.js";
+import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
+import {
+  bindWorkerToolsForTopic,
+  createTopicCapabilityRegistry,
+  truncateToolOutputText,
+} from "./tool-core.js";
 
 const utf8Encoder = new TextEncoder();
 const byteLen = (s: string): number => utf8Encoder.encode(s).length;
@@ -15,6 +23,34 @@ function makeRng(seed: number): () => number {
 }
 
 describe("server/tools/tool-core invariants", () => {
+  it("does not spill when the active capability policy rejects file creation", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mgb-output-spill-"));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    let mounted = true;
+    const registry = createTopicCapabilityRegistry(
+      () => (mounted ? ["project_fs"] : []),
+      ALL_TOOL_POLICY_VIEW,
+    );
+    const output = "a".repeat(TOOL_OUTPUT_MAX_BYTES + 1);
+    const tools = bindWorkerToolsForTopic(ALL_DEFINED_TOOLS, "t", registry, {
+      workspacePath: root,
+      toolHandlers: { inspect_receipt: () => ({ output }) },
+    });
+    const read = tools.find((t) => t.name === "inspect_receipt");
+    if (!read) throw new Error("missing inspect_receipt");
+    const execute = () => read.execute("id", { receipt_id: "r" });
+    mounted = false;
+    expect((await execute()).content).not.toEqual([]);
+    expect(existsSync(path.join(root, ".mgb-tmp"))).toBe(false);
+    mounted = true;
+    const part = (await execute()).content[0];
+    const rel =
+      part?.type === "text" &&
+      part.text.match(/\.mgb-tmp\/tool-outputs\/inspect_receipt-[a-f0-9-]+\.log/u)?.[0];
+    if (!rel) throw new Error("missing artifact");
+    expect(JSON.parse(readFileSync(path.join(root, rel), "utf8"))).toEqual({ output });
+  });
+
   it("truncates tool output within UTF-8 byte & line budgets without splitting surrogate pairs", () => {
     const rng = makeRng(0x51a7e001);
     for (let i = 0; i < 32; i += 1) {

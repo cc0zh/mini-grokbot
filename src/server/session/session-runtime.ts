@@ -32,11 +32,8 @@ import type { TraceStore } from "../infra/trace-store.js";
 import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-runner.js";
-import type {
-  NormalizedDispatchWorkerInput,
-  ToolHandlerInputMap,
-  TypedToolHandlerMap,
-} from "../tools/tool-core.js";
+import type { NormalizedDispatchWorkerInput } from "../tools/control-tools.js";
+import type { ToolHandlerInputMap, TypedToolHandlerMap } from "../tools/tool-core.js";
 import { createWorkflowRunner } from "../workflow/workflow-runner.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import {

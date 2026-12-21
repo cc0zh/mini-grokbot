@@ -882,6 +882,11 @@ export function createWebCapabilityProvider(
   };
 }
 
+export interface WebToolInputs {
+  web_search: { query: string };
+  web_fetch: { url: string };
+}
+
 const webSearchTool = defineTool({
   descriptor: {
     id: "web_search",

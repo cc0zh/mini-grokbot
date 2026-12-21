@@ -21,7 +21,7 @@ import { canonicalizeExecArgv, isFileWriteTool, isTreeHashExecTool } from "../in
 import type { DeskQueuedUpdate, DeskQueuedUpdateKind } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
-import type { InspectReceiptInput } from "../tools/tool-core.js";
+import type { InspectReceiptInput } from "../tools/worker-session-tools.js";
 import {
   computeManifestTreeSha256,
   isBoundWorkspaceDir,

@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { agentTypeSchema, capabilityPackIdSchema } from "../../shared/agent-primitives.js";
+import {
+  type AgentType,
+  agentTypeSchema,
+  type CapabilityPackId,
+  capabilityPackIdSchema,
+} from "../../shared/agent-primitives.js";
 import {
   isValidRecommendation,
   normalizeWorkerAsk,
@@ -8,6 +13,7 @@ import {
 import {
   conversationReadSchema,
   conversationSearchSchema,
+  type TaskTodo,
   TodoPolicy,
   workingStateToolSchema,
 } from "../../shared/session-protocol.js";
@@ -23,10 +29,6 @@ import {
   defineHandlerTool,
   defineTool,
   formatJsonToolResult,
-  type SpawnSubagentInput,
-  type SpawnSubagentResult,
-  type TodoWriteInput,
-  type TodoWriteResult,
   type ToolDescriptor,
 } from "./tool-core.js";
 
@@ -109,27 +111,31 @@ const sessionStatsTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
+const sessionActivitySchema = z.strictObject({
+  threadId: trimmedThreadId,
+  limit: z.number().int().min(1).max(50).optional(),
+});
+
 const sessionActivityTool = defineHandlerTool({
   descriptor: sessionAuditDescriptor("session_activity", "巡检工具活动流", "正在查看工具活动记录"),
   description:
     "只读查询目标会话最近的 tool_receipts 轻量活动流（不含原始输出正文），用于快速定位失败存根 ID。",
-  schema: z.strictObject({
-    threadId: trimmedThreadId,
-    limit: z.number().int().min(1).max(50).optional(),
-  }),
+  schema: sessionActivitySchema,
   unavailableResult: UNAVAILABLE_OK,
+});
+
+const sessionReadSchema = z.strictObject({
+  threadId: trimmedThreadId,
+  limit: z.number().int().min(1).max(30).optional(),
+  messageId: trimmedThreadId.optional(),
+  offset: z.number().int().min(0).optional(),
 });
 
 const sessionReadTool = defineHandlerTool({
   descriptor: sessionAuditDescriptor("session_read", "只读查看会话对话", "正在读取会话对话摘要"),
   description:
     "只读查看目标会话的状态、待处理提问与最近 user/assistant 纯文本对话（绝不返回 toolCall/toolResult）。",
-  schema: z.strictObject({
-    threadId: trimmedThreadId,
-    limit: z.number().int().min(1).max(30).optional(),
-    messageId: trimmedThreadId.optional(),
-    offset: z.number().int().min(0).optional(),
-  }),
+  schema: sessionReadSchema,
   unavailableResult: UNAVAILABLE_OK,
 });
 
@@ -163,6 +169,30 @@ const inspectReceiptTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
+const memorySearchSchema = z.strictObject({
+  query: z.string().trim().max(200).optional(),
+  scope: z.enum(["all", "global", "topic"]).optional(),
+  topicId: z.string().min(1).optional(),
+  includeSuperseded: z.boolean().optional(),
+  limit: z.number().int().min(1).max(30).optional(),
+});
+
+function normalizeMemorySearch({
+  query = "",
+  scope,
+  topicId,
+  includeSuperseded,
+  limit,
+}: z.output<typeof memorySearchSchema>) {
+  return {
+    query,
+    ...(scope && { scope }),
+    ...(topicId && { topicId }),
+    ...(includeSuperseded !== undefined && { includeSuperseded }),
+    ...(limit !== undefined && { limit }),
+  };
+}
+
 const memorySearchTool = defineHandlerTool({
   descriptor: {
     id: "memory_search",
@@ -177,22 +207,8 @@ const memorySearchTool = defineHandlerTool({
   },
   description:
     "按关键词检索记忆摘要索引（只返回 <=80 字一句话摘要与元信息，不吐出长正文；同事仅可查 global 与当前 Topic，秘书可跨 Topic 查）。",
-  schema: z.strictObject({
-    query: z.string().trim().max(200).optional(),
-    scope: z.enum(["all", "global", "topic"]).optional(),
-    topicId: z.string().min(1).optional(),
-    includeSuperseded: z.boolean().optional(),
-    limit: z.number().int().min(1).max(30).optional(),
-  }),
-  toHandlerInput: (parsed) => ({
-    query: parsed.query ?? "",
-    ...(parsed.scope ? { scope: parsed.scope } : {}),
-    ...(parsed.topicId ? { topicId: parsed.topicId } : {}),
-    ...(parsed.includeSuperseded !== undefined
-      ? { includeSuperseded: parsed.includeSuperseded }
-      : {}),
-    ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
-  }),
+  schema: memorySearchSchema,
+  toHandlerInput: normalizeMemorySearch,
   unavailableResult: UNAVAILABLE_OK,
 });
 
@@ -213,6 +229,11 @@ const memoryReadTool = defineHandlerTool({
   unavailableResult: UNAVAILABLE_OK,
 });
 
+const memoryRuleWriteSchema = z.strictObject({
+  summary: z.string().trim().min(1).max(80),
+  detail: z.string().max(8000).optional(),
+});
+
 const memoryRuleWriteTool = defineHandlerTool({
   descriptor: {
     id: "memory_rule_write",
@@ -229,10 +250,7 @@ const memoryRuleWriteTool = defineHandlerTool({
   },
   description:
     "在当前项目记忆库（memory_items, scope='topic', kind='rule'）新增或按相同摘要幂等更新项目硬规矩，并自动同步只读镜像 .desk/memory/RULES.md（仅限已挂载 topic_memory 能力包的驻场同事调用；严禁在工作区根目录直接创建 RULES.md 或 MEMORY.md）。",
-  schema: z.strictObject({
-    summary: z.string().trim().min(1).max(80),
-    detail: z.string().max(8000).optional(),
-  }),
+  schema: memoryRuleWriteSchema,
   unavailableResult: UNAVAILABLE_OK,
 });
 
@@ -290,6 +308,21 @@ const noNul = (max: number, label: string) =>
     .max(max)
     .refine((t) => !t.includes("\0"), `${label} cannot contain NUL`);
 
+const spawnSubagentSchema = z.strictObject({
+  mode: z.enum(["scout", "subworker"]).optional(),
+  agentType: agentTypeSchema.optional(),
+  brief: noNul(200, "brief"),
+  prompt: noNul(4000, "prompt"),
+  packs: z
+    .array(capabilityPackIdSchema)
+    .max(4)
+    .refine((ids) => new Set(ids).size === ids.length, "packs must not contain duplicates")
+    .optional(),
+  verifyCommand: noNul(500, "verifyCommand").optional(),
+  writeScope: z.array(z.string().trim().min(1).max(200)).max(32).optional(),
+  wait: z.boolean().optional(),
+});
+
 const spawnSubagentTool = defineTool({
   descriptor: {
     id: "spawn_subagent",
@@ -306,20 +339,7 @@ const spawnSubagentTool = defineTool({
   },
   description:
     "由驻场同事（depth=1，非工作流节点）按需派生一次性受控短工 Subagent：支持 agentType='scout'|'reviewer'（只读共享视图，默认 wait=true 同步等待并返回完整调研报告与已校验读集）、'tester'（限定测试目录写白名单）或 'worker'（隔离 CoW 沙箱，默认 wait=false 后台异步运行，也可显式传 wait=true 等待，支持可选无 Shell 校验命令 verifyCommand，通过后按读写集无冲突合入父空间）。",
-  schema: z.strictObject({
-    mode: z.enum(["scout", "subworker"]).optional(),
-    agentType: agentTypeSchema.optional(),
-    brief: noNul(200, "brief"),
-    prompt: noNul(4000, "prompt"),
-    packs: z
-      .array(capabilityPackIdSchema)
-      .max(4)
-      .refine((ids) => new Set(ids).size === ids.length, "packs must not contain duplicates")
-      .optional(),
-    verifyCommand: noNul(500, "verifyCommand").optional(),
-    writeScope: z.array(z.string().trim().min(1).max(200)).max(32).optional(),
-    wait: z.boolean().optional(),
-  }),
+  schema: spawnSubagentSchema,
   select: ({ toolHandlers }) => toolHandlers?.spawn_subagent,
   async execute(fn, parsed) {
     const role = resolveSubagentRole(parsed);
@@ -342,17 +362,7 @@ const spawnSubagentTool = defineTool({
       }
     }
 
-    const input: SpawnSubagentInput = {
-      ...role,
-      brief: parsed.brief,
-      prompt: parsed.prompt,
-      ...(parsed.packs !== undefined ? { packs: parsed.packs } : {}),
-      ...(parsed.verifyCommand !== undefined ? { verifyCommand: parsed.verifyCommand } : {}),
-      ...(parsed.writeScope !== undefined ? { writeScope: parsed.writeScope } : {}),
-    };
-    return formatJsonToolResult(
-      fn ? ((await fn(input)) as SpawnSubagentResult) : UNAVAILABLE_ACCEPTED,
-    );
+    return formatJsonToolResult(fn ? await fn({ ...parsed, ...role }) : UNAVAILABLE_ACCEPTED);
   },
 });
 
@@ -415,6 +425,76 @@ const todoWriteTool = defineTool({
     };
   },
 });
+
+type TodoWriteInput = z.output<typeof TodoPolicy.inputSchema>;
+interface TodoWriteResult {
+  readonly ok: boolean;
+  readonly todos: readonly TaskTodo[];
+  readonly summary: string;
+  readonly code?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface InspectReceiptInput {
+  readonly receiptId: string;
+  readonly offsetLine?: number;
+  readonly limitLines?: number;
+  readonly tailLines?: number;
+  readonly grep?: string;
+}
+
+type SubagentMode = "scout" | "subworker";
+export type AwaitedSubagentStatus = "completed" | "failed" | "cancelled";
+
+export type SpawnSubagentInput = z.output<typeof spawnSubagentSchema>;
+
+export type SpawnSubagentResult =
+  | {
+      readonly accepted: true;
+      readonly mode: SubagentMode;
+      readonly agentType: Exclude<AgentType, "general">;
+      readonly subagentSessionId: string;
+      readonly snapshotId: string | null;
+      readonly allowedPacks: readonly CapabilityPackId[];
+      readonly waited?: boolean;
+      readonly status?: AwaitedSubagentStatus;
+      readonly report?: string;
+      readonly verifiedFiles?: readonly string[];
+    }
+  | {
+      readonly accepted: false;
+      readonly code:
+        | "unavailable"
+        | "depth_limit_exceeded"
+        | "capability_pack_escalation"
+        | "invalid_command"
+        | "desk_meta_forbidden"
+        | "invalid_path"
+        | "fanout_limit_reached"
+        | "parent_not_found"
+        | "snapshot_fork_failed"
+        | "workflow_subagent_forbidden"
+        | "agent_type_forbidden"
+        | "readonly_sandbox_violation";
+      readonly reason?: string;
+    };
+
+export interface WorkerSessionToolInputs {
+  inspect_receipt: InspectReceiptInput;
+  ask: ReturnType<typeof normalizeWorkerAsk>;
+  spawn_subagent: SpawnSubagentInput;
+  session_stats: { threadId: string };
+  conversation_search: z.output<typeof conversationSearchSchema>;
+  conversation_read: z.output<typeof conversationReadSchema>;
+  working_state: z.output<typeof workingStateToolSchema>;
+  session_activity: z.output<typeof sessionActivitySchema>;
+  session_read: z.output<typeof sessionReadSchema>;
+  memory_search: ReturnType<typeof normalizeMemorySearch>;
+  memory_read: { id: string };
+  memory_rule_write: z.output<typeof memoryRuleWriteSchema>;
+  activate_skill: z.output<typeof activateSkillInputSchema>;
+  todo_write: TodoWriteInput;
+}
 
 export const SESSION_TOOLS: readonly DefinedTool[] = Object.freeze([
   sessionStatsTool,

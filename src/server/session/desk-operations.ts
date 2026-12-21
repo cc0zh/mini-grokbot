@@ -37,7 +37,7 @@ import { ImagePolicy } from "../infra/image-policy.js";
 import { decodeText, type SQLOutputValue, stmt } from "../infra/sql-primitives.js";
 import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";
-import type { NormalizedDispatchWorkerInput } from "../tools/tool-core.js";
+import type { NormalizedDispatchWorkerInput } from "../tools/control-tools.js";
 import {
   listRecentCheckpointSummariesForRelay,
   listTaskCheckpoints,

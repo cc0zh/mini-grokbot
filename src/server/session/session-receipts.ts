@@ -20,7 +20,7 @@ import {
 } from "../infra/sql-primitives.js";
 import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { SnapshotReadSet, WorkspaceManifest } from "../infra/workspace-manifest.js";
-import type { InspectReceiptInput } from "../tools/tool-core.js";
+import type { InspectReceiptInput } from "../tools/worker-session-tools.js";
 import {
   createWorkspaceIgnoreMatcher,
   hashFileCached,

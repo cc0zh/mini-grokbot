@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
@@ -8,24 +8,8 @@ import type {
   CapabilityPackId,
   SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
-import type {
-  approvalDispatchPayloadSchema,
-  ReplyWorkerAskInput,
-  WorkerAskInput,
-} from "../../shared/attention-protocol.js";
-import type { ScheduleKind } from "../../shared/schedule-protocol.js";
-import type {
-  ConversationRead,
-  ConversationSearch,
-  PtcStorePort,
-  SessionKind,
-  TaskLifecycleMode,
-  TaskTodo,
-  WorkingStateCommand,
-} from "../../shared/session-protocol.js";
-import type { ActivateSkillInput } from "../../shared/skill-protocol.js";
-import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
-import { MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
+import type { PtcStorePort, SessionKind } from "../../shared/session-protocol.js";
+import { MAX_CALLER_DEPTH, TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import type { AttachmentCasStore } from "../infra/attachment-cas.js";
 import {
   TOOL_OUTPUT_MAX_BYTES,
@@ -34,166 +18,14 @@ import {
 } from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 
-export interface TodoWriteInput {
-  todos: Array<{
-    id?: string | undefined;
-    text: string;
-    status: "pending" | "in_progress" | "done" | "completed";
-  }>;
-}
+import { SnapshotMergePolicy } from "../workspace/snapshots.js";
+import { resolveSafeWorkspacePath } from "../workspace/workspace-fs.js";
+import type { ControlToolInputs } from "./control-tools.js";
+import type { ToolGate } from "./tool-gate.js";
+import type { WebToolInputs } from "./web-tools.js";
+import type { WorkerSessionToolInputs } from "./worker-session-tools.js";
 
-export interface TodoWriteResult {
-  readonly ok: boolean;
-  readonly todos: readonly TaskTodo[];
-  readonly summary: string;
-  readonly code?: string | undefined;
-  readonly error?: string | undefined;
-}
-
-export interface InspectReceiptInput {
-  readonly receiptId: string;
-  readonly offsetLine?: number;
-  readonly limitLines?: number;
-  readonly tailLines?: number;
-  readonly grep?: string;
-}
-
-type SubagentMode = "scout" | "subworker";
-export type AwaitedSubagentStatus = "completed" | "failed" | "cancelled";
-
-export interface SpawnSubagentInput {
-  readonly mode?: SubagentMode;
-  readonly agentType?: AgentType;
-  readonly brief: string;
-  readonly prompt: string;
-  readonly packs?: readonly CapabilityPackId[];
-  readonly verifyCommand?: string;
-  readonly writeScope?: readonly string[];
-  readonly wait?: boolean;
-}
-
-export type SpawnSubagentResult =
-  | {
-      readonly accepted: true;
-      readonly mode: SubagentMode;
-      readonly agentType: Exclude<AgentType, "general">;
-      readonly subagentSessionId: string;
-      readonly snapshotId: string | null;
-      readonly allowedPacks: readonly CapabilityPackId[];
-      readonly waited?: boolean;
-      readonly status?: AwaitedSubagentStatus;
-      readonly report?: string;
-      readonly verifiedFiles?: readonly string[];
-    }
-  | {
-      readonly accepted: false;
-      readonly code:
-        | "unavailable"
-        | "depth_limit_exceeded"
-        | "capability_pack_escalation"
-        | "invalid_command"
-        | "desk_meta_forbidden"
-        | "invalid_path"
-        | "fanout_limit_reached"
-        | "parent_not_found"
-        | "snapshot_fork_failed"
-        | "workflow_subagent_forbidden"
-        | "agent_type_forbidden"
-        | "readonly_sandbox_violation";
-      readonly reason?: string;
-    };
-
-export interface NormalizedDispatchWorkerInput {
-  readonly topicId: string;
-  readonly brief?: string | undefined;
-  readonly prompt?: string | undefined;
-  readonly task: string;
-  readonly requiresApproval?: boolean | undefined;
-  readonly workerSessionId?: string | undefined;
-  readonly agentType?: AgentType | undefined;
-  readonly lifecycleMode?: TaskLifecycleMode | undefined;
-  readonly stage?: string | undefined;
-  readonly originSessionId?: string | undefined;
-  readonly originMessageId?: string | undefined;
-  readonly originText?: string | undefined;
-  readonly skills?: readonly string[] | undefined;
-  readonly attachments?: readonly string[] | undefined;
-  readonly extraPayload?: Partial<z.infer<typeof approvalDispatchPayloadSchema>> | undefined;
-}
-
-type NormalizedMemorySearchInput = {
-  readonly query: string;
-  readonly scope?: "all" | "global" | "topic";
-  readonly topicId?: string;
-  readonly includeSuperseded?: boolean;
-  readonly limit?: number;
-};
-
-export interface ToolHandlerInputMap {
-  readonly create_topic: {
-    title: string;
-    workspacePath?: string | undefined;
-    autoDispatch?: boolean | undefined;
-  };
-  readonly dispatch_worker: NormalizedDispatchWorkerInput;
-  readonly dispatch_workflow: {
-    topicId?: string | undefined;
-    baseSnapshotId?: string | undefined;
-    presetId?: WorkflowPresetId | undefined;
-    blueprint?: WorkflowBlueprint | undefined;
-    title?: string | undefined;
-    prompt?: string | undefined;
-    verifyCommand?: string | undefined;
-    branches?: string[] | undefined;
-    maxBounces?: number | undefined;
-    args?: Record<string, unknown> | undefined;
-    skills?: string[] | undefined;
-  };
-  readonly cancel_workflow: { workflowRunId: string };
-  readonly resume_workflow: { workflowRunId: string };
-  readonly steer_worker: {
-    workerSessionId: string;
-    instruction: string;
-    attachments?: string[] | undefined;
-  };
-  readonly stop_worker: { workerSessionId: string };
-  readonly dismiss_coworker: { workerSessionId: string };
-  readonly get_worker_receipt: { workerSessionId: string };
-  readonly manage_schedule: {
-    action: "create" | "pause" | "resume" | "delete" | "list";
-    topicId?: string | undefined;
-    scheduleId?: string | undefined;
-    kind?: ScheduleKind | undefined;
-    cronExpr?: string | undefined;
-    runAt?: string | undefined;
-    taskPrompt?: string | undefined;
-    workflowPresetId?: WorkflowPresetId | undefined;
-    workflowArgs?: Record<string, unknown> | undefined;
-  };
-  readonly list_topics: Record<string, never>;
-  readonly memory_search: NormalizedMemorySearchInput;
-  readonly memory_read: { id: string };
-  readonly memory_rule_write: { summary: string; detail?: string | undefined };
-  readonly web_search: { query: string };
-  readonly web_fetch: { url: string };
-  readonly inspect_receipt: InspectReceiptInput;
-  readonly ask: WorkerAskInput;
-  readonly spawn_subagent: SpawnSubagentInput;
-  readonly session_stats: { threadId: string };
-  readonly conversation_search: ConversationSearch;
-  readonly conversation_read: ConversationRead;
-  readonly working_state: WorkingStateCommand;
-  readonly session_activity: { threadId: string; limit?: number | undefined };
-  readonly session_read: {
-    threadId: string;
-    limit?: number | undefined;
-    messageId?: string | undefined;
-    offset?: number | undefined;
-  };
-  readonly reply_worker_ask: ReplyWorkerAskInput;
-  readonly activate_skill: ActivateSkillInput;
-  readonly todo_write: TodoWriteInput;
-}
+export type ToolHandlerInputMap = ControlToolInputs & WorkerSessionToolInputs & WebToolInputs;
 
 export type TypedToolHandlerMap = {
   readonly [K in keyof ToolHandlerInputMap]?: (
@@ -322,6 +154,14 @@ export function toolRestriction(
   if (options.sandboxMode === "readonly_shared" && (meta?.risk ?? risk) === "write")
     return { code: "readonly_sandbox_write_forbidden", detail: "readonly_shared" } as const;
   return null;
+}
+
+export function fileWriteScope(options: WorkerToolResolutionOptions, meta: ToolDescriptor) {
+  return options.writeScope?.length
+    ? options.writeScope
+    : meta.writeScopeGatedForAgentTypes?.includes(options.agentType ?? "general")
+      ? TESTER_DEFAULT_WRITE_SCOPE
+      : null;
 }
 
 export function resolveWorkerPolicy(
@@ -546,6 +386,8 @@ export interface PtcHostPort {
 
 export interface ToolContext {
   ptc?: PtcHostPort;
+  spillOutput?: SpillOutput;
+  gate?: ToolGate;
   topicId?: string | null;
   workspacePath?: string | null;
   executionRootDir?: string | null;
@@ -688,26 +530,33 @@ export function defineHandlerTool<K extends keyof ToolHandlerInputMap, T>(
   return defineTool({ ...spec, select, execute: invoke });
 }
 
-export function spillOversizedToolText(
-  toolName: string,
-  executionRootDir: string | null | undefined,
+export type SpillOutput = (
+  name: string,
   text: string,
-): string | undefined {
-  try {
-    if (
-      !executionRootDir ||
-      !statSync(executionRootDir, { throwIfNoEntry: false })?.isDirectory()
-    ) {
+  extension?: "log" | "json",
+) => string | undefined;
+
+export function createOutputSpill(
+  root: string | null | undefined,
+  canWrite?: (path: string) => boolean,
+  gate?: ToolGate,
+): SpillOutput {
+  return (name, text, extension = "log") => {
+    try {
+      const rel = `${TOOL_OUTPUT_SPILL_REL_DIR}/${name}-${randomUUID()}.${extension}`;
+      if (canWrite && !canWrite(rel)) return undefined;
+      const admission = gate?.evaluate("write_project_file", "write", { path: rel });
+      if (admission && !admission.allowed) return undefined;
+      const target = resolveSafeWorkspacePath(root, rel);
+      if (!target.ok) return undefined;
+      mkdirSync(path.dirname(target.absPath), { recursive: true });
+      writeFileSync(target.absPath, text, { encoding: "utf8", flag: "wx" });
+      if (admission) gate?.recordSuccess("write_project_file", "write", admission.idempotencyKey);
+      return target.relPath;
+    } catch {
       return undefined;
     }
-    const fileName = `${toolName}-${Date.now()}-${randomUUID().slice(0, 8)}.log`;
-    const spillAbs = path.join(executionRootDir, TOOL_OUTPUT_SPILL_REL_DIR, fileName);
-    mkdirSync(path.dirname(spillAbs), { recursive: true });
-    writeFileSync(spillAbs, text, { encoding: "utf8", flag: "wx" });
-    return `${TOOL_OUTPUT_SPILL_REL_DIR}/${fileName}`;
-  } catch {
-    return undefined;
-  }
+  };
 }
 
 async function executeWithWriteTimeBounds(
@@ -727,11 +576,7 @@ async function executeWithWriteTimeBounds(
     const probe = truncateToolOutputText(part.text, baseOpts);
     if (!probe.truncated) return part;
     modified = true;
-    const spillRelPath = spillOversizedToolText(
-      tool.descriptor.id,
-      context.executionRootDir ?? context.workspacePath,
-      part.text,
-    );
+    const spillRelPath = context.spillOutput?.(tool.descriptor.id, part.text);
     const bounded = spillRelPath
       ? truncateToolOutputText(part.text, { ...baseOpts, spillRelPath })
       : probe;
@@ -793,14 +638,32 @@ export function bindWorkerToolsForTopic(
     registry.resolveTopicPacks(topicId),
     options,
   );
-  return bindWorkerTools(tools, policy, context);
+  return bindWorkerTools(tools, policy, context, () =>
+    registry.resolveTopicPacks(topicId).includes("project_fs"),
+  );
 }
 
 export function bindWorkerTools(
   tools: readonly DefinedTool[],
   policy: WorkerPolicy,
   context: ToolContext = {},
+  mounted?: () => boolean,
 ): AgentTool[] {
+  const writer = tools.find((t) => t.descriptor.id === "write_project_file")?.descriptor;
+  const scope = writer && fileWriteScope(policy, writer);
+  const spillOutput = createOutputSpill(
+    context.executionRootDir ?? context.workspacePath,
+    (rel) =>
+      !!writer &&
+      policy.toolIds.has(writer.id) &&
+      (!mounted || mounted()) &&
+      (!scope || SnapshotMergePolicy.matchesWriteScope(rel, scope)) &&
+      !context.signal?.aborted &&
+      !context.isTurnStale?.() &&
+      !context.guardFileMutation?.(rel),
+    context.gate,
+  );
+  const boundContext = { ...context, spillOutput };
   return tools
     .filter((tool) => policy.toolIds.has(tool.descriptor.id))
     .sort((a, b) => a.descriptor.id.localeCompare(b.descriptor.id))
@@ -811,7 +674,7 @@ export function bindWorkerTools(
         );
       }
       return tool.bindForWorker
-        ? tool.bindForWorker(tools, policy, context)
-        : instantiateTool(tool, context);
+        ? tool.bindForWorker(tools, policy, boundContext)
+        : instantiateTool(tool, boundContext);
     });
 }

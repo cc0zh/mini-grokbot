@@ -20,10 +20,11 @@ import {
   scanWorkspaceManifest,
 } from "../workspace/workspace-fs.js";
 import {
+  createOutputSpill,
   type DefinedTool,
   defineTool,
   formatJsonToolResult,
-  spillOversizedToolText,
+  type SpillOutput,
   truncateToolOutputText,
 } from "./tool-core.js";
 
@@ -540,7 +541,7 @@ function createOutputCapture() {
 }
 
 function finalizeBoundedExecOutputs(
-  rootDir: string,
+  spillOutput: SpillOutput,
   stdoutRaw: string,
   stderrRaw: string,
   meta: { readonly stdoutCaptureTruncated: boolean; readonly stderrCaptureTruncated: boolean },
@@ -572,7 +573,7 @@ function finalizeBoundedExecOutputs(
     stdoutRaw && stderrRaw
       ? `=== STDOUT ===\n${stdoutRaw}\n=== STDERR ===\n${stderrRaw}\n`
       : stdoutRaw || stderrRaw;
-  const spillRel = spillOversizedToolText("exec", rootDir, body);
+  const spillRel = spillOutput("exec", body);
   const spillFailed = !spillRel;
   const outputIncomplete = captureTruncated || spillFailed;
   const stderrLineBudget = stderrRaw
@@ -702,6 +703,7 @@ function makeRejectedExecResult(stderr: string, code?: ProjectExecErrorCode): Pr
 }
 
 export async function runProjectScript(input: {
+  spillOutput?: SpillOutput | undefined;
   rootDir: string | null | undefined;
   executionRootDir?: string | null | undefined;
   readonlyMounts?: readonly CowReadonlyMount[];
@@ -819,10 +821,15 @@ export async function runProjectScript(input: {
       const out = stdout.finish();
       const err =
         stderrOverride === undefined ? stderr.finish() : { text: stderrOverride, truncated: false };
-      const bounded = finalizeBoundedExecOutputs(rootDir, out.text, err.text, {
-        stdoutCaptureTruncated: out.truncated,
-        stderrCaptureTruncated: err.truncated,
-      });
+      const bounded = finalizeBoundedExecOutputs(
+        input.spillOutput ?? createOutputSpill(rootDir),
+        out.text,
+        err.text,
+        {
+          stdoutCaptureTruncated: out.truncated,
+          stderrCaptureTruncated: err.truncated,
+        },
+      );
       return {
         ok,
         exitCode,
@@ -944,6 +951,7 @@ const runProjectScriptTool = defineTool({
   }),
   select: (ctx) => ({
     workspacePath: ctx.workspacePath ?? null,
+    spillOutput: ctx.spillOutput,
     executionRootDir: ctx.executionRootDir ?? null,
     readonlyMounts: ctx.readonlyMounts,
     env: ctx.env,
@@ -984,6 +992,7 @@ const runProjectScriptTool = defineTool({
           : undefined;
         const result = await runProjectScript({
           rootDir: execRoot,
+          spillOutput: cap.spillOutput,
           ...(mounts.length > 0 ? { readonlyMounts: mounts } : {}),
           ...scriptInput,
           ...(cap.signal ? { signal: cap.signal } : {}),

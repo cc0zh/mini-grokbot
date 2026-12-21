@@ -585,7 +585,7 @@ it("enforces microtask/1s compute, 64 MiB heap, Worker.terminate fallback and ap
   expect(clock.pendingDelays()).toEqual([]);
 }, 15000);
 
-function bindDelegatedWorker(readonly = false) {
+function bindDelegatedWorker(readonly = false, writeScope = ["allowed/**"]) {
   const workspacePath = tempWorkspace();
   const registry = createTopicCapabilityRegistry(() => ["project_fs"], ALL_TOOL_POLICY_VIEW);
   const options = {
@@ -601,14 +601,14 @@ function bindDelegatedWorker(readonly = false) {
     trustLevel: "delegated",
     capabilityRegistry: registry,
     maxDelegatedMutations: 1,
-    writeScope: ["allowed/**"],
+    writeScope,
   });
   const ptc = createPtcDispatcher(ALL_DEFINED_TOOLS, gate, undefined, () => false);
   const bound = bindWorkerToolsForTopic(
     ALL_DEFINED_TOOLS,
     "topic",
     registry,
-    { workspacePath, topicId: "topic", ptc: ptc.host },
+    { workspacePath, topicId: "topic", ptc: ptc.host, gate },
     options,
   );
   const tools = wrapToolsWithGate(
@@ -627,6 +627,18 @@ function bindDelegatedWorker(readonly = false) {
   };
   return { workspacePath, gate, tools, execute, description: program.description };
 }
+
+it("checks the live gate before spilling large QuickJS results", async () => {
+  const code = 'return "x".repeat(80000)';
+  for (const worker of [bindDelegatedWorker(true, []), bindDelegatedWorker()]) {
+    expect((await worker.execute(code)).text).toContain("未能保存");
+    expect(existsSync(join(worker.workspacePath, ".mgb-tmp"))).toBe(false);
+  }
+  const writable = bindDelegatedWorker(false, []);
+  expect((await writable.execute(code)).text).toContain("完整 JSON 位于");
+  expect(writable.gate.getRecordedMutationCount()).toBe(1);
+  expect((await writable.execute(code)).text).toContain("未能保存");
+});
 
 it("shares write scope, mutation budget, readonly refusal, gate breaker and completedBeforeFailure diagnostics", async () => {
   const { execute, tools, gate, workspacePath } = bindDelegatedWorker();

@@ -19,12 +19,12 @@ import type { ScopedLiveHandles } from "../infra/live-handles.js";
 import { type DeskQueuedUpdate, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { createKeyedAsyncMutex } from "../infra/timers.js";
 import { ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
+import { resolveWorkerPolicy } from "../tools/tool-core.js";
 import type {
   AwaitedSubagentStatus,
   SpawnSubagentInput,
   SpawnSubagentResult,
-} from "../tools/tool-core.js";
-import { resolveWorkerPolicy } from "../tools/tool-core.js";
+} from "../tools/worker-session-tools.js";
 import {
   SnapshotMergePolicy,
   type SnapshotRecord,

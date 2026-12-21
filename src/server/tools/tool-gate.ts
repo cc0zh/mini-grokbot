@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { SessionKind } from "../../shared/session-protocol.js";
-import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { SnapshotMergePolicy } from "../workspace/snapshots.js";
 import {
+  fileWriteScope,
   type ToolDescriptor,
   type ToolPolicyRegistryView,
   type TopicCapabilityRegistry,
@@ -273,11 +273,7 @@ export function createToolGate(context: ToolGateOptions): ToolGate {
       return { code: "capability_not_mounted" };
     }
     if (sessionKind !== "secretary" && meta?.fileAccess === "write") {
-      const scope = context.writeScope?.length
-        ? context.writeScope
-        : meta.writeScopeGatedForAgentTypes?.includes(context.agentType ?? "general")
-          ? TESTER_DEFAULT_WRITE_SCOPE
-          : null;
+      const scope = fileWriteScope(context, meta);
       const target = asArgsRecord(args)?.[meta.detailField ?? "path"];
       if (scope && !SnapshotMergePolicy.matchesWriteScope(target, scope)) {
         return {

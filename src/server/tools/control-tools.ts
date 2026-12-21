@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { agentTypeSchema } from "../../shared/agent-primitives.js";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
-import { normalizeAskReply, replyWorkerAskSchema } from "../../shared/attention-protocol.js";
+import {
+  type approvalDispatchPayloadSchema,
+  normalizeAskReply,
+  replyWorkerAskSchema,
+} from "../../shared/attention-protocol.js";
 import { scheduleKindSchema } from "../../shared/schedule-protocol.js";
 import { taskLifecycleModeSchema } from "../../shared/session-protocol.js";
 import { skillNameListSchema } from "../../shared/skill-protocol.js";
@@ -37,6 +41,12 @@ function controlMutationDescriptor<Id extends string>(
   };
 }
 
+const createTopicSchema = z.strictObject({
+  title: z.string().trim().min(1).max(80),
+  workspacePath: z.string().trim().min(1).max(400).optional(),
+  autoDispatch: z.boolean().optional(),
+});
+
 const createTopicTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "create_topic",
@@ -47,11 +57,7 @@ const createTopicTool = defineHandlerTool({
   }),
   description:
     "当 <desk-situation> 或 list_topics 中不存在匹配主题（Topic）时，立即创建新项目并自动分配本地工作目录，随后可直接用返回的 topic.id 调用 dispatch_worker 派发任务。",
-  schema: z.strictObject({
-    title: z.string().trim().min(1).max(80),
-    workspacePath: z.string().trim().min(1).max(400).optional(),
-    autoDispatch: z.boolean().optional(),
-  }),
+  schema: createTopicSchema,
   unavailableResult: UNAVAILABLE_OK,
 });
 
@@ -162,6 +168,12 @@ const resumeWorkflowTool = defineHandlerTool({
   schema: workflowRunOnlySchema,
 });
 
+const steerWorkerSchema = z.strictObject({
+  workerSessionId: z.string().trim().min(1),
+  instruction: z.string().trim().min(1).max(2000),
+  attachments: z.array(z.string()).max(MAX_MESSAGE_ATTACHMENTS).optional(),
+});
+
 const steerWorkerTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "steer_worker",
@@ -172,11 +184,7 @@ const steerWorkerTool = defineHandlerTool({
   }),
   description:
     "向正在运行中的 Topic 驻场同事注入中场补充要求或目标修订（steer），无需叫停重派即可让其立即采纳并调整后续执行。",
-  schema: z.strictObject({
-    workerSessionId: z.string().trim().min(1),
-    instruction: z.string().trim().min(1).max(2000),
-    attachments: z.array(z.string()).max(MAX_MESSAGE_ATTACHMENTS).optional(),
-  }),
+  schema: steerWorkerSchema,
   unavailableResult: UNAVAILABLE_ACCEPTED,
 });
 
@@ -232,6 +240,18 @@ const replyWorkerAskTool = defineHandlerTool({
   toHandlerInput: normalizeAskReply,
 });
 
+const manageScheduleSchema = z.strictObject({
+  action: z.enum(["create", "pause", "resume", "delete", "list"]),
+  topicId: z.string().min(1).optional(),
+  scheduleId: z.string().min(1).optional(),
+  kind: scheduleKindSchema.optional(),
+  cronExpr: z.string().min(1).optional(),
+  runAt: z.string().min(1).optional(),
+  taskPrompt: z.string().min(1).optional(),
+  workflowPresetId: workflowPresetIdSchema.optional(),
+  workflowArgs: z.record(z.string(), z.unknown()).optional(),
+});
+
 const manageScheduleTool = defineHandlerTool({
   descriptor: controlMutationDescriptor({
     id: "manage_schedule",
@@ -241,17 +261,7 @@ const manageScheduleTool = defineHandlerTool({
   }),
   description:
     "创建、暂停、恢复、删除或列出 Topic 定时任务（支持到期唤醒秘书或按 workflowPresetId 直接无头拉起工作流）。",
-  schema: z.strictObject({
-    action: z.enum(["create", "pause", "resume", "delete", "list"]),
-    topicId: z.string().min(1).optional(),
-    scheduleId: z.string().min(1).optional(),
-    kind: scheduleKindSchema.optional(),
-    cronExpr: z.string().min(1).optional(),
-    runAt: z.string().min(1).optional(),
-    taskPrompt: z.string().min(1).optional(),
-    workflowPresetId: workflowPresetIdSchema.optional(),
-    workflowArgs: z.record(z.string(), z.unknown()).optional(),
-  }),
+  schema: manageScheduleSchema,
   unavailableResult: UNAVAILABLE_OK,
 });
 
@@ -269,6 +279,33 @@ const listTopicsTool = defineHandlerTool({
   omitPrepareArguments: true,
   unavailableResult: [],
 });
+
+export interface NormalizedDispatchWorkerInput
+  extends Omit<z.output<typeof dispatchWorkerSchema>, "skills" | "attachments"> {
+  readonly task: string;
+  readonly stage?: string | undefined;
+  readonly originSessionId?: string | undefined;
+  readonly originMessageId?: string | undefined;
+  readonly originText?: string | undefined;
+  readonly skills?: readonly string[] | undefined;
+  readonly attachments?: readonly string[] | undefined;
+  readonly extraPayload?: Partial<z.infer<typeof approvalDispatchPayloadSchema>> | undefined;
+}
+
+export interface ControlToolInputs {
+  create_topic: z.output<typeof createTopicSchema>;
+  dispatch_worker: NormalizedDispatchWorkerInput;
+  dispatch_workflow: z.output<typeof dispatchWorkflowSchema>;
+  cancel_workflow: z.output<typeof workflowRunOnlySchema>;
+  resume_workflow: z.output<typeof workflowRunOnlySchema>;
+  steer_worker: z.output<typeof steerWorkerSchema>;
+  stop_worker: z.output<typeof workerSessionOnlySchema>;
+  dismiss_coworker: z.output<typeof workerSessionOnlySchema>;
+  get_worker_receipt: z.output<typeof workerSessionOnlySchema>;
+  manage_schedule: z.output<typeof manageScheduleSchema>;
+  list_topics: Record<string, never>;
+  reply_worker_ask: ReturnType<typeof normalizeAskReply>;
+}
 
 export const DISPATCH_TOOLS: readonly DefinedTool[] = Object.freeze([
   createTopicTool,

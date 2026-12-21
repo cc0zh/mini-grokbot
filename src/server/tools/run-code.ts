@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
@@ -11,10 +9,8 @@ import {
   type PtcStorePort,
   type PtcWrite,
 } from "../../shared/session-protocol.js";
-import { TOOL_OUTPUT_SPILL_REL_DIR } from "../infra/exec-argv.js";
 import { escapePromptData } from "../infra/prompt-xml.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
-import { resolveSafeWorkspacePath } from "../workspace/workspace-fs.js";
 import {
   type DefinedTool,
   defineTool,
@@ -1101,22 +1097,7 @@ const runCodeDescription = [
   "同步 store(key, value, desc?) 保存本会话的纯 JSON 值，load(key) 取新副本，缺失返回 undefined。键长 1..256，单值 16 MiB，会话活跃值 32 MiB。脚本自身抛错仍会提交已暂存值。已完成的写入请勿重复。",
 ].join("\n");
 
-function spillProgramReturn(root: string | null | undefined, json: string) {
-  try {
-    const target = resolveSafeWorkspacePath(
-      root,
-      `${TOOL_OUTPUT_SPILL_REL_DIR}/run_code-${randomUUID()}.json`,
-    );
-    if (!target.ok) return undefined;
-    mkdirSync(dirname(target.absPath), { recursive: true });
-    writeFileSync(target.absPath, json, { encoding: "utf8", flag: "wx" });
-    return target.relPath;
-  } catch {
-    return undefined;
-  }
-}
-
-function formatProgramResult(result: PtcExecution, root: string | null | undefined) {
+function formatProgramResult(result: PtcExecution, spillOutput: ToolContext["spillOutput"]) {
   const notes: string[] = [];
   const completed = result.error ? result.calls.filter((c) => c.status === "completed") : [];
   const completedBeforeFailure = completed.slice(0, 30);
@@ -1156,7 +1137,7 @@ function formatProgramResult(result: PtcExecution, root: string | null | undefin
   let artifact: string | undefined;
   if (Buffer.byteLength(text) > limit) {
     if (!result.error && result.valueJson !== undefined)
-      artifact = spillProgramReturn(root, result.valueJson);
+      artifact = spillOutput?.("run_code", result.valueJson, "json");
     const suffix = artifact
       ? `\n[返回值已截断，完整 JSON 位于 ${artifact}]`
       : "\n[输出已截断，未能保存完整制品]";
@@ -1256,7 +1237,7 @@ export const runCodeTool: DefinedTool<typeof runCodeSchema> = Object.freeze({
               draining = done;
             },
           });
-          return formatProgramResult(result, context.executionRootDir ?? context.workspacePath);
+          return formatProgramResult(result, context.spillOutput);
         } finally {
           if (draining) void draining.then(() => pendingHosts.delete(host));
           else pendingHosts.delete(host);
