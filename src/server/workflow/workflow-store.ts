@@ -416,12 +416,20 @@ function matchesWorkerThread(run: WorkflowRunRecord, threadId: string): boolean 
   return false;
 }
 
+export function detachWorkflowSchedule(db: SqliteDatabase, scheduleId: string): void {
+  if (
+    stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workflow_runs'").get()
+  ) {
+    stmt(db, "UPDATE workflow_runs SET schedule_id = NULL WHERE schedule_id = ?").run(scheduleId);
+  }
+}
+
 /** Pure SQLite persistence module for workflow_runs (Write Fan-in = 1, zero runner coupling). */
 export class WorkflowStore {
   constructor(readonly executor: SqliteExecutor) {
     ensureCheckpointsDdl(this.executor.db);
     getSnapshotStore(this.executor);
-    this.executor.ensureModuleDdl("workflows", WORKFLOW_SCHEMA_DDL);
+    this.executor.ensureModuleDdl("workflows");
   }
 
   private get db(): SqliteDatabase {

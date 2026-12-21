@@ -149,13 +149,15 @@ export class SqliteExecutor {
     if (!executorByDb.has(db)) executorByDb.set(db, this);
   }
 
-  ensureModuleDdl(moduleId: string, ddl: string): void {
+  ensureModuleDdl(moduleId: string): void {
     let applied = appliedModulesByDb.get(this.db);
     if (!applied) {
       applied = new Set();
       appliedModulesByDb.set(this.db, applied);
     }
     if (applied.has(moduleId)) return;
+    const ddl = registeredDdls.get(moduleId);
+    if (ddl === undefined) throw new Error(`未注册 SQLite 模块架构：${moduleId}`);
     this.transaction(() => {
       schemaPreparers.get(moduleId)?.(this.db);
       if (hasIncompatibleExistingTables(this.db, parseSchemaDdlTables(ddl))) {

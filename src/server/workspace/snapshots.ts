@@ -79,10 +79,12 @@ import {
   type WorkspaceManifestEntry,
   workspaceManifestSchema,
 } from "../infra/workspace-manifest.js";
+import { clearSnapshotBindings } from "../session/session-store.js";
 import {
   deleteRewindJournal,
   ensureCheckpointsDdl,
   insertCheckpoint,
+  mapStagedWritesToRewindJournal,
   prepareCheckpointDiffAssets,
   recordRewindJournal,
 } from "./checkpoints.js";
@@ -1664,7 +1666,7 @@ const snapshotStoreByExecutor = new WeakMap<SqliteExecutor, SnapshotStore>();
 
 function ensureSnapshotSchema(executor: SqliteExecutor): void {
   ensureCheckpointsDdl(executor.db);
-  executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+  executor.ensureModuleDdl("snapshots");
 }
 
 export class SnapshotStore {
@@ -1916,20 +1918,7 @@ export class SnapshotStore {
   }
 
   clearSnapshotBindings(snapshotIds: readonly string[]): void {
-    if (
-      snapshotIds.length === 0 ||
-      !stmt(this.db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'threads'").get()
-    ) {
-      return;
-    }
-    const ts = nowIso();
-    const clearOne = stmt(
-      this.db,
-      "UPDATE threads SET active_snapshot_id = NULL, updated_at = ? WHERE active_snapshot_id = ?",
-    );
-    for (const sid of snapshotIds) {
-      clearOne.run(ts, sid);
-    }
+    clearSnapshotBindings(this.db, snapshotIds);
   }
 
   dropSubtreeInTx(
@@ -2007,12 +1996,7 @@ export class SnapshotStore {
             operation: "promote",
             workspacePath: input.workspacePath,
             blobsDir: plan.blobsDir,
-            stagedWrites: plan.stagedWrites.map((w) => ({
-              relPath: w.relPath,
-              stageAbs: w.stageAbs,
-              targetAbs: w.targetAbs,
-              sha256: w.entry.sha256,
-            })),
+            stagedWrites: mapStagedWritesToRewindJournal(plan.stagedWrites),
             toDelete: plan.toDelete,
           },
         });

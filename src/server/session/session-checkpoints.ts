@@ -30,6 +30,7 @@ import {
   getCheckpointById,
   insertCheckpoint,
   listProjectCheckpoints,
+  mapStagedWritesToRewindJournal,
   prepareCheckpointDiffAssets,
   readCheckpointTreeManifest,
   recordRewindJournal,
@@ -693,12 +694,7 @@ function rewindCheckpointOp(
         operation: "rewind",
         workspacePath: topic.workspacePath,
         blobsDir: preparedFs.plan.blobsDir,
-        stagedWrites: preparedFs.plan.stagedWrites.map((w) => ({
-          relPath: w.relPath,
-          stageAbs: w.stageAbs,
-          targetAbs: w.targetAbs,
-          sha256: w.entry.sha256,
-        })),
+        stagedWrites: mapStagedWritesToRewindJournal(preparedFs.plan.stagedWrites),
         toDelete: preparedFs.plan.toDelete.map((d) => ({
           relPath: d.relPath,
           absPath: d.absPath,

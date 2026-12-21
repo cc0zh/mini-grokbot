@@ -40,7 +40,7 @@ import {
   refreshSnapshotStateOp,
 } from "./session-snapshots.js";
 import {
-  isMessageExcludedByRewind,
+  listValidThreadRunIds,
   type SessionStore,
   type StoredParentNoticeItem,
 } from "./session-store.js";
@@ -391,23 +391,6 @@ function consumeCallbackHandoffInTx(
   );
 }
 
-function collectValidThreadRunIdsInTx(store: SessionStore, threadId: string): Set<string> {
-  const taskMeta = store.tasks.get(threadId);
-  const activeMsgs = store.sessions
-    .listMessagesSinceHandoffBoundary(threadId)
-    .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
-  const activeMsgIds = new Set(activeMsgs.map((m) => m.id));
-  const validRunIds = new Set(
-    store
-      .listRuns(threadId, 200)
-      .filter((r) => activeMsgIds.has(r.inputMessageId))
-      .map((r) => r.id),
-  );
-  const liveRunId = store.getActiveRunId(threadId);
-  if (liveRunId) validRunIds.add(liveRunId);
-  return validRunIds;
-}
-
 function seedWorkerFromPriorTopicScoutInTx(params: {
   readonly store: SessionStore;
   readonly snapshots?: SnapshotStore | undefined;
@@ -451,7 +434,7 @@ function seedWorkerFromPriorTopicScoutInTx(params: {
   const targetExec = snapshots
     ? snapshots.resolveExecutionDir(activeSnap, topic.workspacePath)
     : { executionRootDir: topic.workspacePath };
-  const validRunIds = collectValidThreadRunIdsInTx(store, chosenScout.id);
+  const validRunIds = new Set(listValidThreadRunIds(store, chosenScout.id));
 
   store.sessions.setExecutionConfig(targetWorker.id, {
     seededScoutRunIds: [...alreadySeeded, chosenRunId],
@@ -789,7 +772,7 @@ export function createSubagentOperations(deps: {
       const childExec = snapshots
         ? snapshots.resolveExecutionDir(childSnap, topic.workspacePath)
         : { executionRootDir: topic.workspacePath };
-      const validRunIds = collectValidThreadRunIdsInTx(store, parentId);
+      const validRunIds = new Set(listValidThreadRunIds(store, parentId));
       return store.receipts.collectInheritedReadSlices({
         threadId: parentId,
         validRunIds,

@@ -23,6 +23,7 @@ import type { WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import type { MemoryStore } from "../memory/memory.js";
 import { dispatchWorker } from "../session/desk-operations.js";
 import type { SessionStore } from "../session/session-store.js";
+import { detachWorkflowSchedule } from "../workflow/workflow-store.js";
 import {
   computeManifestTreeSha256,
   isBoundWorkspaceDir,
@@ -97,7 +98,7 @@ export class ScheduleStore {
     readonly executor: SqliteExecutor,
     private readonly now: () => number = Date.now,
   ) {
-    this.executor.ensureModuleDdl("schedules", SCHEDULE_SCHEMA_DDL);
+    this.executor.ensureModuleDdl("schedules");
   }
 
   private get db() {
@@ -191,13 +192,7 @@ export class ScheduleStore {
 
   delete(id: string): boolean {
     return this.executor.transaction(() => {
-      const hasWfRuns = stmt(
-        this.db,
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workflow_runs'",
-      ).get();
-      if (hasWfRuns) {
-        stmt(this.db, "UPDATE workflow_runs SET schedule_id = NULL WHERE schedule_id = ?").run(id);
-      }
+      detachWorkflowSchedule(this.db, id);
       return Number(stmt(this.db, "DELETE FROM schedules WHERE id = ?").run(id).changes) > 0;
     });
   }

@@ -31,7 +31,7 @@ import {
   requireSnapshots,
   resolveSnapshotExecutionDir,
 } from "../session/session-snapshots.js";
-import { isMessageExcludedByRewind, type SessionStore } from "../session/session-store.js";
+import { listValidThreadRunIds, type SessionStore } from "../session/session-store.js";
 import type { SessionEnvironment } from "../session/session-types.js";
 import {
   formatInheritedFileReadsBlock,
@@ -371,23 +371,6 @@ function makePatchedJoinStates(
       updatedAt: nowIso,
     },
   };
-}
-
-function collectActiveRunIdsForThread(store: SessionStore, threadId: string): string[] {
-  const taskMeta = store.tasks.get(threadId);
-  const activeMsgIds = new Set(
-    store.sessions
-      .listMessagesSinceHandoffBoundary(threadId)
-      .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups))
-      .map((m) => m.id),
-  );
-  const ids = store
-    .listRuns(threadId, 200)
-    .filter((r) => activeMsgIds.has(r.inputMessageId))
-    .map((r) => r.id);
-  const liveRunId = store.getActiveRunId(threadId);
-  if (liveRunId) ids.push(liveRunId);
-  return ids;
 }
 
 function isPredecessorAlreadyDelivered(
@@ -906,7 +889,7 @@ export function createWorkflowRunner(options: {
       for (const pred of closestFirst) {
         if (!pred.workerSessionId) continue;
         prioritizedThreadIds.push(pred.workerSessionId);
-        for (const rid of collectActiveRunIdsForThread(store, pred.workerSessionId)) {
+        for (const rid of listValidThreadRunIds(store, pred.workerSessionId)) {
           validRunIds.add(rid);
         }
         const pSnap = getSnap(pred.snapshotId);

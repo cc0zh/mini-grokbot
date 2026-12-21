@@ -68,7 +68,7 @@ const CHECKPOINT_SCHEMA_DDL = `
 registerSchemaDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
 
 export function ensureCheckpointsDdl(db: SqliteDatabase): void {
-  getSqliteExecutor(db).ensureModuleDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
+  getSqliteExecutor(db).ensureModuleDdl("checkpoints");
 }
 
 type PersistedCheckpointManifest = {
@@ -375,6 +375,22 @@ type RewindJournalStagedWrite = {
   readonly targetAbs: string;
   readonly sha256?: string;
 };
+
+export function mapStagedWritesToRewindJournal(
+  writes: readonly {
+    readonly relPath: string;
+    readonly stageAbs: string;
+    readonly targetAbs: string;
+    readonly entry: { readonly sha256: string };
+  }[],
+): RewindJournalStagedWrite[] {
+  return writes.map(({ relPath, stageAbs, targetAbs, entry }) => ({
+    relPath,
+    stageAbs,
+    targetAbs,
+    sha256: entry.sha256,
+  }));
+}
 
 type RewindJournalDeleteItem = {
   readonly relPath?: string;

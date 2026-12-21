@@ -627,6 +627,23 @@ export function listWorkerThreadIdsByTopic(db: SqliteDatabase, topicId: string):
     .map((r) => String(r.id));
 }
 
+export function clearSnapshotBindings(db: SqliteDatabase, snapshotIds: readonly string[]): number {
+  if (
+    snapshotIds.length === 0 ||
+    !stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'threads'").get()
+  ) {
+    return 0;
+  }
+  const ts = nowIso();
+  const clear = stmt(
+    db,
+    "UPDATE threads SET active_snapshot_id = NULL, updated_at = ? WHERE active_snapshot_id = ?",
+  );
+  let cleared = 0;
+  for (const id of snapshotIds) cleared += Number(clear.run(ts, id).changes);
+  return cleared;
+}
+
 function writeTaskMeta(db: SqliteDatabase, meta: TaskMeta): void {
   const existingRow = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(meta.taskId) as
     | Row
@@ -826,6 +843,24 @@ function inferDefaultAssistantSenderKind(row: Row | undefined): MessageSenderKin
 
 export type SessionStore = ReturnType<typeof createSessionStore>;
 
+/** Run IDs whose inputs remain in the thread's current, non-rewound handoff history. */
+export function listValidThreadRunIds(store: SessionStore, threadId: string): string[] {
+  const taskMeta = store.tasks.get(threadId);
+  const activeMessageIds = new Set(
+    store.sessions
+      .listMessagesSinceHandoffBoundary(threadId)
+      .filter((message) => !isMessageExcludedByRewind(message.id, taskMeta?.rewoundMessageGroups))
+      .map((message) => message.id),
+  );
+  const runIds = store
+    .listRuns(threadId, 200)
+    .filter((run) => activeMessageIds.has(run.inputMessageId))
+    .map((run) => run.id);
+  const activeRunId = store.getActiveRunId(threadId);
+  if (activeRunId && !runIds.includes(activeRunId)) runIds.push(activeRunId);
+  return runIds;
+}
+
 export function createSessionStore(
   db: SqliteDatabase,
   traceDir: string | null = null,
@@ -833,7 +868,7 @@ export function createSessionStore(
   clock: Clock = systemClock,
 ) {
   const executor = getSqliteExecutor(db);
-  executor.ensureModuleDdl("sessions", SESSION_SCHEMA_DDL);
+  executor.ensureModuleDdl("sessions");
 
   function ptcIndex(threadId: string): PtcStoreEntry[] {
     // Only project metadata. Read value_json lazily by the pinned version number.
@@ -2472,19 +2507,7 @@ export function createSessionStore(
       return row ? workerFromRow(row) : null;
     },
 
-    clearSnapshotBindings(snapshotIds: readonly string[]): number {
-      if (snapshotIds.length === 0) return 0;
-      const ts = nowIso();
-      const clearStmt = stmt(
-        db,
-        "UPDATE threads SET active_snapshot_id = NULL, updated_at = ? WHERE active_snapshot_id = ?",
-      );
-      let cleared = 0;
-      for (const snapshotId of snapshotIds) {
-        cleared += Number(clearStmt.run(ts, snapshotId).changes);
-      }
-      return cleared;
-    },
+    clearSnapshotBindings: clearSnapshotBindings.bind(null, db),
 
     getWorkerSession,
 
