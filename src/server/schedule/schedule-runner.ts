@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { ScheduleChange } from "../../shared/http.js";
 import {
   type DeskCreateScheduleBody,
   type DeskRunScheduleResponse,
   type Schedule,
-  type ScheduleChange,
   type ScheduleStatus,
   scheduleKindSchema,
   scheduleSchema,

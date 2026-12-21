@@ -18,7 +18,6 @@ import {
   MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
 } from "../../shared/attachment-schemas.js";
-import type { AttentionItem } from "../../shared/attention-protocol.js";
 import type { ContextSegmentId, DeskContextTelemetry, DeskTopicView } from "../../shared/http.js";
 import type { PublicSkillMeta, SkillOrigin } from "../../shared/skill-protocol.js";
 import { estimateTextTokens } from "../../shared/text-tokens.js";
@@ -38,7 +37,7 @@ import {
   reconcileAttachmentSlotUpdate,
   VISION_DISABLED_TOOLTIP,
 } from "../stores/image-normalizer.js";
-import { resolveRecommendedDecisionIndex } from "../stores/message-formatters.js";
+import { resolveDecision } from "../stores/message-formatters.js";
 import { Icon } from "../ui/icons.js";
 import { DropdownMenu, Popover } from "../ui/overlays.js";
 
@@ -1252,21 +1251,6 @@ const ORIGIN_BADGE: Readonly<Record<PublicSkillMeta["origin"], string>> = {
 
 const SKILL_REFRESH_COOLDOWN_MS = 3_000;
 
-function getDefaultDecisionOption(decision: AttentionItem | null): string | null {
-  if (!decision) return null;
-  const payload = decision.payload as {
-    options?: unknown;
-    suggestedAction?: unknown;
-  };
-  if (!Array.isArray(payload.options)) return null;
-  const clean = payload.options.filter(
-    (o): o is string => typeof o === "string" && o.trim().length > 0,
-  );
-  const idx = resolveRecommendedDecisionIndex(clean, payload.suggestedAction);
-  const fallbackIdx = Math.max(idx, 0);
-  return clean[fallbackIdx]?.trim() ?? null;
-}
-
 function resolveComposerPlaceholder(params: {
   readonly hasDecision: boolean;
   readonly effectiveSteer: boolean;
@@ -1708,7 +1692,7 @@ export const DeskComposer = memo(function DeskComposer() {
     Boolean(draftCtl.draft.trim() || quotes.length > 0 || readyAttachmentShas.length > 0);
   const showStopButton =
     workerRunning && !canSend && !hasUploadingAttachment && Boolean(activeWorkerId);
-  const defaultDecisionOpt = getDefaultDecisionOption(composerTargetDecision);
+  const defaultDecisionOpt = resolveDecision(composerTargetDecision).selectedOpt.trim();
 
   return (
     <div className="desk-cmp__wrap">

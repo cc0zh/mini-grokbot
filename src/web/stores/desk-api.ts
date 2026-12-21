@@ -4,10 +4,9 @@ import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import type { RasterImageMimeType } from "../../shared/attachment-schemas.js";
 import type { DeskResolveAttentionDecision } from "../../shared/attention-protocol.js";
 import {
-  type DeskActionName,
+  type ActionEndpoint,
+  type ActionMap,
   type DeskActionResult,
-  deskActions,
-  deskMemoryActions,
   deskProjectViews,
   httpEndpoints,
 } from "../../shared/http.js";
@@ -19,10 +18,7 @@ import type {
   MemoryScope,
   MemoryStatus,
 } from "../../shared/memory-protocol.js";
-import {
-  type DeskCreateScheduleBody,
-  deskScheduleActions,
-} from "../../shared/schedule-protocol.js";
+import type { DeskCreateScheduleBody } from "../../shared/schedule-protocol.js";
 import {
   type DeskSseEventName,
   type DeskSsePayload,
@@ -184,15 +180,13 @@ export function createDeskApi(
   const postJson = <S extends z.ZodType>(url: string, body: unknown, schema: S, method = "POST") =>
     requestJson(url, schema, { method, body: JSON.stringify(body) });
 
-  const act = <A extends DeskActionName>(
-    action: A,
-    payload: Record<string, unknown>,
-  ): Promise<DeskActionResult<A>> =>
-    postJson(
-      ep.deskAction.path,
-      { action, ...payload },
-      deskActions[action].responseSchema,
-    ) as Promise<DeskActionResult<A>>;
+  function actionsFor<M extends ActionMap>(endpoint: ActionEndpoint<M>) {
+    return <A extends keyof M & string>(action: A, payload: z.input<M[A]["payload"]>) =>
+      postJson(endpoint.path, { ...payload, action }, endpoint.response(action));
+  }
+  const act = actionsFor(ep.deskAction);
+  const memory = actionsFor(ep.deskMutateMemory);
+  const schedule = actionsFor(ep.deskMutateSchedule);
 
   const projectView = <V extends keyof typeof deskProjectViews>(
     topicId: string,
@@ -205,6 +199,9 @@ export function createDeskApi(
     ) as Promise<z.output<(typeof deskProjectViews)[V]>>;
 
   return {
+    act,
+    memory,
+    schedule,
     getDesk: (signal?: AbortSignal) =>
       requestJson(ep.deskSnapshot.path, ep.deskSnapshot.json[200], { signal: signal ?? null }),
     getSession: (threadId: string, topicId?: string, signal?: AbortSignal) =>
@@ -287,16 +284,11 @@ export function createDeskApi(
       checkpointId: string,
       options?: { mode?: RewindCheckpointMode },
     ): Promise<DeskRewindPreview> =>
-      postJson(
-        ep.deskAction.path,
-        {
-          action: "rewind_checkpoint",
-          checkpointId,
-          dryRun: true,
-          ...(options?.mode ? { mode: options.mode } : {}),
-        },
-        deskRewindCheckpointPreviewSchema,
-      ),
+      act("rewind_checkpoint", {
+        checkpointId,
+        dryRun: true,
+        ...(options?.mode ? { mode: options.mode } : {}),
+      }).then((value) => deskRewindCheckpointPreviewSchema.parse(value)),
     rewindCheckpoint: (
       checkpointId: string,
       options?: {
@@ -305,18 +297,13 @@ export function createDeskApi(
         revertMemoryIds?: readonly string[];
       },
     ): Promise<DeskRewindCheckpointResponse> =>
-      postJson(
-        ep.deskAction.path,
-        {
-          action: "rewind_checkpoint",
-          checkpointId,
-          dryRun: false,
-          ...(options?.mode ? { mode: options.mode } : {}),
-          ...(options?.note ? { note: options.note } : {}),
-          ...(options?.revertMemoryIds ? { revertMemoryIds: [...options.revertMemoryIds] } : {}),
-        },
-        deskRewindCheckpointResponseSchema,
-      ),
+      act("rewind_checkpoint", {
+        checkpointId,
+        dryRun: false,
+        ...(options?.mode ? { mode: options.mode } : {}),
+        ...(options?.note ? { note: options.note } : {}),
+        ...(options?.revertMemoryIds ? { revertMemoryIds: [...options.revertMemoryIds] } : {}),
+      }).then((value) => deskRewindCheckpointResponseSchema.parse(value)),
     promoteWorkflowBranch: (workflowRunId: string, branchKey: string) =>
       act("promote_workflow_branch", { workflowRunId, branchKey }),
     cancelWorkflow: (workflowRunId: string) => act("cancel_workflow", { workflowRunId }),
@@ -357,54 +344,17 @@ export function createDeskApi(
         })}`,
         ep.deskListMemory.json[200],
       ),
-    createMemory: (body: DeskCreateMemoryBody) =>
-      postJson(
-        ep.deskMutateMemory.path,
-        { action: "create", ...body },
-        deskMemoryActions.create.responseSchema,
-      ),
+    createMemory: (body: DeskCreateMemoryBody) => memory("create", body),
     updateMemory: (memoryId: string, body: DeskUpdateMemoryBody) =>
-      postJson(
-        ep.deskMutateMemory.path,
-        { action: "update", memoryId, ...body },
-        deskMemoryActions.update.responseSchema,
-      ),
-    deleteMemory: (memoryId: string) =>
-      postJson(
-        ep.deskMutateMemory.path,
-        { action: "delete", memoryId },
-        deskMemoryActions.delete.responseSchema,
-      ),
-    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) =>
-      act("open_memory_mirror", body as unknown as Record<string, unknown>),
-    createSchedule: (body: DeskCreateScheduleBody) =>
-      postJson(
-        ep.deskMutateSchedule.path,
-        { action: "create", ...body },
-        deskScheduleActions.create.responseSchema,
-      ),
+      memory("update", { ...body, memoryId }),
+    deleteMemory: (memoryId: string) => memory("delete", { memoryId }),
+    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) => act("open_memory_mirror", body),
+    createSchedule: (body: DeskCreateScheduleBody) => schedule("create", body),
     updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
-      postJson(
-        ep.deskMutateSchedule.path,
-        { action, scheduleId },
-        deskScheduleActions[action].responseSchema,
-      ),
-    deleteSchedule: (scheduleId: string) =>
-      postJson(
-        ep.deskMutateSchedule.path,
-        { action: "delete", scheduleId },
-        deskScheduleActions.delete.responseSchema,
-      ),
+      schedule(action, { scheduleId }),
+    deleteSchedule: (scheduleId: string) => schedule("delete", { scheduleId }),
     runScheduleNow: (scheduleId: string, digestInput?: string) =>
-      postJson(
-        ep.deskMutateSchedule.path,
-        {
-          action: "run",
-          scheduleId,
-          ...(digestInput !== undefined ? { digestInput } : {}),
-        },
-        deskScheduleActions.run.responseSchema,
-      ),
+      schedule("run", { scheduleId, digestInput }),
     subscribeEvents(handlers: DeskEventStreamHandlers): () => void {
       const controller = new AbortController();
       const { signal } = controller;

@@ -11,7 +11,7 @@ import {
   type SettledChoiceRecord,
 } from "../stores/desk-projection.js";
 import {
-  resolveRecommendedDecisionIndex,
+  resolveDecision,
   stripProtocolIds,
   stripRedundantRecommendedTag,
 } from "../stores/message-formatters.js";
@@ -141,7 +141,7 @@ function NeedDecisionCard({
   item,
   topicTitle,
   busy,
-  selectedOpt,
+  stored,
   customNote,
   isShortcutTarget,
   onSelectOpt,
@@ -152,7 +152,7 @@ function NeedDecisionCard({
   readonly item: AttentionItem;
   readonly topicTitle: string;
   readonly busy: boolean;
-  readonly selectedOpt: string;
+  readonly stored: string | undefined;
   readonly customNote: string;
   readonly isShortcutTarget: boolean;
   readonly onSelectOpt: (opt: string) => void;
@@ -164,16 +164,7 @@ function NeedDecisionCard({
     note?: string,
   ) => void;
 }) {
-  const payload = item.payload as {
-    options?: unknown;
-    suggestedAction?: unknown;
-  };
-  const rawOptions: string[] = Array.isArray(payload.options)
-    ? payload.options.filter(
-        (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
-      )
-    : [];
-  const recommendedIdx = resolveRecommendedDecisionIndex(rawOptions, payload.suggestedAction);
+  const { options: rawOptions, recommendedIdx, selectedOpt } = resolveDecision(item, stored);
   const summary = extractDecisionText(item);
   const effectiveNote = customNote.trim() || selectedOpt;
 
@@ -381,23 +372,6 @@ export function SettledChoiceRow({ record }: { readonly record: SettledChoiceRec
   );
 }
 
-function resolveDefaultNeedDecisionOption(item: AttentionItem): string {
-  const payload = item.payload as {
-    options?: unknown;
-    suggestedAction?: unknown;
-  };
-  const rawOptions: string[] = Array.isArray(payload.options)
-    ? payload.options.filter(
-        (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
-      )
-    : [];
-  const defaultIdx = Math.max(
-    resolveRecommendedDecisionIndex(rawOptions, payload.suggestedAction),
-    0,
-  );
-  return rawOptions[defaultIdx] ?? "";
-}
-
 function readFocusedCardIdFromDom(): string | null {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement)) return null;
@@ -463,7 +437,6 @@ export function ActiveChoiceRail({
         customNoteById,
         key: event.key,
         targetTagName: (event.target as HTMLElement | null)?.tagName ?? null,
-        recommendedIndexResolver: resolveRecommendedDecisionIndex,
       });
       if (!action) return;
       event.preventDefault();
@@ -497,7 +470,6 @@ export function ActiveChoiceRail({
           const title = topicMap.get(item.topicId) ?? item.topicId;
           const busy = busyActionId === item.id;
           if (item.type === "NEED_DECISION") {
-            const selectedOpt = selectedOptById[item.id] ?? resolveDefaultNeedDecisionOption(item);
             const customNote = customNoteById[item.id] ?? "";
             return (
               <NeedDecisionCard
@@ -505,7 +477,7 @@ export function ActiveChoiceRail({
                 item={item}
                 topicTitle={title}
                 busy={busy}
-                selectedOpt={selectedOpt}
+                stored={selectedOptById[item.id]}
                 customNote={customNote}
                 isShortcutTarget={item.id === shortcutTargetId}
                 onSelectOpt={(opt) => setSelectedOptById((prev) => ({ ...prev, [item.id]: opt }))}

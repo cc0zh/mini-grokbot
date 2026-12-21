@@ -10,16 +10,14 @@ import type {
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
+  ScheduleChange,
   SecretaryRewindResult,
   SessionHandoffResult,
   SessionResetResult,
   StageLoopView,
   UpdateTopicBody,
 } from "../../shared/http.js";
-import {
-  deskCreateScheduleBodySchema,
-  type ScheduleChange,
-} from "../../shared/schedule-protocol.js";
+import { deskCreateScheduleBodySchema } from "../../shared/schedule-protocol.js";
 import {
   type Message,
   type SessionKind,
@@ -2246,11 +2244,8 @@ export interface SessionRuntime {
     readonly note?: string | undefined;
   }):
     | { status: 200; data: DeskResolveAttentionResponse }
-    | { status: 404; code: "attention_not_found" }
-    | {
-        status: 409;
-        code: "attention_not_open" | "worker_human_busy" | "worker_running" | "topic_not_found";
-      };
+    | { status: 404; code: "attention_not_found" | "topic_not_found" }
+    | { status: 409; code: "attention_not_open" | "worker_human_busy" | "worker_running" };
   stopWorker(input: {
     readonly workerId: string;
     readonly allowPreemptHuman?: boolean | undefined;

@@ -655,7 +655,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
       customNoteById: {},
       key: "1",
       targetTagName: "DIV",
-      recommendedIndexResolver: () => -1,
     };
     const action = resolveChoiceShortcutAction(shortcut);
     if (action) {

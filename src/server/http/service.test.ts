@@ -13,9 +13,36 @@ import {
 } from "./openai-stream-fixture.js";
 import { resolveServerConfig } from "./server-config.js";
 import { createService } from "./service.js";
-import { createTurnTempDir, waitForDesk } from "./turn-service-fixture.js";
+import { createTurnProject, createTurnTempDir, waitForDesk } from "./turn-service-fixture.js";
 
 describe("transport createService end-to-end orchestration invariants", () => {
+  it("validates the discriminator alongside strict payloads and keeps refinements and defaults", async () => {
+    const { post, topicId, action } = await createTurnProject(async () => sseText("ok"));
+    const memory = (body: unknown) => post("/api/v1/desk/memory", body);
+    const create = { action: "create", scope: "topic", summary: " 规则 ", detail: "细节" };
+    expect((await memory(create)).status).toBe(400);
+    expect((await memory({ ...create, topicId, extra: true })).status).toBe(400);
+    const created = await memory({ ...create, topicId });
+    expect(created.status).toBe(201);
+    const item = await created.json();
+    expect(item).toMatchObject({ summary: "规则", kind: "rule" });
+    const update = { action: "update", memoryId: item.id };
+    expect((await memory(update)).status).toBe(400);
+    expect((await memory({ ...update, summary: "更新" })).status).toBe(200);
+    expect((await memory({ action: "delete", memoryId: "missing" })).status).toBe(404);
+    expect(
+      (await action({ action: "open_memory_mirror", scope: "topic", topicId, file: "RULES.md" }))
+        .status,
+    ).toBe(200);
+    expect((await action({ action: "open_workspace", topicId, path: "../escape" })).status).toBe(
+      400,
+    );
+    expect(
+      (await action({ action: "open_workspace", topicId, path: ".desk/private" })).status,
+    ).toBe(403);
+    expect((await action({ action: "constructor" })).status).toBe(400);
+  });
+
   it("starts the watchdog, schedule runner and one deep-idle deadline and clears them on close", async () => {
     const clock = createDeterministicVirtualClock();
     const service = createService({

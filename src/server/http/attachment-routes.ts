@@ -11,7 +11,6 @@ import type { SessionRuntime } from "../session/session-runtime.js";
 import type { SessionStore } from "../session/session-store.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import {
-  isBoundWorkspaceDir,
   listWorkspaceTree,
   previewWorkspaceFile,
   readWorkspaceRawFile,
@@ -36,30 +35,19 @@ export function openInOsApp(absPath: string): void {
 export function openWorkspaceAction(
   store: SessionStore,
   env: NodeJS.ProcessEnv,
-  act: { readonly topicId: string; readonly path?: string | undefined },
-):
-  | { status: 200; body: { opened: true; path: string } }
-  | { status: 400 | 403 | 404; body: { error: { code: string } } } {
+  act: { topicId: string; path: string },
+) {
   const topic = store.transaction(() => store.getTopic(act.topicId), "BEGIN");
-  if (!topic) return { status: 404, body: { error: { code: "topic_not_found" } } };
-  if (!act.path?.trim()) {
-    if (!isBoundWorkspaceDir(topic.workspacePath)) {
-      return { status: 404, body: { error: { code: "workspace_not_bound" } } };
-    }
-    if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(topic.workspacePath);
-    return { status: 200, body: { opened: true, path: "" } };
-  }
+  if (!topic) return { status: 404, code: "topic_not_found" } as const;
   const safe = resolveSafeWorkspacePath(topic.workspacePath, act.path);
   if (!safe.ok) {
-    const status =
-      safe.code === "desk_meta_forbidden" ? 403 : safe.code === "workspace_not_bound" ? 404 : 400;
-    const code = safe.code === "path_outside_root" ? "invalid_request" : safe.code;
-    return { status, body: { error: { code } } };
+    if (safe.code === "desk_meta_forbidden") return { status: 403, code: safe.code } as const;
+    if (safe.code === "workspace_not_bound") return { status: 404, code: safe.code } as const;
+    return { status: 400, code: "invalid_request" } as const;
   }
-  if (!existsSync(safe.absPath))
-    return { status: 404, body: { error: { code: "file_not_found" } } };
+  if (!existsSync(safe.absPath)) return { status: 404, code: "file_not_found" } as const;
   if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(safe.absPath);
-  return { status: 200, body: { opened: true, path: safe.relPath } };
+  return { status: 200, data: { opened: true, path: safe.relPath } } as const;
 }
 
 const canRoundTripText = (text: string | undefined): boolean =>

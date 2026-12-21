@@ -19,9 +19,10 @@ import {
   memoryItemSchema,
 } from "./memory-protocol.js";
 import {
+  deskCreateScheduleBodySchema,
+  deskDeleteScheduleResponseSchema,
   deskListSchedulesResponseSchema,
-  deskMutateScheduleBodySchema,
-  deskScheduleActions,
+  deskRunScheduleResponseSchema,
   scheduleSchema,
 } from "./schedule-protocol.js";
 import {
@@ -449,228 +450,258 @@ const deskDiscardForkResponseSchema = z.strictObject({
   droppedMemories: z.int().nonnegative(),
 });
 
-const deskDispatchWorkflowActionSchema = z.strictObject({
-  action: z.literal("dispatch_workflow"),
-  topicId: id,
-  baseSnapshotId: id.optional(),
-  presetId: workflowPresetIdSchema.optional(),
-  blueprint: workflowBlueprintSchema.optional(),
-  title: nonblankText.optional(),
-  prompt: nonblankText.optional(),
-  verifyCommand: nonblankText.optional(),
-  branches: z.array(nonblankText).min(2).max(MAX_FORK_BRANCHES).optional(),
-  maxBounces: z.int().min(1).max(MAX_LOOP_BOUNCES).optional(),
-  args: z.record(z.string(), z.unknown()).optional(),
-});
+const actionErrors = {
+  ...mutationErrors,
+  403: apiError("desk_meta_forbidden", "readonly_sandbox_violation"),
+  404: apiError(
+    "attention_not_found",
+    "worker_not_found",
+    "thread_not_found",
+    "task_not_found",
+    "checkpoint_not_found",
+    "topic_not_found",
+    "workspace_not_bound",
+    "manifest_missing",
+    "file_not_found",
+    "workflow_not_found",
+    "branch_not_found",
+    "snapshot_not_found",
+    "memory_not_found",
+    "schedule_not_found",
+  ),
+  409: apiError(
+    "attention_not_open",
+    "worker_human_busy",
+    "workflow_not_failed",
+    "no_resumable_nodes",
+    "invalid_schedule_cadence",
+    "cross_topic_denied",
+    "schedule_already_completed",
+    "handoff_not_supported",
+    "rewind_conflict",
+    "worker_running",
+    "coworker_cap_exceeded",
+    "workflow_conflict",
+    "workflow_invalid_state",
+    "live_workspace_drift",
+    "fork_not_active",
+  ),
+};
+export type ActionMap = Record<string, { payload: z.ZodObject; responseSchema: z.ZodType }>;
+export type ActionRequest<M extends ActionMap, A extends keyof M = keyof M> = {
+  [K in A]: { action: K } & z.output<M[K]["payload"]>;
+}[A];
 
-const deskPromoteWorkflowBranchActionSchema = z.strictObject({
-  action: z.literal("promote_workflow_branch"),
-  workflowRunId: id,
-  branchKey: workflowBranchKeySchema,
-  strategy: forkPromoteStrategySchema.optional(),
-});
+function actionEndpoint<const M extends ActionMap>(path: string, actions: M) {
+  // Extend strict payloads rather than intersecting them with an unrecognized key.
+  const variants = Object.entries(actions).map(([action, { payload }]) =>
+    payload.safeExtend({ action: z.literal(action) }),
+  );
+  const [first, ...rest] = variants;
+  if (!first) throw new Error(`No actions registered for ${path}`);
+  // Object.entries loses the correlation between each key and its payload.
+  const body = z.discriminatedUnion("action", [first, ...rest]) as unknown as z.ZodType<
+    ActionRequest<M>
+  >;
+  function response<A extends keyof M>(key: A): M[A]["responseSchema"] {
+    const entry = actions[key];
+    if (!entry) throw new Error(`Unknown action: ${String(key)}`);
+    return entry.responseSchema;
+  }
+  return {
+    method: "POST",
+    path,
+    actions,
+    response,
+    request: { headers: privateHeaders, params: null, body },
+    json: actionErrors,
+  } as const;
+}
 
-const deskCancelWorkflowActionSchema = z.strictObject({
-  action: z.literal("cancel_workflow"),
-  workflowRunId: id,
-});
+const workerId = z.strictObject({ workerId: id });
+const workflowRunId = z.strictObject({ workflowRunId: id });
+const scheduleId = z.strictObject({ scheduleId: id });
+const operations = {
+  deskAction: actionEndpoint("/api/v1/desk/actions", {
+    consolidate_memory: {
+      payload: z.strictObject({
+        force: z.boolean().optional(),
+      }),
+      responseSchema: z.strictObject({
+        status: memoryConsolidationStatusSchema,
+        lint: z.int().nonnegative(),
+        afterLint: z.int().nonnegative(),
+        created: z.int().nonnegative(),
+        deadLetters: z.int().nonnegative(),
+      }),
+    },
+    resolve_attention: {
+      payload: z.strictObject({
+        attentionId: id,
+        decision: deskResolveAttentionDecisionSchema,
+        note: z.string().trim().max(500).optional(),
+      }),
+      responseSchema: deskResolveAttentionResponseSchema,
+    },
+    stop_worker: {
+      payload: z.strictObject({
+        workerId: id,
+        dismiss: z.boolean().optional(),
+      }),
+      responseSchema: deskWorkerActionResponseSchema,
+    },
+    dismiss_coworker: {
+      payload: workerId,
+      responseSchema: deskWorkerActionResponseSchema,
+    },
+    handoff_session: {
+      payload: z.strictObject({
+        threadId: id,
+        reason: cleanTrimmed(200).optional(),
+      }),
+      responseSchema: sessionHandoffResultSchema,
+    },
+    reset_session_context: {
+      payload: threadParams,
+      responseSchema: sessionResetResultSchema,
+    },
+    rewind_session: {
+      payload: z.strictObject({
+        threadId: z.literal("secretary"),
+        fromMessageId: id,
+        dryRun: z.boolean().optional(),
+        planId: id.optional(),
+      }),
+      responseSchema: secretaryRewindResultSchema,
+    },
+    update_task_meta: {
+      payload: z.strictObject({
+        taskId: id,
+        stage: nonblankText.nullable().optional(),
+        bounce: z.boolean().optional(),
+        todos: z.array(taskTodoSchema).optional(),
+        lifecycleMode: taskLifecycleModeSchema.optional(),
+      }),
+      responseSchema: taskMetaSchema,
+    },
+    rewind_checkpoint: {
+      payload: z.strictObject({
+        checkpointId: id,
+        note: cleanTrimmed(300).optional(),
+        mode: rewindCheckpointModeSchema.optional(),
+        dryRun: z.boolean().optional(),
+        revertMemoryIds: z.array(id).max(100).optional(),
+      }),
+      responseSchema: z.union([
+        deskRewindCheckpointResponseSchema,
+        deskRewindCheckpointPreviewSchema,
+      ]),
+    },
+    open_workspace: {
+      payload: z.strictObject({
+        topicId: id,
+        path: nonblankText,
+      }),
+      responseSchema: deskWorkspaceOpenResponseSchema,
+    },
+    browse_directories: {
+      payload: z.strictObject({
+        path: safeText.optional(),
+        showHidden: z.boolean().optional(),
+      }),
+      responseSchema: deskBrowseDirectoriesResponseSchema,
+    },
+    open_memory_mirror: {
+      payload: deskOpenMemoryMirrorBodySchema,
+      responseSchema: deskOpenMemoryMirrorResponseSchema,
+    },
+    dispatch_workflow: {
+      payload: z.strictObject({
+        topicId: id,
+        baseSnapshotId: id.optional(),
+        presetId: workflowPresetIdSchema.optional(),
+        blueprint: workflowBlueprintSchema.optional(),
+        title: nonblankText.optional(),
+        prompt: nonblankText.optional(),
+        verifyCommand: nonblankText.optional(),
+        branches: z.array(nonblankText).min(2).max(MAX_FORK_BRANCHES).optional(),
+        maxBounces: z.int().min(1).max(MAX_LOOP_BOUNCES).optional(),
+        args: z.record(z.string(), z.unknown()).optional(),
+      }),
+      responseSchema: deskWorkflowActionResponseSchema,
+    },
+    promote_workflow_branch: {
+      payload: z.strictObject({
+        workflowRunId: id,
+        branchKey: workflowBranchKeySchema,
+        strategy: forkPromoteStrategySchema.optional(),
+      }),
+      responseSchema: deskWorkflowActionResponseSchema,
+    },
+    cancel_workflow: {
+      payload: workflowRunId,
+      responseSchema: deskWorkflowActionResponseSchema,
+    },
+    resume_workflow: {
+      payload: workflowRunId,
+      responseSchema: deskWorkflowActionResponseSchema,
+    },
+    fork_checkpoint: {
+      payload: z.strictObject({
+        checkpointId: id,
+        name: nonblankText.max(80).optional(),
+        prompt: nonblankText.optional(),
+        agentType: agentTypeSchema.optional(),
+      }),
+      responseSchema: deskForkCheckpointResponseSchema,
+    },
+    promote_fork: {
+      payload: z.strictObject({
+        workerId: id,
+        note: cleanTrimmed(300).optional(),
+        strategy: forkPromoteStrategySchema.optional(),
+      }),
+      responseSchema: deskPromoteForkResponseSchema,
+    },
+    discard_fork: {
+      payload: workerId,
+      responseSchema: deskDiscardForkResponseSchema,
+    },
+  }),
+  deskMutateMemory: actionEndpoint("/api/v1/desk/memory", {
+    create: { payload: deskCreateMemoryBodySchema, responseSchema: memoryItemSchema },
+    update: {
+      payload: deskUpdateMemoryBodySchema.safeExtend({ memoryId: id }),
+      responseSchema: memoryItemSchema,
+    },
+    delete: {
+      payload: z.strictObject({ memoryId: id }),
+      responseSchema: deskDeleteMemoryResponseSchema,
+    },
+  }),
+  deskMutateSchedule: actionEndpoint("/api/v1/desk/schedules", {
+    create: { payload: deskCreateScheduleBodySchema, responseSchema: scheduleSchema },
+    pause: { payload: scheduleId, responseSchema: scheduleSchema },
+    resume: { payload: scheduleId, responseSchema: scheduleSchema },
+    delete: { payload: scheduleId, responseSchema: deskDeleteScheduleResponseSchema },
+    run: {
+      payload: scheduleId.extend({ digestInput: safeText.optional() }),
+      responseSchema: deskRunScheduleResponseSchema,
+    },
+  }),
+};
 
-const deskResumeWorkflowActionSchema = z.strictObject({
-  action: z.literal("resume_workflow"),
-  workflowRunId: id,
-});
-
-const deskDismissCoworkerActionSchema = z.strictObject({
-  action: z.literal("dismiss_coworker"),
-  workerId: id,
-});
-
-const deskForkCheckpointActionSchema = z.strictObject({
-  action: z.literal("fork_checkpoint"),
-  checkpointId: id,
-  name: nonblankText.max(80).optional(),
-  prompt: nonblankText.optional(),
-  agentType: agentTypeSchema.optional(),
-});
-
-const deskPromoteForkActionSchema = z.strictObject({
-  action: z.literal("promote_fork"),
-  workerId: id,
-  note: cleanTrimmed(300).optional(),
-  strategy: forkPromoteStrategySchema.optional(),
-});
-
-const deskDiscardForkActionSchema = z.strictObject({
-  action: z.literal("discard_fork"),
-  workerId: id,
-});
-
-export const deskActions = {
-  consolidate_memory: {
-    requestSchema: z.strictObject({
-      action: z.literal("consolidate_memory"),
-      force: z.boolean().optional(),
-    }),
-    responseSchema: z.strictObject({
-      status: memoryConsolidationStatusSchema,
-      lint: z.int().nonnegative(),
-      afterLint: z.int().nonnegative(),
-      created: z.int().nonnegative(),
-      deadLetters: z.int().nonnegative(),
-    }),
-  },
-  resolve_attention: {
-    requestSchema: z.strictObject({
-      action: z.literal("resolve_attention"),
-      attentionId: id,
-      decision: deskResolveAttentionDecisionSchema,
-      note: z.string().trim().max(500).optional(),
-    }),
-    responseSchema: deskResolveAttentionResponseSchema,
-  },
-  stop_worker: {
-    requestSchema: z.strictObject({
-      action: z.literal("stop_worker"),
-      workerId: id,
-      dismiss: z.boolean().optional(),
-    }),
-    responseSchema: deskWorkerActionResponseSchema,
-  },
-  dismiss_coworker: {
-    requestSchema: deskDismissCoworkerActionSchema,
-    responseSchema: deskWorkerActionResponseSchema,
-  },
-  handoff_session: {
-    requestSchema: z.strictObject({
-      action: z.literal("handoff_session"),
-      threadId: id,
-      reason: cleanTrimmed(200).optional(),
-    }),
-    responseSchema: sessionHandoffResultSchema,
-  },
-  reset_session_context: {
-    requestSchema: z.strictObject({ action: z.literal("reset_session_context"), threadId: id }),
-    responseSchema: sessionResetResultSchema,
-  },
-  rewind_session: {
-    requestSchema: z.strictObject({
-      action: z.literal("rewind_session"),
-      threadId: z.literal("secretary"),
-      fromMessageId: id,
-      dryRun: z.boolean().optional(),
-      planId: id.optional(),
-    }),
-    responseSchema: secretaryRewindResultSchema,
-  },
-  update_task_meta: {
-    requestSchema: z.strictObject({
-      action: z.literal("update_task_meta"),
-      taskId: id,
-      stage: nonblankText.nullable().optional(),
-      bounce: z.boolean().optional(),
-      todos: z.array(taskTodoSchema).optional(),
-      lifecycleMode: taskLifecycleModeSchema.optional(),
-    }),
-    responseSchema: taskMetaSchema,
-  },
-  rewind_checkpoint: {
-    requestSchema: z.strictObject({
-      action: z.literal("rewind_checkpoint"),
-      checkpointId: id,
-      note: cleanTrimmed(300).optional(),
-      mode: rewindCheckpointModeSchema.optional(),
-      dryRun: z.boolean().optional(),
-      revertMemoryIds: z.array(id).max(100).optional(),
-    }),
-    responseSchema: z.union([
-      deskRewindCheckpointResponseSchema,
-      deskRewindCheckpointPreviewSchema,
-    ]),
-  },
-  open_workspace: {
-    requestSchema: z.strictObject({
-      action: z.literal("open_workspace"),
-      topicId: id,
-      path: nonblankText,
-    }),
-    responseSchema: deskWorkspaceOpenResponseSchema,
-  },
-  browse_directories: {
-    requestSchema: z.strictObject({
-      action: z.literal("browse_directories"),
-      path: z
-        .string()
-        .refine((t) => !t.includes("\0"))
-        .optional(),
-      showHidden: z.boolean().optional(),
-    }),
-    responseSchema: deskBrowseDirectoriesResponseSchema,
-  },
-  open_memory_mirror: {
-    requestSchema: deskOpenMemoryMirrorBodySchema.and(
-      z.object({ action: z.literal("open_memory_mirror") }),
-    ),
-    responseSchema: deskOpenMemoryMirrorResponseSchema,
-  },
-  dispatch_workflow: {
-    requestSchema: deskDispatchWorkflowActionSchema,
-    responseSchema: deskWorkflowActionResponseSchema,
-  },
-  promote_workflow_branch: {
-    requestSchema: deskPromoteWorkflowBranchActionSchema,
-    responseSchema: deskWorkflowActionResponseSchema,
-  },
-  cancel_workflow: {
-    requestSchema: deskCancelWorkflowActionSchema,
-    responseSchema: deskWorkflowActionResponseSchema,
-  },
-  resume_workflow: {
-    requestSchema: deskResumeWorkflowActionSchema,
-    responseSchema: deskWorkflowActionResponseSchema,
-  },
-  fork_checkpoint: {
-    requestSchema: deskForkCheckpointActionSchema,
-    responseSchema: deskForkCheckpointResponseSchema,
-  },
-  promote_fork: {
-    requestSchema: deskPromoteForkActionSchema,
-    responseSchema: deskPromoteForkResponseSchema,
-  },
-  discard_fork: {
-    requestSchema: deskDiscardForkActionSchema,
-    responseSchema: deskDiscardForkResponseSchema,
-  },
-} as const;
-
+export const deskActions = operations.deskAction.actions;
 export type DeskActionName = keyof typeof deskActions;
-export type DeskActionOf<A extends DeskActionName> = z.output<
-  (typeof deskActions)[A]["requestSchema"]
->;
+export type DeskActionOf<A extends DeskActionName> = ActionRequest<typeof deskActions, A>;
 export type DeskActionResult<A extends DeskActionName> = z.output<
   (typeof deskActions)[A]["responseSchema"]
 >;
-
-const deskActionBodySchema = z.union([
-  deskActions.consolidate_memory.requestSchema,
-  deskActions.resolve_attention.requestSchema,
-  deskActions.stop_worker.requestSchema,
-  deskActions.dismiss_coworker.requestSchema,
-  deskActions.handoff_session.requestSchema,
-  deskActions.reset_session_context.requestSchema,
-  deskActions.rewind_session.requestSchema,
-  deskActions.update_task_meta.requestSchema,
-  deskActions.rewind_checkpoint.requestSchema,
-  deskActions.open_workspace.requestSchema,
-  deskActions.browse_directories.requestSchema,
-  deskActions.open_memory_mirror.requestSchema,
-  deskActions.dispatch_workflow.requestSchema,
-  deskActions.promote_workflow_branch.requestSchema,
-  deskActions.cancel_workflow.requestSchema,
-  deskActions.resume_workflow.requestSchema,
-  deskActions.fork_checkpoint.requestSchema,
-  deskActions.promote_fork.requestSchema,
-  deskActions.discard_fork.requestSchema,
-]);
+export type ScheduleChange = Exclude<
+  ActionRequest<typeof operations.deskMutateSchedule.actions>,
+  { action: "run" }
+>;
+export type ActionEndpoint<M extends ActionMap> = ReturnType<typeof actionEndpoint<M>>;
 
 export const deskProjectViews = {
   tree: deskWorkspaceTreeResponseSchema,
@@ -680,29 +711,6 @@ export const deskProjectViews = {
   workflows: deskListWorkflowsResponseSchema,
   "snapshot-diff": deskSnapshotFileDiffResponseSchema,
 } as const;
-
-export const deskMemoryActions = {
-  create: {
-    requestSchema: deskCreateMemoryBodySchema.and(z.object({ action: z.literal("create") })),
-    responseSchema: memoryItemSchema,
-  },
-  update: {
-    requestSchema: deskUpdateMemoryBodySchema.and(
-      z.object({ action: z.literal("update"), memoryId: id }),
-    ),
-    responseSchema: memoryItemSchema,
-  },
-  delete: {
-    requestSchema: z.strictObject({ action: z.literal("delete"), memoryId: id }),
-    responseSchema: deskDeleteMemoryResponseSchema,
-  },
-} as const;
-
-const deskMutateMemoryBodySchema = z.union([
-  deskMemoryActions.create.requestSchema,
-  deskMemoryActions.update.requestSchema,
-  deskMemoryActions.delete.requestSchema,
-]);
 
 export const httpEndpoints = {
   deskSnapshot: {
@@ -816,75 +824,19 @@ export const httpEndpoints = {
       409: apiError("thread_busy", "submission_conflict", "coworker_dismissed"),
     },
   },
-  deskAction: {
-    method: "POST",
-    path: "/api/v1/desk/actions",
-    request: { headers: privateHeaders, params: null, body: deskActionBodySchema },
-    actions: deskActions,
-    json: {
-      ...mutationErrors,
-      403: apiError("desk_meta_forbidden", "readonly_sandbox_violation"),
-      404: apiError(
-        "attention_not_found",
-        "worker_not_found",
-        "thread_not_found",
-        "task_not_found",
-        "checkpoint_not_found",
-        "topic_not_found",
-        "workspace_not_bound",
-        "manifest_missing",
-        "file_not_found",
-        "workflow_not_found",
-        "branch_not_found",
-        "snapshot_not_found",
-      ),
-      409: apiError(
-        "attention_not_open",
-        "worker_human_busy",
-        "topic_not_found",
-        "handoff_not_supported",
-        "rewind_conflict",
-        "worker_running",
-        "coworker_cap_exceeded",
-        "workflow_conflict",
-        "workflow_invalid_state",
-        "live_workspace_drift",
-        "fork_not_active",
-      ),
-    },
-  },
+  ...operations,
   deskListMemory: {
     method: "GET",
     path: "/api/v1/desk/memory",
     request: { headers: privateHeaders, params: null, body: null },
     json: { 200: deskListMemoryResponseSchema, ...commonErrors },
   },
-  deskMutateMemory: {
-    method: "POST",
-    path: "/api/v1/desk/memory",
-    request: { headers: privateHeaders, params: null, body: deskMutateMemoryBodySchema },
-    actions: deskMemoryActions,
-    json: {
-      ...mutationErrors,
-      404: apiError("topic_not_found", "memory_not_found"),
-    },
-  },
+
   deskListSchedules: {
     method: "GET",
     path: "/api/v1/desk/schedules",
     request: { headers: privateHeaders, params: null, body: null },
     json: { 200: deskListSchedulesResponseSchema, ...commonErrors },
-  },
-  deskMutateSchedule: {
-    method: "POST",
-    path: "/api/v1/desk/schedules",
-    request: { headers: privateHeaders, params: null, body: deskMutateScheduleBodySchema },
-    actions: deskScheduleActions,
-    json: {
-      ...mutationErrors,
-      404: apiError("topic_not_found", "schedule_not_found"),
-      409: apiError("invalid_schedule_cadence", "cross_topic_denied", "schedule_already_completed"),
-    },
   },
 } as const;
 

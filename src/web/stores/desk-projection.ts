@@ -22,6 +22,7 @@ import type {
 } from "../../shared/session-protocol.js";
 import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import type { Checkpoint } from "../../shared/workspace-protocol.js";
+import { resolveDecision } from "./message-formatters.js";
 import {
   type ParsedDeskDispatch,
   type ParsedDeskUpdates,
@@ -1428,10 +1429,6 @@ export function resolveChoiceShortcutAction(params: {
   readonly customNoteById: Readonly<Record<string, string>>;
   readonly key: string;
   readonly targetTagName: string | null;
-  readonly recommendedIndexResolver: (
-    options: readonly string[],
-    suggestedAction?: unknown,
-  ) => number;
 }): {
   readonly item: AttentionItem;
   readonly decision: "resolve";
@@ -1441,20 +1438,13 @@ export function resolveChoiceShortcutAction(params: {
   const target = pickShortcutTarget(params.items, params.focusedItemId, params.customNoteById);
   if (!target) return null;
 
-  const payload = target.payload as { options?: unknown; suggestedAction?: unknown };
-  const options = Array.isArray(payload.options)
-    ? payload.options.filter(
-        (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
-      )
-    : [];
+  const { options, selectedOpt } = resolveDecision(target, params.selectedOptById[target.id]);
   if (params.key >= "1" && params.key <= "9") {
     const picked = options[Number(params.key) - 1];
     return picked ? { item: target, decision: "resolve", note: picked } : null;
   }
   if (params.key !== "Enter" || IGNORED_ENTER_TAGS.has(params.targetTagName ?? "")) return null;
-  const defaultIdx = Math.max(params.recommendedIndexResolver(options, payload.suggestedAction), 0);
-  const stored = params.selectedOptById[target.id];
-  const selectedOpt = stored && options.includes(stored) ? stored : (options[defaultIdx] ?? "");
+
   return selectedOpt ? { item: target, decision: "resolve", note: selectedOpt } : null;
 }
 

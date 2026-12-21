@@ -754,7 +754,7 @@ it.concurrent("resumes only the failed step with the prior sandbox before automa
   let first = 0,
     second = 0,
     readBack = "";
-  const { dispatch, settled, perform, content, exists } = await project(
+  const { dispatch, settled, perform, content, exists, action, topicId } = await project(
     ({ messages, results, secretary }) => {
       if (secretary) return sseText("ok");
       if (extractLastUserDecoded(messages).includes("TASK_step1")) {
@@ -775,6 +775,13 @@ it.concurrent("resumes only the failed step with the prior sandbox before automa
     },
   );
   const blueprint = linear(task("step1"), task("step2"), gate("verify", files("src/step2.txt")));
+  const invalid = await action({
+    action: "dispatch_workflow",
+    topicId,
+    blueprint: { ...blueprint, entryNodeId: "missing" },
+  });
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toEqual({ error: { code: "invalid_request" } });
   const id = await dispatch({ blueprint: { ...blueprint, autoPromoteOnVerify: true } });
   await settled(id, "failed");
   expect([first, second]).toEqual([1, 1]);
@@ -785,6 +792,9 @@ it.concurrent("resumes only the failed step with the prior sandbox before automa
   expect(readBack).toContain("STEP1_SAVED");
   expect(content("src/step1.txt")).toBe("STEP1_SAVED\n");
   expect(content("src/step2.txt")).toBe("STEP2_RESUMED\n");
+  const repeated = await action({ action: "resume_workflow", workflowRunId: id });
+  expect(repeated.status).toBe(409);
+  expect(await repeated.json()).toEqual({ error: { code: "workflow_not_failed" } });
 });
 
 it.concurrent.for(["cancel", "restart"])(

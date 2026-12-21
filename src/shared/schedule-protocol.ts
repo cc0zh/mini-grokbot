@@ -59,12 +59,12 @@ export const deskListSchedulesResponseSchema = z.strictObject({
   schedules: z.array(scheduleSchema),
 });
 
-const deskDeleteScheduleResponseSchema = z.strictObject({
+export const deskDeleteScheduleResponseSchema = z.strictObject({
   deleted: z.literal(true),
   scheduleId: id,
 });
 
-const deskRunScheduleResponseSchema = z.strictObject({
+export const deskRunScheduleResponseSchema = z.strictObject({
   schedule: scheduleSchema,
   executed: z.boolean(),
   changed: z.boolean().optional(),
@@ -79,46 +79,3 @@ export type ScheduleStatus = z.infer<typeof scheduleStatusSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;
 export type DeskCreateScheduleBody = z.infer<typeof deskCreateScheduleBodySchema>;
 export type DeskRunScheduleResponse = z.infer<typeof deskRunScheduleResponseSchema>;
-
-export const deskScheduleActions = {
-  create: {
-    requestSchema: deskCreateScheduleBodySchema.and(z.object({ action: z.literal("create") })),
-    responseSchema: scheduleSchema,
-  },
-  pause: {
-    requestSchema: z.strictObject({ action: z.literal("pause"), scheduleId: id }),
-    responseSchema: scheduleSchema,
-  },
-  resume: {
-    requestSchema: z.strictObject({ action: z.literal("resume"), scheduleId: id }),
-    responseSchema: scheduleSchema,
-  },
-  delete: {
-    requestSchema: z.strictObject({ action: z.literal("delete"), scheduleId: id }),
-    responseSchema: deskDeleteScheduleResponseSchema,
-  },
-  run: {
-    requestSchema: z.strictObject({
-      action: z.literal("run"),
-      scheduleId: id,
-      digestInput: z
-        .string()
-        .refine((t) => !t.includes("\0"))
-        .optional(),
-    }),
-    responseSchema: deskRunScheduleResponseSchema,
-  },
-} as const;
-
-export const deskMutateScheduleBodySchema = z.union([
-  deskScheduleActions.create.requestSchema,
-  deskScheduleActions.pause.requestSchema,
-  deskScheduleActions.resume.requestSchema,
-  deskScheduleActions.delete.requestSchema,
-  deskScheduleActions.run.requestSchema,
-]);
-
-export type ScheduleChange = Exclude<
-  z.infer<typeof deskMutateScheduleBodySchema>,
-  { action: "run" }
->;

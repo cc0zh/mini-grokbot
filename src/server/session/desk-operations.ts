@@ -279,19 +279,14 @@ function buildSituationSnapshot(
 
 type ResolveAttentionResult =
   | { status: 200; data: DeskResolveAttentionResponse }
-  | { status: 404; code: "attention_not_found" }
-  | {
-      status: 409;
-      code: "attention_not_open" | "worker_human_busy" | "worker_running" | "topic_not_found";
-    };
+  | { status: 404; code: "attention_not_found" | "topic_not_found" }
+  | { status: 409; code: "attention_not_open" | "worker_human_busy" | "worker_running" };
 
-function mapDispatchFailure(code: Exclude<DispatchWorkerResult, { accepted: true }>["code"]): {
-  status: 409;
-  code: "attention_not_open" | "worker_human_busy" | "worker_running" | "topic_not_found";
-} {
-  if (code === "worker_human_busy") return { status: 409, code: "worker_human_busy" };
-  if (code === "worker_running") return { status: 409, code: "worker_running" };
-  if (code === "topic_not_found") return { status: 409, code: "topic_not_found" };
+function mapDispatchFailure(
+  code: Exclude<DispatchWorkerResult, { accepted: true }>["code"],
+): ResolveAttentionResult {
+  if (code === "topic_not_found") return { status: 404, code };
+  if (code === "worker_human_busy" || code === "worker_running") return { status: 409, code };
   return { status: 409, code: "attention_not_open" };
 }
 
@@ -373,7 +368,7 @@ function resolveResumePlan(
   if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {
     const rejectNote = note?.trim() || "验收未通过，请结合反馈修正并重新验证。";
     const topic = ctx.store.getTopic(item.topicId);
-    if (!topic) return { kind: "error", result: { status: 409, code: "topic_not_found" } };
+    if (!topic) return { kind: "error", result: { status: 404, code: "topic_not_found" } };
     const workerId = item.workerSessionId;
     return {
       kind: "resume",
@@ -1166,44 +1161,28 @@ function getSessionSnapshotOp(
   threadId: string,
 ): DeskSessionSnapshot | null {
   const base = ctx.store.transaction(() => {
-    if (threadId === "secretary") {
-      const secretary = ctx.store.ensureSecretarySession();
-      const runs = ctx.store.sessions.liveRuns(secretary.id);
-      return {
-        plane: "control" as const,
-        workspaceRoot: null,
-        snapshot: {
-          session: {
-            ...secretary,
-            handoffSummary: ctx.store.sessions.getHandoffContext(secretary.id).handoffSummary,
-          },
-          topic: null,
-          messages: ctx.store.sessions.listLiveMessages(secretary.id),
-          runs,
-          toolReceipts: ctx.store.receipts.listTurnReceipts({
-            threadId: secretary.id,
-            workspacePath: null,
-          }),
-          subagents: [],
-          attentionItems: ctx.store.listAttentionItems({ status: "open" }),
-          latestRun: runs.at(-1) ?? null,
-          eventCursor: ctx.events.cursor(),
-          eventEpoch: ctx.events.eventEpoch,
-        },
-      };
-    }
-    const worker = ctx.store.getWorkerSession(threadId);
-    if (!worker) return null;
-    const topic = ctx.store.getTopic(worker.topicId);
-    const attentionItems = ctx.store
-      .listAttentionItems({ status: "open", topicId: worker.topicId })
-      .filter((item) => item.workerSessionId === worker.id || item.workerSessionId === null);
-    const childSubagents = ctx.store.listSubagentSessionsByParent(worker.id).map((sub) => {
+    const { store, events } = ctx;
+    const worker = threadId === "secretary" ? null : store.getWorkerSession(threadId);
+    if (!worker && threadId !== "secretary") return null;
+    const session = worker ?? {
+      ...store.ensureSecretarySession(),
+      handoffSummary: store.sessions.getHandoffContext(threadId).handoffSummary,
+    };
+    const topic = worker ? store.getTopic(worker.topicId) : null;
+    const workspacePath = topic?.workspacePath ?? null;
+    const runs = worker ? store.listRuns(threadId) : store.sessions.liveRuns(threadId);
+    const attentionItems = worker
+      ? store
+          .listAttentionItems({ status: "open", topicId: worker.topicId })
+          .filter((item) => item.workerSessionId === threadId || item.workerSessionId === null)
+      : store.listAttentionItems({ status: "open" });
+    const children = worker ? store.listSubagentSessionsByParent(threadId) : [];
+    const subagents = children.map((sub) => {
       const subMsgs = ctx.store.listMessages(sub.id);
       const lastAssistant = [...subMsgs].reverse().find((m) => m.author === "assistant");
       const subReceipts = ctx.store.receipts.listTurnReceipts({
         threadId: sub.id,
-        workspacePath: topic?.workspacePath ?? null,
+        workspacePath,
       });
       return {
         threadId: sub.id,
@@ -1225,22 +1204,19 @@ function getSessionSnapshotOp(
       };
     });
     return {
-      plane: "data" as const,
-      workspaceRoot: topic?.workspacePath ?? null,
+      plane: worker ? ("data" as const) : ("control" as const),
+      workspaceRoot: workspacePath,
       snapshot: {
-        session: worker,
+        session,
         topic,
-        messages: ctx.store.listMessages(worker.id),
-        runs: ctx.store.listRuns(worker.id),
-        toolReceipts: ctx.store.receipts.listTurnReceipts({
-          threadId: worker.id,
-          workspacePath: topic?.workspacePath ?? null,
-        }),
-        subagents: childSubagents,
+        messages: worker ? store.listMessages(threadId) : store.sessions.listLiveMessages(threadId),
+        runs,
+        toolReceipts: store.receipts.listTurnReceipts({ threadId, workspacePath }),
+        subagents,
         attentionItems,
-        latestRun: ctx.store.getLatestRun(worker.id),
-        eventCursor: ctx.events.cursor(),
-        eventEpoch: ctx.events.eventEpoch,
+        latestRun: worker ? store.getLatestRun(threadId) : (runs.at(-1) ?? null),
+        eventCursor: events.cursor(),
+        eventEpoch: events.eventEpoch,
       },
     };
   }, "BEGIN");

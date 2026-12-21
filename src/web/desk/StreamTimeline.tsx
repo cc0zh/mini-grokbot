@@ -53,6 +53,7 @@ import {
   formatToolReceiptDisplay,
   normalizeMarkdownTables,
   parseWorkspaceFileRef,
+  resolveDecision,
   stripProtocolIds,
 } from "../stores/message-formatters.js";
 import {
@@ -1570,8 +1571,7 @@ function toInboxEntry(
       busy,
     };
   }
-  const opts = (item.payload as { options?: string[] }).options;
-  const firstOpt = opts?.[0];
+  const firstOpt = resolveDecision(item).options[0];
   return {
     id: item.id,
     tone: "choice",
