@@ -35,7 +35,7 @@ import { escapePromptData } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import { AttentionPolicy, CompactionPolicy } from "./session-policies.js";
-import { buildNativeHistoryMessages, PromptSegments } from "./session-prompts.js";
+import { buildNativeHistoryMessages } from "./session-prompts.js";
 import type { SessionStore } from "./session-store.js";
 import type {
   HistoryModelMeta,
@@ -777,14 +777,16 @@ interface ProjectionFrame {
 function projectHistory(frame: ProjectionFrame, history: SegmentHistory): Message[] {
   return [
     frame.system,
-    ...buildNativeHistoryMessages({
-      stablePrefix: frame.stablePrefix,
-      handoffAnchor: PromptSegments.formatHandoffAnchorXml(history.handoffSummary),
-      retainedMessages: history.messages,
-      replayReceipts: history.receipts,
-      model: frame.model,
-      vision: frame.vision,
-    }),
+    ...buildNativeHistoryMessages(
+      {
+        handoffSummary: history.handoffSummary,
+        history: history.messages,
+        replayReceipts: history.receipts,
+        model: frame.model,
+        vision: frame.vision,
+      },
+      frame.stablePrefix,
+    ),
   ];
 }
 

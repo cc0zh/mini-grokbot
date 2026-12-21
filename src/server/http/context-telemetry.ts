@@ -21,7 +21,7 @@ import {
   buildSecretarySystemPrompt,
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
-  hydrateUserMessageContent,
+  makeUserMsg,
   PromptSegments,
   WORKER_SYSTEM_PROMPT,
 } from "../session/session-prompts.js";
@@ -86,12 +86,7 @@ function apportion<T extends { tokens: number }>(items: T[], total: number) {
   }
 }
 
-function project(
-  data: RawSessionContextData,
-  input: TelemetryInput,
-  contextWindow: number,
-  modelId: string,
-) {
+function project(data: RawSessionContextData, input: TelemetryInput, modelId: string) {
   const { capabilityRegistry: registry, compaction } = input;
   const source = compaction.telemetrySource(data.threadId, modelId);
   const { history, stablePrefix, reminders: stateReminder } = source;
@@ -129,9 +124,6 @@ function project(
     hardRules: data.hardRules,
     stateReminder,
     handoffSummary: history.handoffSummary,
-    systemPrompt,
-    tools,
-    contextWindow,
     vision,
     model,
   };
@@ -152,11 +144,7 @@ function project(
           isHumanTurn: data.isHumanTurn,
         },
       });
-  const tail = {
-    role: "user" as const,
-    content: hydrateUserMessageContent(envelope.promptMessage, vision),
-    timestamp: 0,
-  };
+  const tail = makeUserMsg(envelope.promptMessage, 0, vision);
   const footprint = source.measure([system, ...envelope.historyMessages, tail]);
   const usedTokens = footprint.inputTokens;
   const systemTools: ContextSegmentDetail[] = [],
@@ -301,7 +289,7 @@ export function buildContextWindowTelemetry(raw: TelemetryInput): DeskContextTel
     env,
   );
   const modelId = env.OPENAI_MODEL?.trim() || "";
-  const { status, ...metrics } = project(current, input, contextWindow, modelId);
+  const { status, ...metrics } = project(current, input, modelId);
   return deskContextTelemetrySchema.parse({
     ...metrics,
     compaction: { ...status, ...budget },
@@ -322,7 +310,7 @@ export function buildContextWindowTelemetry(raw: TelemetryInput): DeskContextTel
       usedTokens:
         peer.threadId === current.threadId
           ? metrics.usedTokens
-          : project(peer, input, contextWindow, modelId).usedTokens,
+          : project(peer, input, modelId).usedTokens,
       contextWindow,
     })),
   });

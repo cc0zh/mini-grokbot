@@ -81,7 +81,7 @@ import {
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
   formatToolDetail,
-  hydrateUserMessageContent,
+  makeUserMsg,
   WORKER_SYSTEM_PROMPT,
 } from "./session-prompts.js";
 import type {
@@ -97,7 +97,6 @@ import type {
   SessionActivityType,
   SessionProgressCause,
   ToolExecutionCapture,
-  TurnPromptContextSpec,
   TurnToolBindingSpec,
 } from "./session-types.js";
 
@@ -350,11 +349,7 @@ function wrapStreamFnWithTraceTap(
     clock: Clock;
     traceCollector: TurnTraceCollector | undefined;
     systemPromptHash: string;
-    historyStats: {
-      historyTotal: number;
-      historyIncluded: number;
-      historyOmitted: number;
-    };
+    historyStats: AgentTurnExecutionResult["historyStats"];
     extraHeaders?: Readonly<Record<string, string>> | undefined;
     onUsage?: ((usage: RawLlmUsage) => void) | undefined;
     onSettled?: ReturnType<SessionCompaction["beginTurn"]>["settled"] | undefined;
@@ -716,14 +711,13 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
       atOffsetMs: Math.max(0, Math.round(input.clock.nowPerfMs() - loopStartedAt)),
     });
     const steerWrapped = `${DESK_STEER_OPEN_TAG}${escapePromptData(steerText)}${DESK_STEER_CLOSE_TAG}`;
-    agent.steer({
-      role: "user",
-      content: hydrateUserMessageContent(
+    agent.steer(
+      makeUserMsg(
         [input.globalConstraints?.(), steerWrapped].filter(Boolean).join("\n"),
+        input.clock.nowMs(),
         input.vision,
       ),
-      timestamp: input.clock.nowMs(),
-    });
+    );
     return true;
   });
 
@@ -887,11 +881,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
   try {
     if (input.signal.aborted) agent.abort();
     else if (!checkStale()) {
-      await agent.prompt({
-        role: "user",
-        content: hydrateUserMessageContent(input.promptMessage, input.vision),
-        timestamp: input.clock.nowMs(),
-      });
+      await agent.prompt(makeUserMsg(input.promptMessage, input.clock.nowMs(), input.vision));
     }
   } catch (error) {
     promptErrorMessage = error instanceof Error ? error.message : String(error);
@@ -1228,85 +1218,48 @@ function assembleEnvelopeForSpec(params: {
   stateReminder?: string | undefined;
   stablePrefix?: string | undefined;
   request: AgentTurnExecutionRequest;
-  promptSpec: TurnPromptContextSpec;
-  tools: readonly AgentTool[];
   model: Model<Api>;
   vision: PromptVisionLookup;
 }) {
-  const { request, promptSpec, tools, model, vision } = params;
-  const modelMeta = { api: model.api, provider: model.provider, id: model.id };
+  const { request, model, vision } = params;
+  const { promptSpec } = request;
+  const common = {
+    stateReminder: params.stateReminder,
+    stablePrefix: params.stablePrefix,
+    history: request.history,
+    handoffSummary: request.handoffSummary,
+    hardRules: request.hardRules,
+    model,
+    vision,
+  };
   if (promptSpec.plane === "control") {
-    const systemPrompt = params.secretarySystemPrompt;
-    const assembled = buildSecretaryUserPrompt({
-      stateReminder: params.stateReminder,
-      stablePrefix: params.stablePrefix,
-      history: request.history,
-      situation: promptSpec.situation,
-      ...(request.handoffSummary ? { handoffSummary: request.handoffSummary } : {}),
-      hardRules: request.hardRules,
-      ...(promptSpec.silentUpdates.length > 0 ? { silentUpdates: promptSpec.silentUpdates } : {}),
-      currentText: promptSpec.inputText,
-      isUpdatesTurn: promptSpec.isUpdatesTurn,
-      ...(promptSpec.availableSkillsXml
-        ? { availableSkillsXml: promptSpec.availableSkillsXml }
-        : {}),
-      ...(promptSpec.loadedSkills ? { loadedSkills: promptSpec.loadedSkills } : {}),
-      systemPrompt,
-      tools,
-      contextWindow: model.contextWindow,
-      model: modelMeta,
-      vision,
-    });
     return {
       roleTag: promptSpec.sessionKind,
       sessionId: "desk:secretary",
-      systemPrompt,
-      ...assembled,
+      systemPrompt: params.secretarySystemPrompt,
+      ...buildSecretaryUserPrompt({ ...common, ...promptSpec, currentText: promptSpec.inputText }),
     };
   }
 
-  const systemPrompt = WORKER_SYSTEM_PROMPT;
-  const assembled = buildWorkerUserPrompt({
-    stateReminder: params.stateReminder,
-    ptcReminder: ptcStoreKeysBlock(
-      request.toolSpec.plane === "data" ? (request.toolSpec.ptcStore?.index() ?? []) : [],
-    ),
-    stablePrefix: params.stablePrefix,
-    history: request.history,
-    ...(request.replayReceipts ? { replayReceipts: request.replayReceipts } : {}),
-    ...(promptSpec.staleReads && promptSpec.staleReads.length > 0
-      ? { staleReads: promptSpec.staleReads }
-      : {}),
-    ...(request.handoffSummary ? { handoffSummary: request.handoffSummary } : {}),
-    hardRules: request.hardRules,
-    ...(promptSpec.memoryIndex.length > 0 ? { memoryIndex: promptSpec.memoryIndex } : {}),
-    ...(promptSpec.l2RemainingCount ? { l2RemainingCount: promptSpec.l2RemainingCount } : {}),
-    ...(promptSpec.recentCheckpoints.length > 0
-      ? { recentCheckpoints: promptSpec.recentCheckpoints }
-      : {}),
-    currentTask: promptSpec.inputText,
-    ...(promptSpec.availableSkillsXml ? { availableSkillsXml: promptSpec.availableSkillsXml } : {}),
-    ...(promptSpec.loadedSkills ? { loadedSkills: promptSpec.loadedSkills } : {}),
-    ...(promptSpec.activatedGlobalSkillDirs
-      ? { activatedGlobalSkillDirs: promptSpec.activatedGlobalSkillDirs }
-      : {}),
-    topicMeta: {
-      topicId: promptSpec.topic.id,
-      topicTitle: promptSpec.topic.title,
-      workerName: promptSpec.workerName,
-      isHumanTurn: promptSpec.isHumanTurn,
-    },
-    systemPrompt,
-    tools,
-    contextWindow: model.contextWindow,
-    model: modelMeta,
-    vision,
-  });
   return {
     roleTag: promptSpec.sessionKind,
     sessionId: `desk:${promptSpec.sessionKind}:${request.threadId}`,
-    systemPrompt,
-    ...assembled,
+    systemPrompt: WORKER_SYSTEM_PROMPT,
+    ...buildWorkerUserPrompt({
+      ...common,
+      ...promptSpec,
+      currentTask: promptSpec.inputText,
+      ...(request.replayReceipts ? { replayReceipts: request.replayReceipts } : {}),
+      ptcReminder: ptcStoreKeysBlock(
+        request.toolSpec.plane === "data" ? (request.toolSpec.ptcStore?.index() ?? []) : [],
+      ),
+      topicMeta: {
+        topicId: promptSpec.topic.id,
+        topicTitle: promptSpec.topic.title,
+        workerName: promptSpec.workerName,
+        isHumanTurn: promptSpec.isHumanTurn,
+      },
+    }),
   };
 }
 
@@ -1602,8 +1555,6 @@ export function createAgentTurnDriver({
         stateReminder: reminders?.text,
         stablePrefix: compaction?.frozenPrefix(request.threadId),
         request,
-        promptSpec: request.promptSpec,
-        tools,
         model,
         vision,
       });
@@ -1625,16 +1576,17 @@ export function createAgentTurnDriver({
         reminders?.through,
       );
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
+      const historyStats = {
+        historyTotal: request.history.length,
+        historyIncluded: request.history.length,
+        historyOmitted: 0,
+      };
       const usageAcc = createUsageAccumulator();
       const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
         clock,
         traceCollector: request.traceCollector,
         systemPromptHash,
-        historyStats: {
-          historyTotal: assembled.historyTotal,
-          historyIncluded: assembled.historyIncluded,
-          historyOmitted: assembled.historyOmitted,
-        },
+        historyStats,
         extraHeaders: magpieHeaders,
         onUsage: usageAcc.record,
         onSettled: window?.settled,
@@ -1679,8 +1631,6 @@ export function createAgentTurnDriver({
 
       const promptSpec = request.promptSpec;
       const isControl = promptSpec.plane === "control";
-      const hasUntrusted =
-        "hasUntrustedWrapper" in assembled ? assembled.hasUntrustedWrapper : false;
       console.log(
         JSON.stringify({
           type: "desk_turn",
@@ -1691,11 +1641,9 @@ export function createAgentTurnDriver({
           ...(promptSpec.plane === "data" ? { topicId: promptSpec.topic.id } : {}),
           blockedCount: loopResult.blockedToolAttempts.length,
           systemPromptHash,
-          historyTotal: assembled.historyTotal,
-          historyIncluded: assembled.historyIncluded,
-          historyOmitted: assembled.historyOmitted,
+          ...historyStats,
           hasDynamicSituation: isControl,
-          hasUntrustedWrapper: hasUntrusted,
+          hasUntrustedWrapper: assembled.hasUntrustedWrapper,
           isUpdatesTurn: promptSpec.plane === "control" ? promptSpec.isUpdatesTurn : false,
           outcomeStatus: loopResult.status,
           stopReason: loopResult.stopReason,
@@ -1726,11 +1674,7 @@ export function createAgentTurnDriver({
         blockedToolAttempts: loopResult.blockedToolAttempts,
         llmTurnCount: loopResult.llmTurnCount,
         toolCallCount: loopResult.toolCallCount,
-        historyStats: {
-          historyTotal: assembled.historyTotal,
-          historyIncluded: assembled.historyIncluded,
-          historyOmitted: assembled.historyOmitted,
-        },
+        historyStats,
         evidence,
         ...(usage ? { usage } : {}),
         toolExecutions: enrichToolExecutions(loopResult.toolExecutions),

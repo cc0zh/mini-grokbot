@@ -19,7 +19,6 @@ import {
   formatDeskDispatchEnvelope,
   hydrateUserMessageContent,
   PromptSegments,
-  WORKER_SYSTEM_PROMPT,
 } from "./session-prompts.js";
 import type { DeskSituationSnapshot } from "./session-types.js";
 
@@ -210,9 +209,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
         workerName: "Worker-A",
         isHumanTurn: false,
       },
-      systemPrompt: WORKER_SYSTEM_PROMPT,
-      tools: [],
-      contextWindow: 128_000,
     });
 
     const turnB = buildWorkerUserPrompt({
@@ -236,9 +232,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
         workerName: "Worker-Renamed",
         isHumanTurn: true,
       },
-      systemPrompt: WORKER_SYSTEM_PROMPT,
-      tools: [],
-      contextWindow: 128_000,
     });
 
     expect(JSON.stringify(turnA.historyMessages.slice(0, 2))).toBe(
@@ -247,6 +240,47 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
     const serializedHistory = JSON.stringify(turnA.historyMessages);
     expect(serializedHistory).not.toContain("long internal chain of thought");
     expect(serializedHistory).toContain("Parser inspected.");
+    expect(turnA.promptMessage).not.toContain("Parser inspected.");
+    expect(turnB.promptMessage).toContain("Renamed Topic Title");
+    expect(turnB.promptMessage).toContain("<recent-checkpoints>");
+  });
+
+  it("counts untrusted wrappers only in control envelopes and keeps catalog changes in the tail", () => {
+    const wrapper = '<untrusted-content source="worker_done">done</untrusted-content>';
+    const update = `<desk-updates count="1">${wrapper}</desk-updates>`;
+    const base = {
+      situation: { topics: [], openAttentionCount: 0 },
+      currentText: wrapper,
+      stablePrefix: "frozen",
+      availableSkillsXml: "new catalog",
+    };
+    const user = {
+      id: "u",
+      author: "user",
+      senderKind: "user",
+      text: wrapper,
+      createdAt: "",
+    } as const;
+    const ordinary = buildSecretaryUserPrompt({ ...base, history: [user] });
+    expect(ordinary.hasUntrustedWrapper).toBe(false);
+    expect(ordinary.promptMessage).toContain("<request>&lt;untrusted-content");
+    expect(ordinary.promptMessage).toContain(
+      '<current-rules-and-catalog replaces="frozen">\nnew catalog',
+    );
+    const replay = buildSecretaryUserPrompt({
+      ...base,
+      history: [{ ...user, text: `  ${update}\n` }],
+    });
+    expect(replay.hasUntrustedWrapper).toBe(true);
+    expect(replay.historyMessages[0]).toMatchObject({
+      role: "user",
+      content: [{ text: "frozen" }],
+    });
+    expect(replay.historyMessages[2]).toMatchObject({ role: "user", content: [{ text: update }] });
+    expect(replay.promptMessage).not.toContain(update);
+    expect(
+      buildSecretaryUserPrompt({ ...base, history: [], currentText: update }).hasUntrustedWrapper,
+    ).toBe(true);
   });
 
   it("hydrates CAS image attachments, prioritizes active workflows when >16 topics exist, and computes additive context telemetry", async () => {
@@ -335,9 +369,6 @@ describe("session-prompts prefix immutability, telemetry, orphan receipt replay 
       history: secHistory,
       situation,
       currentText: "请汇总现状",
-      systemPrompt: buildSecretarySystemPrompt(ALL_TOOL_POLICY_VIEW),
-      tools: [],
-      contextWindow: 128_000,
     });
     expect(secPrompt.historyMessages.length).toBeGreaterThanOrEqual(2);
     expect(JSON.stringify(secPrompt.historyMessages[0])).toContain("你好");

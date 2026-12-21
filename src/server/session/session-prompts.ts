@@ -55,19 +55,6 @@ function stripLeadingThinkBlocks(text: string): string {
   return text.replace(/^(?:\s*<think>[\s\S]*?<\/think>\s*)+/i, "");
 }
 
-function formatHistoryMessageLine(
-  msg: Message,
-  roleLabels: { user: string; assistant: string },
-): string {
-  const trimmed = msg.text.trim();
-  if (isDeskUpdateMessage(msg)) {
-    return `<message role="system-updates">\n${trimmed}\n</message>`;
-  }
-  const role = msg.author === "user" ? roleLabels.user : roleLabels.assistant;
-  const cleanBody = msg.author === "assistant" ? stripLeadingThinkBlocks(msg.text) : msg.text;
-  return `<message role="${escapeXmlAttr(role)}">${escapePromptData(cleanBody)}</message>`;
-}
-
 function formatHardRulesXml(
   hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] } | undefined,
   options: { includeDetail: boolean },
@@ -255,9 +242,7 @@ function buildSituationXml(situation: DeskSituationSnapshot): {
 }
 
 export const PromptSegments = Object.freeze({
-  formatHandoffAnchorXml,
   isDeskUpdateMessage,
-  formatHistoryMessageLine,
   formatMemoryIndexXml,
   formatRecentCheckpointsXml,
   buildSituationXml,
@@ -562,7 +547,7 @@ export function hydrateUserMessageContent(
   return [{ type: "text", text: nextText }, ...images];
 }
 
-function makeUserMsg(
+export function makeUserMsg(
   text: string,
   timestamp: number,
   vision?: VisionHydrationOptions,
@@ -574,17 +559,21 @@ function makeUserMsg(
   };
 }
 
-export function buildNativeHistoryMessages(input: {
-  stablePrefix: string;
-  handoffAnchor?: string;
-  retainedMessages: readonly Message[];
+interface NativeHistoryInput {
+  history: readonly Message[];
+  handoffSummary?: string | null;
   replayReceipts?: readonly ToolReceiptReplayRow[];
   model?: HistoryModelMeta;
   vision?: VisionHydrationOptions;
-}): AgentMessage[] {
+}
+
+export function buildNativeHistoryMessages(
+  input: NativeHistoryInput,
+  stablePrefix: string,
+): AgentMessage[] {
   const modelMeta = input.model ?? DEFAULT_HISTORY_MODEL;
   const out: AgentMessage[] = [];
-  const indexedReceipts = indexReplayReceipts(input.retainedMessages, input.replayReceipts);
+  const indexedReceipts = indexReplayReceipts(input.history, input.replayReceipts);
 
   const pushMessage = (role: "user" | "assistant", text: string, timestamp: number) => {
     const prev = out.at(-1);
@@ -609,25 +598,21 @@ export function buildNativeHistoryMessages(input: {
     );
   };
 
-  if (input.stablePrefix) {
-    out.push(makeUserMsg(input.stablePrefix, 0));
+  if (stablePrefix) {
+    out.push(makeUserMsg(stablePrefix, 0));
     pushMessage("assistant", "已确认规则与上下文。", 0);
   }
-  if (input.handoffAnchor) {
+  const handoffAnchor = formatHandoffAnchorXml(input.handoffSummary);
+  if (handoffAnchor) {
     // Attachment IDs in a summary are references. Hydrating them here would
     // pull old media back into the request immediately after compaction.
-    out.push(makeUserMsg(input.handoffAnchor, 0));
+    out.push(makeUserMsg(handoffAnchor, 0));
     pushMessage("assistant", "已确认前序交接摘要。", 0);
   }
-  for (const msg of input.retainedMessages) {
+  for (const msg of input.history) {
     const ts = Number.isFinite(Date.parse(msg.createdAt)) ? Date.parse(msg.createdAt) : 0;
-    const trimmed = msg.text.trim();
     if (msg.author === "user") {
-      const content =
-        trimmed.startsWith(DESK_UPDATES_OPEN_TAG) && trimmed.endsWith(DESK_UPDATES_CLOSE_TAG)
-          ? trimmed
-          : msg.text;
-      pushMessage("user", content, ts);
+      pushMessage("user", isDeskUpdateMessage(msg) ? msg.text.trim() : msg.text, ts);
       appendOrphanReplayForUserMessage(
         out,
         indexedReceipts?.orphanByInputMsg.get(msg.id),
@@ -771,91 +756,48 @@ export interface FrozenPromptPrefixSpec extends ForbiddenDynamicTurnFields {
   readonly availableSkillsXml?: string;
 }
 
-export function buildFrozenCatalogPrefix(spec: FrozenPromptPrefixSpec): {
-  readonly hardRulesXml: string;
-  readonly memoryIndexXml: string;
-  readonly availableSkillsXml: string;
-  readonly prefix: string;
-} {
+function buildFrozenCatalogPrefix(spec: FrozenPromptPrefixSpec): string {
   const hardRulesXml = formatHardRulesXml(spec.hardRules, {
     includeDetail: spec.includeRuleDetails,
   });
   const memoryIndexXml = spec.memoryIndexXml?.trim() ?? "";
   const availableSkillsXml = spec.availableSkillsXml?.trim() ?? "";
-  return {
-    hardRulesXml,
-    memoryIndexXml,
-    availableSkillsXml,
-    prefix: [hardRulesXml, memoryIndexXml, availableSkillsXml].filter(Boolean).join("\n"),
-  };
+  return [hardRulesXml, memoryIndexXml, availableSkillsXml].filter(Boolean).join("\n");
 }
 
-interface PromptEnvelopeSpec {
-  readonly prefixSpec: FrozenPromptPrefixSpec;
-  readonly handoffSummary?: string | null;
-  readonly history: readonly Message[];
-  readonly roleLabels: { user: string; assistant: string };
-  readonly tailBlocks: readonly string[];
-  readonly replayReceipts?: readonly ToolReceiptReplayRow[];
-  readonly stablePrefix?: string | undefined;
-  readonly model?: HistoryModelMeta;
-  readonly vision?: VisionHydrationOptions;
+interface PromptInput extends NativeHistoryInput {
+  stablePrefix?: string | undefined;
+  stateReminder?: string | undefined;
+  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
+  availableSkillsXml?: string;
+  loadedSkills?: readonly DiscoveredSkillMeta[];
 }
 
-type AssembledPromptEnvelope = {
-  readonly hardRulesXml: string;
-  readonly memoryIndexXml: string;
-  readonly availableSkillsXml: string;
-  readonly handoffXml: string;
-  readonly stablePrefix: string;
-  readonly promptMessage: string;
-  readonly userPrompt: string;
-  readonly historyMessages: AgentMessage[];
-  readonly hasUntrustedWrapper: boolean;
-};
-
-function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromptEnvelope {
-  const {
-    hardRulesXml,
-    memoryIndexXml,
-    availableSkillsXml,
-    prefix: currentPrefix,
-  } = buildFrozenCatalogPrefix(spec.prefixSpec);
-  const handoffXml = formatHandoffAnchorXml(spec.handoffSummary);
-  const stablePrefix = spec.stablePrefix ?? currentPrefix;
+function assemblePromptEnvelope(
+  input: PromptInput,
+  spec: {
+    includeRuleDetails: boolean;
+    memoryIndexXml?: string;
+    tailBlocks: string[];
+    hasUntrustedWrapper?: boolean;
+  },
+) {
+  const currentPrefix = buildFrozenCatalogPrefix({
+    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+    includeRuleDetails: spec.includeRuleDetails,
+    ...(spec.memoryIndexXml ? { memoryIndexXml: spec.memoryIndexXml } : {}),
+    ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
+  });
+  const stablePrefix = input.stablePrefix ?? currentPrefix;
   const delta =
     stablePrefix === currentPrefix
       ? ""
       : `<current-rules-and-catalog replaces="frozen">\n${currentPrefix}\n</current-rules-and-catalog>`;
-  const promptMessage = [delta, ...spec.tailBlocks].filter(Boolean).join("\n");
-  const historyBlock = [
-    "<history>",
-    ...spec.history.map((msg) => formatHistoryMessageLine(msg, spec.roleLabels)),
-    "</history>",
-  ].join("\n");
-  const historyMessages = buildNativeHistoryMessages({
-    stablePrefix,
-    ...(handoffXml ? { handoffAnchor: handoffXml } : {}),
-    retainedMessages: spec.history,
-    ...(spec.replayReceipts ? { replayReceipts: spec.replayReceipts } : {}),
-    ...(spec.model ? { model: spec.model } : {}),
-    ...(spec.vision ? { vision: spec.vision } : {}),
-  });
-
-  const userPrompt = [stablePrefix, handoffXml, historyBlock, promptMessage]
-    .filter(Boolean)
-    .join("\n");
-
   return {
-    hardRulesXml,
-    memoryIndexXml,
-    availableSkillsXml,
-    handoffXml,
     stablePrefix,
-    promptMessage,
-    userPrompt,
-    historyMessages,
-    hasUntrustedWrapper: historyBlock.includes("<untrusted-content"),
+    historyMessages: buildNativeHistoryMessages(input, stablePrefix),
+    promptMessage: [delta, ...spec.tailBlocks].filter(Boolean).join("\n"),
+    hasUntrustedWrapper: spec.hasUntrustedWrapper ?? false,
   };
 }
 
@@ -881,33 +823,14 @@ function buildSilentUpdatesXml(silentUpdates?: readonly DeskQueuedUpdate[]): {
   };
 }
 
-export function buildSecretaryUserPrompt(input: {
-  stateReminder?: string | undefined;
-  history: readonly Message[];
-  situation: DeskSituationSnapshot;
-  silentUpdates?: readonly DeskQueuedUpdate[];
-  handoffSummary?: string | null;
-  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  currentText: string;
-  isUpdatesTurn?: boolean;
-  availableSkillsXml?: string;
-  loadedSkills?: readonly DiscoveredSkillMeta[];
-  systemPrompt: string;
-  tools: readonly { name: string; description: string; parameters: unknown }[];
-  contextWindow: number;
-  stablePrefix?: string | undefined;
-  model?: HistoryModelMeta;
-  vision?: VisionHydrationOptions;
-}): {
-  stablePrefix: string;
-  userPrompt: string;
-  historyMessages: AgentMessage[];
-  promptMessage: string;
-  historyTotal: number;
-  historyIncluded: number;
-  historyOmitted: number;
-  hasUntrustedWrapper: boolean;
-} {
+export function buildSecretaryUserPrompt(
+  input: PromptInput & {
+    situation: DeskSituationSnapshot;
+    silentUpdates?: readonly DeskQueuedUpdate[];
+    currentText: string;
+    isUpdatesTurn?: boolean;
+  },
+) {
   const { xml: situationXml, hasUntrusted: situationHasUntrusted } = buildSituationXml(
     input.situation,
   );
@@ -929,16 +852,8 @@ export function buildSecretaryUserPrompt(input: {
     ? trimmedReq
     : `<request>${escapePromptData(expanded.displayText)}</request>`;
 
-  const envelope = assemblePromptEnvelope({
-    stablePrefix: input.stablePrefix,
-    prefixSpec: {
-      ...(input.hardRules ? { hardRules: input.hardRules } : {}),
-      includeRuleDetails: false,
-      ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
-    },
-    ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
-    history: input.history,
-    roleLabels: { user: "user", assistant: "secretary" },
+  return assemblePromptEnvelope(input, {
+    includeRuleDetails: false,
     tailBlocks: [
       situationXml,
       silentXml,
@@ -947,70 +862,42 @@ export function buildSecretaryUserPrompt(input: {
       ...expanded.skillBlocks,
       requestSection,
     ],
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.vision ? { vision: input.vision } : {}),
-  });
-
-  return {
-    stablePrefix: envelope.stablePrefix,
-    userPrompt: envelope.userPrompt,
-    historyMessages: envelope.historyMessages,
-    promptMessage: envelope.promptMessage,
-    historyTotal: input.history.length,
-    historyIncluded: input.history.length,
-    historyOmitted: 0,
     hasUntrustedWrapper:
-      envelope.hasUntrustedWrapper ||
       situationHasUntrusted ||
       silentHasUntrusted ||
-      requestSection.includes("<untrusted-content"),
-  };
+      requestSection.includes("<untrusted-content") ||
+      // Ordinary user/assistant text never counted as a control-plane wrapper.
+      input.history.some(
+        (msg) => isDeskUpdateMessage(msg) && msg.text.includes("<untrusted-content"),
+      ),
+  });
 }
 
-export function buildWorkerUserPrompt(input: {
-  stateReminder?: string | undefined;
-  ptcReminder?: string;
-  history: readonly Message[];
-  replayReceipts?: readonly ToolReceiptReplayRow[];
-  staleReads?: readonly StaleReadNotice[];
-  handoffSummary?: string | null;
-  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  memoryIndex?: readonly MemorySummaryItem[];
-  l2RemainingCount?: number;
-  recentCheckpoints?: ReadonlyArray<{
-    id: string;
-    stage: string | null;
-    kind: string;
-    intentSummary: string;
-    decisionNotes: string;
-    files: string[];
-    createdAt: string;
-  }>;
-  currentTask: string;
-  availableSkillsXml?: string;
-  loadedSkills?: readonly DiscoveredSkillMeta[];
-  activatedGlobalSkillDirs?: Set<string>;
-  topicMeta?: {
-    topicId: string;
-    topicTitle: string;
-    workerName: string;
-    isHumanTurn: boolean;
-  };
-  systemPrompt: string;
-  tools: readonly { name: string; description: string; parameters: unknown }[];
-  contextWindow: number;
-  stablePrefix?: string | undefined;
-  model?: HistoryModelMeta;
-  vision?: VisionHydrationOptions;
-}): {
-  stablePrefix: string;
-  userPrompt: string;
-  historyMessages: AgentMessage[];
-  promptMessage: string;
-  historyTotal: number;
-  historyIncluded: number;
-  historyOmitted: number;
-} {
+export function buildWorkerUserPrompt(
+  input: PromptInput & {
+    ptcReminder?: string;
+    staleReads?: readonly StaleReadNotice[];
+    memoryIndex?: readonly MemorySummaryItem[];
+    l2RemainingCount?: number;
+    recentCheckpoints?: ReadonlyArray<{
+      id: string;
+      stage: string | null;
+      kind: string;
+      intentSummary: string;
+      decisionNotes: string;
+      files: string[];
+      createdAt: string;
+    }>;
+    currentTask: string;
+    activatedGlobalSkillDirs?: Set<string>;
+    topicMeta?: {
+      topicId: string;
+      topicTitle: string;
+      workerName: string;
+      isHumanTurn: boolean;
+    };
+  },
+) {
   const memoryIndexXml = formatMemoryIndexXml(input.memoryIndex, input.l2RemainingCount ?? 0);
   const checkpointsXml = formatRecentCheckpointsXml(input.recentCheckpoints);
   const staleReadsXml = formatStaleReadsXml(input.staleReads);
@@ -1035,17 +922,9 @@ export function buildWorkerUserPrompt(input: {
     deltaSkills.length > 0 ? SkillPolicy.formatSkillCatalogXml(deltaSkills) : "";
   const taskSection = `<task>${escapePromptData(expanded.displayText)}</task>`;
 
-  const envelope = assemblePromptEnvelope({
-    stablePrefix: input.stablePrefix,
-    prefixSpec: {
-      ...(input.hardRules ? { hardRules: input.hardRules } : {}),
-      includeRuleDetails: true,
-      ...(memoryIndexXml ? { memoryIndexXml } : {}),
-      ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
-    },
-    ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
-    history: input.history,
-    roleLabels: { user: "user", assistant: "worker" },
+  return assemblePromptEnvelope(input, {
+    includeRuleDetails: true,
+    memoryIndexXml,
     tailBlocks: [
       checkpointsXml,
       input.ptcReminder ?? "",
@@ -1056,20 +935,7 @@ export function buildWorkerUserPrompt(input: {
       ...expanded.skillBlocks,
       taskSection,
     ],
-    ...(input.replayReceipts ? { replayReceipts: input.replayReceipts } : {}),
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.vision ? { vision: input.vision } : {}),
   });
-
-  return {
-    stablePrefix: envelope.stablePrefix,
-    userPrompt: envelope.userPrompt,
-    historyMessages: envelope.historyMessages,
-    promptMessage: envelope.promptMessage,
-    historyTotal: input.history.length,
-    historyIncluded: input.history.length,
-    historyOmitted: 0,
-  };
 }
 
 export function formatToolDetail(
