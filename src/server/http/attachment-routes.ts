@@ -2,16 +2,13 @@ import { existsSync } from "node:fs";
 import type { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
-import { deskProjectViews, httpEndpoints } from "../../shared/http.js";
+import { httpEndpoints } from "../../shared/http.js";
 import type { AttachmentCasStore } from "../infra/attachment-cas.js";
 import { type DeskEventBus, EventCursorResetError } from "../infra/desk-events.js";
 import { spawnSafeChild } from "../infra/exec-argv.js";
 import { ImagePolicy } from "../infra/image-policy.js";
-import type { SessionRuntime } from "../session/session-runtime.js";
 import type { SessionStore } from "../session/session-store.js";
-import type { WorkflowStore } from "../workflow/workflow-store.js";
 import {
-  listWorkspaceTree,
   previewWorkspaceFile,
   readWorkspaceRawFile,
   resolveSafeWorkspacePath,
@@ -186,109 +183,29 @@ export function registerAttachmentRoutes(
   });
 }
 
-export function registerWorkspaceViewRoutes(
-  app: Hono,
-  deps: {
-    readonly store: SessionStore;
-    readonly workflows: WorkflowStore;
-  } & Pick<
-    SessionRuntime,
-    "getStageLoopView" | "listCheckpoints" | "explainFile" | "getSnapshotFileDiff"
-  >,
-): void {
-  const ep = httpEndpoints;
-  const { store, workflows } = deps;
-  const getTopic = (topicId: string) => store.transaction(() => store.getTopic(topicId), "BEGIN");
-  const errPayload = (code: string) => ({ error: { code } });
-
-  app.get(ep.deskProjectView.path, (c) => {
-    const params = ep.deskProjectView.request.params.safeParse(c.req.param());
-    const viewErr = (st: 400 | 403 | 404, code: string) =>
-      c.json(ep.deskProjectView.json[st].parse(errPayload(code)), st);
-    if (!params.success) return viewErr(404, "topic_not_found");
-    const topicId = params.data.topicId;
-    const view = c.req.query("view") ?? "tree";
-    if (view === "tree") {
-      const topic = getTopic(topicId);
-      if (!topic) return viewErr(404, "topic_not_found");
-      const entries = topic.workspacePath ? listWorkspaceTree(topic.workspacePath) : [];
-      return c.json(
-        deskProjectViews.tree.parse({ workspacePath: topic.workspacePath, entries }),
-        200,
-      );
-    }
-    if (view === "checkpoints") {
-      const res = deps.listCheckpoints(topicId);
-      return res.status === 200
-        ? c.json(deskProjectViews.checkpoints.parse(res.data), 200)
-        : viewErr(404, res.code);
-    }
-    if (view === "stage-loop") {
-      const res = deps.getStageLoopView(topicId);
-      return res.status === 200
-        ? c.json(deskProjectViews["stage-loop"].parse(res.data), 200)
-        : viewErr(404, res.code);
-    }
-    if (view === "explain") {
-      const res = deps.explainFile(topicId, c.req.query("path") ?? "");
-      return res.status === 200
-        ? c.json(deskProjectViews.explain.parse(res.data), 200)
-        : viewErr(res.status, res.code);
-    }
-    if (view === "workflows") {
-      const res = workflows.queryTopicSummaries(topicId);
-      return res.status === 200
-        ? c.json(deskProjectViews.workflows.parse(res.data), 200)
-        : viewErr(404, res.code);
-    }
-    if (view === "snapshot-diff") {
-      const snapshotId = (c.req.query("snapshotId") ?? "").trim();
-      const against = c.req.query("against");
-      if (!snapshotId || (against !== undefined && against !== "base" && against !== "live")) {
-        return viewErr(400, "invalid_request");
-      }
-      const res = deps.getSnapshotFileDiff({
-        topicId,
-        snapshotId,
-        path: c.req.query("path") ?? "",
-        ...(against ? { against } : {}),
-      });
-      return res.ok
-        ? c.json(deskProjectViews["snapshot-diff"].parse(res.diff), 200)
-        : viewErr(res.status, res.code);
-    }
-    return viewErr(400, "invalid_request");
-  });
-
-  app.get(ep.deskWorkspaceFile.path, (c) => {
-    const params = ep.deskWorkspaceFile.request.params.safeParse(c.req.param());
-    const fileErr = (st: 400 | 403 | 404, code: string) =>
-      c.json(ep.deskWorkspaceFile.json[st].parse(errPayload(code)), st);
-    const topic = params.success ? getTopic(params.data.topicId) : null;
-    if (!topic) return fileErr(404, "topic_not_found");
-    if (!topic.workspacePath) return fileErr(404, "workspace_not_bound");
-    const relPath = c.req.query("path") ?? "";
-    const statusFor = (code: string): 400 | 403 | 404 =>
-      code === "desk_meta_forbidden" ? 403 : code === "invalid_path" ? 400 : 404;
-    if (c.req.query("raw") === "1") {
-      const raw = readWorkspaceRawFile(topic.workspacePath, relPath);
-      if (!raw.ok) return fileErr(statusFor(raw.code), raw.code);
-      return new Response(new Uint8Array(raw.bytes), {
-        status: 200,
-        headers: { "Content-Type": raw.contentType, "Cache-Control": "no-store" },
-      });
-    }
-    const res = previewWorkspaceFile(topic.workspacePath, topic.id, relPath);
-    return res.ok
-      ? c.json(
-          ep.deskWorkspaceFile.json[200].parse({
-            workspacePath: topic.workspacePath,
-            preview: res.preview,
-          }),
-          200,
-        )
-      : fileErr(statusFor(res.code), res.code);
-  });
+export function workspaceFile(store: SessionStore, topicId: string, path: string, raw: boolean) {
+  const topic = store.transaction(() => store.getTopic(topicId), "BEGIN");
+  if (!topic) return { status: 404, code: "topic_not_found" } as const;
+  const { workspacePath } = topic;
+  if (!workspacePath) return { status: 404, code: "workspace_not_bound" } as const;
+  const error = (code: string) =>
+    ({
+      status: code === "desk_meta_forbidden" ? 403 : code === "invalid_path" ? 400 : 404,
+      code,
+    }) as const;
+  if (raw) {
+    const res = readWorkspaceRawFile(workspacePath, path);
+    if (!res.ok) return error(res.code);
+    const response: Response = new Response(new Uint8Array(res.bytes), {
+      status: 200,
+      headers: { "Content-Type": res.contentType, "Cache-Control": "no-store" },
+    });
+    return response;
+  }
+  const res = previewWorkspaceFile(workspacePath, topic.id, path);
+  return res.ok
+    ? ({ status: 200, data: { workspacePath, preview: res.preview } } as const)
+    : error(res.code);
 }
 
 export function registerDeskEventStreamRoute(

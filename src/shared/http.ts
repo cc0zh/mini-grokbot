@@ -492,17 +492,27 @@ export type ActionRequest<M extends ActionMap, A extends keyof M = keyof M> = {
   [K in A]: { action: K } & z.output<M[K]["payload"]>;
 }[A];
 
+export function hasKey<T extends object>(map: T, key: string): key is keyof T & string {
+  return Object.hasOwn(map, key);
+}
+
 function actionEndpoint<const M extends ActionMap>(path: string, actions: M) {
-  // Extend strict payloads rather than intersecting them with an unrecognized key.
-  const variants = Object.entries(actions).map(([action, { payload }]) =>
-    payload.safeExtend({ action: z.literal(action) }),
-  );
-  const [first, ...rest] = variants;
-  if (!first) throw new Error(`No actions registered for ${path}`);
-  // Object.entries loses the correlation between each key and its payload.
-  const body = z.discriminatedUnion("action", [first, ...rest]) as unknown as z.ZodType<
-    ActionRequest<M>
-  >;
+  // Parse the selected strict payload without adding a discriminator to its schema.
+  function parse<A extends keyof M>(action: A, raw: unknown): ActionRequest<M, A> | undefined {
+    const entry = actions[action];
+    if (!entry) return;
+    const result = z.safeParse<M[A]["payload"]>(entry.payload, raw);
+    if (result.success) return { ...result.data, action };
+  }
+  const body = z.unknown().transform<ActionRequest<M>>((input, ctx) => {
+    if (input && typeof input === "object" && "action" in input) {
+      const { action, ...raw } = input;
+      const command = typeof action === "string" && hasKey(actions, action) && parse(action, raw);
+      if (command) return command;
+    }
+    ctx.addIssue({ code: "custom", message: "Invalid action or payload" });
+    return z.NEVER;
+  });
   function response<A extends keyof M>(key: A): M[A]["responseSchema"] {
     const entry = actions[key];
     if (!entry) throw new Error(`Unknown action: ${String(key)}`);
@@ -703,22 +713,120 @@ export type ScheduleChange = Exclude<
 >;
 export type ActionEndpoint<M extends ActionMap> = ReturnType<typeof actionEndpoint<M>>;
 
+function view<P extends z.ZodObject, R extends z.ZodType, E extends object>(
+  path: string,
+  params: P,
+  response: R,
+  errors: E,
+) {
+  return {
+    method: "GET",
+    path,
+    request: { headers: privateHeaders, params, body: null },
+    json: { 200: response, ...commonErrors, ...errors },
+  } as const;
+}
+
+const projectPath = "/api/v1/desk/projects/:topicId";
+const projectErrors = {
+  400: apiError("invalid_path", "invalid_request"),
+  403: apiError("desk_meta_forbidden", "cross_topic_denied"),
+  404: apiError("topic_not_found", "snapshot_not_found", "workspace_not_bound"),
+};
+const project = <P extends z.ZodRawShape, R extends z.ZodType>(query: P, response: R) =>
+  view(projectPath, z.object({ topicId: id, ...query }), response, projectErrors);
+const filePath = z.string().catch(""); // Missing paths fall through to the domain's invalid_path.
 export const deskProjectViews = {
-  tree: deskWorkspaceTreeResponseSchema,
-  checkpoints: deskListCheckpointsResponseSchema,
-  explain: deskExplainFileResponseSchema,
-  "stage-loop": stageLoopViewSchema,
-  workflows: deskListWorkflowsResponseSchema,
-  "snapshot-diff": deskSnapshotFileDiffResponseSchema,
-} as const;
+  tree: project({}, deskWorkspaceTreeResponseSchema),
+  checkpoints: project({}, deskListCheckpointsResponseSchema),
+  explain: project({ path: filePath }, deskExplainFileResponseSchema),
+  "stage-loop": project({}, stageLoopViewSchema),
+  workflows: project({}, deskListWorkflowsResponseSchema),
+  "snapshot-diff": project(
+    {
+      snapshotId: z.string().trim().min(1),
+      path: filePath,
+      against: z.enum(["base", "live"]).optional(),
+    },
+    deskSnapshotFileDiffResponseSchema,
+  ),
+};
+
+const optionalText = z.string().trim().min(1).optional().catch(undefined);
+export const deskGetRoutes = {
+  deskSnapshot: view("/api/v1/desk", z.object({}), deskSnapshotSchema, {}),
+  deskSession: view(
+    "/api/v1/desk/sessions/:threadId",
+    z.object({
+      threadId: id,
+      topicId: optionalText,
+      peers: z.string().optional(),
+    }),
+    deskSessionSnapshotSchema,
+    { 404: apiError("thread_not_found") },
+  ),
+  deskListMemory: view(
+    "/api/v1/desk/memory",
+    z.object({
+      scope: z.enum(["global", "topic", "all"]).optional().catch(undefined),
+      kind: z.enum(["rule", "experience", "all"]).optional().catch(undefined),
+      status: z.enum(["active", "superseded", "all"]).optional().catch(undefined),
+      topicId: optionalText,
+      q: optionalText,
+      limit: z.string().optional(),
+    }),
+    deskListMemoryResponseSchema,
+    {},
+  ),
+  deskListSchedules: view(
+    "/api/v1/desk/schedules",
+    z.object({ topicId: z.string().optional() }),
+    deskListSchedulesResponseSchema,
+    {},
+  ),
+  deskWorkspaceFile: view(
+    `${projectPath}/file`,
+    z.object({ topicId: id, path: filePath }),
+    deskWorkspaceFileResponseSchema,
+    {
+      400: apiError("invalid_path"),
+      403: apiError("desk_meta_forbidden"),
+      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
+    },
+  ),
+};
+
+// Keep the schema, input and result indexed by the same key even during dynamic dispatch.
+const allViews = { ...deskGetRoutes, ...deskProjectViews };
+type Views = typeof allViews;
+export type DeskViewName = keyof Views;
+export type DeskViewParams = { [V in DeskViewName]: z.output<Views[V]["request"]["params"]> };
+export type DeskViewInput<V extends DeskViewName> = keyof DeskViewParams[V] extends never
+  ? Record<string, never>
+  : DeskViewParams[V];
+export type DeskViewResult = { [V in DeskViewName]: z.output<Views[V]["json"][200]> };
+export const deskViews: {
+  [V in DeskViewName]: {
+    request: { params: z.ZodType<DeskViewParams[V]> };
+    json: { 200: z.ZodType<DeskViewResult[V]> } & Partial<
+      Record<400 | 403 | 404, z.ZodType<{ error: { code: string } }>>
+    >;
+  };
+} = allViews;
+
+export function deskViewUrl<V extends DeskViewName>(name: V, input: DeskViewInput<V>): string {
+  let path = allViews[name].path;
+  const query = hasKey(deskProjectViews, name) ? [`view=${encodeURIComponent(name)}`] : [];
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined || !hasKey(allViews[name].request.params.shape, key)) continue;
+    if (path.includes(`:${key}`)) path = path.replace(`:${key}`, encodeURIComponent(value));
+    else if (value !== "") query.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+  }
+  return query.length ? `${path}?${query.join("&")}` : path;
+}
 
 export const httpEndpoints = {
-  deskSnapshot: {
-    method: "GET",
-    path: "/api/v1/desk",
-    request: { headers: privateHeaders, params: null, body: null },
-    json: { 200: deskSnapshotSchema, ...commonErrors },
-  },
+  ...deskGetRoutes,
   deskEvents: {
     method: "GET",
     path: "/api/v1/desk/events",
@@ -746,30 +854,6 @@ export const httpEndpoints = {
     request: { headers: privateHeaders, params: topicParams, body: updateTopicBodySchema },
     json: { 200: deskTopicViewSchema, ...mutationErrors, 404: apiError("topic_not_found") },
   },
-  deskProjectView: {
-    method: "GET",
-    path: "/api/v1/desk/projects/:topicId",
-    request: { headers: privateHeaders, params: topicParams, body: null },
-    views: deskProjectViews,
-    json: {
-      400: apiError("invalid_path", "invalid_request"),
-      403: apiError("desk_meta_forbidden", "cross_topic_denied"),
-      ...commonErrors,
-      404: apiError("topic_not_found", "snapshot_not_found", "workspace_not_bound"),
-    },
-  },
-  deskWorkspaceFile: {
-    method: "GET",
-    path: "/api/v1/desk/projects/:topicId/file",
-    request: { headers: privateHeaders, params: topicParams, body: null },
-    json: {
-      200: deskWorkspaceFileResponseSchema,
-      400: apiError("invalid_path"),
-      403: apiError("desk_meta_forbidden"),
-      ...commonErrors,
-      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
-    },
-  },
   deskCreateSession: {
     method: "POST",
     path: "/api/v1/desk/sessions",
@@ -780,12 +864,6 @@ export const httpEndpoints = {
       404: apiError("topic_not_found"),
       409: apiError("coworker_cap_exceeded"),
     },
-  },
-  deskSession: {
-    method: "GET",
-    path: "/api/v1/desk/sessions/:threadId",
-    request: { headers: privateHeaders, params: threadParams, body: null },
-    json: { 200: deskSessionSnapshotSchema, ...commonErrors, 404: apiError("thread_not_found") },
   },
   deskUploadAttachment: {
     method: "POST",
@@ -825,19 +903,6 @@ export const httpEndpoints = {
     },
   },
   ...operations,
-  deskListMemory: {
-    method: "GET",
-    path: "/api/v1/desk/memory",
-    request: { headers: privateHeaders, params: null, body: null },
-    json: { 200: deskListMemoryResponseSchema, ...commonErrors },
-  },
-
-  deskListSchedules: {
-    method: "GET",
-    path: "/api/v1/desk/schedules",
-    request: { headers: privateHeaders, params: null, body: null },
-    json: { 200: deskListSchedulesResponseSchema, ...commonErrors },
-  },
 } as const;
 
 export type DeskTopicView = z.infer<typeof deskTopicViewSchema>;

@@ -246,7 +246,7 @@ describe("Context window", () => {
     });
     for (let i = 0; i < 12; i++)
       fx.seedTurn("secretary", `查看模块 ${i}`, "已检查分层。".repeat(210));
-    const { contextTelemetry: metrics } = await api.getSession("secretary");
+    const { contextTelemetry: metrics } = await api.get("deskSession", { threadId: "secretary" });
     if (!metrics) throw new Error("missing session telemetry");
     expect(metrics.cachedPrefixTokens).toBeGreaterThan(0);
     expect(metrics.newInputTokens).toBeGreaterThan(0);

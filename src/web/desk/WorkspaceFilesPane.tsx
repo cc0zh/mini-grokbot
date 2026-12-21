@@ -260,7 +260,7 @@ export function WorkspaceFilesPane() {
       setSelectedPath(relPath);
       setFileError("");
       try {
-        const res = await api.getWorkspaceFile(topicId, relPath);
+        const res = await api.get("deskWorkspaceFile", { topicId, path: relPath });
         if (loadSeqRef.current === seq) setPreview(res.preview);
       } catch {
         if (loadSeqRef.current === seq) {
@@ -279,7 +279,7 @@ export function WorkspaceFilesPane() {
       return;
     }
     try {
-      const res = await api.getWorkspaceTree(topicId);
+      const res = await api.get("tree", { topicId });
       setEntries(res.entries);
     } catch {
       setEntries([]);

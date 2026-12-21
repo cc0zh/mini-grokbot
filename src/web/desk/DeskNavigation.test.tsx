@@ -21,7 +21,8 @@ function memoryDesk() {
   const fx = createDeskFixture();
   const { id: topicId } = fx.seedTopic();
   const api = createDeskApi(fx.request, fx.token);
-  const memories = async () => (await api.listMemory({ topicId, scope: "topic" })).items;
+  const memories = async () =>
+    (await api.get("deskListMemory", { topicId, scope: "topic", status: "all" })).items;
   const memory = async (id: string) => (await memories()).find((item) => item.id === id);
   const createRule = (summary: string, detail: string) =>
     api.memory("create", { scope: "topic", topicId, kind: "rule", summary, detail });
@@ -35,6 +36,30 @@ function memoryDesk() {
 }
 
 describe("Desk navigation with the desk service", () => {
+  it("uses the selected view's query and response without letting a query override the project", async () => {
+    const fx = createDeskFixture();
+    const api = createDeskApi(fx.request, fx.token);
+    const { id: topicId } = fx.seedTopic();
+    const path = "目录/a & b+#1.md";
+    expect((await api.get("explain", { topicId, path })).path).toBe(path);
+    const get = (query: string) =>
+      fx.request(`/api/v1/desk/projects/${topicId}${query}`, {
+        headers: { authorization: `Bearer ${fx.token}` },
+      });
+    expect(await (await get("?topicId=missing")).json()).toEqual(
+      await api.get("tree", { topicId }),
+    );
+    for (const query of [
+      "?view=constructor",
+      "?view=snapshot-diff&snapshotId=%20",
+      "?view=snapshot-diff&snapshotId=x&against=other",
+    ]) {
+      const response = await get(query);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: { code: "invalid_request" } });
+    }
+  });
+
   it("lists coworkers but hides subagents and internal workflow workers", async () => {
     const fx = createDeskFixture();
     const { id: topicId } = fx.seedTopic();
@@ -140,14 +165,16 @@ describe("Desk navigation with the desk service", () => {
     });
 
     const api = createDeskApi(fx.request, fx.token);
-    const [schedule] = (await api.getDesk()).schedules;
+    const [schedule] = (await api.get("deskSnapshot", {})).schedules;
     if (!schedule) throw new Error("schedule was not persisted");
     expect(schedule.taskPrompt).toBe("每晚跑全量单测");
     await dom.click(`schedule-run-${schedule.id}`);
     await dom.click(`schedule-toggle-${schedule.id}`);
-    expect((await api.getDesk()).schedules).toMatchObject([{ id: schedule.id, status: "paused" }]);
+    expect((await api.get("deskSnapshot", {})).schedules).toMatchObject([
+      { id: schedule.id, status: "paused" },
+    ]);
     await dom.click(`schedule-delete-${schedule.id}`);
-    expect((await api.getDesk()).schedules).toEqual([]);
+    expect((await api.get("deskSnapshot", {})).schedules).toEqual([]);
     expect(fx.posted(ep.deskMutateSchedule.path)).toMatchObject([
       { action: "create" },
       { action: "run", scheduleId: schedule.id },

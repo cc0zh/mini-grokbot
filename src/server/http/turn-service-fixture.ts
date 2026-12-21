@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import type { DatabaseSync, Session } from "node:sqlite";
-import type { z } from "zod";
 import {
   type CreateTopicBody,
   type DeskActionName,
@@ -13,6 +12,7 @@ import {
   type DeskSendMessageBody,
   deskActions,
   deskProjectViews,
+  deskViews,
   httpEndpoints,
 } from "../../shared/http.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
@@ -140,18 +140,13 @@ export function createTurnService(llmFetch: typeof fetch, options: Options = {})
       topicId: string,
       view: V,
       query: Record<string, string> = {},
-    ): Promise<z.output<(typeof deskProjectViews)[V]>> {
-      const route = httpEndpoints.deskProjectView.path.replace(
-        ":topicId",
-        encodeURIComponent(topicId),
-      );
+    ) {
+      const route = deskProjectViews[view].path.replace(":topicId", encodeURIComponent(topicId));
       const response = await app.request(`${route}?${new URLSearchParams({ ...query, view })}`, {
         headers,
       });
       if (!response.ok) throw new Error(await response.text());
-      return deskProjectViews[view].parse(await response.json()) as z.output<
-        (typeof deskProjectViews)[V]
-      >;
+      return deskViews[view].json[200].parse(await response.json());
     },
     async session(threadId: string) {
       const endpoint = httpEndpoints.deskSession;

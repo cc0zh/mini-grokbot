@@ -668,11 +668,23 @@ describe("transport createService end-to-end orchestration invariants", () => {
     expect(sessionRes.status).toBe(201);
     const worker = httpEndpoints.deskCreateSession.json[201].parse(await sessionRes.json());
 
-    const stopRes = await svc.app.request(httpEndpoints.deskAction.path, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({ action: "stop_worker", workerId: worker.id }),
-    });
+    const act = (body: unknown) =>
+      svc.app.request(httpEndpoints.deskAction.path, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify(body),
+      });
+    for (const payload of [
+      { action: "constructor" },
+      { action: "stop_worker", threadId: worker.id },
+      { action: "stop_worker", workerId: worker.id, path: "extra.ts" },
+    ]) {
+      const rejected = await act(payload);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toEqual({ error: { code: "invalid_request" } });
+    }
+
+    const stopRes = await act({ action: "stop_worker", workerId: worker.id });
     expect(stopRes.status).toBe(200);
     const stopped = deskActions.stop_worker.responseSchema.parse(await stopRes.json());
     expect(stopped.workerSession.id).toBe(worker.id);

@@ -136,7 +136,7 @@ type MemorySliceState = {
   readonly searchQuery: string;
 };
 
-function createMemoryStore(api: Pick<DeskApi, "listMemory" | "memory" | "act">) {
+function createMemoryStore(api: Pick<DeskApi, "get" | "memory" | "act">) {
   const { cell, set } = createStoreCell<MemorySliceState>({ items: [], searchQuery: "" });
   let generation = 0;
 
@@ -144,7 +144,7 @@ function createMemoryStore(api: Pick<DeskApi, "listMemory" | "memory" | "act">) 
     const gen = ++generation;
     const q = cell.get().searchQuery.trim();
     try {
-      const res = await api.listMemory({
+      const res = await api.get("deskListMemory", {
         status: "all",
         ...(q ? { q } : {}),
       });
@@ -220,7 +220,7 @@ type InspectorState = {
 };
 
 function createInspectorStore(
-  api: Pick<DeskApi, "getSnapshotFileDiff">,
+  api: Pick<DeskApi, "get">,
   initial: { readonly open: boolean; readonly tab: InspectorTab },
   onSelectTopic: (topicId: string) => void,
 ) {
@@ -304,12 +304,8 @@ function createInspectorStore(
         },
       }));
       try {
-        const data = await api.getSnapshotFileDiff(
-          params.topicId,
-          params.snapshotId,
-          params.path,
-          against,
-        );
+        const { topicId, snapshotId, path } = params;
+        const data = await api.get("snapshot-diff", { topicId, snapshotId, path, against });
         set((s) =>
           request === diffRequest && s.branchDiff
             ? { ...s, branchDiff: { ...s.branchDiff, loading: false, data } }
@@ -595,7 +591,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     const gen = (proj.checkpointReqGenByTopic[topicId] ?? 0) + 1;
     dispatchProj({ type: "begin_aux_sync", kind: "checkpoints", topicId, gen });
     try {
-      const cpRes = await api.listCheckpoints(topicId);
+      const cpRes = await api.get("checkpoints", { topicId });
       if (signal.aborted) return;
       dispatchProj({
         type: "receive_checkpoints_response",
@@ -614,7 +610,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     const gen = (proj.workflowReqGenByTopic[topicId] ?? 0) + 1;
     dispatchProj({ type: "begin_aux_sync", kind: "workflows", topicId, gen });
     try {
-      const wfRes = await api.listWorkflows(topicId);
+      const wfRes = await api.get("workflows", { topicId });
       if (signal.aborted) return;
       dispatchProj({
         type: "receive_workflows_response",
@@ -644,9 +640,9 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     };
     dispatchProj({ type: "begin_session_sync", req });
     try {
-      const session = await api.getSession(
-        threadId,
-        threadId === "secretary" ? topicId || undefined : undefined,
+      const session = await api.get(
+        "deskSession",
+        { threadId, topicId: threadId === "secretary" ? topicId || undefined : undefined },
         signal,
       );
       if (signal.aborted || req.gen !== proj.sessionReqGen) return null;
@@ -670,7 +666,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     const isResync = mode === "resync";
     dispatchProj({ type: "begin_desk_sync", gen });
     try {
-      const desk = await api.getDesk(signal);
+      const desk = await api.get("deskSnapshot", {}, signal);
       if (signal.aborted || gen !== proj.deskReqGen) return;
       const prevThread = proj.activeThreadId;
       dispatchProj({ type: "receive_desk_response", gen, desk, isResync });

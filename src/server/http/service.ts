@@ -1,12 +1,19 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import path from "node:path";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import type { z } from "zod";
 import {
   type ActionEndpoint,
   type ActionMap,
   type ActionRequest,
+  type DeskViewName,
+  type DeskViewParams,
+  type DeskViewResult,
+  deskGetRoutes,
+  deskProjectViews,
+  deskViews,
+  hasKey,
   httpEndpoints,
   type ScheduleChange,
 } from "../../shared/http.js";
@@ -39,14 +46,18 @@ import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import type { WebCapabilityProviderOptions } from "../tools/web-tools.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
 import { getSnapshotStore } from "../workspace/snapshots.js";
-import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../workspace/workspace-fs.js";
+import {
+  browseLocalDirectories,
+  isSafeWorkspaceRootPath,
+  listWorkspaceTree,
+} from "../workspace/workspace-fs.js";
 import {
   openInOsApp,
   openWorkspaceAction,
   parseRoundTripJsonBody,
   registerAttachmentRoutes,
   registerDeskEventStreamRoute,
-  registerWorkspaceViewRoutes,
+  workspaceFile,
 } from "./attachment-routes.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import { createDeskRuntime } from "./desk-runtime.js";
@@ -54,9 +65,44 @@ import { createDeskRuntime } from "./desk-runtime.js";
 const serviceCreated = channel("mini-grokbot.service.created");
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const errPayload = (code: string) => ({ error: { code } });
+const ok = <T>(data: T) => ({ status: 200, data }) as const;
 const isValidWsPath = (p?: string | null) => !p?.trim() || isSafeWorkspaceRootPath(p);
-const pickAllowed = <T extends string>(v: string | undefined, list: readonly T[]): T | undefined =>
-  v !== undefined && (list as readonly string[]).includes(v) ? (v as T) : undefined;
+
+type ViewHandlers = {
+  [V in DeskViewName]: (
+    params: DeskViewParams[V],
+    c: Context,
+  ) =>
+    | { status: 200; data: DeskViewResult[V] }
+    | { status: 400 | 403 | 404; code: string }
+    | (V extends "deskWorkspaceFile" ? Response : never);
+};
+
+function registerViews(app: Hono, handlers: ViewHandlers) {
+  function send<V extends DeskViewName>(c: Context, name: V) {
+    const endpoint = deskViews[name];
+    const params = endpoint.request.params.safeParse({
+      ...c.req.query(),
+      ...c.req.param(),
+    });
+    if (!params.success) return c.json(errPayload("invalid_request"), 400);
+    const result = handlers[name](params.data, c);
+    if (result instanceof Response) return result;
+    if (result.status === 200) return c.json(endpoint.json[200].parse(result.data), 200);
+    const error = endpoint.json[result.status];
+    if (!error) throw new Error("Unexpected view error");
+    return c.json(error.parse(errPayload(result.code)), result.status);
+  }
+  for (const name in deskGetRoutes) {
+    if (hasKey(deskGetRoutes, name)) app.get(deskGetRoutes[name].path, (c) => send(c, name));
+  }
+  app.get(deskProjectViews.tree.path, (c) => {
+    const name = c.req.query("view") ?? "tree";
+    return hasKey(deskProjectViews, name)
+      ? send(c, name)
+      : c.json(errPayload("invalid_request"), 400);
+  });
+}
 
 type ActionErrors = typeof httpEndpoints.deskAction.json;
 type ActionReply =
@@ -226,9 +272,60 @@ export function createService(opts: CreateServiceOptions) {
       await next();
     });
 
-    app.get(ep.deskSnapshot.path, (c) =>
-      c.json(ep.deskSnapshot.json[200].parse(desk.getDeskSnapshot()), 200),
-    );
+    registerViews(app, {
+      deskSnapshot: () => ok(desk.getDeskSnapshot()),
+      deskSession: ({ threadId, topicId, peers }) => {
+        const snap = desk.getSessionSnapshot(threadId);
+        if (!snap) return { status: 404, code: "thread_not_found" };
+        const collected = desk.collectSessionContext({
+          threadId,
+          preferredTopicId: topicId,
+          includePeers: peers !== "0",
+        });
+        const contextTelemetry = collected
+          ? buildContextWindowTelemetry({
+              collected,
+              compaction,
+              attachmentCas: attachments,
+              env,
+              capabilityRegistry,
+              tools: ALL_DEFINED_TOOLS,
+            })
+          : undefined;
+        return ok(contextTelemetry ? { ...snap, contextTelemetry } : snap);
+      },
+      deskListMemory: ({ scope, topicId, kind, status, q, limit }) => {
+        const count = parsePositiveIntEnv(limit);
+        return ok(
+          memory.queryDeskList({
+            ...(scope ? { scope } : {}),
+            ...(topicId ? { topicId } : {}),
+            ...(kind ? { kind } : {}),
+            ...(status ? { status } : {}),
+            ...(q ? { q } : {}),
+            ...(count !== undefined ? { limit: Math.min(200, count) } : {}),
+          }),
+        );
+      },
+      deskListSchedules: ({ topicId }) => ok({ schedules: schedules.list(topicId || undefined) }),
+      deskWorkspaceFile: ({ topicId, path }, c) =>
+        workspaceFile(store, topicId, path, c.req.query("raw") === "1"),
+      tree: ({ topicId }) => {
+        const topic = store.transaction(() => store.getTopic(topicId), "BEGIN");
+        if (!topic) return { status: 404, code: "topic_not_found" };
+        const { workspacePath } = topic;
+        const entries = workspacePath ? listWorkspaceTree(workspacePath) : [];
+        return ok({ workspacePath, entries });
+      },
+      checkpoints: ({ topicId }) => desk.listCheckpoints(topicId),
+      "stage-loop": ({ topicId }) => desk.getStageLoopView(topicId),
+      explain: ({ topicId, path }) => desk.explainFile(topicId, path),
+      workflows: ({ topicId }) => workflows.queryTopicSummaries(topicId),
+      "snapshot-diff": (input) => {
+        const res = desk.getSnapshotFileDiff(input);
+        return res.ok ? ok(res.diff) : res;
+      },
+    });
 
     registerDeskEventStreamRoute(app, events, shutdown.signal);
 
@@ -254,14 +351,6 @@ export function createService(opts: CreateServiceOptions) {
         : c.json(ep.updateTopic.json[404].parse(errPayload(res.code)), 404);
     });
 
-    registerWorkspaceViewRoutes(app, {
-      store,
-      workflows,
-      getStageLoopView: desk.getStageLoopView,
-      listCheckpoints: desk.listCheckpoints,
-      explainFile: desk.explainFile,
-      getSnapshotFileDiff: desk.getSnapshotFileDiff,
-    });
     registerAttachmentRoutes(app, attachments, parseRoundTripJsonBody);
 
     app.post(ep.deskCreateSession.path, async (c) => {
@@ -274,35 +363,6 @@ export function createService(opts: CreateServiceOptions) {
       return res.status === 201
         ? c.json(ep.deskCreateSession.json[201].parse(res.data), 201)
         : c.json(ep.deskCreateSession.json[res.status].parse(errPayload(res.code)), res.status);
-    });
-
-    app.get(ep.deskSession.path, (c) => {
-      const params = ep.deskSession.request.params.safeParse(c.req.param());
-      const snap = params.success ? desk.getSessionSnapshot(params.data.threadId) : null;
-      if (!snap || !params.success)
-        return c.json(ep.deskSession.json[404].parse(errPayload("thread_not_found")), 404);
-      const collected = desk.collectSessionContext({
-        threadId: params.data.threadId,
-        preferredTopicId: c.req.query("topicId")?.trim() || undefined,
-        includePeers: c.req.query("peers") !== "0",
-      });
-      const contextTelemetry = collected
-        ? buildContextWindowTelemetry({
-            collected,
-            compaction,
-            attachmentCas: attachments,
-            env,
-            capabilityRegistry,
-            tools: ALL_DEFINED_TOOLS,
-          })
-        : undefined;
-      return c.json(
-        ep.deskSession.json[200].parse({
-          ...snap,
-          ...(contextTelemetry ? { contextTelemetry } : {}),
-        }),
-        200,
-      );
     });
 
     app.post(ep.deskSendMessage.path, async (c) => {
@@ -369,38 +429,11 @@ export function createService(opts: CreateServiceOptions) {
       discard_fork: desk.discardFork,
     });
 
-    app.get(ep.deskListMemory.path, (c) => {
-      const scope = pickAllowed(c.req.query("scope"), ["global", "topic", "all"] as const);
-      const kind = pickAllowed(c.req.query("kind"), ["rule", "experience", "all"] as const);
-      const status = pickAllowed(c.req.query("status"), ["active", "superseded", "all"] as const);
-      const topicId = c.req.query("topicId")?.trim() || undefined;
-      const q = c.req.query("q")?.trim() || undefined;
-      const limit = parsePositiveIntEnv(c.req.query("limit"));
-      const data = memory.queryDeskList({
-        ...(scope ? { scope } : {}),
-        ...(topicId ? { topicId } : {}),
-        ...(kind ? { kind } : {}),
-        ...(status ? { status } : {}),
-        ...(q ? { q } : {}),
-        ...(limit !== undefined ? { limit: Math.min(200, limit) } : {}),
-      });
-      return c.json(ep.deskListMemory.json[200].parse(data), 200);
-    });
-
     registerActions(app, ep.deskMutateMemory, {
       create: (body) => memory.createFromDesk(memDeps, body),
       update: ({ memoryId, ...patch }) => memory.updateFromDesk(memDeps, memoryId, patch),
       delete: ({ memoryId }) => memory.deleteFromDesk(memDeps, memoryId),
     });
-
-    app.get(ep.deskListSchedules.path, (c) =>
-      c.json(
-        ep.deskListSchedules.json[200].parse({
-          schedules: schedules.list(c.req.query("topicId") || undefined),
-        }),
-        200,
-      ),
-    );
 
     const change = (_: unknown, command: ScheduleChange) =>
       schedules.change({ store, emitUpdate }, command);

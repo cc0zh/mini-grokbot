@@ -7,10 +7,13 @@ import {
   type ActionEndpoint,
   type ActionMap,
   type DeskActionResult,
-  deskProjectViews,
+  type DeskViewInput,
+  type DeskViewName,
+  type DeskViewResult,
+  deskViews,
+  deskViewUrl,
   httpEndpoints,
 } from "../../shared/http.js";
-import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-protocol.js";
 import {
   type DeskSseEventName,
   type DeskSsePayload,
@@ -54,17 +57,6 @@ export class DeskHttpError extends Error {
 }
 
 const ep = httpEndpoints;
-
-function buildQuery(
-  params: Readonly<Record<string, string | number | boolean | undefined>>,
-): string {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== "") qs.set(k, String(v));
-  }
-  const str = qs.toString();
-  return str ? `?${str}` : "";
-}
 
 const fillParam = (tpl: string, key: string, val: string) =>
   tpl.replace(`:${key}`, encodeURIComponent(val));
@@ -178,28 +170,16 @@ export function createDeskApi(
   }
   const act = actionsFor(ep.deskAction);
 
-  const projectView = <V extends keyof typeof deskProjectViews>(
-    topicId: string,
-    view: V,
-    extra?: Record<string, string | undefined>,
-  ): Promise<z.output<(typeof deskProjectViews)[V]>> =>
-    requestJson(
-      `${fillParam(ep.deskProjectView.path, "topicId", topicId)}${buildQuery({ view, ...extra })}`,
-      deskProjectViews[view],
-    ) as Promise<z.output<(typeof deskProjectViews)[V]>>;
-
   return {
     act,
     memory: actionsFor(ep.deskMutateMemory),
     schedule: actionsFor(ep.deskMutateSchedule),
-    getDesk: (signal?: AbortSignal) =>
-      requestJson(ep.deskSnapshot.path, ep.deskSnapshot.json[200], { signal: signal ?? null }),
-    getSession: (threadId: string, topicId?: string, signal?: AbortSignal) =>
-      requestJson(
-        `${fillParam(ep.deskSession.path, "threadId", threadId)}${buildQuery({ topicId })}`,
-        ep.deskSession.json[200],
-        { signal: signal ?? null },
-      ),
+    get: <V extends DeskViewName>(
+      name: V,
+      input: DeskViewInput<V>,
+      signal?: AbortSignal,
+    ): Promise<DeskViewResult[V]> =>
+      requestJson(deskViewUrl(name, input), deskViews[name].json[200], { signal: signal ?? null }),
     async uploadAttachment(payload: { bytes: Uint8Array; mimeType: RasterImageMimeType }) {
       const res = await request(ep.deskUploadAttachment.path, {
         method: "POST",
@@ -250,12 +230,6 @@ export function createDeskApi(
         ...(dirPath?.trim() ? { path: dirPath.trim() } : {}),
         ...(showHidden !== undefined ? { showHidden } : {}),
       }),
-    getWorkspaceTree: (topicId: string) => projectView(topicId, "tree"),
-    getWorkspaceFile: (topicId: string, relPath: string) =>
-      requestJson(
-        `${fillParam(ep.deskWorkspaceFile.path, "topicId", topicId)}${buildQuery({ path: relPath })}`,
-        ep.deskWorkspaceFile.json[200],
-      ),
     async fetchWorkspaceRaw(rawUrl: string): Promise<Response> {
       const sep = rawUrl.includes("?") ? "&" : "?";
       const res = await request(`${rawUrl}${sep}_ts=${Date.now()}`, {
@@ -265,7 +239,6 @@ export function createDeskApi(
       if (!res.ok) throw new DeskHttpError(res.status, `http_${res.status}`);
       return res;
     },
-    listCheckpoints: (topicId: string) => projectView(topicId, "checkpoints"),
     previewRewindCheckpoint: (
       checkpointId: string,
       options?: { mode?: RewindCheckpointMode },
@@ -290,13 +263,6 @@ export function createDeskApi(
         ...(options?.note ? { note: options.note } : {}),
         ...(options?.revertMemoryIds ? { revertMemoryIds: [...options.revertMemoryIds] } : {}),
       }).then((value) => deskRewindCheckpointResponseSchema.parse(value)),
-    listWorkflows: (topicId: string) => projectView(topicId, "workflows"),
-    getSnapshotFileDiff: (
-      topicId: string,
-      snapshotId: string,
-      relPath: string,
-      against?: "base" | "live",
-    ) => projectView(topicId, "snapshot-diff", { snapshotId, path: relPath, against }),
     resolveAttention: (
       attentionId: string,
       decision: DeskResolveAttentionDecision,
@@ -307,23 +273,6 @@ export function createDeskApi(
         decision,
         ...(note?.trim() ? { note: note.trim() } : {}),
       }),
-    listMemory: (filter?: {
-      scope?: MemoryScope | "all";
-      topicId?: string;
-      kind?: MemoryKind | "all";
-      status?: MemoryStatus | "all";
-      q?: string;
-    }) =>
-      requestJson(
-        `${ep.deskListMemory.path}${buildQuery({
-          scope: filter?.scope,
-          topicId: filter?.topicId,
-          kind: filter?.kind,
-          status: filter?.status ?? "all",
-          q: filter?.q?.trim(),
-        })}`,
-        ep.deskListMemory.json[200],
-      ),
     subscribeEvents(handlers: DeskEventStreamHandlers): () => void {
       const controller = new AbortController();
       const { signal } = controller;
