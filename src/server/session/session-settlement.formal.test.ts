@@ -6,13 +6,12 @@ import { createTurnProject } from "../http/turn-service-fixture.js";
 import { ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import { resolveWorkerPolicy, type WorkerToolResolutionOptions } from "../tools/tool-core.js";
 import { computeManifestTreeSha256, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
+import { projectLiveAskRelayState, transitionAskRelay } from "./session-decisions.js";
 import { DispatchPolicy } from "./session-policies.js";
 import {
-  projectLiveAskRelayState,
   ReceiptSynthesisPolicy,
   resolveEmpiricalSettlementOutcome,
   TurnKernel,
-  transitionAskRelay,
 } from "./session-settlement.js";
 import type { ObservedScriptRun } from "./session-types.js";
 

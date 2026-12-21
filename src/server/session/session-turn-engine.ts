@@ -33,8 +33,8 @@ import type {
 } from "../infra/trace-store.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 
+import { persistAttentionPlanInTx, type SettledAsk } from "./session-decisions.js";
 import {
-  type AttentionMutationPlan,
   FailurePolicy,
   type LivenessEvent,
   LivenessPolicy,
@@ -151,20 +151,7 @@ export interface PreparedRoleTurn {
 export interface TranslatedRoleTurn {
   readonly replyText: string;
   readonly receipt: WorkerReceipt | null;
-  readonly decisionOptions?: readonly string[] | undefined;
-  readonly askRelay?: {
-    readonly askId: string;
-    readonly question: string;
-    readonly options: readonly string[];
-    readonly receiptIds: readonly string[];
-    readonly recommendedIndex?: number | null;
-  } | null;
-  readonly humanAskEscalation?: {
-    readonly askId: string;
-    readonly question: string;
-    readonly options: readonly string[];
-    readonly recommendedIndex?: number | null;
-  } | null;
+  readonly ask?: SettledAsk;
   readonly escalated: boolean;
   readonly childDispatches: ReadonlyArray<{
     readonly workerSessionId: string;
@@ -566,25 +553,6 @@ function dispatchEmitSseEffect(
   }
 }
 
-function persistAttentionPlanInTx(
-  store: SessionStore,
-  threadId: string,
-  topicId: string | null,
-  plan: AttentionMutationPlan | null,
-): string | null {
-  if (!plan) return null;
-  for (const dismissType of plan.dismissTypes) {
-    store.resolveOpenAttentionForWorker(threadId, dismissType, "dismissed");
-  }
-  if (!plan.create || !topicId) return null;
-  const created = store.createAttentionItem({
-    ...plan.create,
-    topicId,
-    workerSessionId: threadId,
-  });
-  return created.id;
-}
-
 function createUniversalTurnMonitor(
   store: SessionStore,
   liveHandles: ScopedLiveHandles,
@@ -865,11 +833,10 @@ function commitFencedTurnCompletion(
         checkpointId: artifacts.checkpointId,
         needsMirrorSync: artifacts.needsMirrorSync,
         escalated: translated.escalated,
-        decisionOptions: translated.decisionOptions,
         blockedToolAttempts: params.blockedToolAttempts,
         childDispatches: translated.childDispatches,
         createdAttentionId: translated.createdAttentionId,
-        humanAskEscalation: translated.humanAskEscalation,
+        ask: translated.ask,
         retryBudget: translated.retryBudget,
         inSessionFollowUp: translated.inSessionFollowUp,
       },

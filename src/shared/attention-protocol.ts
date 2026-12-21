@@ -19,6 +19,48 @@ export const deskResolveAttentionDecisionSchema = z.enum([
 ]);
 export type DeskResolveAttentionDecision = z.infer<typeof deskResolveAttentionDecisionSchema>;
 
+export const workerAskSchema = z.strictObject({
+  question: z.string().trim().min(1).max(1200),
+  options: z.array(z.string().trim().min(1).max(160)).max(6).optional(),
+  recommended_index: z.number().int().min(0).optional(),
+  receipt_ids: z.array(z.string().trim().min(1).max(64)).max(12).optional(),
+  must_ask_human: z.boolean().optional(),
+});
+
+export const replyWorkerAskSchema = z.strictObject({
+  workerSessionId: z.string().trim().min(1).max(128),
+  askId: z.string().trim().min(1).max(128).optional(),
+  action: z.enum(["answer", "escalate_to_human"]),
+  answer: z.string().trim().min(1).max(2000).optional(),
+  escalationNote: z.string().trim().min(1).max(1200).optional(),
+  recommended_index: z.number().int().min(-1).optional(),
+});
+
+export function normalizeWorkerAsk(input: z.infer<typeof workerAskSchema>) {
+  const { recommended_index, receipt_ids, must_ask_human, ...ask } = input;
+  return {
+    ...ask,
+    ...(recommended_index !== undefined ? { recommendedIndex: recommended_index } : {}),
+    ...(receipt_ids ? { receiptIds: receipt_ids } : {}),
+    ...(must_ask_human !== undefined ? { mustAskHuman: must_ask_human } : {}),
+  };
+}
+
+export function normalizeAskReply(input: z.infer<typeof replyWorkerAskSchema>) {
+  const { recommended_index, ...reply } = input;
+  return {
+    ...reply,
+    ...(recommended_index !== undefined ? { recommendedIndex: recommended_index } : {}),
+  };
+}
+
+export function isValidRecommendation(index: number, options: readonly string[]): boolean {
+  return Number.isInteger(index) && index >= 0 && index < options.length;
+}
+
+export type WorkerAskInput = ReturnType<typeof normalizeWorkerAsk>;
+export type ReplyWorkerAskInput = ReturnType<typeof normalizeAskReply>;
+
 export const attentionItemTypeSchema = z.enum([
   "APPROVAL_DISPATCH",
   "NEED_DECISION",

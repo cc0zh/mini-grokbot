@@ -1,27 +1,13 @@
-import type { AgentType, SnapshotSandboxMode } from "../../shared/agent-primitives.js";
-import type { DeskResolveAttentionDecision } from "../../shared/attention-protocol.js";
+import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
 import type {
-  CreateTopicBody,
-  DeskCreateSessionBody,
-  DeskDiscardForkResponse,
-  DeskForkCheckpointResponse,
-  DeskPromoteForkResponse,
-  DeskResolveAttentionResponse,
-  DeskSessionSnapshot,
-  DeskSnapshot,
-  DeskTopicView,
   ScheduleChange,
   SecretaryRewindResult,
   SessionHandoffResult,
   SessionResetResult,
-  StageLoopView,
-  UpdateTopicBody,
 } from "../../shared/http.js";
 import { deskCreateScheduleBodySchema } from "../../shared/schedule-protocol.js";
 import {
   type Message,
-  type SessionKind,
-  type TaskMeta,
   TodoPolicy,
   type Topic,
   type VerificationStatus,
@@ -29,16 +15,7 @@ import {
   type WorkerSession,
   workerReceiptSchema,
 } from "../../shared/session-protocol.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
-import type {
-  Checkpoint,
-  CheckpointKind,
-  DeskSnapshotFileDiffResponse,
-  deskRewindCheckpointPreviewSchema,
-  FileExplainEntry,
-  ForkPromoteStrategy,
-  RewindCheckpointMode,
-} from "../../shared/workspace-protocol.js";
+import type { Checkpoint, CheckpointKind } from "../../shared/workspace-protocol.js";
 import { isReadOnlyAgentType } from "../infra/agent-catalog.js";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
@@ -55,11 +32,14 @@ import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { TraceStore } from "../infra/trace-store.js";
 import { diffManifests, type WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import type { MemoryStore } from "../memory/memory.js";
+import type { ScheduleStore } from "../schedule/schedule-runner.js";
 import type {
   NormalizedDispatchWorkerInput,
   ToolHandlerInputMap,
   TypedToolHandlerMap,
 } from "../tools/tool-core.js";
+import { createWorkflowRunner } from "../workflow/workflow-runner.js";
+import type { WorkflowStore } from "../workflow/workflow-store.js";
 import {
   insertCheckpoint,
   listRecentCheckpointSummariesForRelay,
@@ -73,19 +53,20 @@ import {
   createSessionCheckpointOperations,
   settleForkedCoworkerTurnOp,
 } from "./session-checkpoints.js";
+import {
+  handleReplyWorkerAskOp,
+  handleWorkerAskOp,
+  resolveTurnParentNotice,
+  translateAsk,
+} from "./session-decisions.js";
 import { DispatchPolicy, FailurePolicy, sessionEnvironment } from "./session-policies.js";
 import { formatDeskDispatchEnvelope } from "./session-prompts.js";
 import {
-  extractAskRelayFromEvidence,
-  extractHumanAskEscalationFromEvidence,
-  handleReplyWorkerAskOp,
-  handleWorkerAskOp,
   inspectReceiptForActor,
   prepareFailureEmpiricalEvidence,
   prepareTurnEmpiricalEvidence,
   ReceiptSynthesisPolicy,
   resolveEmpiricalSettlementOutcome,
-  resolveTurnParentNotice,
   sessionActivityOp,
   sessionReadOp,
   sessionStatsOp,
@@ -102,20 +83,15 @@ import {
   createSessionTurnEngine,
   type EngineTurnDescriptor,
   type PreparedRoleTurn,
-  type RoleSpec,
   type RoleSpecCore,
   type SessionTurnEngine,
   type SessionTurnEngineHooks,
-  type TranslatedRoleTurn,
 } from "./session-turn-engine.js";
 import type {
   AgentTurnDriver,
-  CollectedSessionContextData,
   DataTurnRuntimeHooks,
-  DeskUpdateTaskMetaBody,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
-  SessionEnvironment,
   TurnToolBindingTurnMeta,
 } from "./session-types.js";
 import {
@@ -123,7 +99,6 @@ import {
   resolveWorkerContext,
   ScoutHandoff,
   type ScoutHandoffTopicAllowance,
-  type WorkflowRunLookup,
 } from "./subagent-operations.js";
 import {
   admitHumanMessage,
@@ -585,83 +560,9 @@ function withFencedTurn<T, R>(
   return fenced.committed ? fenced.value : onStale;
 }
 
-type SessionWorkflowStoreView = WorkflowRunLookup & {
-  listSummariesByTopic(topicId: string, limit?: number): readonly WorkflowRunSummary[];
-  isUpstreamThread(params: {
-    readonly runId: string;
-    readonly topicId: string;
-    readonly actorThreadId: string;
-    readonly ownerThreadId: string;
-    readonly actorNodeId: string | null;
-  }): boolean;
-};
-
-type SessionScheduleStoreView = {
-  list(topicId?: string): DeskSnapshot["schedules"];
-  change(
-    deps: { readonly store: SessionStore; readonly emitUpdate: DeskEventBus["emitUpdate"] },
-    command: ScheduleChange,
-  ):
-    | { status: 201; data: DeskSnapshot["schedules"][number] }
-    | {
-        status: 200;
-        data: DeskSnapshot["schedules"][number] | { deleted: true; scheduleId: string };
-      }
-    | { status: 404 | 409; code: string };
-};
-
-type SessionWorkflowController = {
-  dispatch(
-    input: ToolHandlerInputMap["dispatch_workflow"] & {
-      readonly originSessionId?: string | null | undefined;
-      readonly originMessageId?: string | null | undefined;
-      readonly triggerSource?: "manual" | "secretary" | "schedule" | undefined;
-      readonly inheritedSkills?: readonly string[] | undefined;
-    },
-  ):
-    | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
-    | { status: 400; code: "invalid_request"; errors?: readonly unknown[] }
-    | {
-        status: 404;
-        code: "topic_not_found" | "workspace_not_bound" | "snapshot_not_found";
-      }
-    | { status: 409; code: "workflow_invalid_state" };
-  cancel(input: {
-    workflowRunId: string;
-  }):
-    | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
-    | { status: 404; code: "workflow_not_found" };
-  resume(input: {
-    workflowRunId: string;
-  }):
-    | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
-    | { status: 404; code: "workflow_not_found" | "topic_not_found" | "workspace_not_bound" }
-    | { status: 409; code: "workflow_not_failed" | "no_resumable_nodes" };
-  handleWorkerTurnSettled(threadId: string, settledStatus: string): Promise<void>;
-  reconcileOrphanWaiting(topicId?: string): {
-    readonly reconciledRunIds: readonly string[];
-    readonly resolvedAttentionCount: number;
-  };
-  reconcileOnStartup(): {
-    readonly handledWorkerIds: ReadonlySet<string>;
-    readonly sandboxDirs: readonly string[];
-  };
-  close(): void;
-};
-
-const NOOP_WORKFLOW_CONTROLLER: SessionWorkflowController = Object.freeze({
-  dispatch: () => ({ status: 409 as const, code: "workflow_invalid_state" as const }),
-  cancel: () => ({ status: 404 as const, code: "workflow_not_found" as const }),
-  resume: () => ({ status: 404 as const, code: "workflow_not_found" as const }),
-  handleWorkerTurnSettled: async () => {},
-  reconcileOrphanWaiting: () => ({ reconciledRunIds: [], resolvedAttentionCount: 0 }),
-  reconcileOnStartup: () => ({ handledWorkerIds: new Set<string>(), sandboxDirs: [] }),
-  close: () => {},
-});
-
 function bindScheduleTool(
   store: SessionStore,
-  schedules: SessionScheduleStoreView | undefined,
+  schedules: ScheduleStore | undefined,
   emitUpdate: DeskEventBus["emitUpdate"],
 ) {
   return (turnFence: EpochFenceToken, args: ToolHandlerInputMap["manage_schedule"]) => {
@@ -777,127 +678,124 @@ function excludeCurrentTurnInputMessage(
     : rawMsgs;
 }
 
-function resolveTopLevelHumanAskFields(
-  worker: WorkerSession,
-  workflowRunId: string | null,
-  effectiveAsk: EmpiricalTurnEvidence["askRequest"],
-): Pick<TranslatedRoleTurn, "humanAskEscalation"> {
-  if (worker.depth >= 2 || workflowRunId) return {};
-  const humanAskEscalation = extractHumanAskEscalationFromEvidence(effectiveAsk);
-  return humanAskEscalation ? { humanAskEscalation } : {};
-}
-
-type SessionRoleFactoryOptions = {
+type CreateSessionRuntimeOptions = {
   readonly clock?: Clock | undefined;
   readonly defer?: ((task: () => void) => void) | undefined;
   readonly store: SessionStore;
-  readonly events: DeskEventBus;
-  readonly env?: SessionEnvironment | NodeJS.ProcessEnv | undefined;
-  readonly liveHandles: LiveHandleRegistry;
+  readonly env?: NodeJS.ProcessEnv | undefined;
   readonly globalMemoryDir?: string | null | undefined;
   readonly defaultWorkspacesDir?: string | null | undefined;
   readonly snapshots?: SnapshotStore | undefined;
-  readonly workflows?: SessionWorkflowStoreView | undefined;
-  readonly createWorkflowController?:
-    | ((
-        hooks: Pick<
-          SessionTurnEngineHooks,
-          "isClosed" | "drainMailbox" | "runGuarded" | "spawnDelegatedTurn"
-        >,
-      ) => SessionWorkflowController)
-    | undefined;
+  readonly workflows?: WorkflowStore | undefined;
+  readonly schedules?: ScheduleStore | undefined;
   readonly memory?: MemoryStore | undefined;
-  readonly schedules?: SessionScheduleStoreView | undefined;
   readonly skillSessions: SkillSessionManager;
   readonly hasAttachment?: ((sha256: string) => boolean) | undefined;
+  readonly events?: DeskEventBus;
+  readonly liveHandles?: LiveHandleRegistry;
+  readonly driver: AgentTurnDriver;
+  readonly traces?: TraceStore | undefined;
+  readonly isClosed?: (() => boolean) | undefined;
 };
 
-function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
+export type SessionRuntime = Omit<SessionTurnEngine, "stop"> &
+  Omit<ReturnType<typeof createDeskOperations>, "listTopicsSummary" | "buildSituationSnapshot"> &
+  ReturnType<typeof createSessionCheckpointOperations> &
+  Pick<SessionTurnEngineHooks, "isClosed" | "runGuarded"> & {
+    readonly store: SessionStore;
+    readonly events: DeskEventBus;
+    readonly workflowRunner: ReturnType<typeof createWorkflowRunner>;
+    getSnapshotFileDiff(
+      input: Parameters<typeof getSnapshotFileDiffOp>[1],
+    ): ReturnType<typeof getSnapshotFileDiffOp>;
+    stopWorker(input: {
+      readonly workerId: string;
+      readonly allowPreemptHuman?: boolean | undefined;
+    }): ReturnType<typeof stopWorkerOp>;
+    dismissCoworker(input: { readonly workerId: string }): ReturnType<typeof dismissCoworkerOp>;
+    resetSessionContext(input: {
+      threadId: string;
+    }):
+      | { status: 200; data: SessionResetResult }
+      | { status: 404; code: "thread_not_found" }
+      | { status: 409; code: "handoff_not_supported" };
+    rewindSession(input: {
+      threadId: string;
+      fromMessageId: string;
+      dryRun?: boolean | undefined;
+      planId?: string | undefined;
+    }):
+      | { status: 200; data: SecretaryRewindResult }
+      | { status: 400; code: "invalid_request" }
+      | { status: 409; code: "rewind_conflict" };
+    handoffSession(input: {
+      readonly threadId: string;
+      readonly reason?: string | undefined;
+    }): Promise<
+      | { status: 200; data: SessionHandoffResult }
+      | { status: 404; code: "thread_not_found" }
+      | { status: 409; code: "handoff_not_supported" }
+    >;
+    shutdown(): void;
+  };
+
+export function createSessionRuntime(options: CreateSessionRuntimeOptions): SessionRuntime {
   const {
     store,
+    driver,
+    skillSessions,
     memory,
+    snapshots,
     workflows,
     schedules,
     hasAttachment,
-    createWorkflowController,
+    env: rawEnv = process.env,
+    events = new DeskEventBus(),
+    liveHandles = new LiveHandleRegistry(),
     defer = setImmediate,
     clock = systemClock,
   } = options;
-  const cleanEnv = sessionEnvironment((options.env ?? {}) as NodeJS.ProcessEnv);
-  const { events, liveHandles, skillSessions } = options;
-  const snapshots = options.snapshots;
-  const globalMemoryDir = options.globalMemoryDir ?? null;
-  const defaultWorkspacesDir = options.defaultWorkspacesDir ?? null;
-
-  let boundDeskOps: ReturnType<typeof createDeskOperations> | null = null;
-  let boundCheckpointOps: ReturnType<typeof createSessionCheckpointOperations> | null = null;
-  let boundWorkflowRunner: SessionWorkflowController | null = null;
-  let boundSettleTurn: ((threadId: string, status: string) => Promise<void>) | null = null;
-
-  function createRoles(hooks: SessionTurnEngineHooks): Readonly<Record<SessionKind, RoleSpec>> {
-    const { emitUpdate } = hooks;
-    const memDeps = { store, globalMemoryDir, emitUpdate };
-    const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
-    const manageSchedule = bindScheduleTool(store, schedules, emitUpdate);
-    const isUpstreamThread = (q: Parameters<SessionWorkflowStoreView["isUpstreamThread"]>[0]) =>
-      workflows?.isUpstreamThread(q) ?? false;
-    const workflowRunner = createWorkflowController
-      ? createWorkflowController({
-          isClosed: hooks.isClosed,
-          drainMailbox: hooks.drainMailbox,
-          runGuarded: hooks.runGuarded,
-          spawnDelegatedTurn: hooks.spawnDelegatedTurn,
-        })
-      : NOOP_WORKFLOW_CONTROLLER;
-    const subagents = createSubagentOperations({
-      defer,
-      store,
-      env: cleanEnv,
-      liveHandles,
-      emitUpdate,
-      snapshots,
-      skillSessions,
-      workflows,
-      isClosed: hooks.isClosed,
-      drainMailbox: hooks.drainMailbox,
-      runGuarded: hooks.runGuarded,
-      spawnDelegatedTurn: hooks.spawnDelegatedTurn,
+  const { emitUpdate } = events;
+  const cleanEnv = sessionEnvironment(rawEnv);
+  const globalMemoryDir =
+    options.globalMemoryDir !== undefined
+      ? options.globalMemoryDir
+      : rawEnv.DESK_GLOBAL_MEMORY_DIR?.trim() || null;
+  const defaultWorkspacesDir =
+    options.defaultWorkspacesDir !== undefined
+      ? options.defaultWorkspacesDir
+      : rawEnv.DESK_WORKSPACES_DIR?.trim() || null;
+  const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
+  let closed = false;
+  const isClosed = () => closed || (options.isClosed?.() ?? false);
+  const runGuarded = (label: string, fn: () => Promise<unknown>): void => {
+    fn().catch((error: unknown) => {
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+      console.error(JSON.stringify({ type: "desk_background_error", label, message }));
     });
-    const deskOps = createDeskOperations({
-      store,
+  };
+
+  function bindRoles(hooks: SessionTurnEngineHooks) {
+    const memDeps = { store, globalMemoryDir, emitUpdate };
+    const manageSchedule = bindScheduleTool(store, schedules, emitUpdate);
+    const isUpstreamThread = workflows?.isUpstreamThread.bind(workflows);
+    const deps = { ...lifecycleDeps, ...hooks, env: cleanEnv, workflows };
+    const workflowRunner = createWorkflowRunner(deps);
+    const subagents = createSubagentOperations({ ...deps, defer });
+    const { listTopicsSummary, buildSituationSnapshot, ...deskOps } = createDeskOperations({
+      ...deps,
       events,
-      emitUpdate,
-      env: cleanEnv,
       defaultWorkspacesDir,
       memory,
-      workflows,
       schedules,
-      snapshots,
-      skillSessions,
-      isClosed: hooks.isClosed,
-      drainMailbox: hooks.drainMailbox,
-      runGuarded: hooks.runGuarded,
-      spawnDelegatedTurn: hooks.spawnDelegatedTurn,
     });
     const checkpointOps = createSessionCheckpointOperations({
-      store,
-      emitUpdate,
-      env: cleanEnv,
+      ...deps,
       globalMemoryDir,
-      liveHandles,
       memory,
-      getWorkflowController: () => boundWorkflowRunner,
-      snapshots,
-      skillSessions,
-      isClosed: hooks.isClosed,
-      drainMailbox: hooks.drainMailbox,
-      runGuarded: hooks.runGuarded,
-      spawnDelegatedTurn: hooks.spawnDelegatedTurn,
+      getWorkflowController: () => workflowRunner,
     });
-    boundDeskOps = deskOps;
-    boundCheckpointOps = checkpointOps;
-    boundWorkflowRunner = workflowRunner;
-    boundSettleTurn = async (threadId, status) => {
+    const settleTurn = async (threadId: string, status: string) => {
       const handledBySubagent = await subagents.settleSubagentTurn(threadId, status);
       if (handledBySubagent) return;
       if (snapshots) settleForkedCoworkerTurnOp({ store, snapshots }, threadId);
@@ -1097,7 +995,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
           }),
         reply_worker_ask: (args) =>
           handleReplyWorkerAskOp(store, hooks, { fence: turnFence, input: args }),
-        list_topics: () => deskOps.listTopicsSummary(),
+        list_topics: listTopicsSummary,
         dispatch_workflow: (args) => {
           if (!gate.allowDispatch) {
             return {
@@ -1117,6 +1015,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
           }
           return fence(
             () => {
+              if (!workflows) return { ok: false, accepted: false, code: "workflow_invalid_state" };
               const inherited = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
               const res = workflowRunner.dispatch({
                 ...args,
@@ -1327,29 +1226,15 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
             ...(args.resourcePath !== undefined ? { resourcePath: args.resourcePath } : {}),
             ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
           }),
-        ask: (args) => {
-          const res = handleWorkerAskOp(store, {
+        ask: (input) =>
+          handleWorkerAskOp(store, {
             worker,
             topic,
             parentThreadId,
             fence: workerFence,
-            input: args,
-          });
-          if (res.accepted) {
-            onAskAccepted({
-              question: args.question,
-              options: [...(args.options ?? [])],
-              receiptIds: [...(args.receiptIds ?? [])],
-              mustAskHuman: Boolean(args.mustAskHuman),
-              ...(args.recommendedIndex !== undefined
-                ? { recommendedIndex: args.recommendedIndex }
-                : {}),
-              ...(res.askId ? { askId: res.askId } : {}),
-              ...(res.route ? { route: res.route } : {}),
-            });
-          }
-          return res;
-        },
+            input,
+            onAskAccepted,
+          }),
         spawn_subagent: (args) =>
           Promise.resolve(
             subagents.spawnSubagent({
@@ -1422,7 +1307,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
           const silentUpdates: DeskQueuedUpdate[] = !isUpdatesTurn
             ? store.transaction(() => store.mailbox.claimSilentParentNotices(turn.threadId))
             : [];
-          const situation = deskOps.buildSituationSnapshot();
+          const situation = buildSituationSnapshot();
           const controlSkillFields = skillSessions.prepareControlTurn({
             threadId: turn.threadId,
             workspaceRoots: loaded.workspaceRoots,
@@ -1972,19 +1857,10 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
             toolExecutions: execResult.toolExecutions,
           });
           turnCompletions.set(prepared, settled.preparedCompletion);
-          const askRelay = extractAskRelayFromEvidence(effectiveAsk);
           return {
             replyText: synthesized.replyText,
             receipt: settled.finalReceipt,
-            ...(synthesized.decisionOptions
-              ? { decisionOptions: synthesized.decisionOptions }
-              : {}),
-            ...(askRelay ? { askRelay } : {}),
-            ...resolveTopLevelHumanAskFields(
-              worker,
-              prepared.internalState.workflowRunId,
-              effectiveAsk,
-            ),
+            ...translateAsk(effectiveAsk, worker, prepared.internalState.workflowRunId),
             escalated:
               worker.depth >= 2 ||
               Boolean(prepared.internalState.workflowRunId) ||
@@ -2007,7 +1883,7 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
       };
     };
 
-    return Object.freeze({
+    const roles = Object.freeze({
       secretary: bindRoleSpec("secretary", hooks.emitStreamEvent, createControlPlaneRoleSpec()),
       coworker: bindRoleSpec(
         "coworker",
@@ -2020,302 +1896,59 @@ function createSessionRoleFactory(options: SessionRoleFactoryOptions) {
         createDataPlaneRoleSpec("subagent"),
       ),
     });
+    return { roles, deskOps, checkpointOps, workflowRunner, settleTurn };
   }
 
-  return {
-    createRoles,
-    getDeskOps: () => {
-      if (!boundDeskOps) throw new Error("Session roles have not been bound to engine");
-      return boundDeskOps;
-    },
-    getCheckpointOps: () => {
-      if (!boundCheckpointOps) throw new Error("Session roles have not been bound to engine");
-      return boundCheckpointOps;
-    },
-    getWorkflowRunner: () => {
-      if (!boundWorkflowRunner) throw new Error("Session roles have not been bound to engine");
-      return boundWorkflowRunner;
-    },
-    settleTurn: (threadId: string, status: string) => boundSettleTurn?.(threadId, status),
-  };
-}
-
-type CreateSessionRuntimeOptions = Omit<SessionRoleFactoryOptions, "events" | "liveHandles"> & {
-  readonly events?: DeskEventBus;
-  readonly liveHandles?: LiveHandleRegistry;
-  readonly driver: AgentTurnDriver;
-  readonly traces?: TraceStore | undefined;
-  readonly isClosed?: (() => boolean) | undefined;
-};
-
-export interface SessionRuntime {
-  readonly store: SessionStore;
-  readonly events: DeskEventBus;
-  isClosed(): boolean;
-  runGuarded(label: string, fn: () => Promise<unknown>): void;
-  readonly drainMailbox: SessionTurnEngine["drainMailbox"];
-  readonly spawnDelegatedTurn: SessionTurnEngine["spawnDelegatedTurn"];
-  readonly executeTurn: SessionTurnEngine["executeTurn"];
-  readonly sendMessage: SessionTurnEngine["sendMessage"];
-  getDeskSnapshot(): DeskSnapshot;
-  getSessionSnapshot(threadId: string): DeskSessionSnapshot | null;
-  getStageLoopView(
-    topicId: string,
-  ): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" };
-  listCheckpoints(
-    topicId: string,
-  ):
-    | { status: 200; data: { checkpoints: Checkpoint[] } }
-    | { status: 404; code: "topic_not_found" };
-  explainFile(
-    topicId: string,
-    relPath: string,
-  ):
-    | { status: 200; data: { path: string; history: FileExplainEntry[] } }
-    | { status: 400; code: "invalid_path" }
-    | { status: 403; code: "desk_meta_forbidden" }
-    | { status: 404; code: "topic_not_found" };
-  getSnapshotFileDiff(input: {
-    topicId: string;
-    snapshotId: string;
-    path: string;
-    against?: "base" | "live" | undefined;
-  }):
-    | { readonly ok: true; readonly diff: DeskSnapshotFileDiffResponse }
-    | {
-        readonly ok: false;
-        readonly status: 400 | 403 | 404;
-        readonly code:
-          | "topic_not_found"
-          | "invalid_path"
-          | "desk_meta_forbidden"
-          | "cross_topic_denied"
-          | "snapshot_not_found"
-          | "workspace_not_bound";
-      };
-  rewindCheckpoint(
-    checkpointId: string,
-    options?: {
-      readonly note?: string | undefined;
-      readonly mode?: RewindCheckpointMode | undefined;
-      readonly dryRun?: boolean | undefined;
-      readonly revertMemoryIds?: readonly string[] | undefined;
-    },
-  ):
-    | {
-        status: 200;
-        data:
-          | ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>
-          | {
-              rewoundTo: Checkpoint;
-              backupCheckpoint: Checkpoint;
-              rewindCheckpoint: Checkpoint;
-              restoredFiles: string[];
-              mode: RewindCheckpointMode;
-              excludedMessageCount: number;
-              revertedMemoryIds: string[];
-            };
-      }
-    | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" }
-    | { status: 409; code: "worker_running" };
-  forkCheckpoint(input: {
-    readonly checkpointId: string;
-    readonly name?: string | undefined;
-    readonly prompt?: string | undefined;
-    readonly agentType?: AgentType | undefined;
-  }):
-    | { status: 200; data: DeskForkCheckpointResponse }
-    | {
-        status: 404;
-        code:
-          | "checkpoint_not_found"
-          | "topic_not_found"
-          | "workspace_not_bound"
-          | "manifest_missing";
-      }
-    | { status: 409; code: "coworker_cap_exceeded" };
-  promoteFork(input: {
-    readonly workerId: string;
-    readonly note?: string | undefined;
-    readonly strategy?: ForkPromoteStrategy | undefined;
-  }):
-    | { status: 200; data: DeskPromoteForkResponse }
-    | { status: 403; code: "readonly_sandbox_violation" }
-    | {
-        status: 404;
-        code:
-          | "worker_not_found"
-          | "snapshot_not_found"
-          | "workspace_not_bound"
-          | "manifest_missing";
-      }
-    | { status: 409; code: "worker_running" | "fork_not_active" | "live_workspace_drift" };
-  discardFork(input: {
-    readonly workerId: string;
-  }):
-    | { status: 200; data: DeskDiscardForkResponse }
-    | { status: 404; code: "worker_not_found" }
-    | { status: 409; code: "fork_not_active" };
-  collectSessionContext(input: {
-    readonly threadId: string;
-    readonly preferredTopicId?: string | undefined;
-    readonly includePeers?: boolean | undefined;
-  }): CollectedSessionContextData | null;
-  createTopic(input: CreateTopicBody): DeskTopicView;
-  updateTopic(input: {
-    readonly topicId: string;
-    readonly patch: UpdateTopicBody;
-  }): { status: 200; data: DeskTopicView } | { status: 404; code: "topic_not_found" };
-  updateTaskMeta(input: {
-    readonly taskId: string;
-    readonly patch: DeskUpdateTaskMetaBody;
-  }):
-    | { status: 200; data: TaskMeta }
-    | { status: 400; code: "invalid_request" }
-    | { status: 404; code: "task_not_found" };
-  createCoworkerSession(
-    input: DeskCreateSessionBody,
-  ):
-    | { status: 201; data: WorkerSession }
-    | { status: 404; code: "topic_not_found" }
-    | { status: 409; code: "coworker_cap_exceeded" };
-  resolveAttentionItem(input: {
-    readonly attentionId: string;
-    readonly decision: DeskResolveAttentionDecision;
-    readonly note?: string | undefined;
-  }):
-    | { status: 200; data: DeskResolveAttentionResponse }
-    | { status: 404; code: "attention_not_found" | "topic_not_found" }
-    | { status: 409; code: "attention_not_open" | "worker_human_busy" | "worker_running" };
-  stopWorker(input: {
-    readonly workerId: string;
-    readonly allowPreemptHuman?: boolean | undefined;
-  }):
-    | { status: 200; workerSession: WorkerSession }
-    | { status: 404; code: "worker_not_found" }
-    | { status: 409; code: "worker_human_busy" };
-  dismissCoworker(input: {
-    readonly workerId: string;
-  }): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" };
-  resetSessionContext(input: {
-    threadId: string;
-  }):
-    | { status: 200; data: SessionResetResult }
-    | { status: 404; code: "thread_not_found" }
-    | { status: 409; code: "handoff_not_supported" };
-  rewindSession(input: {
-    threadId: string;
-    fromMessageId: string;
-    dryRun?: boolean | undefined;
-    planId?: string | undefined;
-  }):
-    | { status: 200; data: SecretaryRewindResult }
-    | { status: 400; code: "invalid_request" }
-    | { status: 409; code: "rewind_conflict" };
-  handoffSession(input: {
-    readonly threadId: string;
-    readonly reason?: string | undefined;
-  }): Promise<
-    | { status: 200; data: SessionHandoffResult }
-    | { status: 404; code: "thread_not_found" }
-    | { status: 409; code: "handoff_not_supported" }
-  >;
-  shutdown(): void;
-}
-
-export function createSessionRuntime(options: CreateSessionRuntimeOptions): SessionRuntime {
-  const rawEnv = (options.env ?? process.env) as NodeJS.ProcessEnv;
-  const globalMemoryDir =
-    options.globalMemoryDir !== undefined
-      ? options.globalMemoryDir
-      : rawEnv.DESK_GLOBAL_MEMORY_DIR?.trim() || null;
-  const defaultWorkspacesDir =
-    options.defaultWorkspacesDir !== undefined
-      ? options.defaultWorkspacesDir
-      : rawEnv.DESK_WORKSPACES_DIR?.trim() || null;
-  const { store, skillSessions } = options;
-  const events = options.events ?? new DeskEventBus();
-  const emitUpdate = events.emitUpdate;
-  const liveHandles = options.liveHandles ?? new LiveHandleRegistry();
-  const snapshots = options.snapshots;
-  let closed = false;
-  const isClosed = () => closed || (options.isClosed?.() ?? false);
-  const runGuarded = (label: string, fn: () => Promise<unknown>): void => {
-    fn().catch((error: unknown) => {
-      const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
-      console.error(JSON.stringify({ type: "desk_background_error", label, message }));
-    });
-  };
-
-  const boundRoles = createSessionRoleFactory({
-    clock: options.clock,
-    defer: options.defer,
+  // The engine binds the roles synchronously, before startup reconciliation or mailbox work.
+  let bound: ReturnType<typeof bindRoles> | undefined;
+  const { stop, ...engine } = createSessionTurnEngine({
+    clock,
+    defer,
     store,
-    events,
-    env: rawEnv,
-    liveHandles,
-    globalMemoryDir,
-    defaultWorkspacesDir,
-    snapshots,
-    workflows: options.workflows,
-    createWorkflowController: options.createWorkflowController,
-    memory: options.memory,
-    schedules: options.schedules,
-    skillSessions,
-    hasAttachment: options.hasAttachment,
-  });
-
-  const engine = createSessionTurnEngine({
-    clock: options.clock,
-    defer: options.defer,
-    store,
-    driver: options.driver,
-    createRoles: boundRoles.createRoles,
+    driver,
+    createRoles(hooks) {
+      bound = bindRoles(hooks);
+      return bound.roles;
+    },
     env: rawEnv,
     events,
     liveHandles,
     traces: options.traces,
-    hasAttachment: options.hasAttachment,
+    hasAttachment,
     admitHuman: (threadId, effectiveBody) =>
       admitHumanMessage(
         {
-          store,
+          ...lifecycleDeps,
           env: rawEnv,
-          liveHandles,
-          emitUpdate,
-          snapshots,
-          skillSessions,
           touchTopicFocusLease: (topicId) =>
             touchTopicFocusLease(store, rawEnv, topicId, options.clock?.nowMs()),
         },
         threadId,
         effectiveBody,
       ),
-    readTraceMemories: () => options.memory?.list({ status: "active" }) ?? [],
+    readTraceMemories: () => memory?.list({ status: "active" }) ?? [],
     onSyncMemoryMirror: (scope, topicId) => {
-      if (!options.memory) return;
-      if (scope === "global") options.memory.syncGlobalMirrors(globalMemoryDir);
+      if (!memory) return;
+      if (scope === "global") memory.syncGlobalMirrors(globalMemoryDir);
       else if (topicId) {
         const topic = store.transaction(() => store.getTopic(topicId), "BEGIN");
-        if (topic) options.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+        if (topic) memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
       }
     },
     isClosed,
     runGuarded,
-    onTurnSettled: boundRoles.settleTurn,
+    onTurnSettled: (threadId, status) => bound?.settleTurn(threadId, status),
   });
 
-  const deskOps = boundRoles.getDeskOps();
-  const checkpointOps = boundRoles.getCheckpointOps();
-  const workflowRunner = boundRoles.getWorkflowRunner();
-  const lifecycleDeps = { store, liveHandles, skillSessions, snapshots, emitUpdate };
+  if (!bound) throw new Error("Session roles have not been bound to engine");
+  const { deskOps, checkpointOps, workflowRunner } = bound;
   const taskWatchdog = new TaskWatchdog(
     { store, liveHandles, emitUpdate, isClosed, drainMailbox: engine.drainMailbox },
     {
       pollIntervalMs: parsePositiveIntEnv(rawEnv.DESK_WATCHDOG_POLL_MS) ?? DEFAULT_POLL_MS,
       stallThresholdMs: parsePositiveIntEnv(rawEnv.DESK_TASK_STALL_MS) ?? DEFAULT_STALL_MS,
     },
-    options.clock,
+    clock,
   );
 
   reconcileOrphansOnStartupOp({ store, workflowRunner, snapshots });
@@ -2327,39 +1960,22 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     events,
     isClosed,
     runGuarded,
-    drainMailbox: engine.drainMailbox,
-    spawnDelegatedTurn: engine.spawnDelegatedTurn,
-    executeTurn: engine.executeTurn,
-    sendMessage: engine.sendMessage,
-    getDeskSnapshot: deskOps.getDeskSnapshot,
-    getSessionSnapshot: deskOps.getSessionSnapshot,
-    getStageLoopView: deskOps.getStageLoopView,
-    listCheckpoints: checkpointOps.listCheckpoints,
-    explainFile: checkpointOps.explainFile,
-    getSnapshotFileDiff: (input) => getSnapshotFileDiffOp({ store, snapshots }, input),
-    rewindCheckpoint: checkpointOps.rewindCheckpoint,
-    forkCheckpoint: checkpointOps.forkCheckpoint,
-    promoteFork: checkpointOps.promoteFork,
-    discardFork: checkpointOps.discardFork,
-    collectSessionContext: deskOps.collectSessionContext,
-    createTopic: deskOps.createTopic,
-    updateTopic: deskOps.updateTopic,
-    updateTaskMeta: deskOps.updateTaskMeta,
-    createCoworkerSession: deskOps.createCoworkerSession,
-    resolveAttentionItem: deskOps.resolveAttentionItem,
-    stopWorker: (input) =>
+    workflowRunner,
+    ...engine,
+    ...deskOps,
+    ...checkpointOps,
+    getSnapshotFileDiff: getSnapshotFileDiffOp.bind(null, { store, snapshots }),
+    stopWorker: ({ workerId, allowPreemptHuman }) =>
       stopWorkerOp(
         lifecycleDeps,
-        input.workerId,
-        input.allowPreemptHuman !== undefined
-          ? { allowPreemptHuman: input.allowPreemptHuman }
-          : undefined,
+        workerId,
+        allowPreemptHuman === undefined ? undefined : { allowPreemptHuman },
       ),
     dismissCoworker: (input) => dismissCoworkerOp(lifecycleDeps, input.workerId),
     resetSessionContext({ threadId }) {
       if (threadId === "secretary") store.ensureSecretarySession();
       if (!store.getThreadKind(threadId)) return { status: 404, code: "thread_not_found" };
-      const reset = options.driver.resetSessionContext;
+      const reset = driver.resetSessionContext;
       if (!reset) return { status: 409, code: "handoff_not_supported" };
       return store.transaction(() => {
         if (store.getActiveRunId(threadId)) {
@@ -2380,7 +1996,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
       const data = store.rewind.commit(plan);
       if (!data) return { status: 409, code: "rewind_conflict" };
       store.afterCommit(() => {
-        options.driver.discardPending?.(threadId);
+        driver.discardPending?.(threadId);
         abortLiveHandleFromLifecycle(liveHandles, threadId, new Error("session_rewound"));
         emitUpdate("session_handoff", { threadId });
       });
@@ -2389,21 +2005,17 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     async handoffSession({ threadId, reason }) {
       const data = deskOps.collectSessionContext({ threadId, includePeers: false })?.current;
       if (!data) return { status: 404, code: "thread_not_found" };
-      if (data.hasActiveRun || !options.driver.handoff)
+      if (data.hasActiveRun || !driver.handoff)
         return { status: 409, code: "handoff_not_supported" };
-      const handoff = await options.driver.handoff(
-        data,
-        store.mailbox.getThreadEpoch(threadId),
-        reason,
-      );
+      const handoff = await driver.handoff(data, store.mailbox.getThreadEpoch(threadId), reason);
       return { status: 200, data: handoff };
     },
     shutdown: () => {
       closed = true;
-      options.driver.close?.();
+      driver.close?.();
       taskWatchdog.stop();
       workflowRunner.close();
-      engine.stop();
+      stop();
     },
   };
 }

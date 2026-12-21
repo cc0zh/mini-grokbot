@@ -11,7 +11,6 @@ import { classifyLlmError } from "../infra/llm-stream-retry.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import {
-  type ApprovalDispatchPayload,
   type AttentionPayloadMap,
   type NeedDecisionPayload,
   type OpaqueRoleKind,
@@ -491,14 +490,6 @@ type AttentionMutationEvent =
       payload: ReceiptAttentionPayload;
     }
   | {
-      kind: "dispatch_requires_approval";
-      payload: ApprovalDispatchPayload;
-    }
-  | {
-      kind: "worker_escalation";
-      payload: NeedDecisionPayload;
-    }
-  | {
       kind: "rewind";
       dismissReview: boolean;
     };
@@ -541,16 +532,6 @@ function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutat
   switch (event.kind) {
     case "worker_receipt":
       return decideWorkerReceiptAttention(event);
-    case "dispatch_requires_approval":
-      return {
-        dismissTypes: [],
-        create: { type: "APPROVAL_DISPATCH", payload: event.payload },
-      };
-    case "worker_escalation":
-      return {
-        dismissTypes: [],
-        create: { type: "NEED_DECISION", payload: event.payload },
-      };
     case "rewind":
       return {
         dismissTypes: event.dismissReview ? ["READY_FOR_REVIEW"] : [],

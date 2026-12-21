@@ -8,7 +8,11 @@ import type {
   CapabilityPackId,
   SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
-import type { approvalDispatchPayloadSchema } from "../../shared/attention-protocol.js";
+import type {
+  approvalDispatchPayloadSchema,
+  ReplyWorkerAskInput,
+  WorkerAskInput,
+} from "../../shared/attention-protocol.js";
 import type { ScheduleKind } from "../../shared/schedule-protocol.js";
 import type {
   ConversationRead,
@@ -52,23 +56,6 @@ export interface InspectReceiptInput {
   readonly limitLines?: number;
   readonly tailLines?: number;
   readonly grep?: string;
-}
-
-export interface WorkerAskInput {
-  readonly question: string;
-  readonly options?: readonly string[];
-  readonly recommendedIndex?: number;
-  readonly receiptIds?: readonly string[];
-  readonly mustAskHuman?: boolean;
-}
-
-export interface ReplyWorkerAskInput {
-  readonly workerSessionId: string;
-  readonly askId?: string;
-  readonly action: "answer" | "escalate_to_human";
-  readonly answer?: string;
-  readonly escalationNote?: string;
-  readonly recommendedIndex?: number;
 }
 
 type SubagentMode = "scout" | "subworker";

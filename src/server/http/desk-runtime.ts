@@ -1,17 +1,11 @@
 import type { DeskEventBus } from "../infra/desk-events.js";
-import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { ScheduleProbeFn } from "../schedule/schedule-probes.js";
 import { createScheduleRunner, type ScheduleStore } from "../schedule/schedule-runner.js";
-import { sessionEnvironment } from "../session/session-policies.js";
 import { createSessionRuntime } from "../session/session-runtime.js";
-import { createWorkflowRunner } from "../workflow/workflow-runner.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 
-type DeskRuntimeOptions = Omit<
-  Parameters<typeof createSessionRuntime>[0],
-  "createWorkflowController" | "workflows" | "schedules" | "env" | "liveHandles" | "events"
-> & {
+type DeskRuntimeOptions = Parameters<typeof createSessionRuntime>[0] & {
   readonly env: NodeJS.ProcessEnv;
   readonly events: DeskEventBus;
   readonly workflows: WorkflowStore;
@@ -22,30 +16,12 @@ type DeskRuntimeOptions = Omit<
 
 /** Bind the workflow and schedule runners to the same turn engine and lifecycle. */
 export function createDeskRuntime(options: DeskRuntimeOptions) {
-  const { workflows, schedules, externalProbe, signal, ...session } = options;
-  const { store, memory, snapshots, env, skillSessions, events } = session;
-  const liveHandles = new LiveHandleRegistry();
-  const { emitUpdate } = events;
-  let workflowRunner!: ReturnType<typeof createWorkflowRunner>;
-  const desk = createSessionRuntime({
-    ...session,
-    workflows,
-    schedules,
-    liveHandles,
-    createWorkflowController(hooks) {
-      workflowRunner = createWorkflowRunner({
-        store,
-        workflows,
-        snapshots,
-        liveHandles,
-        emitUpdate,
-        env: sessionEnvironment(env),
-        skillSessions,
-        ...hooks,
-      });
-      return workflowRunner;
-    },
-  });
+  const { store, schedules, memory, env, externalProbe, signal } = options;
+  const desk = createSessionRuntime(options);
+  const {
+    workflowRunner,
+    events: { emitUpdate },
+  } = desk;
   const scheduleRunner = createScheduleRunner(
     {
       store,

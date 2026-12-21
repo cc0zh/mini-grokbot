@@ -31,6 +31,7 @@ import type {
   MemoryCompactionDistillResult,
 } from "../memory/memory-compaction.js";
 import type { TypedToolHandlerMap, WorkerPolicy } from "../tools/tool-core.js";
+import type { AskRequest } from "./session-decisions.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
@@ -269,15 +270,7 @@ export interface EmpiricalTurnEvidence {
   readonly verificationNotes: readonly string[];
   readonly scriptRuns?: readonly ObservedScriptRun[];
   readonly currentTreeSha256?: string | null;
-  readonly askRequest: {
-    readonly question: string;
-    readonly options: readonly string[];
-    readonly receiptIds: readonly string[];
-    readonly mustAskHuman: boolean;
-    readonly recommendedIndex?: number | null;
-    readonly askId?: string;
-    readonly route?: "secretary_relay" | "human_attention";
-  } | null;
+  readonly askRequest: AskRequest | null;
 }
 
 type DispatchWorkerFailureCode =

@@ -5,11 +5,8 @@ import {
   type CapabilityPackId,
 } from "../../shared/agent-primitives.js";
 import type {
-  AttentionItem,
-  DeskResolveAttentionDecision,
-} from "../../shared/attention-protocol.js";
-import type {
   CreateTopicBody,
+  DeskActionOf,
   DeskCreateSessionBody,
   DeskResolveAttentionResponse,
   DeskSessionSnapshot,
@@ -27,7 +24,6 @@ import type {
 import type {
   DeskWorkerSummary,
   MessageSenderKind,
-  RunOwnerKind,
   SecretarySession,
   TaskLifecycleMode,
   TaskMeta,
@@ -49,8 +45,14 @@ import {
 } from "../workspace/checkpoints.js";
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
+import {
+  type DecisionHooks,
+  requestDispatchApproval,
+  resolveResumePlan,
+  resumeDecisionWorker,
+  settleHumanAttentionAskRelayInTx,
+} from "./session-decisions.js";
 import { AttentionPolicy, DispatchPolicy } from "./session-policies.js";
-import { projectLiveAskRelayState, transitionAskRelay } from "./session-settlement.js";
 import type { SkillAssignmentTracker } from "./session-skills.js";
 import {
   isMessageExcludedByRewind,
@@ -82,62 +84,12 @@ type WorkflowSummaryReader = {
   listSummariesByTopic(topicId: string, limit?: number): readonly WorkflowRunSummary[];
 };
 
-type AttentionResolutionDeps = {
+type AttentionResolutionDeps = DecisionHooks & {
   readonly store: SessionStore;
-  readonly emitUpdate: DeskEventBus["emitUpdate"];
   readonly skillSessions?: SkillAssignmentTracker | undefined;
   isClosed?(): boolean;
   drainMailbox?(targetThreadId?: string): void;
-  runGuarded(label: string, fn: () => Promise<unknown>): void;
-  spawnDelegatedTurn(
-    workerSessionId: string,
-    task: string,
-    ownerKind?: RunOwnerKind,
-  ): Promise<void>;
 };
-
-function canResumeHumanDecisionInTx(
-  store: SessionStore,
-  workerId: string,
-  attentionId: string,
-): boolean {
-  const worker = store.getWorkerSession(workerId);
-  if (!worker || worker.dismissedAt) return false;
-  const relays = store.mailbox.listWorkerAskRelays(workerId, false);
-  const target = relays.find((relay) => relay.attentionItemId === attentionId);
-  if (!target) {
-    return !relays.some((r) => r.status === "pending_secretary" || r.status === "escalated_human");
-  }
-  if (target.topicId !== worker.topicId) return false;
-  const kernelState = projectLiveAskRelayState({
-    workerId: worker.id,
-    workerState: worker.workerState,
-    currentEpoch: store.mailbox.getThreadEpoch(worker.id),
-    openAttentionItems: store.listAttentionItems({ status: "open", topicId: worker.topicId }),
-    targetRelay: target,
-  });
-  return transitionAskRelay(kernelState, {
-    type: "human_resolve",
-    askId: target.id,
-    decision: "approve",
-  }).accepted;
-}
-
-function settleHumanAttentionAskRelayInTx(
-  store: SessionStore,
-  item: AttentionItem,
-  decision: DeskResolveAttentionDecision,
-  resolvedAnswer?: string,
-): number {
-  if (item.type !== "NEED_DECISION") return 0;
-  const answered = decision === "resolve";
-  return store.mailbox.settleWorkerAskRelayByAttentionItem({
-    attentionItemId: item.id,
-    workerSessionId: item.workerSessionId,
-    status: answered ? "answered" : "canceled",
-    ...(answered && resolvedAnswer ? { answer: resolvedAnswer } : {}),
-  });
-}
 
 type TopicWorkflowRunView =
   | WorkflowRunSummary
@@ -294,102 +246,6 @@ function mapDispatchFailure(
   return { status: 409, code: "attention_not_open" };
 }
 
-function extractApprovalTaskText(payload: ApprovalDispatchPayload, note?: string): string {
-  const candidates = [payload.prompt, payload.taskPrompt, payload.task];
-  const baseTask =
-    candidates.find((v): v is string => typeof v === "string" && v.trim().length > 0) ??
-    "执行已确认的主题任务";
-  const trimmedNote = note?.trim();
-  return trimmedNote ? `${baseTask}\n\n【审批补充要求】${trimmedNote}` : baseTask;
-}
-
-function buildApprovalDispatchExtra(
-  payload: ApprovalDispatchPayload,
-): Partial<Parameters<typeof dispatchWorker>[1]> {
-  return {
-    ...(payload.brief ? { brief: payload.brief } : {}),
-    lifecycleMode: payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral",
-    ...(payload.stage ? { stage: payload.stage } : {}),
-    ...(payload.originSessionId ? { originSessionId: payload.originSessionId } : {}),
-    ...(payload.originMessageId ? { originMessageId: payload.originMessageId } : {}),
-    ...(payload.originText ? { originText: payload.originText } : {}),
-    ...(payload.skills && payload.skills.length > 0 ? { skills: payload.skills } : {}),
-  };
-}
-
-function resolveResumePlan(
-  ctx: AttentionResolutionDeps,
-  item: AttentionItem,
-  decision: DeskResolveAttentionDecision,
-  note?: string,
-):
-  | {
-      kind: "resume";
-      task: string;
-      workerSessionId?: string;
-      resolveStatus?: "resolved" | "dismissed";
-      resetRetry?: boolean;
-      beforeResolve?: () => void;
-      dispatchExtra?: Partial<Parameters<typeof dispatchWorker>[1]>;
-    }
-  | { kind: "error"; result: ResolveAttentionResult }
-  | { kind: "close" } {
-  if (item.type === "NEED_DECISION" && decision === "resolve" && item.workerSessionId) {
-    if (!canResumeHumanDecisionInTx(ctx.store, item.workerSessionId, item.id)) {
-      return { kind: "error", result: { status: 409, code: "attention_not_open" } };
-    }
-    const fallback =
-      Array.isArray(item.payload.options) && typeof item.payload.options[0] === "string"
-        ? item.payload.options[0]
-        : "请按推荐方案继续推进并完成主题任务。";
-    return {
-      kind: "resume",
-      task: `【用户拍板决定】${note?.trim() || fallback}`,
-      workerSessionId: item.workerSessionId,
-      resetRetry: true,
-    };
-  }
-  if (item.type === "STALLED_OR_ERROR" && decision === "approve") {
-    const originalTask =
-      typeof item.payload.originalTask === "string" && item.payload.originalTask.trim()
-        ? item.payload.originalTask.trim()
-        : "请继续完成此前中断的主题任务。";
-    return {
-      kind: "resume",
-      task: originalTask,
-      ...(item.workerSessionId ? { workerSessionId: item.workerSessionId } : {}),
-      resetRetry: true,
-    };
-  }
-  if (item.type === "APPROVAL_DISPATCH" && decision === "approve") {
-    return {
-      kind: "resume",
-      task: extractApprovalTaskText(item.payload, note),
-      ...(item.workerSessionId ? { workerSessionId: item.workerSessionId } : {}),
-      dispatchExtra: buildApprovalDispatchExtra(item.payload),
-    };
-  }
-  if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {
-    const rejectNote = note?.trim() || "验收未通过，请结合反馈修正并重新验证。";
-    const topic = ctx.store.getTopic(item.topicId);
-    if (!topic) return { kind: "error", result: { status: 404, code: "topic_not_found" } };
-    const workerId = item.workerSessionId;
-    return {
-      kind: "resume",
-      task: `【用户打回重做】${rejectNote}`,
-      workerSessionId: workerId,
-      resolveStatus: "dismissed",
-      resetRetry: true,
-      beforeResolve: () =>
-        ctx.store.tasks.update([], workerId, {
-          bounce: true,
-          note: `打回重做：${rejectNote}`,
-        }),
-    };
-  }
-  return { kind: "close" };
-}
-
 function enqueueCanceledDispatchNotice(
   ctx: AttentionResolutionDeps,
   data: DeskResolveAttentionResponse,
@@ -418,116 +274,78 @@ function enqueueCanceledDispatchNotice(
   });
 }
 
-function assignApprovedDispatchSkills(
-  ctx: AttentionResolutionDeps,
-  item: AttentionItem,
-  workerSessionId: string,
-): void {
-  if (item.type === "APPROVAL_DISPATCH" && item.payload.skills && item.payload.skills.length > 0) {
-    ctx.skillSessions?.assignSkills(workerSessionId, item.payload.skills);
-  }
-}
-
-function buildDispatchedLaunchTarget(
-  dispatch: Extract<DispatchWorkerResult, { accepted: true }>,
-  fallbackTask: string,
-  topicId: string,
-): { workerSessionId: string; task: string; topicId: string } {
-  return {
-    workerSessionId: dispatch.workerSessionId,
-    task: dispatch.dispatchedPrompt ?? fallbackTask,
-    topicId,
-  };
-}
-
 function resolveAttentionItemOp(
   ctx: AttentionResolutionDeps,
-  attentionId: string,
-  decision: DeskResolveAttentionDecision,
-  note?: string,
+  { attentionId, decision, note: rawNote }: Omit<DeskActionOf<"resolve_attention">, "action">,
 ): ResolveAttentionResult {
-  let launchTarget: { workerSessionId: string; task: string; topicId: string } | undefined;
-
-  const result = ctx.store.transaction<ResolveAttentionResult>(() => {
-    const item = ctx.store.getAttentionItem(attentionId);
+  const { store } = ctx;
+  const note = rawNote?.trim();
+  return store.transaction<ResolveAttentionResult>(() => {
+    const item = store.getAttentionItem(attentionId);
     if (!item) return { status: 404, code: "attention_not_found" };
     if (item.status !== "open") return { status: 409, code: "attention_not_open" };
-
-    const plan = resolveResumePlan(ctx, item, decision, note);
+    const plan = resolveResumePlan(store, item, decision, note);
     if (plan.kind === "error") return plan.result;
+    let workerId = item.workerSessionId;
+    let launch: { workerSessionId: string; task: string } | undefined;
     if (plan.kind === "resume") {
-      const dispatch = dispatchWorker(ctx.store, {
+      const dispatch = dispatchWorker(store, {
         topicId: item.topicId,
         task: plan.task,
         prompt: plan.task,
-        ...(plan.workerSessionId ? { workerSessionId: plan.workerSessionId } : {}),
+        ...(workerId ? { workerSessionId: workerId } : {}),
         requestedBy: "secretary",
         approvalConfirmed: true,
         ...plan.dispatchExtra,
       });
       if (!dispatch.accepted) return mapDispatchFailure(dispatch.code);
-      plan.beforeResolve?.();
-      settleHumanAttentionAskRelayInTx(
-        ctx.store,
-        item,
-        decision,
-        note?.trim() || plan.task.replace(/^【用户拍板决定】/, ""),
-      );
-      const resolved = ctx.store.resolveAttentionItem(
-        attentionId,
-        plan.resolveStatus ?? "resolved",
-      );
-      if (!resolved) return { status: 404, code: "attention_not_found" };
-      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      if (plan.resetRetry) ctx.store.mailbox.setAutoRetryCount(dispatch.workerSessionId, 0);
-      ctx.store.afterCommit(() =>
-        assignApprovedDispatchSkills(ctx, item, dispatch.workerSessionId),
-      );
-      launchTarget = buildDispatchedLaunchTarget(dispatch, plan.task, item.topicId);
-      return { status: 200, data: { attentionItem: resolved, workerSession: worker } };
+      if (workerId && plan.bounceNote)
+        store.tasks.update([], workerId, { bounce: true, note: plan.bounceNote });
+      workerId = dispatch.workerSessionId;
+      launch = { workerSessionId: workerId, task: dispatch.dispatchedPrompt ?? plan.task };
+    } else if (
+      item.type === "READY_FOR_REVIEW" &&
+      decision === "resolve" &&
+      workerId &&
+      store.getTopic(item.topicId)
+    ) {
+      store.tasks.update([], workerId, {
+        markDone: true,
+        note: note ? `验收通过：${note}` : "用户已验收通过",
+      });
     }
-
-    if (item.type === "READY_FOR_REVIEW" && decision === "resolve" && item.workerSessionId) {
-      const topic = ctx.store.getTopic(item.topicId);
-      if (topic) {
-        ctx.store.tasks.update([], item.workerSessionId, {
-          markDone: true,
-          note: note?.trim() ? `验收通过：${note.trim()}` : "用户已验收通过",
-        });
-      }
-    }
-    const nextStatus =
+    settleHumanAttentionAskRelayInTx(
+      store,
+      item,
+      decision,
+      plan.kind === "resume" ? plan.answer : note,
+    );
+    const status =
       decision === "cancel" || decision === "dismiss" || decision === "reject"
         ? "dismissed"
         : "resolved";
-    settleHumanAttentionAskRelayInTx(ctx.store, item, decision, note?.trim());
-    const updated = ctx.store.resolveAttentionItem(attentionId, nextStatus);
-    if (!updated) return { status: 404, code: "attention_not_found" };
-    const worker = updated.workerSessionId
-      ? ctx.store.getWorkerSession(updated.workerSessionId)
-      : null;
-    return { status: 200, data: { attentionItem: updated, workerSession: worker } };
-  });
-
-  if (result.status === 200) {
-    ctx.store.afterCommit(() => {
-      enqueueCanceledDispatchNotice(ctx, result.data);
-      ctx.emitUpdate("attention_updated", {
-        topicId: result.data.attentionItem.topicId,
-        workerSessionId: result.data.workerSession?.id ?? null,
-        attentionItemId: result.data.attentionItem.id,
-      });
-      if (launchTarget) {
-        const target = launchTarget;
-        setImmediate(() =>
-          ctx.runGuarded("worker_background_resume", () =>
-            ctx.spawnDelegatedTurn(target.workerSessionId, target.task, "secretary"),
-          ),
-        );
+    const attentionItem = store.resolveAttentionItem(attentionId, status);
+    if (!attentionItem) return { status: 404, code: "attention_not_found" };
+    const data = {
+      attentionItem,
+      workerSession: workerId ? store.getWorkerSession(workerId) : null,
+    };
+    if (launch && item.type !== "APPROVAL_DISPATCH")
+      store.mailbox.setAutoRetryCount(launch.workerSessionId, 0);
+    store.afterCommit(() => {
+      if (launch && item.type === "APPROVAL_DISPATCH" && item.payload.skills?.length) {
+        ctx.skillSessions?.assignSkills(launch.workerSessionId, item.payload.skills);
       }
+      enqueueCanceledDispatchNotice(ctx, data);
+      ctx.emitUpdate("attention_updated", {
+        topicId: attentionItem.topicId,
+        workerSessionId: data.workerSession?.id ?? null,
+        attentionItemId: attentionItem.id,
+      });
+      if (launch) resumeDecisionWorker(ctx, launch.workerSessionId, launch.task, "human");
     });
-  }
-  return result;
+    return { status: 200, data };
+  });
 }
 
 function hasWorkflowRunIdInPayloadJson(rawJson: SQLOutputValue | undefined): boolean {
@@ -1720,46 +1538,6 @@ function clampOptionalBrief(raw: string | undefined): string | undefined {
   return trimmed ? [...trimmed].slice(0, 30).join("") : undefined;
 }
 
-function createApprovalDispatchItem(
-  store: SessionStore,
-  params: {
-    topicId: string;
-    targetWorkerId: string | null;
-    parentId: string;
-    effectivePrompt: string;
-    effectiveBrief: string | undefined;
-    requestedBy: "secretary" | "schedule";
-    lifecycleMode?: TaskLifecycleMode | undefined;
-    stage?: string | undefined;
-    originMessageId?: string | undefined;
-    originText?: string | undefined;
-    extraPayload?: Partial<ApprovalDispatchPayload> | undefined;
-  },
-): DispatchWorkerResult {
-  const item = store.createAttentionItem({
-    type: "APPROVAL_DISPATCH",
-    topicId: params.topicId,
-    workerSessionId: params.targetWorkerId,
-    payload: {
-      requestedBy: params.requestedBy,
-      task: params.effectivePrompt,
-      prompt: params.effectivePrompt,
-      ...(params.effectiveBrief ? { brief: params.effectiveBrief } : {}),
-      ...(params.lifecycleMode ? { lifecycleMode: params.lifecycleMode } : {}),
-      ...(params.stage ? { stage: params.stage } : {}),
-      originSessionId: params.parentId,
-      ...(params.originMessageId ? { originMessageId: params.originMessageId } : {}),
-      ...(params.originText ? { originText: params.originText } : {}),
-      ...params.extraPayload,
-    },
-  });
-  return {
-    accepted: false,
-    code: "approval_required",
-    attentionItemId: item.id,
-  };
-}
-
 export function dispatchWorker(
   store: SessionStore,
   input: {
@@ -1841,23 +1619,14 @@ export function dispatchWorker(
       return { accepted: false, code: "worker_human_busy" };
     }
     if (policyDecision === "require_approval") {
-      const mergedExtraPayload =
-        input.skills && input.skills.length > 0
-          ? { skills: [...input.skills], ...input.extraPayload }
-          : input.extraPayload;
-      return createApprovalDispatchItem(store, {
-        topicId: topic.id,
-        targetWorkerId: targetWorker?.id ?? null,
+      return requestDispatchApproval(
+        store,
+        input,
+        targetWorker?.id ?? null,
         parentId,
         effectivePrompt,
         effectiveBrief,
-        requestedBy: input.requestedBy,
-        lifecycleMode: input.lifecycleMode,
-        stage: input.stage,
-        originMessageId: input.originMessageId,
-        originText: input.originText,
-        extraPayload: mergedExtraPayload,
-      });
+      );
     }
 
     return activateDispatchedWorker({
@@ -1883,26 +1652,17 @@ export function dispatchWorker(
   });
 }
 
-export function createDeskOperations(deps: {
-  readonly store: SessionStore;
-  readonly events: DeskEventBus;
-  readonly emitUpdate: DeskEventBus["emitUpdate"];
-  readonly env: SessionEnvironment;
-  readonly defaultWorkspacesDir: string | null;
-  readonly memory?: MemoryStore | undefined;
-  readonly workflows?: (WorkflowSummaryReader & WorkflowRunLookup) | undefined;
-  readonly schedules?: { list(): DeskSnapshot["schedules"] } | undefined;
-  readonly snapshots?: SnapshotStore | undefined;
-  readonly skillSessions?: SkillAssignmentTracker | undefined;
-  isClosed?(): boolean;
-  drainMailbox?(targetThreadId?: string): void;
-  runGuarded(label: string, fn: () => Promise<unknown>): void;
-  spawnDelegatedTurn(
-    workerSessionId: string,
-    task: string,
-    ownerKind?: RunOwnerKind,
-  ): Promise<void>;
-}) {
+export function createDeskOperations(
+  deps: AttentionResolutionDeps & {
+    readonly events: DeskEventBus;
+    readonly env: SessionEnvironment;
+    readonly defaultWorkspacesDir: string | null;
+    readonly memory?: MemoryStore | undefined;
+    readonly workflows?: (WorkflowSummaryReader & WorkflowRunLookup) | undefined;
+    readonly schedules?: { list(): DeskSnapshot["schedules"] } | undefined;
+    readonly snapshots?: SnapshotStore | undefined;
+  },
+) {
   const {
     store,
     events,
@@ -1920,16 +1680,6 @@ export function createDeskOperations(deps: {
   const taskMetaCtx = { store, emitUpdate };
   const deskSnapCtx = { store, workflows, schedules, events, env };
   const sessionSnapCtx = { store, events, skillSessions };
-  const attentionCtx: AttentionResolutionDeps = {
-    store,
-    emitUpdate,
-    skillSessions,
-    ...(deps.isClosed ? { isClosed: deps.isClosed } : {}),
-    ...(deps.drainMailbox ? { drainMailbox: deps.drainMailbox } : {}),
-    runGuarded: deps.runGuarded,
-    spawnDelegatedTurn: deps.spawnDelegatedTurn,
-  };
-
   return Object.freeze({
     createTopic: (input: CreateTopicBody) => createTopicOp(topicCtx, input),
     updateTopic: (input: { readonly topicId: string; readonly patch: UpdateTopicBody }) =>
@@ -1938,11 +1688,8 @@ export function createDeskOperations(deps: {
       updateTaskMetaOp(taskMetaCtx, input.taskId, input.patch),
     createCoworkerSession: (input: DeskCreateSessionBody) =>
       createCoworkerSessionOp(taskMetaCtx, input),
-    resolveAttentionItem: (input: {
-      readonly attentionId: string;
-      readonly decision: DeskResolveAttentionDecision;
-      readonly note?: string | undefined;
-    }) => resolveAttentionItemOp(attentionCtx, input.attentionId, input.decision, input.note),
+    resolveAttentionItem: (input: Omit<DeskActionOf<"resolve_attention">, "action">) =>
+      resolveAttentionItemOp(deps, input),
     getDeskSnapshot: () => getDeskSnapshotOp(deskSnapCtx),
     getSessionSnapshot: (threadId: string) => getSessionSnapshotOp(sessionSnapCtx, threadId),
     getStageLoopView: (topicId: string) => getStageLoopViewOp(stageCtx, topicId),

@@ -804,6 +804,60 @@ it.concurrent("maps a direct human ask's recommended_index to the suggested opti
   ]);
 });
 
+it.concurrent.each(["direct", "relay", "approval"])(
+  "refreshes and accepts exactly one resolution for %s",
+  async (route) => {
+    let workerId = "";
+    const launches: string[] = [];
+    const fx = await relayProject(({ secretary, messages, results }) => {
+      const user = extractLastUserDecoded(messages);
+      if (results.length) return sseText("已提交。");
+      if (secretary) {
+        if (user.includes("worker_ask")) return escalate(workerId);
+        if (user.includes("派发审批"))
+          return sseToolCall("dispatch_worker", {
+            topicId: fx.topicId,
+            workerSessionId: workerId,
+            prompt: "核对依赖",
+            requiresApproval: true,
+          });
+        return sseText("收到。");
+      }
+      if (user.includes("请选择方案")) return askRecommendation(1, route === "direct");
+      launches.push(user);
+      return sseText("已执行。");
+    });
+    workerId = await fx.coworker();
+    const approval = route === "approval";
+    if (approval) await fx.send("secretary", "派发审批");
+    else await fx.send(workerId, "请选择方案");
+    await fx.wait(() => fx.cards().length > 0 && !fx.store.getActiveRunId("secretary"));
+    const [card] = fx.cards();
+    if (!card) throw new Error("Missing open decision");
+    expect((await fx.session(workerId)).attentionItems).toContainEqual(card);
+    const input = {
+      action: "resolve_attention",
+      attentionId: card.id,
+      decision: approval ? "approve" : "resolve",
+      note: "  采用方案二  ",
+    };
+    const replies = await Promise.all([fx.action(input), fx.action(input)]);
+    expect(replies.map((r) => r.status).sort()).toEqual([200, 409]);
+    await fx.wait(() => fx.store.getWorkerSession(workerId)?.workerState === "done");
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toContain(
+      approval ? "【审批补充要求】采用方案二" : "【用户拍板决定】采用方案二",
+    );
+    expect((await fx.session(workerId)).attentionItems.some((item) => item.id === card.id)).toBe(
+      false,
+    );
+    if (!approval)
+      expect(fx.store.mailbox.listWorkerAskRelays(workerId, false)).toMatchObject([
+        { status: "answered", answer: "采用方案二", attentionItemId: card.id },
+      ]);
+  },
+);
+
 async function relayRecommendation(
   reply: (workerId: string, results: ModelTurn["results"]) => Response | undefined,
   ask: (results: ModelTurn["results"]) => Response = (results) =>

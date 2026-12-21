@@ -101,7 +101,7 @@ describe("session policy invariants", () => {
     });
     expect(waiting.escalated).toBe(true);
     expect(waiting.receipt.status).toBe("waiting_user");
-    expect(waiting.decisionOptions).toEqual(["SQLite", "Memory"]);
+    expect(waiting.receipt.needs_user_input).toBe("使用哪种会话存储？（可选：SQLite / Memory）");
 
     const truncated = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
       topicTitle: "认证重构",
