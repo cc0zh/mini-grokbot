@@ -725,7 +725,7 @@ async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoo
   ) => {
     const desc = input.policyView?.get(event.toolName);
     if (!child && !boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
-      const decision = input.gate.evaluate(event.toolName, desc?.risk ?? "write", event.args);
+      const decision = input.gate.authorize(event.toolName, desc?.risk ?? "write", event.args);
       if (!decision.allowed) {
         blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
         recordedBlockedCallIds.add(event.toolCallId);

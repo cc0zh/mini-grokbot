@@ -7,9 +7,11 @@ import { utf8ByteLength } from "../infra/prompt-xml.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "./registry.js";
 import {
   bindWorkerToolsForTopic,
+  createOutputSpill,
   createTopicCapabilityRegistry,
   truncateToolOutputText,
 } from "./tool-core.js";
+import { createToolGate, extractToolGateDenialCode, wrapToolsWithGate } from "./tool-gate.js";
 
 const utf8Encoder = new TextEncoder();
 const byteLen = (s: string): number => utf8Encoder.encode(s).length;
@@ -49,6 +51,76 @@ describe("server/tools/tool-core invariants", () => {
       part.text.match(/\.mgb-tmp\/tool-outputs\/inspect_receipt-[a-f0-9-]+\.log/u)?.[0];
     if (!rel) throw new Error("missing artifact");
     expect(JSON.parse(readFileSync(path.join(root, rel), "utf8"))).toEqual({ output });
+  });
+
+  it("keeps the write-scope guard on output spills and does not reset the script failure breaker", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mgb-output-spill-scope-"));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const registry = createTopicCapabilityRegistry(
+      () => ["project_exec", "project_fs"],
+      ALL_TOOL_POLICY_VIEW,
+    );
+    const gate = createToolGate({
+      runId: "spill-breaker",
+      threadId: "worker",
+      topicId: "t",
+      capabilityRegistry: registry,
+      toolIds: new Set(["run_project_script", "write_project_file"]),
+      maxIdenticalErrorStreak: 3,
+    });
+    const tools = bindWorkerToolsForTopic(ALL_DEFINED_TOOLS, "t", registry, {
+      workspacePath: root,
+      gate,
+      runTappedProjectScript: async () => ({
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "same failure\n".repeat(TOOL_OUTPUT_MAX_BYTES),
+        durationMs: 1,
+        postExecTreeSha256: "a".repeat(64),
+      }),
+    });
+    const script = tools.find((tool) => tool.name === "run_project_script");
+    if (!script) throw new Error("missing run_project_script");
+    const [gated] = wrapToolsWithGate([script], gate, () => "write");
+    if (!gated) throw new Error("missing gated script");
+    const args = { command: "pnpm", args: ["test:changed"] };
+    for (let i = 0; i < 3; i += 1) {
+      const result = await gated.execute(`fail-${i}`, args);
+      expect(result.isError).toBe(true);
+      expect(extractToolGateDenialCode(result)).toBeNull();
+    }
+    expect(extractToolGateDenialCode(await gated.execute("fail-4", args))).toBe(
+      "repeated_identical_error_blocked",
+    );
+    expect(existsSync(path.join(root, ".mgb-tmp"))).toBe(true);
+
+    const scopeOnly = createOutputSpill(root, () => false);
+    expect(scopeOnly("blocked", "nope")).toBeUndefined();
+    expect(existsSync(path.join(root, ".mgb-tmp", "tool-outputs", "blocked"))).toBe(false);
+
+    const scopedRoot = mkdtempSync(path.join(tmpdir(), "mgb-output-spill-write-scope-"));
+    onTestFinished(() => rmSync(scopedRoot, { recursive: true, force: true }));
+    const scopedTools = bindWorkerToolsForTopic(
+      ALL_DEFINED_TOOLS,
+      "t",
+      registry,
+      {
+        workspacePath: scopedRoot,
+        runTappedProjectScript: async () => ({
+          ok: false,
+          exitCode: 1,
+          stdout: "",
+          stderr: "same failure\n".repeat(TOOL_OUTPUT_MAX_BYTES),
+          durationMs: 1,
+        }),
+      },
+      { writeScope: ["src"] },
+    );
+    const scopedScript = scopedTools.find((tool) => tool.name === "run_project_script");
+    if (!scopedScript) throw new Error("missing scoped run_project_script");
+    await scopedScript.execute("scoped-fail", { command: "pnpm", args: ["test:changed"] });
+    expect(existsSync(path.join(scopedRoot, ".mgb-tmp"))).toBe(false);
   });
 
   it("truncates tool output within UTF-8 byte & line budgets without splitting surrogate pairs", () => {

@@ -173,6 +173,7 @@ function checkWorkerAccess(
 
 export interface ToolGate {
   readonly trustLevel: TrustLevel;
+  authorize(toolName: string, risk: ToolRisk, args: unknown): ReturnType<ToolGate["evaluate"]>;
   evaluate(
     toolName: string,
     risk: ToolRisk,
@@ -187,6 +188,14 @@ export interface ToolGate {
         idempotencyKey: string;
       };
   recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void;
+  chargeMutation(toolName: string, risk: ToolRisk, idempotencyKey: string): void;
+  settleToolCall(
+    toolName: string,
+    risk: ToolRisk,
+    idempotencyKey: string,
+    result: GateableToolResult | { error: unknown },
+    aborted?: boolean,
+  ): void;
   recordFailure?(
     toolName: string,
     risk: ToolRisk,
@@ -327,79 +336,113 @@ export function createToolGate(context: ToolGateOptions): ToolGate {
     };
   };
 
-  return {
-    trustLevel,
-    evaluate(toolName: string, risk: ToolRisk, args: unknown) {
-      const digest = createHash("sha256").update(stableJson(args)).digest("hex").slice(0, 16);
-      const idempotencyKey = `${context.runId}:${toolName}:${digest}`;
+  const authorize = (toolName: string, risk: ToolRisk, args: unknown) => {
+    const digest = createHash("sha256").update(stableJson(args)).digest("hex").slice(0, 16);
+    const idempotencyKey = `${context.runId}:${toolName}:${digest}`;
 
-      const meta = policyView?.get(toolName);
-      const denial = checkPolicy(toolName, risk, args, meta);
-      if (denial) return deny(toolName, risk, denial.code, idempotencyKey, denial.detail);
-      if (
-        lastErrorTuple &&
-        lastErrorTuple.idempotencyKey === idempotencyKey &&
-        lastErrorTuple.streak >= maxIdenticalErrorStreak
-      ) {
-        return deny(
-          toolName,
-          risk,
-          "repeated_identical_error_blocked",
-          idempotencyKey,
-          `streak=${lastErrorTuple.streak}, fingerprint=${lastErrorTuple.outcomeFingerprint}`,
-        );
-      }
-      if (
-        meta?.idempotentSessionState !== true &&
-        risk === "control" &&
-        succeededControlKeys.has(idempotencyKey)
-      ) {
-        return deny(toolName, risk, "duplicate_mutation_blocked", idempotencyKey);
-      }
-      if (
-        trustLevel === "delegated" &&
-        countsTowardMutationQuota(meta, risk) &&
-        recordedMutationCount >= maxDelegatedMutations
-      ) {
-        return deny(
-          toolName,
-          risk,
-          "mutation_budget_exceeded",
-          idempotencyKey,
-          `limit=${maxDelegatedMutations}`,
-        );
-      }
+    const meta = policyView?.get(toolName);
+    const denial = checkPolicy(toolName, risk, args, meta);
+    if (denial) return deny(toolName, risk, denial.code, idempotencyKey, denial.detail);
+    if (
+      lastErrorTuple &&
+      lastErrorTuple.idempotencyKey === idempotencyKey &&
+      lastErrorTuple.streak >= maxIdenticalErrorStreak
+    ) {
+      return deny(
+        toolName,
+        risk,
+        "repeated_identical_error_blocked",
+        idempotencyKey,
+        `streak=${lastErrorTuple.streak}, fingerprint=${lastErrorTuple.outcomeFingerprint}`,
+      );
+    }
+    if (
+      meta?.idempotentSessionState !== true &&
+      risk === "control" &&
+      succeededControlKeys.has(idempotencyKey)
+    ) {
+      return deny(toolName, risk, "duplicate_mutation_blocked", idempotencyKey);
+    }
+    if (
+      trustLevel === "delegated" &&
+      countsTowardMutationQuota(meta, risk) &&
+      recordedMutationCount >= maxDelegatedMutations
+    ) {
+      return deny(
+        toolName,
+        risk,
+        "mutation_budget_exceeded",
+        idempotencyKey,
+        `limit=${maxDelegatedMutations}`,
+      );
+    }
 
-      logDecision(toolName, risk, "allow");
-      return { allowed: true, trustLevel, idempotencyKey };
-    },
-    recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+    logDecision(toolName, risk, "allow");
+    return { allowed: true as const, trustLevel, idempotencyKey };
+  };
+
+  const chargeMutation = (toolName: string, risk: ToolRisk, _idempotencyKey: string): void => {
+    const meta = policyView?.get(toolName);
+    if (meta?.idempotentSessionState === true) return;
+    if (countsTowardMutationQuota(meta, risk)) recordedMutationCount += 1;
+  };
+
+  const recordFailure = (
+    _toolName: string,
+    _risk: ToolRisk,
+    idempotencyKey: string,
+    outcomeFingerprint: string,
+  ): void => {
+    if (
+      lastErrorTuple &&
+      lastErrorTuple.idempotencyKey === idempotencyKey &&
+      lastErrorTuple.outcomeFingerprint === outcomeFingerprint
+    ) {
+      lastErrorTuple = {
+        idempotencyKey,
+        outcomeFingerprint,
+        streak: lastErrorTuple.streak + 1,
+      };
+      return;
+    }
+    lastErrorTuple = { idempotencyKey, outcomeFingerprint, streak: 1 };
+  };
+
+  const settleToolCall = (
+    toolName: string,
+    risk: ToolRisk,
+    idempotencyKey: string,
+    result: GateableToolResult | { error: unknown },
+    aborted = false,
+  ): void => {
+    if ("error" in result) {
+      if (!aborted)
+        recordFailure(toolName, risk, idempotencyKey, computeToolErrorFingerprint(result.error));
+      return;
+    }
+    const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
+    if (!result.isError && accepted !== false) {
       lastErrorTuple = null;
       const meta = policyView?.get(toolName);
-      if (meta?.idempotentSessionState === true) return;
-      if (risk === "control") succeededControlKeys.add(idempotencyKey);
-      if (countsTowardMutationQuota(meta, risk)) recordedMutationCount += 1;
-    },
-    recordFailure(
-      _toolName: string,
-      _risk: ToolRisk,
-      idempotencyKey: string,
-      outcomeFingerprint: string,
-    ): void {
-      if (
-        lastErrorTuple &&
-        lastErrorTuple.idempotencyKey === idempotencyKey &&
-        lastErrorTuple.outcomeFingerprint === outcomeFingerprint
-      ) {
-        lastErrorTuple = {
-          idempotencyKey,
-          outcomeFingerprint,
-          streak: lastErrorTuple.streak + 1,
-        };
-        return;
+      if (meta?.idempotentSessionState !== true) {
+        if (risk === "control") succeededControlKeys.add(idempotencyKey);
+        chargeMutation(toolName, risk, idempotencyKey);
       }
-      lastErrorTuple = { idempotencyKey, outcomeFingerprint, streak: 1 };
+    } else {
+      recordFailure(toolName, risk, idempotencyKey, computeToolErrorFingerprint(result));
+    }
+  };
+
+  return {
+    trustLevel,
+    authorize,
+    evaluate: authorize,
+    recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+      settleToolCall(toolName, risk, idempotencyKey, { content: [], details: {}, isError: false });
     },
+    chargeMutation,
+    settleToolCall,
+    recordFailure,
     getRecordedMutationCount: () => recordedMutationCount,
     getConsecutiveErrorStreak: () => lastErrorTuple?.streak ?? 0,
   };
@@ -416,7 +459,7 @@ export function wrapToolsWithGate<TArgs, TPartial, T extends GateableTool<TArgs,
         ...tool,
         async execute(toolCallId, args, signal, onUpdate) {
           const risk = riskOf(tool.name);
-          const decision = gate.evaluate(tool.name, risk, args);
+          const decision = gate.authorize(tool.name, risk, args);
           if (!decision.allowed) {
             const payload = {
               accepted: false,
@@ -434,26 +477,16 @@ export function wrapToolsWithGate<TArgs, TPartial, T extends GateableTool<TArgs,
           try {
             result = await tool.execute(toolCallId, args, signal, onUpdate);
           } catch (error) {
-            if (!signal?.aborted)
-              gate.recordFailure?.(
-                tool.name,
-                risk,
-                decision.idempotencyKey,
-                computeToolErrorFingerprint(error instanceof Error ? error.message : String(error)),
-              );
-            throw error;
-          }
-          const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
-          if (!result.isError && accepted !== false) {
-            gate.recordSuccess(tool.name, risk, decision.idempotencyKey);
-          } else {
-            gate.recordFailure?.(
+            gate.settleToolCall(
               tool.name,
               risk,
               decision.idempotencyKey,
-              computeToolErrorFingerprint(result),
+              { error: error instanceof Error ? error.message : String(error) },
+              signal?.aborted,
             );
+            throw error;
           }
+          gate.settleToolCall(tool.name, risk, decision.idempotencyKey, result);
           return result;
         },
       }) as T,

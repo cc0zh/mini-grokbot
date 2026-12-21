@@ -707,10 +707,10 @@ export function readWorkspaceFileRange(
 
 export function readFilePrefix(absPath: string, limit: number): Buffer {
   if (limit <= 0) return Buffer.alloc(0);
-  const buf = Buffer.allocUnsafe(limit);
+  const buf = Buffer.allocUnsafe(Math.min(statSync(absPath).size, limit));
   const fd = openSync(absPath, "r");
   try {
-    const read = readSync(fd, buf, 0, limit, 0);
+    const read = readSync(fd, buf, 0, buf.length, 0);
     return buf.subarray(0, read);
   } finally {
     closeSync(fd);

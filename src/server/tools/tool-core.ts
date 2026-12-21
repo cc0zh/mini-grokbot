@@ -545,13 +545,13 @@ export function createOutputSpill(
     try {
       const rel = `${TOOL_OUTPUT_SPILL_REL_DIR}/${name}-${randomUUID()}.${extension}`;
       if (canWrite && !canWrite(rel)) return undefined;
-      const admission = gate?.evaluate("write_project_file", "write", { path: rel });
+      const admission = gate?.authorize("write_project_file", "write", { path: rel });
       if (admission && !admission.allowed) return undefined;
       const target = resolveSafeWorkspacePath(root, rel);
       if (!target.ok) return undefined;
       mkdirSync(path.dirname(target.absPath), { recursive: true });
       writeFileSync(target.absPath, text, { encoding: "utf8", flag: "wx" });
-      if (admission) gate?.recordSuccess("write_project_file", "write", admission.idempotencyKey);
+      if (admission) gate?.chargeMutation("write_project_file", "write", admission.idempotencyKey);
       return target.relPath;
     } catch {
       return undefined;
