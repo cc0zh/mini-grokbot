@@ -27,7 +27,7 @@ import {
   isBoundWorkspaceDir,
   scanWorkspaceManifest,
 } from "../workspace/workspace-fs.js";
-import { humanDecision, pendingAskSummary, type SettledAsk } from "./session-decisions.js";
+import { humanDecision, type ParentNoticePayload, pendingAskSummary } from "./session-decisions.js";
 import {
   type AttentionMutationPlan,
   AttentionPolicy,
@@ -39,6 +39,7 @@ import {
 import type { SessionStore } from "./session-store.js";
 import type {
   AgentTurnExecutionResult,
+  AskRequest,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
   ObservedFileMutation,
@@ -1856,7 +1857,7 @@ type TurnCompletionReductionInput = {
     readonly prompt: string;
   }>;
   readonly createdAttentionId: string | null;
-  readonly ask?: SettledAsk | undefined;
+  readonly ask?: AskRequest | undefined;
   readonly retryBudget?: number | undefined;
   readonly inSessionFollowUp?:
     | {
@@ -1873,11 +1874,7 @@ type TurnCompletionReduction = {
   readonly nextWorkerState: WorkerState | null;
   readonly resetAutoRetryCount: boolean;
   readonly attentionPlan: AttentionMutationPlan | null;
-  readonly parentNotice: {
-    readonly targetThreadId: string;
-    readonly dedupKey: string;
-    readonly update: DeskQueuedUpdate;
-  } | null;
+  readonly parentNotice: ParentNoticePayload;
   readonly effects: readonly KernelEffect[];
 };
 
@@ -1896,17 +1893,8 @@ function buildReceiptAttentionPayload(
   input: Pick<TurnCompletionReductionInput, "checkpointId" | "ask" | "originalTask">,
 ): ReceiptAttentionPayload {
   return omitEmptyFields({
-    status: receipt.status,
-    summary: receipt.summary,
+    ...receipt,
     originalTask: input.originalTask,
-    needs_user_input: receipt.needs_user_input,
-    blocker: receipt.blocker,
-    changedFiles: receipt.changedFiles ? [...receipt.changedFiles] : undefined,
-    verification: receipt.verification,
-    verificationStatus: receipt.verificationStatus,
-    treeVerified: receipt.treeVerified,
-    verifiedTreeSha256: receipt.verifiedTreeSha256,
-    unverified: receipt.unverified,
     checkpointId: input.checkpointId ?? undefined,
     options: input.ask?.options.length ? [...input.ask.options] : undefined,
   }) as ReceiptAttentionPayload;

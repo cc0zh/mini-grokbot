@@ -16,7 +16,6 @@ import {
   workerReceiptSchema,
 } from "../../shared/session-protocol.js";
 import type { Checkpoint, CheckpointKind } from "../../shared/workspace-protocol.js";
-import { isReadOnlyAgentType } from "../infra/agent-catalog.js";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { isScriptExecTool } from "../infra/exec-argv.js";
@@ -48,17 +47,16 @@ import {
 } from "../workspace/checkpoints.js";
 import type { SnapshotStore } from "../workspace/snapshots.js";
 import { isBoundWorkspaceDir, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
-import { createDeskOperations, dispatchWorker } from "./desk-operations.js";
+import {
+  createDeskOperations,
+  type DispatchWorkerInput,
+  dispatchWorker,
+} from "./desk-operations.js";
 import {
   createSessionCheckpointOperations,
   settleForkedCoworkerTurnOp,
 } from "./session-checkpoints.js";
-import {
-  handleReplyWorkerAskOp,
-  handleWorkerAskOp,
-  resolveTurnParentNotice,
-  translateAsk,
-} from "./session-decisions.js";
+import { handleReplyWorkerAskOp, handleWorkerAskOp } from "./session-decisions.js";
 import { DispatchPolicy, FailurePolicy, sessionEnvironment } from "./session-policies.js";
 import { formatDeskDispatchEnvelope } from "./session-prompts.js";
 import {
@@ -91,7 +89,6 @@ import type {
   AgentTurnDriver,
   DataTurnRuntimeHooks,
   DispatchedWorkerRecord,
-  EmpiricalTurnEvidence,
   TurnToolBindingTurnMeta,
 } from "./session-types.js";
 import {
@@ -608,27 +605,22 @@ function buildControlDispatchInput(
     args.prompt ?? args.task,
     validAttachments,
   );
-  const effectiveTask = ImagePolicy.composeTextWithAttachments(args.task, validAttachments);
-  const extraPayload =
-    mergedSkills.length > 0
-      ? { ...args.extraPayload, skills: [...mergedSkills] }
-      : args.extraPayload;
-  const resolvedOriginMsgId =
-    args.originMessageId ?? handoff?.originMessageId ?? turn.inputMessageId;
-  const input: Parameters<typeof dispatchWorker>[1] = {
+  const input: DispatchWorkerInput = {
     topicId: args.topicId,
-    ...(args.brief ? { brief: args.brief } : {}),
+    brief: args.brief,
     prompt: effectivePrompt,
-    task: effectiveTask,
-    ...(args.requiresApproval !== undefined ? { requiresApproval: args.requiresApproval } : {}),
-    ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
-    ...(args.agentType ? { agentType: args.agentType } : {}),
-    ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
-    ...(args.stage ? { stage: args.stage } : {}),
+    requiresApproval: args.requiresApproval,
+    workerSessionId: args.workerSessionId,
+    agentType: args.agentType,
+    lifecycleMode: args.lifecycleMode,
+    stage: args.stage || undefined,
     originSessionId: args.originSessionId ?? turn.threadId,
-    ...(resolvedOriginMsgId ? { originMessageId: resolvedOriginMsgId } : {}),
+    originMessageId:
+      (args.originMessageId ?? handoff?.originMessageId ?? turn.inputMessageId) || undefined,
     originText: args.originText ?? handoff?.originText ?? turn.inputText,
-    ...(extraPayload ? { extraPayload } : {}),
+    extraPayload: mergedSkills.length
+      ? { ...args.extraPayload, skills: [...mergedSkills] }
+      : args.extraPayload,
     requestedBy: "secretary",
   };
   return { input, mergedSkills, effectivePrompt };
@@ -993,8 +985,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
             actorTopicId,
             input: args,
           }),
-        reply_worker_ask: (args) =>
-          handleReplyWorkerAskOp(store, hooks, { fence: turnFence, input: args }),
+        reply_worker_ask: (input) => handleReplyWorkerAskOp(store, hooks, turnFence, input),
         list_topics: listTopicsSummary,
         dispatch_workflow: (args) => {
           if (!gate.allowDispatch) {
@@ -1066,7 +1057,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
       },
       skillCatalog: FrozenSkillCatalog | undefined,
       activatedGlobalSkillDirs: Set<string> | undefined,
-      onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
+      internalState: PreparedRoleTurn["internalState"],
     ): { toolHandlers: TypedToolHandlerMap; hooks: DataTurnRuntimeHooks } => {
       const { worker, topic, parentThreadId, executionRootDir, sandboxMode } = target;
       const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
@@ -1226,15 +1217,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
             ...(args.resourcePath !== undefined ? { resourcePath: args.resourcePath } : {}),
             ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
           }),
-        ask: (input) =>
-          handleWorkerAskOp(store, {
-            worker,
-            topic,
-            parentThreadId,
-            fence: workerFence,
-            input,
-            onAskAccepted,
-          }),
+        ask: (input) => handleWorkerAskOp(store, target, workerFence, input, internalState),
         spawn_subagent: (args) =>
           Promise.resolve(
             subagents.spawnSubagent({
@@ -1383,7 +1366,6 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
             },
             prepareFailureEvidence: ({ evidence }) => evidence,
             onBeforeSettleInTx: () => false,
-            resolveParentNoticeInTx: ({ defaultNotice }) => defaultNotice,
             commitArtifactsInTx: (translated) => {
               for (const item of turn.claimedNotices ?? []) {
                 store.mailbox.deleteParentNoticeIfFingerprint(item.id, item.fingerprint);
@@ -1595,9 +1577,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
             },
             dataSkills.skillCatalog,
             dataSkills.activatedGlobalSkillDirs,
-            (ask) => {
-              internalState.askRequest = ask;
-            },
+            internalState,
           );
 
           const preparedTurn: PreparedRoleTurn = {
@@ -1671,48 +1651,6 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
                 okToolCount: Math.max(turnOk, persistedOk),
                 anomalies: stats?.anomalies ?? [],
               });
-            },
-            resolveParentNoticeInTx: ({
-              settledEpoch,
-              attentionItemId,
-              translated,
-              defaultNotice,
-              nowIso,
-            }) => {
-              if (
-                translated.inSessionFollowUp ||
-                loaded.worker.depth >= 2 ||
-                loaded.policy.workflowRunId
-              )
-                return null;
-              const resolved = resolveTurnParentNotice({
-                store,
-                threadId: loaded.worker.id,
-                settledEpoch,
-                attentionItemId,
-                prepared: {
-                  topicId: loaded.topic.id,
-                  topicTitle: loaded.topic.title,
-                  workerName: loaded.worker.name,
-                  parentThreadId: loaded.parentThreadId,
-                },
-                translated,
-                fallback: defaultNotice,
-                nowIso,
-              });
-              if (
-                resolved &&
-                resolved.update.kind === "worker_done" &&
-                isReadOnlyAgentType(loaded.worker.agentType)
-              ) {
-                const report = ScoutHandoff.clampResearchReport(
-                  translated.replyText,
-                  ScoutHandoff.DESK_UPDATE_REPORT_MAX_CHARS,
-                );
-                if (report.length > 0)
-                  return { ...resolved, update: { ...resolved.update, report } };
-              }
-              return resolved;
             },
             onToolActivityHook: (evt) => {
               if (evt.phase === "finished" && isScriptExecTool(evt.toolName)) {
@@ -1857,14 +1795,12 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
             toolExecutions: execResult.toolExecutions,
           });
           turnCompletions.set(prepared, settled.preparedCompletion);
+          const nested = worker.depth >= 2 || Boolean(prepared.internalState.workflowRunId);
           return {
             replyText: synthesized.replyText,
             receipt: settled.finalReceipt,
-            ...translateAsk(effectiveAsk, worker, prepared.internalState.workflowRunId),
-            escalated:
-              worker.depth >= 2 ||
-              Boolean(prepared.internalState.workflowRunId) ||
-              synthesized.escalated,
+            ...(!nested && effectiveAsk?.askId ? { ask: effectiveAsk } : {}),
+            escalated: nested || synthesized.escalated,
             childDispatches: [],
             createdAttentionId: null,
             retryBudget: settled.retryBudget,

@@ -79,7 +79,7 @@ import {
 } from "./conversation-paging.js";
 import type { SegmentMedia } from "./session-compaction.js";
 import { createReceiptStore } from "./session-receipts.js";
-import type { AttentionPayloadMap, InheritedFileReadBaseline } from "./session-types.js";
+import type { AttentionPayloadMap, InheritedFileReadBaseline, WorkerAsk } from "./session-types.js";
 import {
   createWorkingStateProjection,
   migrateWorkingState,
@@ -101,7 +101,20 @@ const WORKER_ASK_RELAY_STATUSES = [
   "canceled",
 ] as const;
 
-type WorkerAskRelayStatus = (typeof WORKER_ASK_RELAY_STATUSES)[number];
+export interface WorkerAskRelay extends WorkerAsk {
+  readonly targetThreadId: string;
+  readonly workerSessionId: string;
+  readonly topicId: string;
+  readonly workerEpoch: number;
+  readonly status: (typeof WORKER_ASK_RELAY_STATUSES)[number];
+  readonly answer?: string;
+  readonly attentionItemId?: string;
+}
+
+export interface StoredWorkerAskRelay extends WorkerAskRelay {
+  readonly id: number;
+  readonly createdAt: string;
+}
 
 type AttentionCreateInput = {
   [K in AttentionItemType]: {
@@ -1368,20 +1381,7 @@ export function createSessionStore(
       return out;
     },
 
-    upsertWorkerAskRelay(input: {
-      targetThreadId: string;
-      askId: string;
-      workerSessionId: string;
-      topicId: string;
-      question: string;
-      options: readonly string[];
-      receiptIds: readonly string[];
-      recommendedIndex?: number | null;
-      workerEpoch: number;
-      status: WorkerAskRelayStatus;
-      answer?: string;
-      attentionItemId?: string;
-    }): void {
+    upsertWorkerAskRelay(input: WorkerAskRelay): void {
       const ts = nowIso();
       stmt(
         db,
@@ -1410,7 +1410,7 @@ export function createSessionStore(
         encodeText(input.question),
         JSON.stringify(input.options),
         JSON.stringify(input.receiptIds),
-        input.recommendedIndex ?? null,
+        input.recommendedIndex,
         encodeText(input.answer ?? ""),
         input.attentionItemId ?? null,
         ts,
@@ -1449,62 +1449,16 @@ export function createSessionStore(
       return Number(byItem.changes);
     },
 
-    listWorkerAskRelays(
-      workerSessionId?: string,
-      onlyOpen = true,
-    ): {
-      readonly id: number;
-      readonly targetThreadId: string;
-      readonly askId: string;
-      readonly workerSessionId: string;
-      readonly topicId: string;
-      readonly question: string;
-      readonly options: readonly string[];
-      readonly receiptIds: readonly string[];
-      readonly recommendedIndex: number | null;
-      readonly workerEpoch: number;
-      readonly status: "pending_secretary" | "escalated_human" | "answered" | "canceled";
-      readonly answer?: string;
-      readonly attentionItemId?: string;
-      readonly createdAt: string;
-    }[] {
-      const rows = workerSessionId
-        ? onlyOpen
-          ? stmt(
-              db,
-              `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
-             FROM worker_ask_relays
-             WHERE worker_session_id = ? AND status IN ('pending_secretary', 'escalated_human')
-             ORDER BY rowid ASC`,
-            ).all(workerSessionId)
-          : stmt(
-              db,
-              `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
-             FROM worker_ask_relays
-             WHERE worker_session_id = ?
-             ORDER BY rowid ASC`,
-            ).all(workerSessionId)
-        : onlyOpen
-          ? stmt(
-              db,
-              `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
-             FROM worker_ask_relays
-             WHERE status IN ('pending_secretary', 'escalated_human')
-             ORDER BY rowid ASC`,
-            ).all()
-          : stmt(
-              db,
-              `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
-             FROM worker_ask_relays
-             ORDER BY rowid ASC`,
-            ).all();
+    listWorkerAskRelays(workerSessionId: string, onlyOpen = true): StoredWorkerAskRelay[] {
+      const rows = stmt(
+        db,
+        `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
+                status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
+         FROM worker_ask_relays WHERE worker_session_id = ?
+         AND (? = 0 OR status IN ('pending_secretary', 'escalated_human')) ORDER BY rowid`,
+      ).all(workerSessionId, Number(onlyOpen));
       return rows.map((row) => {
         const decodedAnswer = decodeText(row.answer);
-        const rawRecommendedIndex = row.recommended_index;
         return {
           id: Number(row.id),
           targetThreadId: String(row.target_thread_id),
@@ -1514,12 +1468,9 @@ export function createSessionStore(
           question: decodeText(row.question),
           options: JSON.parse(String(row.options_json ?? "[]")) as readonly string[],
           receiptIds: JSON.parse(String(row.receipt_ids_json ?? "[]")) as readonly string[],
-          recommendedIndex:
-            rawRecommendedIndex === null || rawRecommendedIndex === undefined
-              ? null
-              : Number(rawRecommendedIndex),
+          recommendedIndex: row.recommended_index == null ? null : Number(row.recommended_index),
           workerEpoch: Number(row.worker_epoch ?? 0),
-          status: String(row.status) as WorkerAskRelayStatus,
+          status: String(row.status) as WorkerAskRelay["status"],
           ...(decodedAnswer ? { answer: decodedAnswer } : {}),
           ...(row.attention_item_id ? { attentionItemId: String(row.attention_item_id) } : {}),
           createdAt: String(row.created_at),

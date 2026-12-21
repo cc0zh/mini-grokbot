@@ -23,9 +23,7 @@ import type {
 } from "../../shared/http.js";
 import type {
   DeskWorkerSummary,
-  MessageSenderKind,
   SecretarySession,
-  TaskLifecycleMode,
   TaskMeta,
   Topic,
   WorkerReceipt,
@@ -39,6 +37,7 @@ import { ImagePolicy } from "../infra/image-policy.js";
 import { decodeText, type SQLOutputValue, stmt } from "../infra/sql-primitives.js";
 import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";
+import type { NormalizedDispatchWorkerInput } from "../tools/tool-core.js";
 import {
   listRecentCheckpointSummariesForRelay,
   listTaskCheckpoints,
@@ -60,7 +59,6 @@ import {
   validateTaskStage,
 } from "./session-store.js";
 import type {
-  ApprovalDispatchPayload,
   CollectedSessionContextData,
   DeskSituationSnapshot,
   DeskUpdateTaskMetaBody,
@@ -291,7 +289,6 @@ function resolveAttentionItemOp(
     if (plan.kind === "resume") {
       const dispatch = dispatchWorker(store, {
         topicId: item.topicId,
-        task: plan.task,
         prompt: plan.task,
         ...(workerId ? { workerSessionId: workerId } : {}),
         requestedBy: "secretary",
@@ -1361,12 +1358,20 @@ function isAutoDispatchEligibleWorker(
   );
 }
 
+export interface DispatchWorkerInput
+  extends Omit<NormalizedDispatchWorkerInput, "attachments" | "task"> {
+  task?: string;
+  requestedBy: "secretary" | "schedule";
+  workerName?: string;
+  approvalConfirmed?: boolean;
+  activeSnapshotId?: string | null;
+  depth?: number;
+  allowedPacks?: readonly CapabilityPackId[] | null;
+}
+
 function selectTargetWorkerForDispatch(params: {
   store: SessionStore;
-  topicId: string;
-  requestedBy: "secretary" | "schedule";
-  workerSessionId: string | undefined;
-  agentType: AgentType | undefined;
+  input: DispatchWorkerInput;
   topicWorkers: WorkerSession[];
   activeHumanWorkerIds: ReadonlySet<string>;
   activeRunThreadIds: ReadonlySet<string>;
@@ -1382,17 +1387,8 @@ function selectTargetWorkerForDispatch(params: {
         | "worker_running"
         | "callback_target_locked";
     } {
-  const {
-    store,
-    topicId,
-    requestedBy,
-    workerSessionId,
-    agentType,
-    topicWorkers,
-    activeHumanWorkerIds,
-    activeRunThreadIds,
-    options,
-  } = params;
+  const { store, input, topicWorkers, activeHumanWorkerIds, activeRunThreadIds, options } = params;
+  const { topicId, requestedBy, workerSessionId, agentType } = input;
   const desiredType: AgentType = agentType ?? "general";
   if (options?.allowedCallbackWorkerIds !== undefined) {
     if (!workerSessionId || !options.allowedCallbackWorkerIds.has(workerSessionId)) {
@@ -1422,115 +1418,36 @@ function selectTargetWorkerForDispatch(params: {
   return { ok: true, worker: candidates[0] ?? null };
 }
 
-function resolveActivatedWorker(params: {
-  store: SessionStore;
-  topic: { id: string; title: string };
-  targetWorker: WorkerSession | null;
-  parentId: string;
-  effectiveBrief: string | undefined;
-  workerName: string | undefined;
-  agentType: AgentType | undefined;
-  activeSnapshotId: string | null | undefined;
-  depth: number | undefined;
-  allowedPacks: readonly CapabilityPackId[] | null | undefined;
-}): WorkerSession | null {
-  const { store, topic, parentId } = params;
-  if (params.targetWorker) {
-    const updated = store.updateWorkerState(params.targetWorker.id, "running");
+function resolveActivatedWorker(
+  store: SessionStore,
+  topic: Topic,
+  targetWorker: WorkerSession | null,
+  input: DispatchWorkerInput,
+  parentId: string,
+  effectiveBrief: string | undefined,
+): WorkerSession | null {
+  const { activeSnapshotId, allowedPacks } = input;
+  const binding = {
+    ...(activeSnapshotId !== undefined ? { activeSnapshotId } : {}),
+    ...(allowedPacks !== undefined ? { allowedPacks } : {}),
+  };
+  if (targetWorker) {
+    const updated = store.updateWorkerState(targetWorker.id, "running");
     if (!updated) return null;
-    if (params.activeSnapshotId !== undefined || params.allowedPacks !== undefined) {
-      return store.updateWorkerSnapshotBinding(updated.id, {
-        ...(params.activeSnapshotId !== undefined
-          ? { activeSnapshotId: params.activeSnapshotId }
-          : {}),
-        ...(params.allowedPacks !== undefined ? { allowedPacks: params.allowedPacks } : {}),
-      });
-    }
+    if (activeSnapshotId !== undefined || allowedPacks !== undefined)
+      return store.updateWorkerSnapshotBinding(updated.id, binding);
     return updated;
   }
   return store.createWorkerSession({
     topicId: topic.id,
     sessionKind: "coworker",
-    ...(params.agentType ? { agentType: params.agentType } : {}),
-    name: params.workerName ?? params.effectiveBrief ?? `${topic.title}-Task`,
+    ...(input.agentType ? { agentType: input.agentType } : {}),
+    name: input.workerName ?? effectiveBrief ?? `${topic.title}-Task`,
     parentThreadId: parentId,
     workerState: "running",
-    ...(params.depth !== undefined ? { depth: params.depth } : {}),
-    ...(params.activeSnapshotId !== undefined ? { activeSnapshotId: params.activeSnapshotId } : {}),
-    ...(params.allowedPacks !== undefined ? { allowedPacks: params.allowedPacks } : {}),
+    ...(input.depth !== undefined ? { depth: input.depth } : {}),
+    ...binding,
   });
-}
-
-function activateDispatchedWorker(params: {
-  store: SessionStore;
-  snapshots?: SnapshotStore | undefined;
-  topic: Topic;
-  targetWorker: WorkerSession | null;
-  parentId: string;
-  effectivePrompt: string;
-  effectiveBrief: string | undefined;
-  workerName: string | undefined;
-  agentType: AgentType | undefined;
-  lifecycleMode: TaskLifecycleMode | undefined;
-  stage: string | undefined;
-  originMessageId: string | undefined;
-  originText: string | undefined;
-  senderKind: MessageSenderKind;
-  activeSnapshotId?: string | null | undefined;
-  depth?: number | undefined;
-  allowedPacks?: readonly CapabilityPackId[] | null | undefined;
-  callbackLocked?: boolean | undefined;
-}): DispatchWorkerResult {
-  const { store, topic, parentId, effectivePrompt } = params;
-  if (params.callbackLocked && !params.targetWorker) {
-    return {
-      accepted: false,
-      code: "callback_target_locked",
-      reason: "回调轮次仅允许向原 workerSessionId 追发收尾指令，禁止新建驻场同事。",
-    };
-  }
-  if (!params.targetWorker && store.countActiveCoworkers(topic.id) >= MAX_ACTIVE_COWORKERS) {
-    return {
-      accepted: false,
-      code: "coworker_cap_exceeded",
-      reason: `当前主题在编驻场同事已达上限（${MAX_ACTIVE_COWORKERS}/${MAX_ACTIVE_COWORKERS}），请先复用现有同事或调用 dismiss_coworker 归档解雇不再使用的同事。`,
-    };
-  }
-  const worker = resolveActivatedWorker({
-    store,
-    topic,
-    targetWorker: params.targetWorker,
-    parentId,
-    effectiveBrief: params.effectiveBrief,
-    workerName: params.workerName,
-    agentType: params.agentType,
-    activeSnapshotId: params.activeSnapshotId,
-    depth: params.depth,
-    allowedPacks: params.allowedPacks,
-  });
-  if (!worker) return { accepted: false, code: "worker_not_found" };
-  store.tasks.ensure({
-    taskId: worker.id,
-    ...(params.lifecycleMode ? { lifecycleMode: params.lifecycleMode } : {}),
-    stage: params.stage ?? null,
-    originSessionId: parentId,
-    originMessageId: params.originMessageId ?? null,
-    originText: params.originText ?? effectivePrompt,
-  });
-  const dispatchedPrompt = ScoutHandoff.seedWorkerPrompt({
-    store,
-    snapshots: params.snapshots,
-    topic,
-    targetWorker: worker,
-    basePrompt: effectivePrompt,
-  });
-  store.appendUserMessage(worker.id, dispatchedPrompt, params.senderKind);
-  return {
-    accepted: true,
-    workerSessionId: worker.id,
-    workerState: "running",
-    dispatchedPrompt,
-  };
 }
 
 function clampOptionalBrief(raw: string | undefined): string | undefined {
@@ -1540,28 +1457,7 @@ function clampOptionalBrief(raw: string | undefined): string | undefined {
 
 export function dispatchWorker(
   store: SessionStore,
-  input: {
-    topicId: string;
-    task?: string;
-    prompt?: string;
-    brief?: string;
-    requiresApproval?: boolean;
-    workerSessionId?: string;
-    workerName?: string;
-    agentType?: AgentType;
-    lifecycleMode?: TaskLifecycleMode;
-    stage?: string;
-    originSessionId?: string;
-    originMessageId?: string;
-    originText?: string;
-    requestedBy: "secretary" | "schedule";
-    approvalConfirmed?: boolean;
-    skills?: readonly string[];
-    extraPayload?: Partial<ApprovalDispatchPayload>;
-    activeSnapshotId?: string | null;
-    depth?: number;
-    allowedPacks?: readonly CapabilityPackId[] | null;
-  },
+  input: DispatchWorkerInput,
   options?: DispatchWorkerPolicyOptions,
 ): DispatchWorkerResult {
   return store.transaction(() => {
@@ -1581,10 +1477,7 @@ export function dispatchWorker(
     const activeRunThreadIds = options?.activeRunThreadIds ?? store.listActiveRunThreadIds();
     const targetSelection = selectTargetWorkerForDispatch({
       store,
-      topicId: input.topicId,
-      requestedBy: input.requestedBy,
-      workerSessionId: input.workerSessionId,
-      agentType: input.agentType,
+      input,
       topicWorkers,
       activeHumanWorkerIds,
       activeRunThreadIds,
@@ -1629,26 +1522,41 @@ export function dispatchWorker(
       );
     }
 
-    return activateDispatchedWorker({
+    const worker = resolveActivatedWorker(
+      store,
+      topic,
+      targetWorker,
+      input,
+      parentId,
+      effectiveBrief,
+    );
+    if (!worker) return { accepted: false, code: "worker_not_found" };
+    store.tasks.ensure({
+      taskId: worker.id,
+      ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
+      stage: input.stage ?? null,
+      originSessionId: parentId,
+      originMessageId: input.originMessageId ?? null,
+      originText: input.originText ?? effectivePrompt,
+    });
+    const dispatchedPrompt = ScoutHandoff.seedWorkerPrompt({
       store,
       snapshots: options?.snapshots,
       topic,
-      targetWorker,
-      parentId,
-      effectivePrompt,
-      effectiveBrief,
-      workerName: input.workerName,
-      agentType: input.agentType,
-      lifecycleMode: input.lifecycleMode,
-      stage: input.stage,
-      originMessageId: input.originMessageId,
-      originText: input.originText,
-      senderKind: input.requestedBy === "schedule" ? "workflow" : "secretary",
-      activeSnapshotId: input.activeSnapshotId,
-      depth: input.depth,
-      allowedPacks: input.allowedPacks,
-      callbackLocked: options?.allowedCallbackWorkerIds !== undefined,
+      targetWorker: worker,
+      basePrompt: effectivePrompt,
     });
+    store.appendUserMessage(
+      worker.id,
+      dispatchedPrompt,
+      input.requestedBy === "schedule" ? "workflow" : "secretary",
+    );
+    return {
+      accepted: true,
+      workerSessionId: worker.id,
+      workerState: "running",
+      dispatchedPrompt,
+    };
   });
 }
 

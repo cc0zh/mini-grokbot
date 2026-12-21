@@ -10,15 +10,7 @@ import {
   deskProjectViews,
   httpEndpoints,
 } from "../../shared/http.js";
-import type {
-  DeskCreateMemoryBody,
-  DeskOpenMemoryMirrorBody,
-  DeskUpdateMemoryBody,
-  MemoryKind,
-  MemoryScope,
-  MemoryStatus,
-} from "../../shared/memory-protocol.js";
-import type { DeskCreateScheduleBody } from "../../shared/schedule-protocol.js";
+import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-protocol.js";
 import {
   type DeskSseEventName,
   type DeskSsePayload,
@@ -185,8 +177,6 @@ export function createDeskApi(
       postJson(endpoint.path, { ...payload, action }, endpoint.response(action));
   }
   const act = actionsFor(ep.deskAction);
-  const memory = actionsFor(ep.deskMutateMemory);
-  const schedule = actionsFor(ep.deskMutateSchedule);
 
   const projectView = <V extends keyof typeof deskProjectViews>(
     topicId: string,
@@ -200,8 +190,8 @@ export function createDeskApi(
 
   return {
     act,
-    memory,
-    schedule,
+    memory: actionsFor(ep.deskMutateMemory),
+    schedule: actionsFor(ep.deskMutateSchedule),
     getDesk: (signal?: AbortSignal) =>
       requestJson(ep.deskSnapshot.path, ep.deskSnapshot.json[200], { signal: signal ?? null }),
     getSession: (threadId: string, topicId?: string, signal?: AbortSignal) =>
@@ -210,8 +200,6 @@ export function createDeskApi(
         ep.deskSession.json[200],
         { signal: signal ?? null },
       ),
-    handoffSession: (threadId: string, reason?: string) =>
-      act("handoff_session", { threadId, ...(reason ? { reason } : {}) }),
     async uploadAttachment(payload: { bytes: Uint8Array; mimeType: RasterImageMimeType }) {
       const res = await request(ep.deskUploadAttachment.path, {
         method: "POST",
@@ -277,8 +265,6 @@ export function createDeskApi(
       if (!res.ok) throw new DeskHttpError(res.status, `http_${res.status}`);
       return res;
     },
-    openWorkspaceFile: (topicId: string, relPath: string) =>
-      act("open_workspace", { topicId, path: relPath }),
     listCheckpoints: (topicId: string) => projectView(topicId, "checkpoints"),
     previewRewindCheckpoint: (
       checkpointId: string,
@@ -304,10 +290,6 @@ export function createDeskApi(
         ...(options?.note ? { note: options.note } : {}),
         ...(options?.revertMemoryIds ? { revertMemoryIds: [...options.revertMemoryIds] } : {}),
       }).then((value) => deskRewindCheckpointResponseSchema.parse(value)),
-    promoteWorkflowBranch: (workflowRunId: string, branchKey: string) =>
-      act("promote_workflow_branch", { workflowRunId, branchKey }),
-    cancelWorkflow: (workflowRunId: string) => act("cancel_workflow", { workflowRunId }),
-    resumeWorkflow: (workflowRunId: string) => act("resume_workflow", { workflowRunId }),
     listWorkflows: (topicId: string) => projectView(topicId, "workflows"),
     getSnapshotFileDiff: (
       topicId: string,
@@ -325,8 +307,6 @@ export function createDeskApi(
         decision,
         ...(note?.trim() ? { note: note.trim() } : {}),
       }),
-    stopWorker: (workerId: string) => act("stop_worker", { workerId }),
-    dismissCoworker: (workerId: string) => act("dismiss_coworker", { workerId }),
     listMemory: (filter?: {
       scope?: MemoryScope | "all";
       topicId?: string;
@@ -344,17 +324,6 @@ export function createDeskApi(
         })}`,
         ep.deskListMemory.json[200],
       ),
-    createMemory: (body: DeskCreateMemoryBody) => memory("create", body),
-    updateMemory: (memoryId: string, body: DeskUpdateMemoryBody) =>
-      memory("update", { ...body, memoryId }),
-    deleteMemory: (memoryId: string) => memory("delete", { memoryId }),
-    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) => act("open_memory_mirror", body),
-    createSchedule: (body: DeskCreateScheduleBody) => schedule("create", body),
-    updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
-      schedule(action, { scheduleId }),
-    deleteSchedule: (scheduleId: string) => schedule("delete", { scheduleId }),
-    runScheduleNow: (scheduleId: string, digestInput?: string) =>
-      schedule("run", { scheduleId, digestInput }),
     subscribeEvents(handlers: DeskEventStreamHandlers): () => void {
       const controller = new AbortController();
       const { signal } = controller;

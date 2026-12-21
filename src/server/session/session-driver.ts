@@ -96,7 +96,6 @@ import type {
   SessionActivityType,
   SessionProgressCause,
   ToolExecutionCapture,
-  TurnToolBindingSpec,
 } from "./session-types.js";
 
 const DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS = 5_000;
@@ -1060,7 +1059,6 @@ function resolveMagpieHeadersForRequest(
 
 function bindGatedTurnTools(params: {
   request: AgentTurnExecutionRequest;
-  toolSpec: TurnToolBindingSpec;
   definedTools: readonly DefinedTool[];
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
@@ -1077,7 +1075,6 @@ function bindGatedTurnTools(params: {
 } {
   const {
     request,
-    toolSpec,
     definedTools,
     capabilityRegistry,
     webProvider,
@@ -1087,17 +1084,21 @@ function bindGatedTurnTools(params: {
     externalTape,
     supportsVision,
   } = params;
-  const policyView = capabilityRegistry.policyView;
+  const { toolSpec, runId, threadId, trustLevel } = request;
+  const { policyView } = capabilityRegistry;
   const riskOf = (name: string) => policyView.get(name)?.risk ?? "write";
+  const gateContext = {
+    runId,
+    threadId,
+    trustLevel,
+    onDecisionLog: (line: string) => console.log(line),
+  };
   if (toolSpec.plane === "control") {
     const gate = createToolGate({
-      runId: request.runId,
-      threadId: request.threadId,
-      trustLevel: request.trustLevel,
+      ...gateContext,
       sessionKind: toolSpec.sessionKind,
       actorTopicId: toolSpec.actorTopicId,
       policyView,
-      onDecisionLog: (line) => console.log(line),
     });
     const bound = bindSecretaryTools(definedTools, {
       signal: request.signal,
@@ -1110,20 +1111,14 @@ function bindGatedTurnTools(params: {
     };
   }
 
-  const executionRootDir =
-    toolSpec.executionRootDir && toolSpec.executionRootDir.length > 0
-      ? toolSpec.executionRootDir
-      : toolSpec.topic.workspacePath;
+  const executionRootDir = toolSpec.executionRootDir || toolSpec.topic.workspacePath;
 
   const gate = createToolGate({
-    runId: request.runId,
-    threadId: request.threadId,
-    trustLevel: request.trustLevel,
     ...toolSpec.policy,
+    ...gateContext,
     topicId: toolSpec.topic.id,
     capabilityRegistry,
     resolveTargetTopicId: toolSpec.resolveTargetTopicId,
-    onDecisionLog: (line) => console.log(line),
   });
   const stale = { ok: false, code: "stale_epoch" };
   const isTurnStale = () =>
@@ -1511,7 +1506,6 @@ export function createAgentTurnDriver({
       };
       const { tools, gate, allowedToolNames, ptcEvents } = bindGatedTurnTools({
         request,
-        toolSpec: request.toolSpec,
         definedTools,
         capabilityRegistry,
         webProvider,

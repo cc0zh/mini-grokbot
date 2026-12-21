@@ -446,7 +446,7 @@ export function WorkspaceFilesPane() {
             <button
               type="button"
               data-testid="file-open-native-btn"
-              onClick={() => void api.openWorkspaceFile(topicId, selectedPath)}
+              onClick={() => void api.act("open_workspace", { topicId, path: selectedPath })}
               className="desk-wfp__native"
             >
               <span>原生打开</span>

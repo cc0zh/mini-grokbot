@@ -665,7 +665,7 @@ function SchedulePanelDialog({
     setError("");
     try {
       const runAtIso = new Date(Date.now() + 3600_000).toISOString();
-      await api.createSchedule({
+      await api.schedule("create", {
         topicId,
         kind,
         ...(kind === "recurring" ? { cronExpr: cronExpr.trim() } : { runAt: runAtIso }),
@@ -795,7 +795,7 @@ function SchedulePanelDialog({
                 }}
                 onRunNow={(id) =>
                   void runAction(id, async () => {
-                    const res = await api.runScheduleNow(id);
+                    const res = await api.schedule("run", { scheduleId: id });
                     const msg = !res.executed
                       ? `已退避跳过（${res.reason ?? "busy"}）`
                       : !res.changed
@@ -810,10 +810,14 @@ function SchedulePanelDialog({
                 }
                 onTogglePause={(item) =>
                   void runAction(item.id, () =>
-                    api.updateSchedule(item.id, item.status === "active" ? "pause" : "resume"),
+                    api.schedule(item.status === "active" ? "pause" : "resume", {
+                      scheduleId: item.id,
+                    }),
                   )
                 }
-                onDelete={(id) => void runAction(id, () => api.deleteSchedule(id))}
+                onDelete={(id) =>
+                  void runAction(id, () => api.schedule("delete", { scheduleId: id }))
+                }
               />
             ))
           )}

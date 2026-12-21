@@ -12,7 +12,6 @@ import type {
 import type {
   DeskCreateMemoryBody,
   DeskOpenMemoryMirrorBody,
-  DeskOpenMemoryMirrorResponse,
   DeskUpdateMemoryBody,
   MemoryItem,
 } from "../../shared/memory-protocol.js";
@@ -137,12 +136,7 @@ type MemorySliceState = {
   readonly searchQuery: string;
 };
 
-function createMemoryStore(
-  api: Pick<
-    DeskApi,
-    "listMemory" | "createMemory" | "updateMemory" | "deleteMemory" | "openMemoryMirror"
-  >,
-) {
+function createMemoryStore(api: Pick<DeskApi, "listMemory" | "memory" | "act">) {
   const { cell, set } = createStoreCell<MemorySliceState>({ items: [], searchQuery: "" });
   let generation = 0;
 
@@ -171,26 +165,24 @@ function createMemoryStore(
       generation++;
     },
     async createMemory(body: DeskCreateMemoryBody) {
-      const item = await api.createMemory(body);
+      const item = await api.memory("create", body);
       await refreshMemory();
       return item;
     },
-    async updateMemory(id: string, body: DeskUpdateMemoryBody) {
-      const item = await api.updateMemory(id, body);
+    async updateMemory(memoryId: string, body: DeskUpdateMemoryBody) {
+      const item = await api.memory("update", { ...body, memoryId });
       await refreshMemory();
       return item;
     },
-    async pinMemoryAsRule(id: string) {
-      await api.updateMemory(id, { pinAsRule: true });
+    async pinMemoryAsRule(memoryId: string) {
+      await api.memory("update", { memoryId, pinAsRule: true });
       await refreshMemory();
     },
-    async deleteMemory(id: string) {
-      await api.deleteMemory(id);
+    async deleteMemory(memoryId: string) {
+      await api.memory("delete", { memoryId });
       await refreshMemory();
     },
-    openMemoryMirror: api.openMemoryMirror as (
-      body: DeskOpenMemoryMirrorBody,
-    ) => Promise<DeskOpenMemoryMirrorResponse>,
+    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) => api.act("open_memory_mirror", body),
   };
 }
 
@@ -876,7 +868,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     feedback.setBusyAction(`${workflowRunId}:${branchKey}`);
     feedback.setBannerError("");
     try {
-      const res = await api.promoteWorkflowBranch(workflowRunId, branchKey);
+      const res = await api.act("promote_workflow_branch", { workflowRunId, branchKey });
       inspector.clearBranchDiff();
       settledChoices = [
         ...settledChoices,
@@ -1058,17 +1050,17 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     refreshSessionOnly,
     loadTopicAuxData,
     stopWorker: (workerId: string) => {
-      void api.stopWorker(workerId).then(refreshDeskAndSession);
+      void api.act("stop_worker", { workerId }).then(refreshDeskAndSession);
     },
     dismissCoworker: (workerId: string) => {
-      void api.dismissCoworker(workerId).then(refreshDeskAndSession);
+      void api.act("dismiss_coworker", { workerId }).then(refreshDeskAndSession);
     },
     handoffSession: () => {
       const { signal } = lifetime;
       const threadId = proj.activeThreadId;
       feedback.setBannerError("");
       void api
-        .handoffSession(threadId)
+        .act("handoff_session", { threadId })
         .then(async (result) => {
           if (threadId !== proj.activeThreadId || signal.aborted) return;
           if (!result.rolled) feedback.setBannerError("这次未生成可用的交接摘要，已保留原对话。");
@@ -1079,15 +1071,15 @@ export function createDeskStores(request: typeof fetch, credential: string) {
             feedback.setBannerError("会话压缩未完成，请检查模型连接或稍后重试。");
         });
     },
-    cancelWorkflow: (wfId: string) => {
-      void api.cancelWorkflow(wfId).then(async () => {
+    cancelWorkflow: (workflowRunId: string) => {
+      void api.act("cancel_workflow", { workflowRunId }).then(async () => {
         const effId = sessionCell.get().effectiveTopicId;
         if (effId) await loadTopicAuxData(effId);
         await refreshDeskAndSession();
       });
     },
-    resumeWorkflow: (wfId: string) => {
-      void api.resumeWorkflow(wfId).then(async () => {
+    resumeWorkflow: (workflowRunId: string) => {
+      void api.act("resume_workflow", { workflowRunId }).then(async () => {
         const effId = sessionCell.get().effectiveTopicId;
         if (effId) await loadTopicAuxData(effId);
         await refreshDeskAndSession();

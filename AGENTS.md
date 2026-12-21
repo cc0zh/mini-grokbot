@@ -10,12 +10,15 @@
 
 ## 常用命令
 
+新 worktree 先用 Node.js ≥ 22.19 和 pnpm 10.4.1 执行 `pnpm install --frozen-lockfile`。`test:changed` 末行的 `dry_run` 和 `no_tests` 均不代表测试已执行。
+
 ```bash
 pnpm run check       # Biome + TypeScript
 pnpm test            # 全部源码测试
 pnpm test:changed    # 按改动选择相关测试；--dry 只打印计划
 pnpm run build       # 生产 TypeScript 与 Vite 构建
 pnpm run verify:e2e  # 构建后运行真实 Chromium 主链路
+pnpm run trace       # 重放仓库内的事故样本
 pnpm run verify:ci   # check、test、build 的简洁组合
 ```
 

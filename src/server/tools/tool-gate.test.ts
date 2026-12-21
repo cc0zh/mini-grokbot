@@ -154,7 +154,7 @@ describe("tool-gate & capabilities role/plane invariants", () => {
     for (const forbiddenPath of [
       "src/prod.ts",
       "src/runtime/web-capabilities.ts",
-      "scripts/audit-agents.mjs",
+      "scripts/test-changed.mjs",
       "package.json",
     ]) {
       expect(

@@ -69,16 +69,19 @@ function registerActions<M extends ActionMap>(
   app: Hono,
   endpoint: ActionEndpoint<M>,
   handlers: {
-    [A in keyof M]: (input: ActionRequest<M, A>) => ActionReply | Promise<ActionReply>;
+    [A in keyof M]: (
+      payload: Omit<ActionRequest<M, A>, "action">,
+      command: ActionRequest<M, A>,
+    ) => ActionReply | Promise<ActionReply>;
   },
 ) {
   app.post(endpoint.path, async (c) => {
     const body = await parseRoundTripJsonBody(c.req, endpoint.request.body);
     if (!body.ok) return c.json(errPayload("invalid_request"), 400);
-    const input = body.data;
-    const result = await handlers[input.action](input);
+    const { action, ...payload } = body.data;
+    const result = await handlers[action](payload, body.data);
     if ("code" in result) return c.json(errPayload(result.code), result.status);
-    return c.json(endpoint.response(input.action).parse(result.data), result.status);
+    return c.json(endpoint.response(action).parse(result.data), result.status);
   });
 }
 
@@ -332,15 +335,15 @@ export function createService(opts: CreateServiceOptions) {
           },
         };
       },
-      resolve_attention: ({ action: _, ...input }) => desk.resolveAttentionItem(input),
-      stop_worker: (act) =>
-        workerReply(desk.stopWorker({ workerId: act.workerId, allowPreemptHuman: true })),
-      dismiss_coworker: ({ action: _, ...input }) => workerReply(desk.dismissCoworker(input)),
-      handoff_session: ({ action: _, ...input }) => desk.handoffSession(input),
-      reset_session_context: ({ action: _, ...input }) => desk.resetSessionContext(input),
-      rewind_session: ({ action: _, ...input }) => desk.rewindSession(input),
-      update_task_meta: ({ action: _, taskId, ...patch }) => desk.updateTaskMeta({ taskId, patch }),
-      rewind_checkpoint: ({ action: _, checkpointId, ...rewindOpts }) =>
+      resolve_attention: desk.resolveAttentionItem,
+      stop_worker: ({ workerId }) =>
+        workerReply(desk.stopWorker({ workerId, allowPreemptHuman: true })),
+      dismiss_coworker: (input) => workerReply(desk.dismissCoworker(input)),
+      handoff_session: desk.handoffSession,
+      reset_session_context: desk.resetSessionContext,
+      rewind_session: desk.rewindSession,
+      update_task_meta: ({ taskId, ...patch }) => desk.updateTaskMeta({ taskId, patch }),
+      rewind_checkpoint: ({ checkpointId, ...rewindOpts }) =>
         desk.rewindCheckpoint(checkpointId, rewindOpts),
       open_workspace: (act) => openWorkspaceAction(store, env, act),
       browse_directories: ({ path: dirPath, showHidden }) => {
@@ -351,19 +354,19 @@ export function createService(opts: CreateServiceOptions) {
         );
         return res.ok ? { status: 200, data: res.data } : { status: 404, code: res.code };
       },
-      open_memory_mirror: ({ action: _, ...input }) => {
+      open_memory_mirror: (input) => {
         const res = memory.openMirror({ store, globalMemoryDir }, input);
         if (res.status === 404) return res;
         if (input.openExternal === true && env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
         return { status: 200, data: { opened: true, path: res.absPath, content: res.content } };
       },
-      dispatch_workflow: ({ action: _, ...input }) => workflowRunner.dispatch(input),
-      promote_workflow_branch: ({ action: _, ...input }) => workflowRunner.promoteBranch(input),
-      cancel_workflow: ({ action: _, ...input }) => workflowRunner.cancel(input),
-      resume_workflow: ({ action: _, ...input }) => workflowRunner.resume(input),
-      fork_checkpoint: ({ action: _, ...input }) => desk.forkCheckpoint(input),
-      promote_fork: ({ action: _, ...input }) => desk.promoteFork(input),
-      discard_fork: ({ action: _, ...input }) => desk.discardFork(input),
+      dispatch_workflow: workflowRunner.dispatch,
+      promote_workflow_branch: workflowRunner.promoteBranch,
+      cancel_workflow: workflowRunner.cancel,
+      resume_workflow: workflowRunner.resume,
+      fork_checkpoint: desk.forkCheckpoint,
+      promote_fork: desk.promoteFork,
+      discard_fork: desk.discardFork,
     });
 
     app.get(ep.deskListMemory.path, (c) => {
@@ -385,9 +388,8 @@ export function createService(opts: CreateServiceOptions) {
     });
 
     registerActions(app, ep.deskMutateMemory, {
-      create: ({ action: _, ...body }) => memory.createFromDesk(memDeps, body),
-      update: ({ action: _, memoryId, ...patch }) =>
-        memory.updateFromDesk(memDeps, memoryId, patch),
+      create: (body) => memory.createFromDesk(memDeps, body),
+      update: ({ memoryId, ...patch }) => memory.updateFromDesk(memDeps, memoryId, patch),
       delete: ({ memoryId }) => memory.deleteFromDesk(memDeps, memoryId),
     });
 
@@ -400,7 +402,8 @@ export function createService(opts: CreateServiceOptions) {
       ),
     );
 
-    const change = (command: ScheduleChange) => schedules.change({ store, emitUpdate }, command);
+    const change = (_: unknown, command: ScheduleChange) =>
+      schedules.change({ store, emitUpdate }, command);
     registerActions(app, ep.deskMutateSchedule, {
       create: change,
       pause: change,

@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
@@ -6,13 +6,22 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const WIN_MAX_RELATED_ARG_CHARS = 20_000;
 
 const FULL_SUITE_RE =
   /^(?:package\.json|pnpm-lock\.yaml|tsconfig(?:[^/]*)\.json|biome\.json|vitest\.config\.ts)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const AMBIENT_DTS_RE = /\.d\.[cm]?ts$/;
-const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
+const IGNORED = new Set([
+  ".desk",
+  ".git",
+  "node_modules",
+  ".venv",
+  ".mgb-tmp",
+  ".scratch",
+  ".vitest",
+  ".worktrees",
+  "dist",
+]);
 
 export function normalizeRepoRelPath(rawPath) {
   return String(rawPath ?? "")
@@ -22,10 +31,13 @@ export function normalizeRepoRelPath(rawPath) {
     .replace(/^\/+/, "");
 }
 
-const toPosixList = (raw) => raw.split(/\r?\n/).map(normalizeRepoRelPath).filter(Boolean);
 const gitRaw = (rootDir, ...args) =>
   execFileSync("git", args, { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const git = (rootDir, ...args) => gitRaw(rootDir, ...args).trim();
+const gitPaths = (rootDir, cmd, ...args) =>
+  gitRaw(rootDir, cmd, "-z", ...args)
+    .split("\0")
+    .filter(Boolean);
 const sha256File = (absPath) => createHash("sha256").update(readFileSync(absPath)).digest("hex");
 
 function scanSandboxFiles(rootDir) {
@@ -33,6 +45,7 @@ function scanSandboxFiles(rootDir) {
   const walk = (dirAbs, prefix) => {
     for (const d of readdirSync(dirAbs, { withFileTypes: true })) {
       if (d.isSymbolicLink() || IGNORED.has(d.name) || d.name.endsWith(".traces")) continue;
+      if (!prefix && (d.name === "memory" || d.name === "workspaces")) continue;
       const full = path.join(dirAbs, d.name);
       const rel = prefix ? `${prefix}/${d.name}` : d.name;
       if (d.isDirectory()) {
@@ -94,9 +107,9 @@ export function collectCowSandboxChangedFiles(rootDir = ROOT) {
 
 export function collectGitChangedFiles(explicitBase, rootDir = ROOT) {
   if (explicitBase) {
-    const untracked = toPosixList(git(rootDir, "ls-files", "--others", "--exclude-standard"));
+    const untracked = gitPaths(rootDir, "ls-files", "--others", "--exclude-standard");
     const sha = git(rootDir, "merge-base", "HEAD", explicitBase);
-    const diff = toPosixList(git(rootDir, "diff", "--name-only", "--no-renames", sha));
+    const diff = gitPaths(rootDir, "diff", "--name-only", "--no-renames", sha);
     return {
       label: `${explicitBase} (merge-base ${sha.slice(0, 9)})`,
       files: [...new Set([...diff, ...untracked])].sort(),
@@ -110,7 +123,7 @@ export function collectGitChangedFiles(explicitBase, rootDir = ROOT) {
           ref === "HEAD~1"
             ? git(rootDir, "rev-parse", "HEAD~1")
             : git(rootDir, "merge-base", "HEAD", ref);
-        const diff = toPosixList(git(rootDir, "diff", "--name-only", "--no-renames", sha));
+        const diff = gitPaths(rootDir, "diff", "--name-only", "--no-renames", sha);
         const suffix = extra.length > 0 ? " + working tree" : "";
         return {
           label: `${ref} (${sha.slice(0, 9)})${suffix}`,
@@ -122,11 +135,9 @@ export function collectGitChangedFiles(explicitBase, rootDir = ROOT) {
   };
   const wtFiles = [
     ...new Set(
-      gitRaw(rootDir, "status", "--porcelain=v1", "-z", "-uall", "--no-renames")
-        .split("\0")
-        .filter((rec) => rec.length > 3)
-        .map((rec) => normalizeRepoRelPath(rec.slice(3)))
-        .filter(Boolean),
+      gitPaths(rootDir, "status", "--porcelain=v1", "-uall", "--no-renames").map((rec) =>
+        rec.slice(3),
+      ),
     ),
   ].sort();
   return wtFiles.length > 0
@@ -147,7 +158,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     ...new Set((rawChangedFiles ?? []).map(normalizeRepoRelPath).filter(Boolean)),
   ].sort();
 
-  const gateChecks = [];
   const configTrigger =
     normalizedChanged.find(
       (file) =>
@@ -163,12 +173,10 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       fullSuiteReason: configTrigger,
       vitestMode: "all",
       relatedFiles: [],
-      gateChecks,
     };
   }
 
   const relatedFiles = [];
-  const deletedCodeFiles = [];
   for (const file of normalizedChanged) {
     if (file.startsWith("scripts/verify/traces/") && file.endsWith(".trace.json")) {
       relatedFiles.push("scripts/verify/trace-replay-engine.test.mjs");
@@ -181,26 +189,17 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       );
       continue;
     }
-    if (!CODE_OR_TEST_RE.test(file)) continue;
+    if (!CODE_OR_TEST_RE.test(file) || AMBIENT_DTS_RE.test(file)) continue;
+    // A deleted module is absent from Vitest's import graph, even in a mixed diff.
     if (!isExistingFile(file)) {
-      deletedCodeFiles.push(file);
-    } else if (!AMBIENT_DTS_RE.test(file)) {
-      relatedFiles.push(file);
+      return {
+        normalizedChanged,
+        fullSuiteReason: `deleted:${file}`,
+        vitestMode: "all",
+        relatedFiles: [],
+      };
     }
-  }
-
-  const allChangesDeleted =
-    normalizedChanged.length > 0 && normalizedChanged.every((file) => !isExistingFile(file));
-
-  if (relatedFiles.length === 0 && (deletedCodeFiles.length > 0 || allChangesDeleted)) {
-    const deletedTarget = deletedCodeFiles[0] ?? normalizedChanged[0];
-    return {
-      normalizedChanged,
-      fullSuiteReason: `deleted:${deletedTarget}`,
-      vitestMode: "all",
-      relatedFiles: [],
-      gateChecks,
-    };
+    relatedFiles.push(file);
   }
 
   return {
@@ -208,7 +207,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     fullSuiteReason: null,
     vitestMode: relatedFiles.length > 0 ? "related" : "none",
     relatedFiles: [...new Set(relatedFiles)],
-    gateChecks,
   };
 }
 
@@ -235,33 +233,7 @@ export function parseCliArgs(rawArgv) {
   }
 }
 
-const hasAnyPlannedWork = (plan) => plan.vitestMode !== "none" || plan.gateChecks.length > 0;
-
-function runNodeScript(relScript, args = []) {
-  const res = spawnSync(process.execPath, [path.join(ROOT, relScript), ...args], {
-    cwd: ROOT,
-    stdio: "inherit",
-    env: process.env,
-  });
-  if (res.error) throw res.error;
-  return res.status ?? 1;
-}
-
-function runVitestRelated(relatedFiles) {
-  if (relatedFiles.join(" ").length > WIN_MAX_RELATED_ARG_CHARS) {
-    return runNodeScript("node_modules/vitest/vitest.mjs", ["run"]);
-  }
-  return runNodeScript("node_modules/vitest/vitest.mjs", [
-    "related",
-    "--run",
-    "--passWithNoTests",
-    "--root",
-    ROOT,
-    ...relatedFiles,
-  ]);
-}
-
-function runCli() {
+async function runCli() {
   const parsed = parseCliArgs(process.argv.slice(2));
   if (!parsed.ok) {
     console.error(parsed.error);
@@ -274,10 +246,10 @@ function runCli() {
   let { label, files: changed } = initial;
   let plan = planAffectedVerification(changed, { rootDir: ROOT });
 
-  if (!hasAnyPlannedWork(plan) && initial.fallback) {
+  if (plan.vitestMode === "none" && initial.fallback) {
     const fb = initial.fallback();
     const fbPlan = planAffectedVerification(fb.files, { rootDir: ROOT });
-    if (hasAnyPlannedWork(fbPlan)) {
+    if (fbPlan.vitestMode !== "none") {
       ({ label, files: changed } = fb);
       plan = fbPlan;
     }
@@ -287,27 +259,9 @@ function runCli() {
   for (const f of changed.slice(0, 20)) console.log(`  - ${f}`);
   if (changed.length > 20) console.log(`  ... 其余 ${changed.length - 20} 个文件已省略`);
 
-  if (!hasAnyPlannedWork(plan)) {
-    console.log(
-      JSON.stringify({ verification: parsed.dry ? "dry_run" : "no_tests", changedFiles: changed }),
-    );
-    console.log(
-      parsed.dry
-        ? "[test:changed] dry_run：仅打印测试计划，未执行测试。"
-        : "[test:changed] no_tests：没有匹配的真实测试，未执行测试。",
-    );
-    process.exit(0);
-  }
-
   if (plan.vitestMode === "all") {
     console.log(`[test:changed] 触发全量 Vitest 验证（原因：${plan.fullSuiteReason}）`);
-  }
-  if (plan.gateChecks.length > 0) {
-    console.log(
-      `[test:changed] 命中 ${plan.gateChecks.length} 项门禁自检：${plan.gateChecks.map((g) => g.label).join(", ")}`,
-    );
-  }
-  if (plan.vitestMode === "related") {
+  } else if (plan.vitestMode === "related") {
     console.log(
       `[test:changed] 委托 vitest related 执行关联测试（存活变更源码/测试：${plan.relatedFiles.length} 个文件）`,
     );
@@ -319,33 +273,40 @@ function runCli() {
       JSON.stringify({
         verification: "dry_run",
         planned: plan.vitestMode,
-        relatedFiles: plan.relatedFiles,
+        relatedFileCount: plan.relatedFiles.length,
         fullSuiteReason: plan.fullSuiteReason,
       }),
     );
-    process.exit(0);
+    return;
   }
 
-  for (const check of plan.gateChecks) {
-    const status = runNodeScript(check.script, check.args);
-    if (status !== 0) process.exit(status);
+  if (plan.vitestMode === "none") {
+    console.log(JSON.stringify({ verification: "no_tests", changedFileCount: changed.length }));
+    return;
   }
 
-  if (plan.vitestMode === "all") {
-    const status = runNodeScript("node_modules/vitest/vitest.mjs", ["run"]);
-    if (status !== 0) process.exit(status);
-  } else if (plan.vitestMode === "related") {
-    const status = runVitestRelated(plan.relatedFiles);
-    if (status !== 0) process.exit(status);
+  // A successful related run can have zero matches or only skipped tests.
+  const { startVitest } = await import("vitest/node");
+  const vitest = await startVitest([], {
+    root: ROOT,
+    watch: false,
+    ...(plan.vitestMode === "related" && { related: plan.relatedFiles, passWithNoTests: true }),
+  });
+  try {
+    if (process.exitCode) return;
+    const ran = vitest.state
+      .getTestModules()
+      .some((m) => !m.children.allTests("passed").next().done);
+    console.log(
+      JSON.stringify({
+        verification: ran ? "executed" : "no_tests",
+        tests: plan.vitestMode,
+        relatedFileCount: plan.relatedFiles.length,
+      }),
+    );
+  } finally {
+    await vitest.close();
   }
-  console.log(
-    JSON.stringify({
-      verification: "executed",
-      tests: plan.vitestMode === "all" ? "all" : "related",
-      relatedFiles: plan.relatedFiles,
-    }),
-  );
-  process.exit(0);
 }
 
 const isDirectCli =
@@ -353,5 +314,5 @@ const isDirectCli =
   path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
 
 if (isDirectCli) {
-  runCli();
+  await runCli();
 }

@@ -6,8 +6,8 @@ import { createTurnProject } from "../http/turn-service-fixture.js";
 import { ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
 import { resolveWorkerPolicy, type WorkerToolResolutionOptions } from "../tools/tool-core.js";
 import { computeManifestTreeSha256, scanWorkspaceManifest } from "../workspace/workspace-fs.js";
-import { projectLiveAskRelayState, transitionAskRelay } from "./session-decisions.js";
-import { DispatchPolicy } from "./session-policies.js";
+import { canReplyToAsk, decideAskRoute } from "./session-decisions.js";
+import { AttentionPolicy, DispatchPolicy } from "./session-policies.js";
 import {
   ReceiptSynthesisPolicy,
   resolveEmpiricalSettlementOutcome,
@@ -17,9 +17,25 @@ import type { ObservedScriptRun } from "./session-types.js";
 
 const IS_FORMAL_FULL = process.env.FORMAL_FULL === "1";
 
-/* -------------------------------------------------------------------------- */
-/* 1. AskRelayKernel Bounded State-Space Model Checking                       */
-/* -------------------------------------------------------------------------- */
+// Model only the delivery order here; routing and reply eligibility use the live guards.
+type AskRelayWorkerPhase = "running" | "waiting_secretary" | "waiting_human" | "done" | "canceled";
+
+type ActiveAskState = {
+  askId: number;
+  epoch: number;
+  mustAskHuman: boolean;
+  status: "pending_secretary" | "pending_human_settle" | "escalated_human";
+};
+
+interface AskRelayState {
+  workerPhase: AskRelayWorkerPhase;
+  activeAsk: ActiveAskState | null;
+  epoch: number;
+  mailboxPending: boolean;
+  openAttention: boolean;
+  resumeCount: number;
+  lastResolution: "none" | "secretary_answer" | "human_answer" | "canceled";
+}
 
 interface InFlightSecretaryAction {
   kind: "secretary_answer" | "secretary_escalate_human";
@@ -33,7 +49,7 @@ interface InFlightHumanDecision {
 }
 
 interface World {
-  kernel: ReturnType<typeof projectLiveAskRelayState>;
+  kernel: AskRelayState;
   nextAskId: number;
   asksIssued: number;
   cancelsLeft: number;
@@ -42,7 +58,6 @@ interface World {
   hasStaleReviewCard: boolean;
   staleAccepted: boolean;
   mustAskHumanViolated: boolean;
-  finishedWhileBlocked: boolean;
   validSecretaryRejected: boolean;
   earlyHumanResolveAccepted: boolean;
 }
@@ -84,14 +99,48 @@ function keyOf(w: World): string {
     w.hasStaleReviewCard ? 1 : 0,
     w.staleAccepted ? 1 : 0,
     w.mustAskHumanViolated ? 1 : 0,
-    w.finishedWhileBlocked ? 1 : 0,
     w.validSecretaryRejected ? 1 : 0,
     w.earlyHumanResolveAccepted ? 1 : 0,
   ].join("|");
 }
 
-function cloneWorld(w: World): World {
-  return structuredClone(w);
+function deliver(w: World, askId: number, actor: "human" | "secretary", expectedEpoch?: number) {
+  const k = w.kernel;
+  const ask = k.activeAsk;
+  if (!ask || ask.askId !== askId || ask.status === "pending_human_settle") return false;
+  if (actor === "secretary" ? ask.status !== "pending_secretary" : ask.status !== "escalated_human")
+    return false;
+  const blocked =
+    k.openAttention ||
+    (w.hasStaleReviewCard &&
+      AttentionPolicy.isBlocking({
+        type: "READY_FOR_REVIEW",
+        status: "open",
+        payload: { summary: "previous turn review" },
+      }));
+  const state =
+    k.workerPhase === "waiting_secretary" || k.workerPhase === "waiting_human"
+      ? "waiting_user"
+      : k.workerPhase === "canceled"
+        ? "paused"
+        : k.workerPhase;
+  return canReplyToAsk(
+    state,
+    k.epoch,
+    { workerEpoch: expectedEpoch ?? ask.epoch, status: ask.status },
+    blocked,
+  );
+}
+
+function settle(k: AskRelayState, resolution: "secretary_answer" | "human_answer" | "canceled") {
+  const canceled = resolution === "canceled";
+  k.workerPhase = canceled ? "canceled" : "running";
+  k.activeAsk = null;
+  k.mailboxPending = false;
+  k.openAttention = false;
+  if (canceled) k.epoch++;
+  else k.resumeCount++;
+  k.lastResolution = resolution;
 }
 
 function successors(w: World, cfg: ExploreConfig): [label: string, next: World][] {
@@ -100,12 +149,12 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
   const terminal = k.workerPhase === "done" || k.workerPhase === "canceled";
 
   if (!terminal && !w.hasStaleReviewCard && k.workerPhase === "running" && k.activeAsk === null) {
-    const next = cloneWorld(w);
+    const next = structuredClone(w);
     next.hasStaleReviewCard = true;
     out.push(["residual_ready_for_review", next]);
   }
 
-  if (!terminal && w.asksIssued < cfg.maxAsks) {
+  if (k.workerPhase === "running" && !k.activeAsk && w.asksIssued < cfg.maxAsks) {
     const askVariants: Array<{
       label: string;
       mustAskHuman: boolean;
@@ -130,50 +179,34 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
       });
     }
     for (const v of askVariants) {
-      const next = cloneWorld(w);
-      const askId = next.nextAskId;
-      const res = transitionAskRelay(next.kernel, {
-        type: "worker_ask",
-        askId,
+      const next = structuredClone(w);
+      const direct = decideAskRoute(v) === "human_attention";
+      next.kernel.activeAsk = {
+        askId: next.nextAskId++,
+        epoch: k.epoch,
         mustAskHuman: v.mustAskHuman,
-        hasSecretaryOwner: v.hasSecretaryOwner,
-      });
-      if (res.accepted) {
-        next.kernel = res.next;
-        next.nextAskId += 1;
-        next.asksIssued += 1;
-        if (
-          (v.mustAskHuman || !v.hasSecretaryOwner) &&
-          next.kernel.workerPhase === "waiting_secretary"
-        ) {
-          next.mustAskHumanViolated = true;
-        }
-        out.push([v.label, next]);
-      }
+        status: direct ? "pending_human_settle" : "pending_secretary",
+      };
+      next.kernel.mailboxPending = !direct;
+      if (!direct) next.kernel.workerPhase = "waiting_secretary";
+      next.asksIssued++;
+      next.mustAskHumanViolated = (v.mustAskHuman || !v.hasSecretaryOwner) && !direct;
+      out.push([v.label, next]);
     }
   }
 
   if (k.workerPhase === "running" && k.activeAsk?.status === "pending_human_settle") {
-    const settleNext = cloneWorld(w);
-    const settleRes = transitionAskRelay(settleNext.kernel, {
-      type: "worker_settle_ask",
-    });
-    if (settleRes.accepted) {
-      settleNext.kernel = settleRes.next;
-      out.push(["worker_settle_ask", settleNext]);
-    }
-    for (const decision of ["approve", "cancel"] as const) {
-      const probe = transitionAskRelay(k, {
-        type: "human_resolve",
-        askId: k.activeAsk.askId,
-        decision,
-      });
-      if (probe.accepted) {
-        const bad = cloneWorld(w);
-        bad.earlyHumanResolveAccepted = true;
-        out.push([`probe_early_human_${decision}(#${k.activeAsk.askId})`, bad]);
-      }
-    }
+    const next = structuredClone(w);
+    next.kernel.workerPhase = "waiting_human";
+    next.kernel.activeAsk = { ...k.activeAsk, status: "escalated_human" };
+    next.kernel.openAttention = true;
+    next.earlyHumanResolveAccepted = canReplyToAsk(
+      "running",
+      k.epoch,
+      { workerEpoch: k.activeAsk.epoch, status: "escalated_human" },
+      false,
+    );
+    out.push(["worker_settle_ask", next]);
   }
 
   const activeForSecretary = k.activeAsk;
@@ -190,7 +223,7 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
           x.expectedEpoch === activeForSecretary.epoch,
       );
       if (dup) continue;
-      const next = cloneWorld(w);
+      const next = structuredClone(w);
       next.inFlightSecretary.push({
         kind,
         askId: activeForSecretary.askId,
@@ -206,7 +239,7 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
   for (let i = 0; i < w.inFlightSecretary.length; i += 1) {
     const act = w.inFlightSecretary[i];
     if (!act) continue;
-    const next = cloneWorld(w);
+    const next = structuredClone(w);
     next.inFlightSecretary.splice(i, 1);
     const shouldBeStale =
       next.kernel.workerPhase !== "waiting_secretary" ||
@@ -214,60 +247,17 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
       next.kernel.activeAsk.status !== "pending_secretary" ||
       next.kernel.activeAsk.askId !== act.askId ||
       next.kernel.epoch !== act.expectedEpoch;
-    const res = transitionAskRelay(next.kernel, {
-      type: act.kind,
-      askId: act.askId,
-      expectedEpoch: act.expectedEpoch,
-    });
-    if (!shouldBeStale && next.kernel.activeAsk !== null) {
-      const liveOpenItems = [
-        ...(next.hasStaleReviewCard
-          ? [
-              {
-                status: "open",
-                type: "READY_FOR_REVIEW" as const,
-                workerSessionId: "worker-1",
-                payload: { summary: "previous turn review" },
-              },
-            ]
-          : []),
-        ...(next.kernel.openAttention
-          ? [
-              {
-                status: "open",
-                type: "NEED_DECISION" as const,
-                workerSessionId: "worker-1",
-                payload: { summary: "escalated" },
-              },
-            ]
-          : []),
-      ];
-      const projected = projectLiveAskRelayState({
-        workerId: "worker-1",
-        workerState: "waiting_user",
-        currentEpoch: next.kernel.epoch,
-        openAttentionItems: liveOpenItems,
-        targetRelay: {
-          id: next.kernel.activeAsk.askId,
-          workerEpoch: next.kernel.activeAsk.epoch,
-          status:
-            next.kernel.activeAsk.status === "pending_secretary"
-              ? "pending_secretary"
-              : "escalated_human",
-        },
-      });
-      const liveRes = transitionAskRelay(projected, {
-        type: act.kind,
-        askId: act.askId,
-        expectedEpoch: act.expectedEpoch,
-      });
-      if (!liveRes.accepted) {
-        next.validSecretaryRejected = true;
+    const accepted = deliver(next, act.askId, "secretary", act.expectedEpoch);
+    if (!shouldBeStale && !accepted) next.validSecretaryRejected = true;
+    if (shouldBeStale && accepted) next.staleAccepted = true;
+    if (accepted && next.kernel.activeAsk) {
+      if (act.kind === "secretary_answer") settle(next.kernel, "secretary_answer");
+      else {
+        next.kernel.workerPhase = "waiting_human";
+        next.kernel.activeAsk.status = "escalated_human";
+        next.kernel.mailboxPending = false;
+        next.kernel.openAttention = true;
       }
-    }
-    next.kernel = res.next;
-    if (shouldBeStale && res.accepted) {
-      next.staleAccepted = true;
     }
     out.push([`deliver_${act.kind}(#${act.askId}, ep=${act.expectedEpoch})`, next]);
   }
@@ -283,7 +273,7 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
         (x) => x.decision === decision && x.askId === activeForHuman.askId,
       );
       if (dup) continue;
-      const next = cloneWorld(w);
+      const next = structuredClone(w);
       next.inFlightHuman.push({ askId: activeForHuman.askId, decision });
       out.push([`enqueue_human_${decision}(#${activeForHuman.askId})`, next]);
     }
@@ -292,44 +282,31 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
   for (let i = 0; i < w.inFlightHuman.length; i += 1) {
     const act = w.inFlightHuman[i];
     if (!act) continue;
-    const next = cloneWorld(w);
+    const next = structuredClone(w);
     next.inFlightHuman.splice(i, 1);
     const shouldBeStale =
       next.kernel.workerPhase !== "waiting_human" ||
       next.kernel.activeAsk === null ||
       next.kernel.activeAsk.askId !== act.askId ||
       !next.kernel.openAttention;
-    const res = transitionAskRelay(next.kernel, {
-      type: "human_resolve",
-      askId: act.askId,
-      decision: act.decision,
-    });
-    next.kernel = res.next;
-    if (shouldBeStale && res.accepted) {
-      next.staleAccepted = true;
+    if (deliver(next, act.askId, "human")) {
+      if (shouldBeStale) next.staleAccepted = true;
+      settle(next.kernel, act.decision === "approve" ? "human_answer" : "canceled");
     }
     out.push([`deliver_human_${act.decision}(#${act.askId})`, next]);
   }
 
   if (!terminal && w.cancelsLeft > 0) {
-    const next = cloneWorld(w);
-    const res = transitionAskRelay(next.kernel, { type: "worker_cancel" });
-    if (res.accepted) {
-      next.kernel = res.next;
-      next.cancelsLeft -= 1;
-      out.push(["worker_cancel", next]);
-    }
+    const next = structuredClone(w);
+    settle(next.kernel, "canceled");
+    next.cancelsLeft--;
+    out.push(["worker_cancel", next]);
   }
 
-  if (!terminal) {
-    const next = cloneWorld(w);
-    const wasBlocked = next.kernel.workerPhase !== "running" || next.kernel.activeAsk !== null;
-    const res = transitionAskRelay(next.kernel, { type: "worker_finish" });
-    if (res.accepted) {
-      next.kernel = res.next;
-      if (wasBlocked) next.finishedWhileBlocked = true;
-      out.push(["worker_finish", next]);
-    }
+  if (k.workerPhase === "running" && !k.activeAsk) {
+    const next = structuredClone(w);
+    next.kernel.workerPhase = "done";
+    out.push(["worker_finish", next]);
   }
 
   return out;
@@ -339,7 +316,6 @@ function violation(w: World, outgoingCount: number): string | null {
   const k = w.kernel;
   if (w.mustAskHumanViolated) return "SAFETY: mustAskHuman=true routed to waiting_secretary";
   if (w.staleAccepted) return "SAFETY: stale/wrong-epoch secretary or human action was accepted";
-  if (w.finishedWhileBlocked) return "SAFETY: worker_finish accepted while blocked on ask";
   if (w.validSecretaryRejected) {
     return "SAFETY: valid secretary action rejected despite only non-blocking READY_FOR_REVIEW";
   }
@@ -383,13 +359,15 @@ function explore(cfg: ExploreConfig): {
   counterexample?: string;
 } {
   const init: World = {
-    kernel: projectLiveAskRelayState({
-      workerId: "worker",
-      workerState: "running",
-      currentEpoch: 1,
-      openAttentionItems: [],
-      targetRelay: { id: 0, workerEpoch: 1, status: "answered" },
-    }),
+    kernel: {
+      workerPhase: "running",
+      activeAsk: null,
+      epoch: 1,
+      mailboxPending: false,
+      openAttention: false,
+      resumeCount: 0,
+      lastResolution: "none",
+    },
     nextAskId: 1,
     asksIssued: 0,
     cancelsLeft: cfg.maxCancels,
@@ -398,7 +376,6 @@ function explore(cfg: ExploreConfig): {
     hasStaleReviewCard: false,
     staleAccepted: false,
     mustAskHumanViolated: false,
-    finishedWhileBlocked: false,
     validSecretaryRejected: false,
     earlyHumanResolveAccepted: false,
   };
@@ -504,6 +481,33 @@ function synthesize(
 }
 
 describe("session-settlement bounded state-space model checking", () => {
+  it("only accepts live relays in the matching epoch and attention phase", () => {
+    for (const status of [
+      "answered",
+      "canceled",
+      "pending_secretary",
+      "escalated_human",
+    ] as const) {
+      for (const state of [
+        "idle",
+        "waiting_user",
+        "running",
+        "paused",
+        "stalled",
+        "done",
+      ] as const) {
+        for (const blocked of [true, false]) {
+          const relay = { workerEpoch: 5, status };
+          expect(canReplyToAsk(state, 6, relay, blocked)).toBe(false);
+          const expected = blocked
+            ? status === "escalated_human" && state !== "done" && state !== "paused"
+            : status === "pending_secretary" && (state === "idle" || state === "waiting_user");
+          expect(canReplyToAsk(state, 5, relay, blocked)).toBe(expected);
+        }
+      }
+    }
+  });
+
   for (const cfg of askRelayConfigs) {
     it(`verifies safety, epoch fencing, and liveness invariants for ${cfg.name}`, () => {
       const result = explore(cfg);

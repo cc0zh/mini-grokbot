@@ -238,7 +238,7 @@ describe("Context window", () => {
     const fx = createDeskFixture({ contextWindow: 16384 });
     fx.store.ensureSecretarySession();
     const api = createDeskApi(fx.request, fx.token);
-    await api.createMemory({
+    await api.memory("create", {
       scope: "global",
       kind: "rule",
       summary: "单向分层铁律",

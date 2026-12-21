@@ -14,6 +14,7 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../../shared/session-protocol.js";
+import { isReadOnlyAgentType } from "../infra/agent-catalog.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { ImagePolicy } from "../infra/image-policy.js";
@@ -33,7 +34,7 @@ import type {
 } from "../infra/trace-store.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 
-import { persistAttentionPlanInTx, type SettledAsk } from "./session-decisions.js";
+import { persistAttentionPlanInTx, resolveTurnParentNotice } from "./session-decisions.js";
 import {
   FailurePolicy,
   type LivenessEvent,
@@ -51,6 +52,7 @@ import type { SessionStore, StoredParentNoticeItem } from "./session-store.js";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionResult,
+  AskRequest,
   DeskToolActivityEvent,
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
@@ -62,6 +64,7 @@ import type {
   TurnPromptContextSpec,
   TurnToolBindingSpec,
 } from "./session-types.js";
+import { ScoutHandoff } from "./subagent-operations.js";
 import { type admitHumanMessage, enqueueParentNotice } from "./worker-lifecycle.js";
 
 type RoleBoundSseEventName =
@@ -94,12 +97,6 @@ export interface EngineTurnDescriptor {
   readonly carriedCheckpointId?: string | null | undefined;
 }
 
-type TurnParentNoticeSpec = {
-  readonly targetThreadId: string;
-  readonly dedupKey: string;
-  readonly update: DeskQueuedUpdate;
-};
-
 export interface PreparedRoleTurn {
   readonly topicId: string | null;
   readonly topicTitle: string | null;
@@ -125,13 +122,6 @@ export interface PreparedRoleTurn {
     readonly toolExecutions: readonly ToolExecutionCapture[] | undefined;
     readonly evidence?: EmpiricalTurnEvidence | undefined;
   }): boolean;
-  resolveParentNoticeInTx(input: {
-    readonly settledEpoch: number;
-    readonly attentionItemId: string | null;
-    readonly translated: TranslatedRoleTurn;
-    readonly defaultNotice: TurnParentNoticeSpec | null;
-    readonly nowIso: string;
-  }): TurnParentNoticeSpec | null;
   commitArtifactsInTx(translated: TranslatedRoleTurn): {
     checkpointId: string | null;
     needsMirrorSync: boolean;
@@ -151,7 +141,7 @@ export interface PreparedRoleTurn {
 export interface TranslatedRoleTurn {
   readonly replyText: string;
   readonly receipt: WorkerReceipt | null;
-  readonly ask?: SettledAsk;
+  readonly ask?: AskRequest;
   readonly escalated: boolean;
   readonly childDispatches: ReadonlyArray<{
     readonly workerSessionId: string;
@@ -829,16 +819,10 @@ function commitFencedTurnCompletion(
         workerName: prepared.workerName,
         parentThreadId: prepared.parentThreadId,
         originalTask: turn.inputText,
-        receipt: translated.receipt,
+        ...translated,
         checkpointId: artifacts.checkpointId,
         needsMirrorSync: artifacts.needsMirrorSync,
-        escalated: translated.escalated,
         blockedToolAttempts: params.blockedToolAttempts,
-        childDispatches: translated.childDispatches,
-        createdAttentionId: translated.createdAttentionId,
-        ask: translated.ask,
-        retryBudget: translated.retryBudget,
-        inSessionFollowUp: translated.inSessionFollowUp,
       },
       nowStr,
     );
@@ -875,19 +859,30 @@ function commitFencedTurnCompletion(
     }
 
     const settledEpoch = store.mailbox.bumpThreadEpoch(turn.threadId, "settled");
-    const finalParentNotice = prepared.resolveParentNoticeInTx({
+    const finalParentNotice = resolveTurnParentNotice({
+      store,
+      prepared,
+      translated,
       settledEpoch,
       attentionItemId,
-      translated,
-      defaultNotice: reduction.parentNotice,
+      fallback: reduction.parentNotice,
       nowIso: nowStr,
     });
     if (finalParentNotice) {
+      const { dedupKey, update, targetThreadId } = finalParentNotice;
+      const { worker } = prepared.internalState;
+      const report =
+        update.kind === "worker_done" && worker && isReadOnlyAgentType(worker.agentType)
+          ? ScoutHandoff.clampResearchReport(
+              translated.replyText,
+              ScoutHandoff.DESK_UPDATE_REPORT_MAX_CHARS,
+            )
+          : null;
       enqueueParentNotice(
         { store },
-        finalParentNotice.dedupKey,
-        finalParentNotice.update,
-        finalParentNotice.targetThreadId,
+        dedupKey,
+        report ? { ...update, report } : update,
+        targetThreadId,
       );
     }
 

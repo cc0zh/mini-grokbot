@@ -1,10 +1,10 @@
 # Mini-Grokbot · Personal AI Command Desk
 
-A private, local-first **Durable Multi-Agent Execution Runtime** organized into a **3-zone physical architecture** (`src/shared/`, `src/server/` strict one-way DAG, and `src/web/`) with SQLite WAL as the single source of truth. Cancellation handles, usage anchors and uncommitted background checkpoints live in memory.
+A private, local-first **Durable Multi-Agent Execution Runtime** organized into a **3-zone physical architecture** (`src/shared/`, `src/server/`, and `src/web/`) with SQLite WAL as the single source of truth. Cancellation handles, usage anchors and uncommitted background checkpoints live in memory.
 
 - **Control Plane vs. Data Plane Isolation**: One global **Secretary** (plus optional `standalone` dispatcher sessions) orchestrates **Topics**, dispatches workers or multi-branch workflows, triages `worker_ask` relays, manages schedules, and consumes bounded structured `WorkerReceipt`s synthesized from empirical runtime evidence—never touching project files, scripts, web pages, or full memory bodies (`ToolGate` hard enforcement).
 - **Separation of Mechanism and Policy**: A single role-colorblind event-driven state machine (`SessionTurnEngine`) executes every session turn through declarative `RoleSpec` policies, unified persistent `session_mailbox` queues (fingerprint-based interrupt coalescing + human focus preemption), monotonic `run_epoch` fencing tokens, and unified worker lifecycle teardown cleanup.
-- **Deep Domain Modules & Strict One-Way Server DAG**: Zero-business infrastructure (`src/server/infra/`) underpins self-contained domain verticals (`session/`, `workspace/`, `workflow/`, `memory/`, `schedule/`, `tools/`) with module-private transaction steps and narrow semantic entrypoints, topped by a thin HTTP/SSE transport layer (`src/server/http/`).
+- **Server modules**: Shared infrastructure (`src/server/infra/`) supports session, workspace, workflow, memory, scheduling and tool execution. The HTTP/SSE layer (`src/server/http/`) assembles the runtime.
 - **Fractal Snapshot Sandboxes, Multimodal CAS & Prefix Cache Stability**: Content-addressed workspace snapshots (`.desk/blobs` CAS), isolated Copy-on-Write (`cow_isolated`) and `readonly_shared` sandboxes (`depth <= 2`), and write-ahead `rewind_journal` bind file mutations and append-only timeline cuts for declarative 5-primitive Workflow DAGs and non-destructive Checkpoint Rewind/Fork—paired with CAS image passthrough and 4-segment byte-immutable prompt assembly for Automatic Prefix Caching.
 
 See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the live 3-zone runtime architecture and invariants.
@@ -56,13 +56,12 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 ## Persistence & Verification Gates
 
 - **Persistence** uses Node.js `node:sqlite` with `STRICT` domain tables and FTS5 indexes for memory and messages. Startup leaves incompatible databases untouched. Set `DB_PATH` to a fresh file path to initialize a clean WAL database.
-- **Architecture Surface** spans 3 physical zones (`src/shared/`, `src/server/` one-way DAG, `src/web/`), 36 tools, 16 `/api/v1/desk/*` HTTP endpoints and 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
 - **Worker programs** use `run_code` to run JavaScript in a fresh QuickJS WASM runtime on a separate Node worker thread. Every child tool call passes through the turn's permission gate. Session-scoped `store` and `load` preserve JSON across programs and follow context rewind. Completed file writes survive a script exception, so check the reported calls before retrying.
-- **`pnpm run check`** checks import direction with Biome, runs the complete lint and formatting checks, audits project instructions and runs TypeScript project checks.
+- **`pnpm run check`** checks runtime boundaries, lint and formatting with Biome, then runs TypeScript project checks.
 - **`pnpm test` and `pnpm test:unit`** run the same source suite with bounded formal exploration. Vitest uses shared worker threads for Node tests and a separate `happy-dom` thread pool for the Desk. Tests use in-memory SQLite, local requests and per-service model streams. No build or API credentials are required.
-- **`pnpm test:changed`** selects related tests. Configuration changes trigger the source suite. Use `--dry` to inspect the plan or `--base <ref>` to choose a comparison.
+- **`pnpm test:changed`** selects related tests. Configuration changes trigger the source suite. Use `--dry` to inspect the plan or `--base <ref>` to choose a comparison. A successful exit with `dry_run` or `no_tests` is not evidence that tests ran; look for `executed` in the final JSON line.
 - **`pnpm run trace`** replays the committed incidents with virtual time. The same checks run in Vitest. Use `pnpm trace list`, `pnpm trace inspect <file>` or `pnpm trace replay <file>` for local recordings. Manual replay uses the recorded script results unless you explicitly pass `--real-exec` for a trusted recording.
-- **`pnpm run verify:ci`** runs `check`, all tests with `FORMAL_FULL=1`, the production build and the diff audit against `origin/main`.
+- **`pnpm run verify:ci`** runs `check`, `test` and `build`. To explore larger formal bounds separately, run `node scripts/run-vitest.mjs --full`.
 - **`pnpm run verify:e2e`** builds, starts the compiled server, checks static assets and authentication headers, then exercises the Desk in headless Chromium with a local model fixture. Pass `--screenshots <directory>` to save screenshots.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

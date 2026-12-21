@@ -24,7 +24,7 @@ function memoryDesk() {
   const memories = async () => (await api.listMemory({ topicId, scope: "topic" })).items;
   const memory = async (id: string) => (await memories()).find((item) => item.id === id);
   const createRule = (summary: string, detail: string) =>
-    api.createMemory({ scope: "topic", topicId, kind: "rule", summary, detail });
+    api.memory("create", { scope: "topic", topicId, kind: "rule", summary, detail });
   async function openDrawer() {
     const dom = await mountDesk(fx, { selectedTopicId: topicId });
     await dom.click("open-memory-drawer-btn");
@@ -235,7 +235,7 @@ describe("Workspace files", () => {
 describe("Memory rules", () => {
   it("pins an experience as a topic rule", async () => {
     const { fx, topicId, api, openDrawer, memory } = memoryDesk();
-    const experience = await api.createMemory({
+    const experience = await api.memory("create", {
       kind: "experience",
       scope: "topic",
       topicId,
@@ -293,7 +293,11 @@ describe("Memory rules", () => {
   it("undoes deletion of the edited rule without replacing another rule", async () => {
     const { fx, api, createRule, openDrawer, memory, memories } = memoryDesk();
     const rule = await createRule("禁止反向依赖", "下层不导入上层");
-    await api.updateMemory(rule.id, { summary: "严禁反向依赖与循环环", detail: "下层不导入上层" });
+    await api.memory("update", {
+      memoryId: rule.id,
+      summary: "严禁反向依赖与循环环",
+      detail: "下层不导入上层",
+    });
     await createRule("保持单文件职责纯粹", "禁止拼凑杂货铺模块");
     const dom = await openDrawer();
     await dom.click(`drawer-delete-memory-${rule.id}`);
@@ -312,7 +316,7 @@ describe("Memory rules", () => {
 
   it("previews the global RULES.md mirror verbatim and requests an external open", async () => {
     const { fx, api, openDrawer } = memoryDesk();
-    await api.createMemory({
+    await api.memory("create", {
       scope: "global",
       kind: "rule",
       summary: "全局规则",

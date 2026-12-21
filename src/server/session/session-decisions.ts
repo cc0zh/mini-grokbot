@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
   type AttentionItem,
-  type AttentionItemType,
   type DeskResolveAttentionDecision,
   isValidRecommendation,
   type ReplyWorkerAskInput,
@@ -9,56 +8,44 @@ import {
 } from "../../shared/attention-protocol.js";
 import type { Topic, WorkerSession, WorkerState } from "../../shared/session-protocol.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
-import { type DeskQueuedUpdate, escapeXmlAttr } from "../infra/prompt-xml.js";
-import type { dispatchWorker } from "./desk-operations.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
+import type { DispatchWorkerInput } from "./desk-operations.js";
 import { type AttentionMutationPlan, AttentionPolicy } from "./session-policies.js";
-import type { SessionStore } from "./session-store.js";
-import type { SessionTurnEngineHooks } from "./session-turn-engine.js";
-import type { ApprovalDispatchPayload, DispatchWorkerResult } from "./session-types.js";
+import type { SessionStore, StoredWorkerAskRelay } from "./session-store.js";
+import type {
+  PreparedRoleTurn,
+  SessionTurnEngineHooks,
+  TranslatedRoleTurn,
+} from "./session-turn-engine.js";
+import type {
+  ApprovalDispatchPayload,
+  AskRequest,
+  DispatchWorkerResult,
+  WorkerAsk,
+} from "./session-types.js";
 
-type Relay = ReturnType<SessionStore["mailbox"]["listWorkerAskRelays"]>[number];
-export type AskRequest = Omit<WorkerAskInput, "options" | "receiptIds" | "recommendedIndex"> & {
-  readonly options: readonly string[];
-  readonly receiptIds: readonly string[];
-  readonly mustAskHuman: boolean;
-  readonly recommendedIndex?: number | null;
-  readonly askId?: string;
-  readonly route?: "secretary_relay" | "human_attention";
-};
-export type SettledAsk = AskRequest & { readonly askId: string };
 export type DecisionHooks = Pick<
   SessionTurnEngineHooks,
   "runGuarded" | "emitUpdate" | "spawnDelegatedTurn"
 >;
 
-export function translateAsk(
-  ask: AskRequest | null,
-  worker: WorkerSession,
-  workflowRunId: string | null,
-): { ask?: SettledAsk } {
-  if (!ask?.askId || worker.depth >= 2 || workflowRunId) return {};
-  return { ask: { ...ask, askId: ask.askId } };
-}
-
 export function handleWorkerAskOp(
   store: SessionStore,
-  params: {
-    worker: WorkerSession;
-    topic: Topic;
-    parentThreadId: string | null;
-    fence: EpochFenceToken;
-    input: WorkerAskInput;
-    onAskAccepted(ask: AskRequest): void;
-  },
+  {
+    worker,
+    topic,
+    parentThreadId,
+  }: { worker: WorkerSession; topic: Topic; parentThreadId: string | null },
+  fence: EpochFenceToken,
+  input: WorkerAskInput,
+  state: Pick<PreparedRoleTurn["internalState"], "askRequest">,
 ) {
-  const { input, worker, topic } = params;
-  const parent = params.parentThreadId ?? worker.parentThreadId;
-  const mustAskHuman = Boolean(input.mustAskHuman);
+  const parent = parentThreadId ?? worker.parentThreadId;
   const route = decideAskRoute({
-    mustAskHuman,
-    hasSecretaryOwner: Boolean(params.parentThreadId || worker.parentThreadId),
+    mustAskHuman: Boolean(input.mustAskHuman),
+    hasSecretaryOwner: Boolean(parentThreadId || worker.parentThreadId),
   });
-  const options = [...(input.options ?? [])];
+  const options = input.options ?? [];
   if (
     input.recommendedIndex !== undefined &&
     !isValidRecommendation(input.recommendedIndex, options)
@@ -66,15 +53,15 @@ export function handleWorkerAskOp(
     return { accepted: false, route, code: "invalid_recommended_index" };
   }
   const askId = `ask_${randomUUID().slice(0, 8)}`;
-  const ask = {
-    ...input,
-    options,
+  const ask: AskRequest = {
+    question: input.question,
+    options: [...options],
     receiptIds: [...(input.receiptIds ?? [])],
-    mustAskHuman,
+    recommendedIndex: input.recommendedIndex ?? null,
     askId,
     route,
   };
-  const fenced = store.fencedTransaction(params.fence, () => {
+  const fenced = store.fencedTransaction(fence, () => {
     // Direct asks stay private until the worker's settlement transaction commits.
     if (route === "secretary_relay")
       store.mailbox.upsertWorkerAskRelay({
@@ -87,14 +74,11 @@ export function handleWorkerAskOp(
       });
   });
   if (!fenced.committed) return { accepted: false, route, code: "stale_epoch" };
-  params.onAskAccepted(ask);
+  state.askRequest = ask;
   return { accepted: true, route, askId };
 }
 
-export function humanDecision(
-  ask: Pick<SettledAsk, "askId" | "question" | "options" | "recommendedIndex">,
-  note = ask.question,
-) {
+export function humanDecision(ask: WorkerAsk, note = ask.question) {
   const { options, recommendedIndex } = ask;
   const suggestedAction =
     recommendedIndex != null && isValidRecommendation(recommendedIndex, options)
@@ -112,14 +96,6 @@ export function humanDecision(
   };
 }
 
-function attachDecisionRelay(
-  store: SessionStore,
-  ask: Omit<Parameters<SessionStore["mailbox"]["upsertWorkerAskRelay"]>[0], "status">,
-  attentionItemId: string,
-) {
-  store.mailbox.upsertWorkerAskRelay({ ...ask, status: "escalated_human", attentionItemId });
-}
-
 export function pendingAskSummary({
   askId,
   question,
@@ -127,65 +103,39 @@ export function pendingAskSummary({
   receiptIds,
   recommendedIndex,
   status,
-}: Relay) {
+}: StoredWorkerAskRelay) {
   return { askId, question, options, receiptIds, recommendedIndex, status };
-}
-
-export function formatAskAttrs(u: DeskQueuedUpdate): string[] {
-  const attrs: string[] = [];
-  if (u.askId) attrs.push(`askId="${escapeXmlAttr(u.askId)}"`);
-  if (u.recommendedIndex != null) attrs.push(`recommendedIndex="${String(u.recommendedIndex)}"`);
-  if (u.receiptIds?.length) attrs.push(`receiptIds="${escapeXmlAttr(u.receiptIds.join(","))}"`);
-  return attrs;
-}
-
-export function formatAskOptions(u: DeskQueuedUpdate): string | undefined {
-  if (u.kind !== "worker_ask" || !u.decisionOptions?.length) return;
-  const formatted = u.decisionOptions
-    .map((opt, idx) => `[${idx}] ${opt}${u.recommendedIndex === idx ? "（推荐）" : ""}`)
-    .join(" | ");
-  return `可选项：${formatted}`;
 }
 
 export function resolveTurnParentNotice(params: {
   store: SessionStore;
-  threadId: string;
   settledEpoch: number;
   attentionItemId: string | null;
-  prepared: {
-    readonly topicId: string | null;
-    readonly topicTitle: string | null;
-    readonly workerName: string | null;
-    readonly parentThreadId: string | null;
-  };
-  translated: { readonly ask?: SettledAsk };
+  prepared: PreparedRoleTurn;
+  translated: TranslatedRoleTurn;
   fallback: ParentNoticePayload;
   nowIso: string;
 }): ParentNoticePayload {
-  const {
-    store,
-    translated: { ask },
-    prepared,
-    settledEpoch,
-    threadId,
-    attentionItemId,
-  } = params;
-  if (!ask || !prepared.topicId) return params.fallback;
+  const { store, prepared, translated, settledEpoch, attentionItemId, fallback } = params;
+  const { worker, workflowRunId } = prepared.internalState;
+  if (!worker) return fallback;
+  if (translated.inSessionFollowUp || worker.depth >= 2 || workflowRunId) return null;
+  const { ask } = translated;
+  const threadId = worker.id;
+  if (!ask || !prepared.topicId) return fallback;
   if (ask.route === "human_attention" && attentionItemId) {
-    attachDecisionRelay(
-      store,
-      {
-        ...ask,
-        targetThreadId: threadId,
-        workerSessionId: threadId,
-        topicId: prepared.topicId,
-        workerEpoch: settledEpoch,
-        receiptIds: [],
-      },
+    store.mailbox.upsertWorkerAskRelay({
+      ...ask,
+      targetThreadId: threadId,
+      workerSessionId: threadId,
+      topicId: prepared.topicId,
+      workerEpoch: settledEpoch,
+      receiptIds: [],
+      status: "escalated_human",
       attentionItemId,
-    );
+    });
   }
-  if (ask.route !== "secretary_relay" || !prepared.parentThreadId) return params.fallback;
+  if (ask.route !== "secretary_relay" || !prepared.parentThreadId) return fallback;
   store.mailbox.stampWorkerAskRelayEpoch(threadId, ask.askId, settledEpoch);
   return {
     targetThreadId: prepared.parentThreadId,
@@ -210,214 +160,42 @@ export function resolveTurnParentNotice(params: {
   };
 }
 
-type AskRelayWorkerPhase = "running" | "waiting_secretary" | "waiting_human" | "done" | "canceled";
-
-type ActiveAskState = {
-  readonly askId: number;
-  readonly epoch: number;
-  readonly mustAskHuman: boolean;
-  readonly status: "pending_secretary" | "pending_human_settle" | "escalated_human";
-};
-
-interface AskRelayState {
-  readonly workerPhase: AskRelayWorkerPhase;
-  readonly activeAsk: ActiveAskState | null;
-  readonly epoch: number;
-  readonly mailboxPending: boolean;
-  readonly openAttention: boolean;
-  readonly resumeCount: number;
-  readonly lastResolution: "none" | "secretary_answer" | "human_answer" | "canceled";
-}
-
-type AskRelayEvent =
-  | {
-      readonly type: "worker_ask";
-      readonly askId: number;
-      readonly mustAskHuman: boolean;
-      readonly hasSecretaryOwner: boolean;
-    }
-  | {
-      readonly type: "secretary_answer";
-      readonly askId: number;
-      readonly expectedEpoch: number;
-    }
-  | {
-      readonly type: "secretary_escalate_human";
-      readonly askId: number;
-      readonly expectedEpoch: number;
-    }
-  | {
-      readonly type: "human_resolve";
-      readonly askId: number;
-      readonly decision: "approve" | "cancel";
-    }
-  | { readonly type: "worker_settle_ask" }
-  | { readonly type: "worker_cancel" }
-  | { readonly type: "worker_finish" };
-
-type AskRelayTransitionResult =
-  | { readonly accepted: true; readonly next: AskRelayState }
-  | { readonly accepted: false; readonly reason: string; readonly next: AskRelayState };
-
-function decideAskRoute(input: {
+export function decideAskRoute(input: {
   mustAskHuman: boolean;
   hasSecretaryOwner: boolean;
 }): "secretary_relay" | "human_attention" {
   return input.mustAskHuman || !input.hasSecretaryOwner ? "human_attention" : "secretary_relay";
 }
 
-export function projectLiveAskRelayState(input: {
-  readonly workerId: string;
-  readonly workerState: WorkerState | null;
-  readonly currentEpoch: number;
-  readonly openAttentionItems: readonly {
-    readonly status: string;
-    readonly type: AttentionItemType;
-    readonly workerSessionId: string | null;
-    readonly payload: unknown;
-  }[];
-  readonly targetRelay: Pick<Relay, "id" | "workerEpoch" | "status">;
-}): AskRelayState {
-  const hasBlockingAttention = input.openAttentionItems.some(
-    (item) => item.workerSessionId === input.workerId && AttentionPolicy.isBlocking(item),
+// The selected relay must still belong to this turn. Plain review cards do not block replies.
+export function canReplyToAsk(
+  workerState: WorkerState,
+  currentEpoch: number,
+  relay: Pick<StoredWorkerAskRelay, "workerEpoch" | "status">,
+  blocked: boolean,
+): boolean {
+  if (currentEpoch !== relay.workerEpoch || workerState === "paused" || workerState === "done")
+    return false;
+  if (relay.status === "escalated_human") return blocked;
+  return (
+    relay.status === "pending_secretary" &&
+    !blocked &&
+    (workerState === "waiting_user" || workerState === "idle")
   );
-  let workerPhase: AskRelayWorkerPhase = "canceled";
-  if (input.workerState === "paused") {
-    workerPhase = "canceled";
-  } else if (input.workerState === "done") {
-    workerPhase = "done";
-  } else if (hasBlockingAttention) {
-    workerPhase = "waiting_human";
-  } else if (
-    (input.workerState === "waiting_user" || input.workerState === "idle") &&
-    input.targetRelay.status === "pending_secretary"
-  ) {
-    workerPhase = "waiting_secretary";
-  } else if (input.workerState === "running") {
-    workerPhase = "running";
-  }
-
-  const activeAsk =
-    input.targetRelay.status === "pending_secretary" ||
-    input.targetRelay.status === "escalated_human"
-      ? {
-          askId: input.targetRelay.id,
-          epoch: input.targetRelay.workerEpoch,
-          mustAskHuman: false,
-          status: input.targetRelay.status,
-        }
-      : null;
-
-  return {
-    workerPhase,
-    activeAsk,
-    epoch: input.currentEpoch,
-    mailboxPending: input.targetRelay.status === "pending_secretary",
-    openAttention: hasBlockingAttention,
-    resumeCount: 0,
-    lastResolution: "none",
-  };
 }
 
-export function transitionAskRelay(
-  state: AskRelayState,
-  event: AskRelayEvent,
-): AskRelayTransitionResult {
-  const { activeAsk, workerPhase } = state;
-  const reject = (reason: string) => ({ accepted: false as const, reason, next: state });
-  const accept = (change: Partial<AskRelayState>) => ({
-    accepted: true as const,
-    next: { ...state, ...change },
-  });
-  const settle = (lastResolution: "secretary_answer" | "human_answer" | "canceled") => {
-    const canceled = lastResolution === "canceled";
-    return accept({
-      workerPhase: canceled ? "canceled" : "running",
-      activeAsk: null,
-      mailboxPending: false,
-      openAttention: false,
-      epoch: canceled ? state.epoch + 1 : state.epoch,
-      resumeCount: canceled ? state.resumeCount : state.resumeCount + 1,
-      lastResolution,
-    });
-  };
-  const escalate = (ask: ActiveAskState) =>
-    accept({
-      workerPhase: "waiting_human",
-      activeAsk: { ...ask, status: "escalated_human" },
-      mailboxPending: false,
-      openAttention: true,
-    });
-  switch (event.type) {
-    case "worker_ask": {
-      if (workerPhase !== "running" || activeAsk) return reject("worker_not_running_for_ask");
-      const direct = decideAskRoute(event) === "human_attention";
-      return accept({
-        workerPhase: direct ? "running" : "waiting_secretary",
-        activeAsk: {
-          askId: event.askId,
-          epoch: state.epoch,
-          mustAskHuman: event.mustAskHuman,
-          status: direct ? "pending_human_settle" : "pending_secretary",
-        },
-        mailboxPending: !direct,
-        openAttention: false,
-      });
-    }
-    case "secretary_answer":
-    case "secretary_escalate_human":
-      if (
-        workerPhase !== "waiting_secretary" ||
-        activeAsk?.status !== "pending_secretary" ||
-        activeAsk.askId !== event.askId ||
-        state.epoch !== event.expectedEpoch
-      ) {
-        return reject("stale_or_invalid_secretary_action");
-      }
-      return event.type === "secretary_answer" ? settle("secretary_answer") : escalate(activeAsk);
-    case "human_resolve":
-      if (
-        workerPhase !== "waiting_human" ||
-        activeAsk?.status !== "escalated_human" ||
-        activeAsk.askId !== event.askId ||
-        activeAsk.epoch !== state.epoch ||
-        !state.openAttention
-      ) {
-        return reject("invalid_human_resolve");
-      }
-      return settle(event.decision === "approve" ? "human_answer" : "canceled");
-    case "worker_settle_ask":
-      if (workerPhase !== "running" || activeAsk?.status !== "pending_human_settle")
-        return reject("invalid_worker_settle_ask");
-      return escalate(activeAsk);
-    case "worker_cancel":
-      if (workerPhase === "done" || workerPhase === "canceled") return reject("already_terminal");
-      return settle("canceled");
-    case "worker_finish":
-      if (workerPhase !== "running" || activeAsk) return reject("cannot_finish_while_blocked");
-      return accept({ workerPhase: "done", mailboxPending: false, openAttention: false });
-  }
+function canReplyInTx(store: SessionStore, worker: WorkerSession, relay: StoredWorkerAskRelay) {
+  const blocked = store
+    .listAttentionItems({ status: "open", topicId: worker.topicId })
+    .some((item) => item.workerSessionId === worker.id && AttentionPolicy.isBlocking(item));
+  return canReplyToAsk(worker.workerState, store.mailbox.getThreadEpoch(worker.id), relay, blocked);
 }
 
-type ParentNoticePayload = {
+export type ParentNoticePayload = {
   readonly targetThreadId: string;
   readonly dedupKey: string;
   readonly update: DeskQueuedUpdate;
 } | null;
-
-function buildLiveAskRelayState(
-  store: SessionStore,
-  worker: WorkerSession,
-  targetRelay: Relay,
-): AskRelayState {
-  return projectLiveAskRelayState({
-    workerId: worker.id,
-    workerState: worker.workerState,
-    currentEpoch: store.mailbox.getThreadEpoch(worker.id),
-    openAttentionItems: store.listAttentionItems({ status: "open", topicId: worker.topicId }),
-    targetRelay,
-  });
-}
 
 export function resumeDecisionWorker(
   hooks: DecisionHooks,
@@ -437,25 +215,21 @@ export function resumeDecisionWorker(
 export function handleReplyWorkerAskOp(
   store: SessionStore,
   hooks: DecisionHooks,
-  { fence, input }: { fence: EpochFenceToken; input: ReplyWorkerAskInput },
+  fence: EpochFenceToken,
+  input: ReplyWorkerAskInput,
 ): unknown {
   const reject = (code: string) => ({ ok: false as const, accepted: false, code });
   const fenced = store.fencedTransaction(fence, () => {
     const worker = store.getWorkerSession(input.workerSessionId);
     if (!worker) return reject("worker_not_found");
-    const openRelays = store.mailbox.listWorkerAskRelays(worker.id, true);
+    const openRelays = store.mailbox.listWorkerAskRelays(worker.id);
     const target = input.askId
       ? openRelays.find((r) => r.askId === input.askId)
       : openRelays.at(-1);
     if (target?.status !== "pending_secretary") return reject("ask_not_found");
     const answer = input.action === "answer" ? input.answer?.trim() : undefined;
     if (input.action === "answer" && !answer) return reject("missing_answer");
-    const step = transitionAskRelay(buildLiveAskRelayState(store, worker, target), {
-      type: answer ? "secretary_answer" : "secretary_escalate_human",
-      askId: target.id,
-      expectedEpoch: target.workerEpoch,
-    });
-    if (!step.accepted) return reject(step.reason);
+    if (!canReplyInTx(store, worker, target)) return reject("stale_or_invalid_secretary_action");
     const result = {
       ok: true,
       accepted: true,
@@ -494,7 +268,11 @@ export function handleReplyWorkerAskOp(
       topicId: worker.topicId,
       workerSessionId: worker.id,
     });
-    attachDecisionRelay(store, ask, created.id);
+    store.mailbox.upsertWorkerAskRelay({
+      ...ask,
+      status: "escalated_human",
+      attentionItemId: created.id,
+    });
     return { ...result, action: "escalated_to_human" as const, attentionItemId: created.id };
   });
   if (!fenced.committed) return reject("stale_epoch");
@@ -528,13 +306,11 @@ function canResumeHumanDecisionInTx(
   if (!target) {
     return !relays.some((r) => r.status === "pending_secretary" || r.status === "escalated_human");
   }
-  if (target.topicId !== worker.topicId) return false;
-  const kernelState = buildLiveAskRelayState(store, worker, target);
-  return transitionAskRelay(kernelState, {
-    type: "human_resolve",
-    askId: target.id,
-    decision: "approve",
-  }).accepted;
+  return (
+    target.topicId === worker.topicId &&
+    target.status === "escalated_human" &&
+    canReplyInTx(store, worker, target)
+  );
 }
 
 export function settleHumanAttentionAskRelayInTx(
@@ -562,23 +338,20 @@ function extractApprovalTaskText(payload: ApprovalDispatchPayload, note?: string
   return trimmedNote ? `${baseTask}\n\n【审批补充要求】${trimmedNote}` : baseTask;
 }
 
-function buildApprovalDispatchExtra(
-  payload: ApprovalDispatchPayload,
-): Partial<Parameters<typeof dispatchWorker>[1]> {
+// Only these fields survive approval. Do not spread an entire stored card into dispatch.
+function approvalContext(input: ApprovalDispatchPayload | DispatchWorkerInput) {
+  const { stage, originMessageId, originText, skills } = input;
   return {
-    ...(payload.brief ? { brief: payload.brief } : {}),
-    lifecycleMode: payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral",
-    ...(payload.stage ? { stage: payload.stage } : {}),
-    ...(payload.originSessionId ? { originSessionId: payload.originSessionId } : {}),
-    ...(payload.originMessageId ? { originMessageId: payload.originMessageId } : {}),
-    ...(payload.originText ? { originText: payload.originText } : {}),
-    ...(payload.skills && payload.skills.length > 0 ? { skills: payload.skills } : {}),
+    ...(stage ? { stage } : {}),
+    ...(originMessageId ? { originMessageId } : {}),
+    ...(originText ? { originText } : {}),
+    ...(skills?.length ? { skills: [...skills] } : {}),
   };
 }
 
 export function requestDispatchApproval(
   store: SessionStore,
-  input: Parameters<typeof dispatchWorker>[1],
+  input: DispatchWorkerInput,
   workerSessionId: string | null,
   originSessionId: string,
   prompt: string,
@@ -594,11 +367,8 @@ export function requestDispatchApproval(
       prompt,
       ...(brief ? { brief } : {}),
       ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
-      ...(input.stage ? { stage: input.stage } : {}),
       originSessionId,
-      ...(input.originMessageId ? { originMessageId: input.originMessageId } : {}),
-      ...(input.originText ? { originText: input.originText } : {}),
-      ...(input.skills?.length ? { skills: [...input.skills] } : {}),
+      ...approvalContext(input),
       ...input.extraPayload,
     },
   });
@@ -616,7 +386,7 @@ export function resolveResumePlan(
       task: string;
       answer?: string;
       bounceNote?: string;
-      dispatchExtra?: Partial<Parameters<typeof dispatchWorker>[1]>;
+      dispatchExtra?: Partial<DispatchWorkerInput>;
     }
   | {
       kind: "error";
@@ -642,7 +412,12 @@ export function resolveResumePlan(
     return {
       kind: "resume",
       task: extractApprovalTaskText(item.payload, note),
-      dispatchExtra: buildApprovalDispatchExtra(item.payload),
+      dispatchExtra: {
+        ...approvalContext(item.payload),
+        brief: item.payload.brief || undefined,
+        lifecycleMode: item.payload.lifecycleMode ?? "ephemeral",
+        originSessionId: item.payload.originSessionId || undefined,
+      },
     };
   }
   if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {

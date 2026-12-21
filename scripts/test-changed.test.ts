@@ -39,7 +39,7 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       try {
         unlinkSync(path.join(dir, "node_modules"));
       } catch {}
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 
@@ -78,18 +78,17 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       relatedFiles: [],
     });
     expect(planAffectedVerification(["docs/removed.md"], { fileExists })).toMatchObject({
+      vitestMode: "none",
+    });
+    expect(
+      planAffectedVerification(["src/old.ts", "src/alpha/mod.ts"], { fileExists }),
+    ).toMatchObject({
       vitestMode: "all",
-      fullSuiteReason: "deleted:docs/removed.md",
+      fullSuiteReason: "deleted:src/old.ts",
     });
 
     const mixed = planAffectedVerification(
-      [
-        "src\\old.ts",
-        "src\\alpha\\mod.ts",
-        "src\\alpha\\mod.test.ts",
-        "src\\alpha\\types.d.ts",
-        "README.md",
-      ],
+      ["src\\alpha\\mod.ts", "src\\alpha\\mod.test.ts", "src\\alpha\\types.d.ts", "README.md"],
       { fileExists },
     );
     expect(mixed).toMatchObject({
@@ -99,7 +98,6 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     });
     expect(planAffectedVerification(["README.md"], { fileExists })).toMatchObject({
       vitestMode: "none",
-      gateChecks: [],
     });
 
     expect(
@@ -144,6 +142,40 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       expect(collectGitChangedFiles(undefined, checkout()).files).toEqual(["src/a.ts"]);
     });
 
+    it("keeps non-ASCII staged and untracked paths intact with --base", () => {
+      const repo = checkout();
+      writeFileSync(path.join(repo, "src", "新增.ts"), "");
+      execFileSync("git", ["-C", repo, "add", "."]);
+      writeFileSync(path.join(repo, "src", "未跟踪.ts"), "");
+      expect(collectGitChangedFiles("HEAD", repo).files).toEqual(["src/新增.ts", "src/未跟踪.ts"]);
+    });
+
+    it("does not attest execution when related tests are absent or skipped", () => {
+      const repo = checkout();
+      const script = path.join(repo, "scripts", "test-changed.mjs");
+      cpSync(TEST_CHANGED_SCRIPT, script);
+      writeFileSync(path.join(repo, ".gitignore"), "node_modules\n");
+      symlinkSync(
+        path.join(REPO_ROOT, "node_modules"),
+        path.join(repo, "node_modules"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const run = () => {
+        const result = spawnSync(process.execPath, [script, "--base", "HEAD"], {
+          cwd: repo,
+          encoding: "utf8",
+        });
+        expect(result.status, result.stderr).toBe(0);
+        return JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "").verification;
+      };
+      expect(run()).toBe("no_tests");
+      const test = path.join(repo, "src", "a.test.ts");
+      writeFileSync(test, `import { it } from "vitest"; it.skip("skipped", () => {});`);
+      expect(run()).toBe("no_tests");
+      writeFileSync(test, `import { it } from "vitest"; it("runs", () => {});`);
+      expect(run()).toBe("executed");
+    });
+
     it("combines local edits and untracked files with the branch or explicit base", () => {
       const repo = checkout();
       writeFileSync(path.join(repo, "README.md"), "# next\n");
@@ -168,6 +200,10 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     writeFileSync(path.join(cow, "src", "stable.ts"), s);
     writeFileSync(path.join(cow, "src", "changed.ts"), "export const c = 2;\n");
     writeFileSync(path.join(cow, "src", "added.ts"), "export const a = 1;\n");
+    for (const cache of [".vitest", ".worktrees", "memory", "workspaces"]) {
+      mkdirSync(path.join(cow, cache));
+      writeFileSync(path.join(cow, cache, "noise.ts"), "");
+    }
     writeFileSync(path.join(cow, "desk.sqlite"), "db");
     writeFileSync(path.join(cow, ".env"), "K=V");
     writeFileSync(
@@ -235,5 +271,6 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     });
     expect(dry.status).toBe(0);
     expect(dry.stdout).toContain("[test:changed] 基准：HEAD");
+    expect(dry.stdout).toContain('"verification":"dry_run"');
   });
 });

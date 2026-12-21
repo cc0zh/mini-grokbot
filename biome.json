@@ -11,12 +11,15 @@
   "files": {
     "includes": [
       "**",
-      "!dist",
-      "!.mgb-tmp",
-      "!.desk",
-      "!.scratch",
-      "!.vitest",
-      "!.agents",
+      "!!dist",
+      "!!.mgb-tmp",
+      "!!.desk",
+      "!!.scratch",
+      "!!.vitest",
+      "!!.agents",
+      "!!.worktrees",
+      "!!workspaces",
+      "!!memory",
       "!pnpm-lock.yaml"
     ]
   },
@@ -53,12 +56,11 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
-                "paths": {
-                  "node:*": "Shared contracts must not depend on Node runtime modules.",
-                  "**/server/**": "Shared contracts must not depend on server runtime code.",
-                  "**/web/**": "Shared contracts must not depend on browser UI code."
-                },
                 "patterns": [
+                  {
+                    "group": ["node:*", "**/server/**", "**/web/**"],
+                    "message": "Shared contracts must not depend on runtime code."
+                  },
                   {
                     "group": ["**/*.test.*", "**/*.spec.*", "**/*fixture*"],
                     "message": "Production code must not import tests or fixtures."
@@ -79,14 +81,18 @@
       ],
       "linter": {
         "rules": {
+          "correctness": {
+            "noNodejsModules": "error"
+          },
           "style": {
             "noRestrictedImports": {
               "level": "error",
               "options": {
-                "paths": {
-                  "**/server/**": "Browser code must use shared contracts instead of server runtime code."
-                },
                 "patterns": [
+                  {
+                    "group": ["node:*", "**/server/**"],
+                    "message": "Browser code must use shared contracts instead of server runtime code."
+                  },
                   {
                     "group": ["**/*.test.*", "**/*.spec.*", "**/*fixture*"],
                     "message": "Production code must not import tests or fixtures."
@@ -103,7 +109,8 @@
         "src/server/**",
         "!src/server/**/*.test.*",
         "!src/server/**/*.spec.*",
-        "!src/server/**/*fixture*"
+        "!src/server/**/*fixture*",
+        "!src/server/infra/vitest-setup.ts"
       ],
       "linter": {
         "rules": {
@@ -111,13 +118,23 @@
             "noRestrictedImports": {
               "level": "error",
               "options": {
-                "paths": {
-                  "**/web/**": "Server code must not depend on browser UI code.",
-                  "node:child_process": "Use infra/exec-argv.ts for controlled child processes.",
-                  "node:sqlite": "Use infra/sqlite-executor.ts and sql-primitives.ts for SQLite access.",
-                  "node:timers": "Use infra/timers.ts or an injected Clock for timers."
-                },
                 "patterns": [
+                  {
+                    "group": ["**/web/**"],
+                    "message": "Server code must not depend on browser UI code."
+                  },
+                  {
+                    "group": ["node:child_process", "child_process"],
+                    "message": "Use infra/exec-argv.ts for controlled child processes."
+                  },
+                  {
+                    "group": ["node:sqlite"],
+                    "message": "Use infra/sqlite-executor.ts and sql-primitives.ts for SQLite access."
+                  },
+                  {
+                    "group": ["node:timers", "timers", "node:timers/promises", "timers/promises"],
+                    "message": "Use infra/timers.ts or an injected Clock for timers."
+                  },
                   {
                     "group": ["**/*.test.*", "**/*.spec.*", "**/*fixture*"],
                     "message": "Production code must not import tests or fixtures."
@@ -167,16 +184,25 @@
       "includes": [
         "src/server/infra/exec-argv.ts",
         "src/server/infra/sqlite-executor.ts",
-        "src/server/infra/sql-primitives.ts",
-        "src/server/infra/timers.ts",
-        "src/server/infra/web-fetch-guard.ts",
-        "src/server/session/session-driver.ts",
-        "src/server/infra/vitest-setup.ts"
+        "src/server/infra/sql-primitives.ts"
       ],
       "linter": {
         "rules": {
           "style": {
-            "noRestrictedImports": "off",
+            "noRestrictedImports": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/infra/timers.ts",
+        "src/server/infra/web-fetch-guard.ts",
+        "src/server/session/session-driver.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
             "noRestrictedGlobals": "off"
           },
           "nursery": {

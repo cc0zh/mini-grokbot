@@ -95,7 +95,9 @@ describe("session policy invariants", () => {
           question: "使用哪种会话存储？",
           options: ["SQLite", "Memory"],
           receiptIds: [],
-          mustAskHuman: true,
+          askId: "ask_storage",
+          recommendedIndex: null,
+          route: "human_attention",
         },
       },
     });

@@ -29,7 +29,6 @@ import {
   wrapUntrustedContent,
 } from "../infra/prompt-xml.js";
 import type { ToolDescriptor, ToolPolicyRegistryView } from "../tools/tool-core.js";
-import { formatAskAttrs, formatAskOptions } from "./session-decisions.js";
 import {
   type DiscoveredSkillMeta,
   expandLeadingSkillsForPrompt,
@@ -276,15 +275,21 @@ function formatDeskUpdateAttrs(u: DeskUpdateFormatItem): string {
   if (u.verifiedTreeSha256) {
     attrs.push(`verifiedTreeSha256="${escapeXmlAttr(u.verifiedTreeSha256)}"`);
   }
-  attrs.push(...formatAskAttrs(u));
+  if (u.askId) attrs.push(`askId="${escapeXmlAttr(u.askId)}"`);
+  if (u.recommendedIndex != null) attrs.push(`recommendedIndex="${String(u.recommendedIndex)}"`);
+  if (u.receiptIds?.length) attrs.push(`receiptIds="${escapeXmlAttr(u.receiptIds.join(","))}"`);
   return attrs.join(" ");
 }
 
 function formatDeskUpdateBodyLines(u: DeskUpdateFormatItem): string[] {
   const primaryText = u.report && u.report.trim().length > 0 ? u.report.trim() : u.summary;
   const bodyLines = [primaryText];
-  const options = formatAskOptions(u);
-  if (options) bodyLines.push(options);
+  if (u.kind === "worker_ask" && u.decisionOptions?.length) {
+    const formatted = u.decisionOptions
+      .map((opt, idx) => `[${idx}] ${opt}${u.recommendedIndex === idx ? "（推荐）" : ""}`)
+      .join(" | ");
+    bodyLines.push(`可选项：${formatted}`);
+  }
   if (u.kind === "worker_waiting_user" && u.needsUserInput) {
     bodyLines.push(`待拍板问题：${u.needsUserInput}`);
   }

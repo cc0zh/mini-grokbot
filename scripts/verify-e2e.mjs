@@ -26,7 +26,7 @@ const GENERATED_MARKER = "Loopback SSE + SQLite WAL + Workspace verified.";
 const RECEIPT_SUMMARY = "驻场同事已完成回执：notes/smoke-check.md 已落盘可查。";
 const IMAGE_REL_PATH = "assets/known-pixel.png";
 const KNOWN_PIXEL_PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR42mNk+M/wHwAF/gL+K5o8VQAAAABJRU5ErkJggg==",
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQqLgEAAI+AXMwaCLiAAAAAElFTkSuQmCC",
   "base64",
 );
 
@@ -101,7 +101,7 @@ async function verifyBuiltApp(origin, token) {
   assert.match(index.headers.get("content-type"), /^text\/html\b/);
   const html = await index.text();
   const ui = path.join(rootDir, "dist/web-ui");
-  assert.equal(typeof html, "string");
+  assert.equal(html, await readFile(path.join(ui, "index.html"), "utf8"));
   const entry = html.match(/<script\b[^>]*\bsrc="\/assets\/([^"/]+\.js)"/)?.[1];
   const assetsDir = path.join(ui, "assets");
   const assets = await readdir(assetsDir);
@@ -142,11 +142,11 @@ async function verifyBuiltApp(origin, token) {
   console.log("PASS built UI assets, authentication and no-store");
 }
 
-function assertInViewport(rect, name, viewport = DESKTOP) {
+function assertInViewport(rect, name, viewport) {
   const { width, height, top, bottom, left, right } = rect;
   assert(width > 0 && height > 0, `${name} has no area: ${JSON.stringify(rect)}`);
   assert(
-    left >= 0 && top >= 0 && right <= DESKTOP.width && bottom <= DESKTOP.height,
+    left >= 0 && top >= 0 && right <= viewport.width && bottom <= viewport.height,
     `${name} extends outside the viewport: ${JSON.stringify(rect)}`,
   );
 }
@@ -291,12 +291,10 @@ async function verifyDeskInChromium({ running, token, fixture, workspaceDir, scr
         await imageNode.click();
         const image = preview.locator("img");
         await image.waitFor({ state: "visible", timeout: 10_000 });
-        const pixel = await image.evaluate((element) => {
+        const pixel = await image.evaluate(async (element) => {
           if (!(element instanceof HTMLImageElement))
             throw new Error("Preview did not render an image");
-          if (!element.complete || element.naturalWidth === 0 || element.naturalHeight === 0) {
-            throw new Error("Image preview did not decode");
-          }
+          await element.decode();
           const canvas = document.createElement("canvas");
           canvas.width = element.naturalWidth;
           canvas.height = element.naturalHeight;
@@ -305,8 +303,7 @@ async function verifyDeskInChromium({ running, token, fixture, workspaceDir, scr
           ctx.drawImage(element, 0, 0);
           return Array.from(ctx.getImageData(0, 0, 1, 1).data);
         });
-        assert.equal(pixel.length, 4);
-        assert(pixel[3] > 0, `Decoded image pixel is transparent: ${pixel.join(",")}`);
+        assert.deepEqual(pixel, [40, 120, 210, 255]);
         console.log(
           `PASS dialog focus and hit-test, live receipt, decoded image preview (${pixel.join(",")})`,
         );

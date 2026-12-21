@@ -23,6 +23,12 @@ import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import {
+  queryHasForegroundActivity,
+  querySettledLedger,
+  type SettledLedgerEntry,
+  type SettledMainlineTurnSlice,
+} from "../session/session-memory-evidence.js";
+import {
   inspectWorkspaceMemoryFileState,
   readWorkspaceFileRange,
 } from "../workspace/workspace-fs.js";
@@ -35,8 +41,6 @@ import {
   type MemoryStore,
   MemoryTextGuard,
   type SanitizedCompactionCandidate,
-  type SettledLedgerEntry,
-  type SettledMainlineTurnSlice,
   type StoredMemoryRecord,
 } from "./memory.js";
 
@@ -1706,7 +1710,7 @@ export function createMemoryCompactionRunner(
   const db = memory.executor.db;
   const mirrorDeps = { store, globalMemoryDir };
   const clock = options.clock ?? systemClock;
-  const busy = () => memory.hasForegroundActivity() || Boolean(deps.otherInferenceRunning?.());
+  const busy = () => queryHasForegroundActivity(db) || Boolean(deps.otherInferenceRunning?.());
   const scopeInfo = (topicId: string | null) =>
     topicId === null
       ? { title: "秘书全局会话", workspacePath: null, archivedAt: null }
@@ -1722,7 +1726,7 @@ export function createMemoryCompactionRunner(
       if (!topic) return { executed: false as const, reason: "topic_not_found" as const };
       if (topic.archivedAt) return { executed: false as const, reason: "topic_archived" as const };
       const { watermark: from, unmergedSlices } = memory.reconcileWatermark(topicId);
-      const ledger = memory.settledLedger(topicId, clock.nowMs());
+      const ledger = querySettledLedger(db, topicId, clock.nowMs());
       const ownLedger = ledger.filter((e) => topicId === null || e.threadId !== "secretary");
       const throughLedger = ownLedger.reduce((seq, e) => Math.max(e.seq, seq), from.ledgerSeq);
       const turns = stage === "lint" ? selectTurns(unmergedSlices) : [];
@@ -1839,7 +1843,7 @@ export function createMemoryCompactionRunner(
       if (signal.aborted || busy()) return { executed: false, reason: "foreground_activity" };
       const { watermark, unmergedSlices } = memory.reconcileWatermark(topicId);
       const records = memory.listAllActiveForCompaction(topicId);
-      const ledger = memory.settledLedger(topicId, clock.nowMs());
+      const ledger = querySettledLedger(db, topicId, clock.nowMs());
       if (
         prepared.dirtyFiles.some((f) => {
           const current = inspectWorkspaceMemoryFileState(topic.workspacePath, f.relPath);

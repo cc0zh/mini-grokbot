@@ -230,7 +230,6 @@ export interface ToolPolicyRegistryView {
   readonly descriptors: readonly ToolDescriptor[];
   readonly allToolIds: readonly string[];
   readonly secretaryControlToolIds: readonly string[];
-  readonly secretaryControlToolSet: ReadonlySet<string>;
   readonly secretaryToolIds: readonly string[];
   readonly secretaryToolSet: ReadonlySet<string>;
   readonly workerToolIds: readonly string[];
@@ -239,11 +238,14 @@ export interface ToolPolicyRegistryView {
   readonly isAllowedAtDepth: (toolName: string, depth: number) => boolean;
 }
 
+function validCallerDepth(depth: number): boolean {
+  return Number.isInteger(depth) && depth >= 0 && depth <= MAX_CALLER_DEPTH;
+}
+
 function createToolPolicyRegistryView(
   descriptors: readonly ToolDescriptor[],
 ): ToolPolicyRegistryView {
   const byId = new Map<string, ToolDescriptor>();
-  const allToolIds: string[] = [];
   const secretaryControlToolIds: string[] = [];
   const secretaryToolIds: string[] = [];
   const workerToolIds: string[] = [];
@@ -252,7 +254,6 @@ function createToolPolicyRegistryView(
     const entry = Object.freeze({ ...raw });
     if (byId.has(entry.id)) throw new Error(`Duplicate tool registration: ${entry.id}`);
     byId.set(entry.id, entry);
-    allToolIds.push(entry.id);
     if (entry.controlPlaneGroup === "control") secretaryControlToolIds.push(entry.id);
     if (entry.controlPlaneGroup !== undefined) secretaryToolIds.push(entry.id);
     if (entry.capabilityPack !== undefined || entry.workerBuiltIn === true) {
@@ -262,18 +263,16 @@ function createToolPolicyRegistryView(
 
   return Object.freeze({
     descriptors: Object.freeze([...byId.values()]),
-    allToolIds: Object.freeze(allToolIds),
+    allToolIds: Object.freeze([...byId.keys()]),
     secretaryControlToolIds: Object.freeze(secretaryControlToolIds),
-    secretaryControlToolSet: new Set(secretaryControlToolIds),
     secretaryToolIds: Object.freeze(secretaryToolIds),
     secretaryToolSet: new Set(secretaryToolIds),
     workerToolIds: Object.freeze(workerToolIds),
     workerToolSet: new Set(workerToolIds),
     get: (toolName: string) => byId.get(toolName),
     isAllowedAtDepth: (toolName: string, depth: number) => {
-      if (!Number.isInteger(depth) || depth < 0 || depth > MAX_CALLER_DEPTH) return false;
       const entry = byId.get(toolName);
-      if (!entry) return false;
+      if (!entry || !validCallerDepth(depth)) return false;
       return entry.maxCallerDepth === undefined || depth <= entry.maxCallerDepth;
     },
   });
@@ -317,9 +316,7 @@ export function toolRestriction(
   }
   if (
     callerDepth !== undefined &&
-    !(view
-      ? view.isAllowedAtDepth(name, callerDepth)
-      : Number.isInteger(callerDepth) && callerDepth >= 0 && callerDepth <= MAX_CALLER_DEPTH)
+    !(view ? view.isAllowedAtDepth(name, callerDepth) : validCallerDepth(callerDepth))
   )
     return { code: "caller_depth_forbidden", detail: `depth=${callerDepth}` } as const;
   if (options.sandboxMode === "readonly_shared" && (meta?.risk ?? risk) === "write")

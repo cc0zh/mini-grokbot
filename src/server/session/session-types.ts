@@ -31,7 +31,6 @@ import type {
   MemoryCompactionDistillResult,
 } from "../memory/memory-compaction.js";
 import type { TypedToolHandlerMap, WorkerPolicy } from "../tools/tool-core.js";
-import type { AskRequest } from "./session-decisions.js";
 import type { DiscoveredSkillMeta } from "./session-skills.js";
 
 export const SESSION_ENV_KEYS = [
@@ -244,6 +243,18 @@ export interface DispatchedWorkerRecord {
   brief?: string;
   prompt: string;
   dispatchedPrompt?: string;
+}
+
+export interface WorkerAsk {
+  readonly askId: string;
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly receiptIds: readonly string[];
+  readonly recommendedIndex: number | null;
+}
+
+export interface AskRequest extends WorkerAsk {
+  readonly route: "secretary_relay" | "human_attention";
 }
 
 export interface ObservedFileMutation {

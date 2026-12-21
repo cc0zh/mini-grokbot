@@ -106,7 +106,8 @@ export function querySettledLedger(
 ): SettledLedgerEntry[] {
   const rows = stmt(
     db,
-    `SELECT a.*, MAX(e.seq) AS revision,origin.sender_kind,origin.text AS source_text, r.owner_kind
+    `SELECT a.id,a.thread_id,a.source_message_id,a.text,a.replaces,a.kind,a.status,a.updated_at,a.expires_at_ms,
+      MAX(e.seq) AS revision,origin.sender_kind,origin.text AS source_text
     FROM working_state_entries a JOIN threads t ON t.id=a.thread_id
     JOIN session_live_messages origin ON origin.thread_id=t.id AND origin.id=a.source_message_id
     JOIN runs r ON r.thread_id=t.id AND r.id=coalesce(origin.run_id,(
@@ -123,7 +124,7 @@ export function querySettledLedger(
       AND r.status='completed'
     GROUP BY t.id,a.id ORDER BY revision`,
   ).all(topicId);
-  return rows.flatMap((row) => {
+  return rows.flatMap<SettledLedgerEntry>((row) => {
     const text = decodeText(row.text);
     const replaces = row.replaces === null ? null : decodeText(row.replaces);
     if (
@@ -135,20 +136,18 @@ export function querySettledLedger(
     const recent = nowMs - Date.parse(String(row.updated_at)) < CLOSED_ENTRY_INJECTION_MS;
     const active = row.status === "active" && !expired;
     if (!active && !recent && !replaces) return [];
-    return [
-      {
-        id: String(row.id),
-        threadId: String(row.thread_id),
-        sourceMessageId: String(row.source_message_id),
-        sourceText: decodeText(row.source_text),
-        kind: row.kind === "constraint" ? ("constraint" as const) : ("correction" as const),
-        text,
-        replaces,
-        seq: Number(row.revision),
-        human: row.sender_kind === "user",
-        active,
-        evidence: active || (recent && !expired),
-      },
-    ];
+    return {
+      id: String(row.id),
+      threadId: String(row.thread_id),
+      sourceMessageId: String(row.source_message_id),
+      sourceText: decodeText(row.source_text),
+      kind: row.kind === "constraint" ? "constraint" : "correction",
+      text,
+      replaces,
+      seq: Number(row.revision),
+      human: row.sender_kind === "user",
+      active,
+      evidence: active || (recent && !expired),
+    };
   });
 }

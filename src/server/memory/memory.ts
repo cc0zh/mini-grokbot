@@ -28,7 +28,7 @@ import {
   memoryStatusSchema,
   memorySummaryTextSchema,
 } from "../../shared/memory-protocol.js";
-import { type SessionKind } from "../../shared/session-protocol.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import type { DeskEventBus } from "../infra/desk-events.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
@@ -63,18 +63,10 @@ import {
 } from "../infra/text-tokenizer.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import {
-  queryHasForegroundActivity,
-  querySettledLedger,
   querySettledTurns,
-  type SettledLedgerEntry,
   type SettledMainlineTurnSlice,
 } from "../session/session-memory-evidence.js";
 import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
-
-export type {
-  SettledLedgerEntry,
-  SettledMainlineTurnSlice,
-} from "../session/session-memory-evidence.js";
 
 const MAX_LSM_EXPERIENCE_DETAIL_CHARS = 1_500;
 const DEFAULT_L1_MEMORY_BUDGET_BYTES = 7_168;
@@ -560,8 +552,11 @@ function isSubstantiveTurnForWatermark(input: {
   readonly userText: string;
   readonly assistantText: string;
   readonly toolCount?: number;
+  readonly steers?: SettledMainlineTurnSlice["steers"];
 }): boolean {
-  const cleanUser = stripMemoryEchoBlocks(input.userText);
+  const cleanUser = stripMemoryEchoBlocks(
+    [input.userText, ...(input.steers ?? []).map((s) => s.text)].join("\n"),
+  );
   const cleanAssistant = stripMemoryEchoBlocks(input.assistantText);
   if (!cleanUser && !cleanAssistant) return false;
   if ((input.toolCount ?? 0) > 0) return true;
@@ -1905,27 +1900,13 @@ export class MemoryStore {
     };
   }
 
-  hasForegroundActivity(): boolean {
-    return queryHasForegroundActivity(this.db);
-  }
-
-  settledLedger(topicId: string | null, nowMs: number): SettledLedgerEntry[] {
-    return querySettledLedger(this.db, topicId, nowMs);
-  }
-
   reconcileWatermark(topicId: string | null): {
     readonly watermark: MemoryCompactionWatermark;
     readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
   } {
     return this.executor.transaction(() => {
       const prev = this.getWatermark(topicId);
-      const substantive = querySettledTurns(this.db, topicId).filter((turn) =>
-        isSubstantiveTurnForWatermark({
-          userText: [turn.userText, ...turn.steers.map((s) => s.text)].join("\n"),
-          assistantText: turn.assistantText,
-          toolCount: turn.toolCount,
-        }),
-      );
+      const substantive = querySettledTurns(this.db, topicId).filter(isSubstantiveTurnForWatermark);
       const settledSeq = substantive.length;
       const lastRowid = substantive.at(-1)?.assistantMessageRowid ?? 0;
       const compactedRowid = Math.min(prev.compactedMessageRowid, lastRowid);

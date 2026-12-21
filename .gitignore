@@ -1,6 +1,8 @@
 .env
 .desk/
 .mgb-tmp/
+.vitest/
+.worktrees/
 .scratch/
 /memory/
 /workspaces/

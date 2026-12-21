@@ -19,6 +19,7 @@ import {
   createTurnTempDir,
 } from "../http/turn-service-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { querySettledLedger } from "../session/session-memory-evidence.js";
 import { getMemoryStore, MemoryTextGuard } from "./memory.js";
 import { createMemoryCompactionRunner } from "./memory-compaction.js";
 
@@ -953,7 +954,7 @@ it("rejects an invalidated claim in any field and grounds confirmed memories in 
   await fx.sendAndWait("secretary", `更正，今后确认${convention}。`);
   origin = store.listMessages("secretary").at(-2)?.id ?? "";
   assistant = store.listMessages("secretary").at(-1)?.id ?? "";
-  const ledger = getMemoryStore(store).settledLedger(null, Date.now());
+  const ledger = querySettledLedger(store.executor.db, null, Date.now());
   expect(ledger.map((e) => e.kind)).toEqual(["correction", "constraint"]);
   const pass = await fx.runConsolidationNow();
   expect(pass.status).toBe("completed");
@@ -1092,7 +1093,7 @@ it("drains late settled ledger revisions once, excludes rewound inputs and separ
   expect(delta.lint).toHaveLength(1);
   expect(calls.at(-1)).toBe("lint:secretary");
   expect((await fx.runConsolidationNow({ force: true })).lint).toHaveLength(0);
-  expect(getMemoryStore(store).settledLedger(null, Date.now())).toMatchObject([
+  expect(querySettledLedger(store.executor.db, null, Date.now())).toMatchObject([
     { kind: "correction" },
   ]);
 });
