@@ -266,7 +266,21 @@ export class ScheduleManager {
       policy: schedule.policy,
     });
 
-    const settledOk = turnRes.run.status !== "failed";
+    let settledOk: boolean;
+    switch (turnRes.outcome.kind) {
+      case "completed":
+        settledOk = true;
+        break;
+      case "waiting_decision":
+      case "canceled":
+      case "failed":
+        settledOk = false;
+        break;
+      default: {
+        const _exhaustive: never = turnRes.outcome;
+        throw new Error(`Unhandled ExecutionOutcome kind: ${JSON.stringify(_exhaustive)}`);
+      }
+    }
     const postNow = this.clock.nowMs();
     const updated: Schedule = {
       ...schedule,

@@ -2,7 +2,13 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { DecisionRecord, Run, RunPolicy } from "../../shared/protocol.js";
+import type {
+  DecisionCard,
+  DecisionRecord,
+  ExecutionOutcome,
+  Run,
+  RunPolicy,
+} from "../../shared/protocol.js";
 import type { WorkflowRun, WorkflowTemplate } from "../../shared/workflow.js";
 import { createKernelApp } from "../app.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
@@ -36,23 +42,81 @@ function makeStubTurnResult(
     readonly status?: Run["status"];
     readonly replyText?: string | null;
     readonly error?: string | null;
+    readonly decisionCard?: DecisionCard | null;
   },
 ): CoreRunTurnResult {
   const status = opts?.status ?? "completed";
+  const decisionCard =
+    opts?.decisionCard ??
+    (status === "waiting_decision"
+      ? {
+          id: `dec_stub_${Math.random().toString(36).slice(2, 10)}`,
+          title: "Stub Decision",
+          blocks: [{ kind: "markdown", text: "Need confirmation" }],
+          options: [
+            { id: "approve", label: "Approve", tone: "primary" },
+            { id: "reject", label: "Reject", tone: "danger" },
+          ],
+          status: "pending",
+        }
+      : null);
+  const replyText = opts?.replyText ?? (status === "completed" ? "step-ok" : null);
+  const error = opts?.error ?? (status === "failed" ? "agent_step_failed" : null);
   const run: Run = {
     id: `run_wf_${Math.random().toString(36).slice(2, 10)}`,
     threadId: req.threadId,
     status,
     policy: req.policy ?? {},
-    decision: null,
+    decision: decisionCard,
     usage: null,
-    error: opts?.error ?? (status === "failed" ? "agent_step_failed" : null),
+    error,
     startedAt: now,
     finishedAt: now,
   };
+  const evidence = {
+    runId: run.id,
+    threadId: req.threadId,
+    changedFiles: [],
+    blockedToolAttempts: [],
+    llmTurnCount: 1,
+    toolCallCount: 0,
+  };
+  let outcome: ExecutionOutcome;
+  if (status === "waiting_decision" && decisionCard) {
+    outcome = {
+      kind: "waiting_decision",
+      decisionId: decisionCard.id,
+      decision: decisionCard,
+      replyText,
+      evidence,
+    };
+  } else if (status === "canceled") {
+    outcome = {
+      kind: "canceled",
+      reason: error ?? "canceled",
+      replyText,
+      evidence,
+    };
+  } else if (status === "failed") {
+    outcome = {
+      kind: "failed",
+      failureCode: "error",
+      error: error ?? "agent_step_failed",
+      retryable: false,
+      replyText,
+      evidence,
+    };
+  } else {
+    outcome = {
+      kind: "completed",
+      replyText,
+      evidence,
+    };
+  }
   return {
     run,
-    replyText: opts?.replyText ?? (status === "completed" ? "step-ok" : null),
+    outcome,
+    replyText,
     failureCode: status === "failed" ? "error" : status === "canceled" ? "aborted" : null,
     stopReason: status === "failed" ? "error" : status === "canceled" ? "aborted" : "stop",
     livenessReason: null,
@@ -61,7 +125,7 @@ function makeStubTurnResult(
     blockedToolAttempts: [],
     llmTurnCount: 1,
     toolCallCount: 0,
-    decisionCard: null,
+    decisionCard,
   };
 }
 
@@ -945,5 +1009,119 @@ steps:
     expect(finalRun.steps[0]?.status).toBe("canceled");
     expect(finalRun.steps[1]?.status).toBe("pending");
     expect(clock.pendingDelays()).toEqual([]);
+  });
+
+  it("pauses both step and WorkflowRun in waiting_decision when an agent step returns waiting_decision, never falling through to passed/completed", async () => {
+    const tmp = makeTempDir("mgb-wf-agent-decision-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const clock = createDeterministicVirtualClock();
+    const db = openKernelDb(path.join(tmp, "agent-dec.sqlite"), { clock });
+    onTestFinished(() => db.close());
+
+    db.upsertTopic({ id: "t_agent_dec", title: "Agent Decision WF", workspacePath: ws });
+
+    let turnCall = 0;
+    const executedPrompts: string[] = [];
+    const decisionCard: DecisionCard = {
+      id: "dec_agent_approval_1",
+      title: "Approve risky command?",
+      blocks: [{ kind: "markdown", text: "Agent wants to run deployment script." }],
+      options: [
+        { id: "approve", label: "Approve", tone: "primary" },
+        { id: "reject", label: "Reject", tone: "danger" },
+      ],
+      status: "pending",
+    };
+
+    const engine = new WorkflowEngine({
+      db,
+      clock,
+      executor: {
+        async runTurn(req) {
+          turnCall += 1;
+          executedPrompts.push(req.inputText);
+          if (turnCall === 1) {
+            const now = clock.nowMs();
+            const res = makeStubTurnResult(req, now, {
+              status: "waiting_decision",
+              replyText: "Awaiting operator approval",
+              decisionCard,
+            });
+            db.insertRun(res.run);
+            db.upsertDecision({
+              id: decisionCard.id,
+              runId: res.run.id,
+              threadId: req.threadId,
+              topicId: "t_agent_dec",
+              owner: { kind: "run", id: res.run.id },
+              title: decisionCard.title,
+              blocks: decisionCard.blocks,
+              options: decisionCard.options,
+              status: "pending",
+              expiresAt: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+            return res;
+          }
+          return makeStubTurnResult(req, clock.nowMs(), {
+            status: "completed",
+            replyText: `done-${turnCall}`,
+          });
+        },
+      },
+    });
+    onTestFinished(() => engine.close());
+
+    const template: WorkflowTemplate = {
+      name: "agent-pause-wf",
+      steps: [
+        { id: "implement", title: "Implement", kind: "agent", prompt: "Implement feature" },
+        { id: "ship", title: "Ship", kind: "agent", prompt: "Ship feature" },
+      ],
+    };
+
+    const paused = await engine.startRun({ topicId: "t_agent_dec", template });
+
+    // MUST pause in waiting_decision — NEVER fall through to passed/completed
+    expect(paused.status).toBe("waiting_decision");
+    expect(paused.decisionId).toBe(decisionCard.id);
+    expect(paused.currentStepId).toBe("implement");
+    expect(paused.finishedAt).toBeNull();
+    expect(paused.steps[0]?.status).toBe("waiting_decision");
+    expect(paused.steps[0]?.decisionId).toBe(decisionCard.id);
+    expect(paused.steps[1]?.status).toBe("pending");
+    expect(turnCall).toBe(1);
+    expect(assertWorkflowInvariants(db, paused, template, [])).toBe(true);
+
+    // findRunWaitingForDecision locates the paused workflow cleanly
+    expect(engine.findRunWaitingForDecision(decisionCard.id)?.id).toBe(paused.id);
+
+    // Persisted state matches returned state
+    const reloaded = engine.store.getRun(paused.id);
+    expect(reloaded?.status).toBe("waiting_decision");
+    expect(reloaded?.decisionId).toBe(decisionCard.id);
+    expect(reloaded?.steps[0]?.status).toBe("waiting_decision");
+    expect(reloaded?.steps[0]?.decisionId).toBe(decisionCard.id);
+
+    // Resolving the decision and calling resumeFromAgentDecision completes the workflow
+    const dec = db.getDecision(decisionCard.id);
+    expect(dec).toBeTruthy();
+    if (dec) {
+      db.upsertDecision({ ...dec, status: "resolved", updatedAt: clock.nowMs() });
+    }
+    const completed = await engine.resumeFromAgentDecision(paused.id, {
+      stepId: "implement",
+      decisionId: decisionCard.id,
+      decisionStatus: "resolved",
+      inputText: "Approved by operator",
+    });
+    expect(completed?.status).toBe("completed");
+    expect(completed?.decisionId).toBeNull();
+    expect(completed?.steps[0]?.status).toBe("passed");
+    expect(completed?.steps[1]?.status).toBe("passed");
+    expect(executedPrompts[1]).toContain("Approved by operator");
+    expect(assertWorkflowInvariants(db, completed, template, [])).toBe(true);
   });
 });

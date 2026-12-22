@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { Run, Schedule } from "../../shared/protocol.js";
+import type { DecisionCard, ExecutionOutcome, Run, Schedule } from "../../shared/protocol.js";
 import {
   type CoreRunTurnRequest,
   type CoreRunTurnResult,
@@ -35,24 +35,81 @@ function makeTempDir(prefix: string): string {
 function makeStubTurnResult(
   req: CoreRunTurnRequest,
   now: number,
-  opts?: { readonly status?: Run["status"]; readonly replyText?: string | null },
+  opts?: {
+    readonly status?: Run["status"];
+    readonly replyText?: string | null;
+    readonly decisionCard?: DecisionCard | null;
+  },
 ): CoreRunTurnResult {
   const status = opts?.status ?? "completed";
+  const decisionCard =
+    opts?.decisionCard ??
+    (status === "waiting_decision"
+      ? {
+          id: `dec_sch_${Math.random().toString(36).slice(2, 10)}`,
+          title: "Schedule decision",
+          blocks: [{ kind: "markdown", text: "Needs human confirmation" }],
+          options: [{ id: "ok", label: "OK", tone: "primary" }],
+          status: "pending",
+        }
+      : null);
+  const replyText = opts?.replyText ?? (status === "completed" ? "ok" : null);
   const run: Run = {
     id: `run_sch_${Math.random().toString(36).slice(2, 10)}`,
     threadId: req.threadId,
     status,
     policy: req.policy ?? {},
-    decision: null,
+    decision: decisionCard,
     usage: null,
     error: status === "failed" ? "injected_schedule_turn_failure" : null,
     startedAt: now,
     finishedAt: now,
   };
+  const evidence = {
+    runId: run.id,
+    threadId: req.threadId,
+    changedFiles: [],
+    blockedToolAttempts: [],
+    llmTurnCount: 1,
+    toolCallCount: 0,
+  };
+  let outcome: ExecutionOutcome;
+  if (status === "waiting_decision" && decisionCard) {
+    outcome = {
+      kind: "waiting_decision",
+      decisionId: decisionCard.id,
+      decision: decisionCard,
+      replyText,
+      evidence,
+    };
+  } else if (status === "canceled") {
+    outcome = {
+      kind: "canceled",
+      reason: "aborted",
+      replyText,
+      evidence,
+    };
+  } else if (status === "failed") {
+    outcome = {
+      kind: "failed",
+      failureCode: "error",
+      error: "injected_schedule_turn_failure",
+      retryable: false,
+      replyText,
+      evidence,
+    };
+  } else {
+    outcome = {
+      kind: "completed",
+      replyText,
+      evidence,
+    };
+  }
   return {
     run,
-    replyText: opts?.replyText ?? (status === "completed" ? "ok" : null),
-    failureCode: status === "failed" ? "error" : null,
+    outcome,
+    replyText,
+    failureCode: status === "failed" ? "error" : status === "canceled" ? "aborted" : null,
     stopReason: status === "failed" ? "error" : status === "canceled" ? "aborted" : "stop",
     livenessReason: null,
     systemPromptHash: "stub-hash",
@@ -60,7 +117,7 @@ function makeStubTurnResult(
     blockedToolAttempts: [],
     llmTurnCount: 1,
     toolCallCount: 0,
-    decisionCard: null,
+    decisionCard,
   };
 }
 
@@ -1127,6 +1184,80 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
       await flushMicrotasks(16);
       expect(totalExecs).toBe(3);
       expect(maxActiveExecs).toBe(1);
+    });
+
+    it("does not advance lastWorkspaceDigest or disable once schedules on waiting_decision or canceled outcomes", async () => {
+      const ws = makeTempDir("mgb-sch-outcome-");
+      writeFileSync(path.join(ws, "app.ts"), "export const v = 1;\n", "utf8");
+
+      const clock = createDeterministicVirtualClock(10_000, Date.UTC(2026, 6, 1, 0, 0, 0));
+      const db = openKernelDb(":memory:", { clock });
+      onTestFinished(() => db.close());
+
+      db.upsertTopic({ id: "t_out", title: "Outcome Topic", workspacePath: ws });
+
+      let nextStatus: Run["status"] = "waiting_decision";
+      const mgr = new ScheduleManager({
+        db,
+        clock,
+        engine: {
+          async runTurn(req) {
+            return makeStubTurnResult(req, clock.nowMs(), { status: nextStatus });
+          },
+        },
+      });
+      onTestFinished(() => mgr.close());
+
+      const watchSch = mgr.create({
+        topicId: "t_out",
+        title: "Watch Changes",
+        prompt: "inspect workspace",
+        kind: "interval",
+        intervalMs: 60_000,
+        onlyOnWorkspaceChange: true,
+      });
+
+      const onceSch = mgr.create({
+        topicId: "t_out",
+        title: "One Shot",
+        prompt: "run once",
+        kind: "once",
+        nextRunAt: clock.nowMs(),
+      });
+
+      // 1. waiting_decision -> must NOT advance digest, must NOT disable once schedule
+      nextStatus = "waiting_decision";
+      const watchWait = await mgr.runNow(watchSch.id);
+      expect(watchWait.triggered).toBe(true);
+      expect(db.getSchedule(watchSch.id)?.lastWorkspaceDigest).toBeNull();
+
+      const onceWait = await mgr.runNow(onceSch.id);
+      expect(onceWait.triggered).toBe(true);
+      expect(db.getSchedule(onceSch.id)?.enabled).toBe(true);
+
+      // 2. canceled -> must NOT advance digest, must NOT disable once schedule
+      nextStatus = "canceled";
+      const watchCancel = await mgr.runNow(watchSch.id);
+      expect(watchCancel.triggered).toBe(true);
+      expect(db.getSchedule(watchSch.id)?.lastWorkspaceDigest).toBeNull();
+
+      const onceCancel = await mgr.runNow(onceSch.id);
+      expect(onceCancel.triggered).toBe(true);
+      expect(db.getSchedule(onceSch.id)?.enabled).toBe(true);
+
+      // 3. completed -> advances digest and disables once schedule
+      nextStatus = "completed";
+      const watchDone = await mgr.runNow(watchSch.id);
+      expect(watchDone.triggered).toBe(true);
+      expect(db.getSchedule(watchSch.id)?.lastWorkspaceDigest).toBe(watchDone.digest);
+
+      const watchDedupe = await mgr.runNow(watchSch.id);
+      expect(watchDedupe.triggered).toBe(false);
+      expect(watchDedupe.skippedReason).toBe("workspace_unchanged");
+
+      const onceDone = await mgr.runNow(onceSch.id);
+      expect(onceDone.triggered).toBe(true);
+      expect(db.getSchedule(onceSch.id)?.enabled).toBe(false);
     });
   });
 });

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Run, RunPolicy, SseEvent } from "../../shared/protocol.js";
+import type { ExecutionOutcome, Run, RunPolicy, SseEvent } from "../../shared/protocol.js";
 import { createKernelApp } from "../app.js";
 import { createCoreRoutes } from "../core/routes.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
@@ -54,9 +54,41 @@ function makeStubTurnResult(
     startedAt: now,
     finishedAt: now,
   };
+  const replyText = opts?.replyText ?? "ok";
+  const evidence = {
+    runId: run.id,
+    threadId: req.threadId,
+    changedFiles: [],
+    blockedToolAttempts: [],
+    llmTurnCount: 1,
+    toolCallCount: 0,
+  };
+  const outcome: ExecutionOutcome =
+    run.status === "failed"
+      ? {
+          kind: "failed",
+          failureCode: opts?.failureCode ?? "error",
+          error: opts?.error ?? "failed",
+          retryable: false,
+          replyText,
+          evidence,
+        }
+      : run.status === "canceled"
+        ? {
+            kind: "canceled",
+            reason: opts?.error ?? "canceled",
+            replyText,
+            evidence,
+          }
+        : {
+            kind: "completed",
+            replyText,
+            evidence,
+          };
   return {
     run,
-    replyText: opts?.replyText ?? "ok",
+    outcome,
+    replyText,
     failureCode: opts?.failureCode ?? null,
     stopReason: run.status === "failed" ? "error" : run.status === "canceled" ? "aborted" : "stop",
     livenessReason: null,

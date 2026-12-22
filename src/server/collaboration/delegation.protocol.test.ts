@@ -10,7 +10,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { Run, RunPolicy } from "../../shared/protocol.js";
+import type { DecisionCard, ExecutionOutcome, Run, RunPolicy } from "../../shared/protocol.js";
 import { matchesWritableGlobs } from "../../shared/workspace-path.js";
 import { createKernelApp } from "../app.js";
 import {
@@ -37,6 +37,7 @@ import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { createSnapshot, ensureWorkspaceRepo, rmSafeSync } from "../workspace.js";
 import {
   compareCandidates,
+  createCollaborationCallbacks,
   delegateTask,
   deriveCandidate,
   mergeChildPolicy,
@@ -121,23 +122,83 @@ function listRefsUnder(repoDir: string, prefix: string): string[] {
 function makeStubTurnResult(
   req: CoreRunTurnRequest,
   now: number,
-  opts?: { readonly status?: Run["status"]; readonly replyText?: string | null },
+  opts?: {
+    readonly status?: Run["status"];
+    readonly replyText?: string | null;
+    readonly decisionCard?: DecisionCard | null;
+  },
 ): CoreRunTurnResult {
   const status = opts?.status ?? "completed";
+  const decisionCard =
+    opts?.decisionCard ??
+    (status === "waiting_decision"
+      ? {
+          id: `dec_del_${Math.random().toString(36).slice(2, 10)}`,
+          title: "Child approval required",
+          blocks: [{ kind: "markdown", text: "Please confirm child action" }],
+          options: [
+            { id: "approve", label: "Approve", tone: "primary" },
+            { id: "reject", label: "Reject", tone: "danger" },
+          ],
+          status: "pending",
+        }
+      : null);
+  const replyText = opts?.replyText ?? "ok";
   const run: Run = {
     id: `run_del_${Math.random().toString(36).slice(2, 10)}`,
     threadId: req.threadId,
     status,
     policy: req.policy ?? {},
-    decision: null,
+    decision: decisionCard,
     usage: null,
     error: status === "failed" ? "injected_child_error" : null,
     startedAt: now,
     finishedAt: now,
   };
+  const evidence = {
+    runId: run.id,
+    threadId: req.threadId,
+    changedFiles: [],
+    blockedToolAttempts: [],
+    llmTurnCount: 1,
+    toolCallCount: 0,
+  };
+  let outcome: ExecutionOutcome;
+  if (status === "waiting_decision" && decisionCard) {
+    outcome = {
+      kind: "waiting_decision",
+      decisionId: decisionCard.id,
+      decision: decisionCard,
+      replyText,
+      evidence,
+    };
+  } else if (status === "canceled") {
+    outcome = {
+      kind: "canceled",
+      reason: "aborted",
+      replyText,
+      evidence,
+    };
+  } else if (status === "failed") {
+    outcome = {
+      kind: "failed",
+      failureCode: "error",
+      error: "injected_child_error",
+      retryable: false,
+      replyText,
+      evidence,
+    };
+  } else {
+    outcome = {
+      kind: "completed",
+      replyText,
+      evidence,
+    };
+  }
   return {
     run,
-    replyText: opts?.replyText ?? "ok",
+    outcome,
+    replyText,
     failureCode: status === "failed" ? "error" : status === "canceled" ? "aborted" : null,
     stopReason: status === "failed" ? "error" : status === "canceled" ? "aborted" : "stop",
     livenessReason: null,
@@ -146,7 +207,7 @@ function makeStubTurnResult(
     blockedToolAttempts: [],
     llmTurnCount: 1,
     toolCallCount: 0,
-    decisionCard: null,
+    decisionCard,
   };
 }
 
@@ -1199,5 +1260,104 @@ describe("Parent-Child Collaboration (#3) & Worktree Resource Reclamation (#7)",
       expect(traceRes.runsExecuted).toBeGreaterThanOrEqual(4);
       expect(traceRes.totalSteps).toBeGreaterThanOrEqual(20);
     }, 120_000);
+
+    it("snapshots isolated worktree, destroys temp worktree, and propagates decisionId & waiting_decision outcome when delegated child pauses for decision", async () => {
+      const ws = initTempGitRepo("mgb-wt-del-wait-", { "feature.txt": "base\n" });
+      await ensureWorkspaceRepo(ws);
+      const clock = createDeterministicVirtualClock();
+      const db = openKernelDb(":memory:", { clock });
+      onTestFinished(() => db.close());
+
+      db.upsertTopic({ id: "t_wait", title: "Wait Topic", workspacePath: ws });
+      const parentThread = db.upsertThread({
+        id: "th_wait_parent",
+        topicId: "t_wait",
+        title: "Wait Parent",
+      });
+
+      const observedWorktrees: string[] = [];
+      const childDecision: DecisionCard = {
+        id: "dec_child_isolated_1",
+        title: "Confirm migration?",
+        blocks: [{ kind: "markdown", text: "Prepared migration file in isolated worktree." }],
+        options: [
+          { id: "approve", label: "Approve", tone: "primary" },
+          { id: "reject", label: "Reject", tone: "danger" },
+        ],
+        status: "pending",
+      };
+
+      const stubEngine = {
+        async runTurn(req: CoreRunTurnRequest) {
+          observedWorktrees.push(req.workspacePath);
+          writeFileSync(path.join(req.workspacePath, "feature.txt"), "child-wip-before-decision\n");
+          return makeStubTurnResult(req, clock.nowMs(), {
+            status: "waiting_decision",
+            replyText: "Need approval to proceed",
+            decisionCard: childDecision,
+          });
+        },
+      };
+
+      const res = await delegateTask({
+        db,
+        engine: stubEngine,
+        parentThread,
+        workspacePath: ws,
+        title: "Isolated Migration",
+        prompt: "Prepare migration",
+        isolated: true,
+        clock,
+      });
+
+      // 1. Valid snapshotRef & diff captured before worktree destruction
+      expect(res.snapshotRef).toMatch(/^[0-9a-f]{40}$/);
+      expect(res.changedFiles).toContain("feature.txt");
+      expect(res.diff).toContain("child-wip-before-decision");
+      expect(res.thread.headRef).toBe(res.snapshotRef);
+
+      // 2. waiting_decision status, decisionId, and outcome propagated cleanly
+      expect(res.status).toBe("waiting_decision");
+      expect(res.decisionId).toBe(childDecision.id);
+      expect(res.outcome.kind).toBe("waiting_decision");
+      if (res.outcome.kind === "waiting_decision") {
+        expect(res.outcome.decisionId).toBe(childDecision.id);
+        expect(res.outcome.decision.id).toBe(childDecision.id);
+      }
+      expect(res.outcome.evidence.snapshotRef).toBe(res.snapshotRef);
+
+      // 3. Temporary isolated worktree MUST be destroyed immediately & main workspace untouched
+      assertZeroLeakedWorktrees(ws, observedWorktrees);
+      expect(readFileSync(path.join(ws, "feature.txt"), "utf8")).toBe("base\n");
+
+      // 4. createCollaborationCallbacks().onDelegateTask exposes waitingDecision, decisionId, snapshotRef
+      const callbacks = createCollaborationCallbacks({
+        db,
+        getEngine: () => stubEngine,
+        emit: () => {},
+        clock,
+      });
+      const cbRes = await callbacks.onDelegateTask({
+        parentThreadId: parentThread.id,
+        parentPolicy: {},
+        workspacePath: ws,
+        title: "Callback Waiting",
+        prompt: "Prepare migration",
+        isolatedWorktree: true,
+        signal: new AbortController().signal,
+      });
+      expect(cbRes.isError).toBe(false);
+      const payload = JSON.parse(cbRes.content) as {
+        status: string;
+        waitingDecision: boolean;
+        decisionId: string | null;
+        snapshotRef: string | null;
+      };
+      expect(payload.status).toBe("waiting_decision");
+      expect(payload.waitingDecision).toBe(true);
+      expect(payload.decisionId).toBe(childDecision.id);
+      expect(payload.snapshotRef).toMatch(/^[0-9a-f]{40}$/);
+      assertZeroLeakedWorktrees(ws, observedWorktrees);
+    });
   });
 });

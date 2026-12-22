@@ -186,9 +186,10 @@ describe("schedules vertical module & 5-field cron parser", () => {
       engine: {
         async runTurn(req) {
           runs.push(req.inputText);
+          const runId = `r_${runs.length}`;
           return {
             run: {
-              id: `r_${runs.length}`,
+              id: runId,
               threadId: req.threadId,
               status: "completed",
               policy: req.policy ?? {},
@@ -197,6 +198,18 @@ describe("schedules vertical module & 5-field cron parser", () => {
               error: null,
               startedAt: 1,
               finishedAt: 2,
+            },
+            outcome: {
+              kind: "completed",
+              replyText: "ok",
+              evidence: {
+                runId,
+                threadId: req.threadId,
+                changedFiles: [],
+                blockedToolAttempts: [],
+                llmTurnCount: 1,
+                toolCallCount: 0,
+              },
             },
             replyText: "ok",
             failureCode: null,
@@ -272,6 +285,18 @@ describe("schedules vertical module & 5-field cron parser", () => {
               error: null,
               startedAt: 1,
               finishedAt: 2,
+            },
+            outcome: {
+              kind: "completed",
+              replyText: "ok",
+              evidence: {
+                runId: "r1",
+                threadId: req.threadId,
+                changedFiles: [],
+                blockedToolAttempts: [],
+                llmTurnCount: 1,
+                toolCallCount: 0,
+              },
             },
             replyText: "ok",
             failureCode: null,

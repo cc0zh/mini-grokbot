@@ -3,6 +3,9 @@ import { createParser } from "eventsource-parser";
 import type {
   DecisionCard,
   DecisionRecord,
+  ExecutionEvidence,
+  ExecutionFailureCode,
+  ExecutionOutcome,
   Message,
   MessageAttachmentRef,
   MessagePart,
@@ -95,6 +98,8 @@ export interface CoreRunTurnRequest {
   readonly signal?: AbortSignal;
   readonly takeCheckpoint?: boolean;
   readonly delegationDepth?: number;
+  readonly traceId?: string;
+  readonly parentSpanId?: string;
   readonly observers?: readonly TurnToolObserver[];
   readonly lifecycleHooks?: readonly TurnLifecycleHook[];
   readonly enhanceToolContext?: ToolContextEnhancer<KernelToolContext>;
@@ -118,8 +123,9 @@ export interface SideQueryResult {
 
 export interface CoreRunTurnResult {
   readonly run: Run;
+  readonly outcome: ExecutionOutcome;
   readonly replyText: string | null;
-  readonly failureCode: null | "timeout" | "context_overflow" | "max_turns" | "aborted" | "error";
+  readonly failureCode: ExecutionFailureCode | null;
   readonly stopReason: "stop" | "aborted" | "error";
   readonly livenessReason: string | null;
   readonly systemPromptHash: string;
@@ -988,8 +994,23 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           };
           this.cfg.db.insertRun(canceledRun);
           this.cfg.onEvent?.({ type: "run.upsert", run: canceledRun });
+          const evidence: ExecutionEvidence = {
+            runId,
+            threadId: req.threadId,
+            changedFiles: [],
+            blockedToolAttempts: [],
+            llmTurnCount: 0,
+            toolCallCount: 0,
+          };
+          const outcome: ExecutionOutcome = {
+            kind: "canceled",
+            reason: "aborted",
+            replyText: null,
+            evidence,
+          };
           return {
             run: canceledRun,
+            outcome,
             replyText: null,
             failureCode: "aborted",
             stopReason: "aborted",
@@ -1084,13 +1105,26 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           error?: string | null;
         },
       ): CoreRunTurnResult => {
-        finalStopReason = opts.stopReason;
-        if (!isStaleWriteback()) {
+        const invalidWaitingDecision = status === "waiting_decision" && decisionCard === null;
+        const effectiveStatus: Run["status"] = invalidWaitingDecision ? "failed" : status;
+        const effectiveFailureCode: ExecutionFailureCode | null = invalidWaitingDecision
+          ? "error"
+          : opts.failureCode;
+        const effectiveStopReason: CoreRunTurnResult["stopReason"] = invalidWaitingDecision
+          ? "error"
+          : opts.stopReason;
+        const effectiveError: string | null = invalidWaitingDecision
+          ? (opts.error ?? "Missing decision card for waiting_decision status")
+          : (opts.error ?? null);
+
+        finalStopReason = effectiveStopReason;
+        const staleWriteback = isStaleWriteback();
+        if (!staleWriteback) {
           const updated = this.cfg.db.updateRun(runId, {
-            status,
+            status: effectiveStatus,
             decision: decisionCard,
             usage: hasUsage ? cumulativeUsage : null,
-            error: opts.error ?? null,
+            error: effectiveError,
             finishedAt: this.clock.nowMs(),
             expectedStatuses: ["running", "waiting_decision"],
           });
@@ -1103,14 +1137,67 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           if (latest) run = latest;
         }
 
+        const changedFiles = [...changedFilesSet];
+        const evidence: ExecutionEvidence = {
+          runId,
+          threadId: req.threadId,
+          changedFiles,
+          blockedToolAttempts: [...blockedToolAttempts],
+          llmTurnCount,
+          toolCallCount,
+        };
+
+        let outcome: ExecutionOutcome;
+        if (staleWriteback) {
+          outcome = {
+            kind: "canceled",
+            reason: "stale_run_superseded",
+            replyText: opts.replyText,
+            evidence,
+          };
+        } else if (effectiveStatus === "waiting_decision" && decisionCard) {
+          outcome = {
+            kind: "waiting_decision",
+            decisionId: decisionCard.id,
+            decision: decisionCard,
+            replyText: opts.replyText,
+            evidence,
+          };
+        } else if (effectiveStatus === "completed") {
+          outcome = {
+            kind: "completed",
+            replyText: opts.replyText,
+            evidence,
+          };
+        } else if (effectiveStatus === "canceled") {
+          outcome = {
+            kind: "canceled",
+            reason: effectiveError ?? "canceled",
+            replyText: opts.replyText,
+            evidence,
+          };
+        } else {
+          const failureCode: ExecutionFailureCode = effectiveFailureCode ?? "error";
+          const retryable = failureCode === "timeout" || failureCode === "context_overflow";
+          outcome = {
+            kind: "failed",
+            failureCode,
+            error: effectiveError ?? opts.livenessReason ?? failureCode,
+            retryable,
+            replyText: opts.replyText,
+            evidence,
+          };
+        }
+
         return {
           run,
+          outcome,
           replyText: opts.replyText,
-          failureCode: opts.failureCode,
-          stopReason: opts.stopReason,
+          failureCode: effectiveFailureCode,
+          stopReason: effectiveStopReason,
           livenessReason: opts.livenessReason ?? null,
           systemPromptHash: prefix.systemPromptHash,
-          changedFiles: [...changedFilesSet],
+          changedFiles,
           blockedToolAttempts,
           llmTurnCount,
           toolCallCount,

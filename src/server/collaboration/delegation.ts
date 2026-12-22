@@ -3,6 +3,7 @@ import type {
   DecisionBlock,
   DecisionCard,
   DecisionOption,
+  ExecutionOutcome,
   RunPolicy,
   SseEvent,
   Thread,
@@ -45,6 +46,8 @@ export interface DelegateTaskResult {
   readonly thread: Thread;
   readonly replyText: string | null;
   readonly status: string;
+  readonly decisionId: string | null;
+  readonly outcome: ExecutionOutcome;
   readonly changedFiles: string[];
   readonly diff: string;
   readonly stats: { files: number; insertions: number; deletions: number };
@@ -225,6 +228,8 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
       ...(input.signal ? { signal: input.signal } : {}),
     });
 
+    const decisionId = res.outcome.kind === "waiting_decision" ? res.outcome.decisionId : null;
+
     if (worktreePath && baseRef) {
       const wtSnap = await snapshotIsolatedWorktree(
         input.workspacePath,
@@ -236,10 +241,20 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
       );
       const diffRes = await diffRefs(input.workspacePath, baseRef, wtSnap.commitSha);
       input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, clock.nowMs());
+      const outcomeWithSnapshot: ExecutionOutcome = {
+        ...res.outcome,
+        evidence: {
+          ...res.outcome.evidence,
+          changedFiles: diffRes.changedFiles,
+          snapshotRef: wtSnap.commitSha,
+        },
+      };
       return {
         thread: input.db.getThread(threadId) ?? childThread,
-        replyText: res.replyText,
-        status: res.run.status,
+        replyText: res.outcome.replyText,
+        status: res.outcome.kind,
+        decisionId,
+        outcome: outcomeWithSnapshot,
         changedFiles: diffRes.changedFiles,
         diff: diffRes.diff,
         stats: diffRes.stats,
@@ -249,8 +264,10 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
 
     return {
       thread: childThread,
-      replyText: res.replyText,
-      status: res.run.status,
+      replyText: res.outcome.replyText,
+      status: res.outcome.kind,
+      decisionId,
+      outcome: res.outcome,
       changedFiles: res.changedFiles,
       diff: "",
       stats: { files: res.changedFiles.length, insertions: 0, deletions: 0 },
@@ -513,6 +530,8 @@ export interface DeriveCandidateResult {
   readonly snapshotRef: string;
   readonly replyText: string | null;
   readonly status: string;
+  readonly decisionId: string | null;
+  readonly outcome: ExecutionOutcome | null;
   readonly changedFiles: string[];
   readonly diff: string;
   readonly stats: { files: number; insertions: number; deletions: number };
@@ -550,6 +569,8 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
       snapshotRef: input.snapshotRef,
       replyText: null,
       status: "created",
+      decisionId: null,
+      outcome: null,
       changedFiles: [],
       diff: "",
       stats: { files: 0, insertions: 0, deletions: 0 },
@@ -571,6 +592,8 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
       ...(input.signal ? { signal: input.signal } : {}),
     });
 
+    const decisionId = res.outcome.kind === "waiting_decision" ? res.outcome.decisionId : null;
+
     if (worktreePath) {
       const wtSnap = await snapshotIsolatedWorktree(
         input.workspacePath,
@@ -582,24 +605,43 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
       );
       const diffRes = await diffRefs(input.workspacePath, input.snapshotRef, wtSnap.commitSha);
       input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, clock.nowMs());
+      const outcomeWithSnapshot: ExecutionOutcome = {
+        ...res.outcome,
+        evidence: {
+          ...res.outcome.evidence,
+          changedFiles: diffRes.changedFiles,
+          snapshotRef: wtSnap.commitSha,
+        },
+      };
       return {
         thread: input.db.getThread(threadId) ?? childThread,
         baseRef: input.snapshotRef,
         snapshotRef: wtSnap.commitSha,
-        replyText: res.replyText,
-        status: res.run.status,
+        replyText: res.outcome.replyText,
+        status: res.outcome.kind,
+        decisionId,
+        outcome: outcomeWithSnapshot,
         changedFiles: diffRes.changedFiles,
         diff: diffRes.diff,
         stats: diffRes.stats,
       };
     }
 
+    const outcomeWithBase: ExecutionOutcome = {
+      ...res.outcome,
+      evidence: {
+        ...res.outcome.evidence,
+        snapshotRef: input.snapshotRef,
+      },
+    };
     return {
       thread: input.db.getThread(threadId) ?? childThread,
       baseRef: input.snapshotRef,
       snapshotRef: input.snapshotRef,
-      replyText: res.replyText,
-      status: res.run.status,
+      replyText: res.outcome.replyText,
+      status: res.outcome.kind,
+      decisionId,
+      outcome: outcomeWithBase,
       changedFiles: res.changedFiles,
       diff: "",
       stats: { files: res.changedFiles.length, insertions: 0, deletions: 0 },
@@ -658,6 +700,9 @@ export function createCollaborationCallbacks(deps: {
         content: JSON.stringify({
           threadId: res.thread.id,
           status: res.status,
+          waitingDecision: res.status === "waiting_decision",
+          decisionId: res.decisionId,
+          snapshotRef: res.snapshotRef,
           replyText: res.replyText,
           changedFiles: res.changedFiles,
           stats: res.stats,
@@ -745,6 +790,8 @@ export function createCollaborationCallbacks(deps: {
           baseRef: res.baseRef,
           snapshotRef: res.snapshotRef,
           status: res.status,
+          waitingDecision: res.status === "waiting_decision",
+          decisionId: res.decisionId,
           replyText: res.replyText,
           changedFiles: res.changedFiles,
           stats: res.stats,

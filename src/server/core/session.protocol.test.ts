@@ -1899,4 +1899,145 @@ describe("Core Protocol #7: Resource Ownership & Reclamation", () => {
     expect(activeSignals.size).toBe(0);
     expect(clock.pendingDelays()).toEqual([]);
   });
+
+  it("constructs ExecutionOutcome accurately for completed, waiting_decision, failed (retryable vs non-retryable), canceled, and stale_run_superseded", async () => {
+    const tmp = makeTempDir("mgb-proto-outcome-");
+    const clock = createDeterministicVirtualClock(10_000, 1_761_000_000_000);
+    const db = openKernelDb(":memory:", { clock });
+    onTestFinished(() => db.close());
+
+    db.upsertThread({ id: "th_out", title: "Outcome Test" });
+    const registry = createToolRegistry(makeProtocolTools());
+
+    // 1. completed
+    const engOk = new CoreSessionEngine({
+      db,
+      clock,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "m",
+      toolRegistry: registry,
+      llmFetch: async () => sseText("all good"),
+    });
+    const okRes = await engOk.runTurn({
+      threadId: "th_out",
+      workspacePath: tmp,
+      inputText: "hi",
+      traceId: "tr_1",
+      parentSpanId: "sp_0",
+    });
+    expect(okRes.outcome.kind).toBe("completed");
+    expect(okRes.outcome.replyText).toBe("all good");
+    expect(okRes.outcome.evidence.runId).toBe(okRes.run.id);
+    expect(okRes.outcome.evidence.threadId).toBe("th_out");
+    expect(okRes.outcome.evidence.llmTurnCount).toBe(1);
+
+    // 2. waiting_decision
+    const engWait = new CoreSessionEngine({
+      db,
+      clock,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "m",
+      toolRegistry: registry,
+      llmFetch: async () => sseTools([{ name: "ask_gate", args: { prompt: "confirm?" } }]),
+    });
+    const waitRes = await engWait.runTurn({
+      threadId: "th_out",
+      workspacePath: tmp,
+      inputText: "pause",
+    });
+    expect(waitRes.outcome.kind).toBe("waiting_decision");
+    if (waitRes.outcome.kind === "waiting_decision") {
+      expect(waitRes.outcome.decisionId).toBe(waitRes.decisionCard?.id);
+      expect(waitRes.outcome.decision.id).toBe(waitRes.decisionCard?.id);
+    }
+
+    // 3. failed: retryable=true for context_overflow, retryable=false for max_turns
+    const engOverflow = new CoreSessionEngine({
+      db,
+      clock,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "m",
+      maxRetries: 0,
+      toolRegistry: registry,
+      llmFetch: async () => new Response("context_length_exceeded", { status: 400 }),
+    });
+    const ovRes = await engOverflow.runTurn({
+      threadId: "th_out",
+      workspacePath: tmp,
+      inputText: "too big",
+    });
+    expect(ovRes.outcome.kind).toBe("failed");
+    if (ovRes.outcome.kind === "failed") {
+      expect(ovRes.outcome.failureCode).toBe("context_overflow");
+      expect(ovRes.outcome.retryable).toBe(true);
+    }
+
+    const engMaxTurns = new CoreSessionEngine({
+      db,
+      clock,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "m",
+      toolRegistry: registry,
+      llmFetch: async () => sseTools([{ name: "echo_probe", args: { tag: "loop" } }]),
+    });
+    const maxRes = await engMaxTurns.runTurn({
+      threadId: "th_out",
+      workspacePath: tmp,
+      inputText: "loop",
+      policy: { maxTurns: 1 },
+    });
+    expect(maxRes.outcome.kind).toBe("failed");
+    if (maxRes.outcome.kind === "failed") {
+      expect(maxRes.outcome.failureCode).toBe("max_turns");
+      expect(maxRes.outcome.retryable).toBe(false);
+    }
+
+    // 4. canceled via pre-aborted semaphore acquisition
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("user_canceled"));
+    const cancelRes = await engOk.runTurn({
+      threadId: "th_out",
+      workspacePath: tmp,
+      inputText: "aborted",
+      signal: preAborted.signal,
+    });
+    expect(cancelRes.outcome.kind).toBe("canceled");
+    if (cancelRes.outcome.kind === "canceled") {
+      expect(cancelRes.outcome.reason).toBe("aborted");
+    }
+
+    // 5. stale_run_superseded when run is externally terminated before writeback
+    const engStale = new CoreSessionEngine({
+      db,
+      clock,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "m",
+      toolRegistry: registry,
+      llmFetch: async () => {
+        const active = db.getActiveRunForThread("th_out");
+        if (active) {
+          db.updateRun(active.id, {
+            status: "canceled",
+            error: "superseded_externally",
+            finishedAt: clock.nowMs(),
+          });
+        }
+        return sseText("late response");
+      },
+    });
+    const staleRes = await engStale.runTurn({
+      threadId: "th_out",
+      workspacePath: tmp,
+      inputText: "stale",
+    });
+    expect(staleRes.outcome.kind).toBe("canceled");
+    if (staleRes.outcome.kind === "canceled") {
+      expect(staleRes.outcome.reason).toBe("stale_run_superseded");
+    }
+  });
 });

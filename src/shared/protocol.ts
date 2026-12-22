@@ -11,6 +11,9 @@ import type { DecisionRecord } from "./decisions.js";
 import type { Schedule } from "./schedule.js";
 
 export type {
+  ExecutionEvidence,
+  ExecutionFailureCode,
+  ExecutionOutcome,
   Message,
   MessageAttachmentRef,
   MessageContent,

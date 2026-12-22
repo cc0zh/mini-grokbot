@@ -61,6 +61,51 @@ export interface Thread {
 
 export type RunStatus = "running" | "waiting_decision" | "completed" | "failed" | "canceled";
 
+export type ExecutionFailureCode =
+  | "timeout"
+  | "context_overflow"
+  | "max_turns"
+  | "aborted"
+  | "error";
+
+export interface ExecutionEvidence {
+  runId: string;
+  threadId: string;
+  changedFiles: string[];
+  blockedToolAttempts: Array<{ toolName: string; code: string }>;
+  llmTurnCount: number;
+  toolCallCount: number;
+  snapshotRef?: string | null;
+}
+
+export type ExecutionOutcome =
+  | {
+      kind: "completed";
+      replyText: string | null;
+      evidence: ExecutionEvidence;
+    }
+  | {
+      kind: "waiting_decision";
+      decisionId: string;
+      decision: DecisionCard;
+      replyText: string | null;
+      evidence: ExecutionEvidence;
+    }
+  | {
+      kind: "failed";
+      failureCode: ExecutionFailureCode;
+      error: string;
+      retryable: boolean;
+      replyText: string | null;
+      evidence: ExecutionEvidence;
+    }
+  | {
+      kind: "canceled";
+      reason: string;
+      replyText: string | null;
+      evidence: ExecutionEvidence;
+    };
+
 export interface RunUsage {
   inputTokens: number;
   outputTokens: number;
