@@ -1,7 +1,7 @@
 import type { SseEvent } from "../../shared/protocol.js";
 import type { BusinessModule } from "../core/module.js";
 import type { KernelDb } from "../db.js";
-import type { Clock } from "../infra/timers.js";
+import { type Clock, systemClock } from "../infra/timers.js";
 import { WorkflowEngine, type WorkflowTurnExecutor } from "./engine.js";
 import { createWorkflowRoutes } from "./routes.js";
 import { createWorkflowStore, initWorkflowDb, type WorkflowStore } from "./store.js";
@@ -48,6 +48,9 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     workflowEngine,
     initDb(db) {
       initWorkflowDb(db);
+    },
+    start() {
+      workflowEngine.recoverOrphanRuns((deps.clock ?? systemClock).nowMs());
     },
     createDecisionResolvers() {
       return [workflowEngine.createDecisionResolver()];

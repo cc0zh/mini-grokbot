@@ -9,10 +9,11 @@ import {
   validateStoredAttachments,
 } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
-import { createDecisionService, type DecisionService } from "./core/decisions.js";
+import type { DecisionService } from "./core/decisions.js";
+import type { JobRunner } from "./core/jobs.js";
 import type { BusinessModule } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
-import { createCoreRuntimeTracker, createTrackedContinueTurn } from "./core/runtime.js";
+import { createCoreRuntimeTracker, createKernelRuntime } from "./core/runtime.js";
 import { type KernelDb, openKernelDb } from "./db.js";
 import { createStaticWebUiHandler } from "./http/static-ui.js";
 import { readModelInfo } from "./infra/http-json.js";
@@ -49,6 +50,7 @@ export interface KernelAppInstance {
   readonly app: Hono;
   readonly db: KernelDb;
   readonly engine: SessionEngine;
+  readonly jobs: JobRunner;
   readonly schedules: ScheduleManager;
   emit(event: SseEvent): void;
   close(): Promise<void>;
@@ -63,7 +65,6 @@ const serviceCreatedChannel = channel("mini-grokbot.service.created");
 export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance {
   const clock = opts.clock ?? systemClock;
   const db = openKernelDb(opts.dbPath, { clock, trackLifecycle: false });
-  db.recoverOrphanRuns(clock.nowMs());
 
   const defaultWs = path.resolve(opts.defaultWorkspacePath);
   const globalDataDir = opts.globalDataDir
@@ -136,22 +137,20 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     onEvent: emit,
   });
 
-  decisionService = createDecisionService({
+  const kernelRuntime = createKernelRuntime({
     db,
     clock,
     defaultWorkspacePath: defaultWs,
-    emit,
-    resolveDecision: (ctx) => engine.resolveDecision(ctx),
-    decisionResolvers: engine.decisionResolvers,
-    executeApprovedTool: (params) => engine.executeApprovedTool(params),
+    engine,
+    tracker: runtime,
+    canContinueTurn: Boolean(opts.llmFetch),
     continuationHandlers: modules.flatMap(
       (mod) => mod.createDecisionContinuationHandlers?.() ?? [],
     ),
-    ...(opts.llmFetch
-      ? { continueTurn: createTrackedContinueTurn((req) => engine.runTurn(req), runtime) }
-      : {}),
   });
+  decisionService = kernelRuntime.decisionService;
 
+  kernelRuntime.recover(clock.nowMs());
   for (const mod of modules) mod.start?.();
 
   const app = new Hono();
@@ -191,6 +190,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
       resolveDecision: (ctx) => engine.resolveDecision(ctx),
       decisionResolvers: engine.decisionResolvers,
       decisionService,
+      jobs: kernelRuntime.jobs,
       validateAttachments: ({ workspacePath, rawAttachments }) =>
         validateStoredAttachments({
           workspacePath,
@@ -215,6 +215,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     app,
     db,
     engine,
+    jobs: kernelRuntime.jobs,
     schedules: schedulesModule.manager,
     emit,
     close() {
@@ -222,7 +223,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
         try {
           runtime.abortAll("server_shutdown");
           for (const mod of modules) await mod.close?.();
-          await runtime.drain();
+          await kernelRuntime.close();
           db.close();
         } finally {
           closedController.abort();

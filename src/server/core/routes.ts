@@ -4,6 +4,7 @@ import path from "node:path";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type {
+  ExecutionJobStatus,
   MessageAttachmentRef,
   ModelOverride,
   RewindMode,
@@ -36,6 +37,7 @@ import {
   type DecisionService,
   type SettleDecisionResult,
 } from "./decisions.js";
+import type { ExecutionJobListFilter, JobRunner } from "./jobs.js";
 import type { DecisionResolver } from "./module.js";
 import { intersectRunPolicy } from "./policy.js";
 import { createTrackedContinueTurn } from "./runtime.js";
@@ -159,6 +161,7 @@ export interface CoreRoutesDeps {
   readonly decisionResolvers?: readonly DecisionResolver[];
   readonly continuationHandlers?: readonly DecisionContinuationHandler[];
   readonly decisionService?: DecisionService;
+  readonly jobs?: JobRunner;
   readonly validateAttachments?: (params: {
     workspacePath: string;
     rawAttachments: readonly unknown[];
@@ -750,6 +753,67 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     const summary = deps.db.trace.getTrace(traceId);
     if (!summary) return c.json({ error: "Trace not found" }, 404);
     return c.json(summary);
+  });
+
+  // Execution job inspection & cancellation endpoints
+  const VALID_JOB_STATUSES = new Set<ExecutionJobStatus>([
+    "queued",
+    "running",
+    "waiting_decision",
+    "completed",
+    "failed",
+    "canceled",
+  ]);
+  routes.get("/jobs", (c) => {
+    if (!deps.jobs) return c.json({ jobs: [] });
+    const rawStatus = c.req.query("status")?.trim();
+    const traceId = c.req.query("traceId")?.trim();
+    const kind = c.req.query("kind")?.trim();
+    const rawLimit = c.req.query("limit")?.trim();
+
+    let statusFilter: ExecutionJobStatus | ExecutionJobStatus[] | undefined;
+    if (rawStatus) {
+      const parts = rawStatus
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      for (const part of parts) {
+        if (!VALID_JOB_STATUSES.has(part as ExecutionJobStatus)) {
+          return c.json({ error: "Invalid job status" }, 400);
+        }
+      }
+      statusFilter =
+        parts.length === 1 ? (parts[0] as ExecutionJobStatus) : (parts as ExecutionJobStatus[]);
+    }
+
+    let limit: number | undefined;
+    if (rawLimit) {
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 0) {
+        return c.json({ error: "Invalid limit" }, 400);
+      }
+      limit = parsedLimit;
+    }
+
+    const filter: ExecutionJobListFilter = {
+      ...(statusFilter !== undefined ? { status: statusFilter } : {}),
+      ...(traceId ? { traceId } : {}),
+      ...(kind ? { kind } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    };
+    return c.json({ jobs: deps.jobs.list(filter) });
+  });
+
+  routes.get("/jobs/:id", (c) => {
+    const job = deps.jobs?.inspect(c.req.param("id")) ?? null;
+    if (!job) return c.json({ error: "Job not found" }, 404);
+    return c.json({ job });
+  });
+
+  routes.post("/jobs/:id/cancel", (c) => {
+    const job = deps.jobs?.cancel(c.req.param("id"), "user_canceled") ?? null;
+    if (!job) return c.json({ error: "Job not found" }, 404);
+    return c.json({ ok: true, job });
   });
 
   // Workspace inspector (uses single authoritative workspace traversal & path guard)

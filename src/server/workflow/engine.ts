@@ -58,6 +58,12 @@ export interface ResumeFromAgentDecisionOptions {
   readonly stepCompleted?: boolean;
 }
 
+export interface WorkflowRecoveryReport {
+  readonly interruptedRunIds: readonly string[];
+  readonly canceledWaitingRunIds: readonly string[];
+  readonly preservedWaitingRunIds: readonly string[];
+}
+
 function isRejectionOption(
   optionId: string | undefined,
   options: readonly DecisionOption[],
@@ -408,6 +414,99 @@ export class WorkflowEngine {
       return await this.advanceRun(workflowRunId, nextAdvance);
     }
     return settled;
+  }
+
+  /**
+   * Startup crash recovery for persisted workflow runs:
+   * - Flips `running` / `pending` runs (and active steps) to `failed` (`interrupted_by_restart`).
+   * - Reconciles `waiting_decision` runs against their decision record (cancels if missing/expired/canceled;
+   *   preserves if the decision is still `pending`).
+   */
+  recoverOrphanRuns(nowMs?: number): WorkflowRecoveryReport {
+    const now = nowMs ?? this.clock.nowMs();
+    this.db.expireDecisions(now);
+
+    const interruptedRunIds: string[] = [];
+    const canceledWaitingRunIds: string[] = [];
+    const preservedWaitingRunIds: string[] = [];
+
+    const activeRuns = [
+      ...this.store.listRuns({ status: "running" }),
+      ...this.store.listRuns({ status: "pending" }),
+    ];
+    for (const run of activeRuns) {
+      if (run.decisionId) {
+        const canceledDec = this.db.transitionDecisionStatus({
+          id: run.decisionId,
+          expectedStatuses: ["pending"],
+          status: "canceled",
+          updatedAt: now,
+        });
+        if (canceledDec) {
+          this.onEvent?.({ type: "decision.upsert", decision: canceledDec });
+        }
+      }
+
+      const updatedSteps: WorkflowStepState[] = run.steps.map((st) =>
+        st.status === "running" || st.status === "retrying" || st.status === "waiting_decision"
+          ? {
+              ...st,
+              status: "failed",
+              decisionId: null,
+              lastError: "interrupted_by_restart",
+              finishedAt: now,
+            }
+          : st,
+      );
+
+      this.store.upsertRun({
+        ...run,
+        status: "failed",
+        decisionId: null,
+        steps: updatedSteps,
+        error: "interrupted_by_restart",
+        updatedAt: now,
+        finishedAt: now,
+      });
+      interruptedRunIds.push(run.id);
+    }
+
+    const waitingRuns = this.store.listRuns({ status: "waiting_decision" });
+    for (const run of waitingRuns) {
+      const decision = run.decisionId ? this.db.getDecision(run.decisionId) : null;
+      if (!decision || decision.status === "expired" || decision.status === "canceled") {
+        const errorCode = decision?.status === "expired" ? "decision_expired" : "decision_canceled";
+        const updatedSteps: WorkflowStepState[] = run.steps.map((st) =>
+          st.status === "waiting_decision" || st.status === "running" || st.status === "retrying"
+            ? {
+                ...st,
+                status: "canceled",
+                decisionId: null,
+                lastError: errorCode,
+                finishedAt: now,
+              }
+            : st,
+        );
+        this.store.upsertRun({
+          ...run,
+          status: "canceled",
+          decisionId: null,
+          steps: updatedSteps,
+          error: errorCode,
+          updatedAt: now,
+          finishedAt: now,
+        });
+        canceledWaitingRunIds.push(run.id);
+      } else {
+        preservedWaitingRunIds.push(run.id);
+      }
+    }
+
+    return {
+      interruptedRunIds,
+      canceledWaitingRunIds,
+      preservedWaitingRunIds,
+    };
   }
 
   /**

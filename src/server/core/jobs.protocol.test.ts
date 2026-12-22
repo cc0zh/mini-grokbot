@@ -584,6 +584,48 @@ describe("Execution JobRunner Protocol & Restart Durability", () => {
     expect(seenB).toEqual([fast.job.id, hang.job.id]);
   });
 
+  it("waitForJob resolves on completed, waiting_decision, immediate non-queued state, missing job, and runner close()", async () => {
+    const tmp = makeTempDir("mgb-jobs-wait-");
+    const raw = openStandaloneDb(path.join(tmp, "wait.sqlite"));
+    const clock = createDeterministicVirtualClock();
+    const runner = createJobRunner({ rawDb: raw, clock, maxConcurrency: 2 });
+    onTestFinished(() => runner.close());
+
+    const gate = createDeterministicGate<void>();
+    runner.registerHandler("delayed_ok", async () => {
+      await gate.wait();
+      return { status: "completed", outcome: { done: true } };
+    });
+    runner.registerHandler("pause_gate", async () => ({
+      status: "waiting_decision",
+      decisionId: "dec_pause_1",
+    }));
+
+    expect(await runner.waitForJob("job_nonexistent")).toBeNull();
+
+    const okSub = runner.submit({ kind: "delayed_ok" });
+    const waitOkPromise = runner.waitForJob(okSub.job.id);
+    const gateSub = runner.submit({ kind: "pause_gate" });
+    const waitGate = await runner.waitForJob(gateSub.job.id);
+    expect(waitGate?.status).toBe("waiting_decision");
+    expect(waitGate?.decisionId).toBe("dec_pause_1");
+
+    // Immediate return for already non-queued/non-running job
+    expect((await runner.waitForJob(gateSub.job.id))?.status).toBe("waiting_decision");
+
+    gate.resolve();
+    const okSettled = await waitOkPromise;
+    expect(okSettled?.status).toBe("completed");
+    expect(okSettled?.outcome).toEqual({ done: true });
+
+    // Queued job whose runner closes without draining still unblocks waitForJob
+    const deferred = runner.submit({ kind: "delayed_ok", deferSchedule: true });
+    const deferredWait = runner.waitForJob(deferred.job.id);
+    await runner.close();
+    const afterClose = await deferredWait;
+    expect(afterClose?.status).toBe("queued");
+  });
+
   it("AC-16 compliance: zero business words in src/server/core/jobs.ts and zero Node imports in src/shared/jobs.ts", () => {
     const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
     const coreJobsPath = path.join(repoRoot, "src", "server", "core", "jobs.ts");

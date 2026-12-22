@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { ExecutionTraceSummary } from "../shared/protocol.js";
+import type { ExecutionJob, ExecutionTraceSummary } from "../shared/protocol.js";
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
 import { compareCandidates, delegateTask } from "./collaboration/delegation.js";
@@ -722,7 +722,7 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     // Strictly monotonic seq [1..N]
     expect(traceById.events.map((e) => e.seq)).toEqual(traceById.events.map((_e, idx) => idx + 1));
 
-    // Causal event sequence across initial run, tool calls, decision lifecycle, and continuation run
+    // Causal event sequence across initial run, tool calls, decision lifecycle, and continuation job/run
     const eventTypes = traceById.events.map((e) => e.eventType);
     expect(eventTypes).toEqual([
       "run.started",
@@ -733,8 +733,11 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
       "decision.created",
       "run.waiting_decision",
       "decision.resolved",
+      "job.submitted",
+      "job.started",
       "run.started",
       "run.completed",
+      "job.completed",
     ]);
 
     // Non-negative durationMs on all timed events, and positive on runs/decisions where clock advanced
@@ -824,5 +827,143 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     expect(startedRuns).toHaveLength(2);
     expect(startedRuns.every((e) => e.traceId === traceId)).toBe(true);
     expect(startedRuns[1]?.runId).not.toBe(startedRuns[0]?.runId);
+  });
+
+  it("exposes GET /api/jobs, GET /api/jobs/:id, POST /api/jobs/:id/cancel, and records job.* events in GET /api/traces/:traceId", async () => {
+    const ws = makeTempDir("fp-jobs-http-");
+    const clock = createDeterministicVirtualClock(10_000, 1_771_000_000_000);
+    const slowTurnEntered = createDeterministicGate<void>();
+    const releaseSlowTurn = createDeterministicGate<void>();
+
+    let llmCalls = 0;
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        clock,
+        llmFetch: async (_url, init) => {
+          llmCalls += 1;
+          clock.advanceByMs(10);
+          if (llmCalls === 1) {
+            return sseTextResponse("quick turn done");
+          }
+          slowTurnEntered.resolve();
+          await new Promise<void>((resolve) => {
+            const onAbort = () => resolve();
+            if (init.signal?.aborted) {
+              resolve();
+              return;
+            }
+            init.signal?.addEventListener("abort", onAbort, { once: true });
+            void releaseSlowTurn.promise.then(resolve);
+          });
+          if (init.signal?.aborted) {
+            throw new Error("aborted");
+          }
+          return sseTextResponse("should not finish");
+        },
+      }),
+    );
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Jobs HTTP Topic", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { thread } = (await topicRes.json()) as { thread: { id: string } };
+
+    // Unknown job returns 404
+    const missingGet = await inst.app.request("/api/jobs/job_missing", { headers: auth });
+    expect(missingGet.status).toBe(404);
+    expect(await missingGet.json()).toEqual({ error: "Job not found" });
+
+    const missingCancel = await inst.app.request("/api/jobs/job_missing/cancel", {
+      method: "POST",
+      headers: auth,
+    });
+    expect(missingCancel.status).toBe(404);
+
+    // 1. Submit a built-in "turn" job and inspect via GET /api/jobs/:id + GET /api/traces/:traceId
+    const fastTraceId = "tr_job_http_fast_01";
+    const fastSub = inst.jobs.submit({
+      traceId: fastTraceId,
+      kind: "turn",
+      targetThreadId: thread.id,
+      payload: {
+        threadId: thread.id,
+        workspacePath: ws,
+        inputText: "Run quick job turn",
+      },
+    });
+    const fastSettled = await inst.jobs.waitForJob(fastSub.job.id);
+    expect(fastSettled?.status).toBe("completed");
+    expect(fastSettled?.runId).toBeTruthy();
+
+    const getFastRes = await inst.app.request(`/api/jobs/${fastSub.job.id}`, { headers: auth });
+    expect(getFastRes.status).toBe(200);
+    const { job: inspectedFast } = (await getFastRes.json()) as { job: ExecutionJob };
+    expect(inspectedFast.id).toBe(fastSub.job.id);
+    expect(inspectedFast.status).toBe("completed");
+    expect(inspectedFast.outcome?.replyText).toBe("quick turn done");
+
+    const fastTraceRes = await inst.app.request(`/api/traces/${fastTraceId}`, { headers: auth });
+    expect(fastTraceRes.status).toBe(200);
+    const fastTrace = (await fastTraceRes.json()) as ExecutionTraceSummary;
+    expect(fastTrace.terminalStatus).toBe("completed");
+    expect(fastTrace.events.map((e) => e.eventType)).toEqual([
+      "job.submitted",
+      "job.started",
+      "run.started",
+      "run.completed",
+      "job.completed",
+    ]);
+
+    // 2. Submit a slow "turn" job and cancel it via POST /api/jobs/:id/cancel
+    const slowTraceId = "tr_job_http_cancel_02";
+    const slowSub = inst.jobs.submit({
+      traceId: slowTraceId,
+      kind: "turn",
+      targetThreadId: thread.id,
+      payload: {
+        threadId: thread.id,
+        workspacePath: ws,
+        inputText: "Run slow cancellable turn",
+      },
+    });
+
+    await slowTurnEntered.promise;
+    const cancelRes = await inst.app.request(`/api/jobs/${slowSub.job.id}/cancel`, {
+      method: "POST",
+      headers: auth,
+    });
+    expect(cancelRes.status).toBe(200);
+    const cancelBody = (await cancelRes.json()) as { ok: boolean; job: ExecutionJob };
+    expect(cancelBody.ok).toBe(true);
+    expect(cancelBody.job.id).toBe(slowSub.job.id);
+    expect(cancelBody.job.status).toBe("canceled");
+    expect(cancelBody.job.error).toBe("user_canceled");
+
+    releaseSlowTurn.resolve();
+    await inst.jobs.waitForIdle();
+
+    // GET /api/jobs supports filtering by status & traceId
+    const listCanceledRes = await inst.app.request(
+      `/api/jobs?status=canceled&traceId=${slowTraceId}`,
+      { headers: auth },
+    );
+    expect(listCanceledRes.status).toBe(200);
+    const { jobs: canceledJobs } = (await listCanceledRes.json()) as { jobs: ExecutionJob[] };
+    expect(canceledJobs.map((j) => j.id)).toEqual([slowSub.job.id]);
+
+    const slowTraceRes = await inst.app.request(`/api/traces/${slowTraceId}`, { headers: auth });
+    expect(slowTraceRes.status).toBe(200);
+    const slowTrace = (await slowTraceRes.json()) as ExecutionTraceSummary;
+    const slowTypes = slowTrace.events.map((e) => e.eventType);
+    expect(slowTypes).toContain("job.submitted");
+    expect(slowTypes).toContain("job.started");
+    expect(slowTypes).toContain("job.canceled");
   });
 });

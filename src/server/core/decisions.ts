@@ -57,9 +57,21 @@ export interface ExecuteApprovedToolParams {
 export interface DecisionEnqueueContinuationParams {
   readonly decision: DecisionRecord;
   readonly run: Run;
+  readonly thread: Thread | null;
+  readonly workspacePath: string;
   readonly inputText: string;
   readonly answeredBy?: string;
+  readonly traceId: string;
+  readonly parentSpanId: string;
   readonly now: number;
+}
+
+export interface DecisionEnqueuedContinuation {
+  readonly jobId?: string;
+  readonly afterCommit?: () =>
+    | Promise<DecisionContinueTurnResult | null>
+    | DecisionContinueTurnResult
+    | null;
 }
 
 export interface DecisionContinueTurnParams {
@@ -89,7 +101,9 @@ export interface DecisionServiceDeps {
   readonly decisionResolvers?: readonly DecisionResolver[];
   readonly executeApprovedTool?: (params: ExecuteApprovedToolParams) => Promise<ToolCallResult>;
   readonly continuationHandlers?: readonly DecisionContinuationHandler[];
-  readonly enqueueContinuationInTx?: (params: DecisionEnqueueContinuationParams) => void;
+  readonly enqueueContinuationInTx?: (
+    params: DecisionEnqueueContinuationParams,
+  ) => DecisionEnqueuedContinuation | void;
   readonly continueTurn?: (
     params: DecisionContinueTurnParams,
   ) => Promise<DecisionContinueTurnResult | null>;
@@ -313,7 +327,15 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       }
     }
 
-    let committed: { readonly decision: DecisionRecord; readonly run: Run | null };
+    const decisionTraceId = resolveTraceId(record, run?.id ?? record.runId);
+    const decisionParentSpanId = resolveParentSpanId(record);
+    const decisionSpanId = createSpanId();
+
+    let committed: {
+      readonly decision: DecisionRecord;
+      readonly run: Run | null;
+      readonly enqueuedContinuation: DecisionEnqueuedContinuation | null;
+    };
     try {
       committed = deps.db.transaction(() => {
         const updatedDecision = deps.db.transitionDecisionStatus({
@@ -341,19 +363,53 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
           }
         }
 
+        const recordSettledTrace = () => {
+          const isCanceled = updatedDecision.status === "canceled";
+          trace.record({
+            traceId: decisionTraceId,
+            spanId: decisionSpanId,
+            parentSpanId: decisionParentSpanId,
+            threadId: updatedDecision.threadId,
+            runId: updatedDecision.runId,
+            decisionId: updatedDecision.id,
+            eventType: isCanceled ? "decision.canceled" : "decision.resolved",
+            status: updatedDecision.status,
+            durationMs: Math.max(0, now - updatedDecision.createdAt),
+            summary: {
+              ownerKind: updatedDecision.owner.kind,
+              ...(optionId ? { optionId } : {}),
+              ...(answeredBy ? { answeredBy } : {}),
+            },
+            createdAt: now,
+          });
+        };
+
+        let enqueuedContinuation: DecisionEnqueuedContinuation | null = null;
         if (claim) {
           claim.prepareInTx?.();
-        } else if (outcome.kind === "continue_turn" && run && deps.enqueueContinuationInTx) {
-          deps.enqueueContinuationInTx({
-            decision: updatedDecision,
-            run: updatedRun ?? run,
-            inputText: outcome.inputText,
-            ...(answeredBy !== undefined ? { answeredBy } : {}),
-            now,
-          });
+          recordSettledTrace();
+        } else {
+          recordSettledTrace();
+          if (outcome.kind === "continue_turn" && run && deps.enqueueContinuationInTx) {
+            const workspacePath = thread
+              ? resolveThreadWorkspacePath(thread)
+              : (deps.defaultWorkspacePath ?? "");
+            enqueuedContinuation =
+              deps.enqueueContinuationInTx({
+                decision: updatedDecision,
+                run: updatedRun ?? run,
+                thread,
+                workspacePath,
+                inputText: outcome.inputText,
+                ...(answeredBy !== undefined ? { answeredBy } : {}),
+                traceId: decisionTraceId,
+                parentSpanId: decisionSpanId,
+                now,
+              }) ?? null;
+          }
         }
 
-        return { decision: updatedDecision, run: updatedRun };
+        return { decision: updatedDecision, run: updatedRun, enqueuedContinuation };
       });
     } catch (err) {
       if (err instanceof DecisionAlreadySettledError) {
@@ -366,27 +422,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     if (committed.run) {
       deps.emit?.({ type: "run.upsert", run: committed.run });
     }
-    const decisionTraceId = resolveTraceId(committed.decision, committed.decision.runId);
-    const decisionParentSpanId = resolveParentSpanId(committed.decision);
-    const decisionSpanId = createSpanId();
     const isCanceled = committed.decision.status === "canceled";
-    trace.record({
-      traceId: decisionTraceId,
-      spanId: decisionSpanId,
-      parentSpanId: decisionParentSpanId,
-      threadId: committed.decision.threadId,
-      runId: committed.decision.runId,
-      decisionId: committed.decision.id,
-      eventType: isCanceled ? "decision.canceled" : "decision.resolved",
-      status: committed.decision.status,
-      durationMs: Math.max(0, now - committed.decision.createdAt),
-      summary: {
-        ownerKind: committed.decision.owner.kind,
-        ...(optionId ? { optionId } : {}),
-        ...(answeredBy ? { answeredBy } : {}),
-      },
-      createdAt: now,
-    });
     deps.onDecisionEvent?.({
       type: isCanceled ? "decision.canceled" : "decision.resolved",
       decision: committed.decision,
@@ -401,6 +437,12 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       const afterRes = await claim.afterCommit?.();
       if (afterRes && typeof afterRes === "object") {
         continuationResult = afterRes;
+      }
+    } else if (committed.enqueuedContinuation?.afterCommit) {
+      const contRes = await committed.enqueuedContinuation.afterCommit();
+      if (contRes) {
+        continuedRun = contRes.run;
+        replyText = contRes.replyText;
       }
     } else if (
       outcome.kind === "continue_turn" &&

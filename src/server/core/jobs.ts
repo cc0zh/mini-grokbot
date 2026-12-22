@@ -396,6 +396,7 @@ export interface JobRunner {
   registerHandler(kind: string, handler: JobHandler): void;
   submit(req: SubmitJobRequest): SubmitJobResult;
   scheduleDrain(): void;
+  waitForJob(jobId: string): Promise<ExecutionJob | null>;
   waitForIdle(): Promise<void>;
   inspect(id: string): ExecutionJob | null;
   list(filter?: ExecutionJobListFilter): ExecutionJob[];
@@ -425,10 +426,20 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   const handlers = new Map<string, JobHandler>();
   const activeRuns = new Map<string, ActiveExecution>();
   const settledListeners = new Set<(job: ExecutionJob) => void>();
+  const jobWaiters = new Map<string, Set<(job: ExecutionJob | null) => void>>();
   const idleWaiters = new Set<() => void>();
 
   let drainScheduled = false;
   let closed = false;
+
+  const resolveJobWaiters = (jobId: string, job: ExecutionJob | null): void => {
+    const waiters = jobWaiters.get(jobId);
+    if (!waiters) return;
+    jobWaiters.delete(jobId);
+    for (const resolve of waiters) {
+      resolve(job);
+    }
+  };
 
   const emitEvent = (type: ExecutionJobEventType, job: ExecutionJob): void => {
     if (!deps.onJobEvent) return;
@@ -440,6 +451,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   };
 
   const notifySettled = (job: ExecutionJob): void => {
+    resolveJobWaiters(job.id, job);
     for (const listener of [...settledListeners]) {
       try {
         listener(job);
@@ -520,6 +532,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       } else if (transitioned.status === "canceled") {
         emitEvent("job.canceled", transitioned);
         notifySettled(transitioned);
+      } else if (transitioned.status === "waiting_decision") {
+        resolveJobWaiters(transitioned.id, transitioned);
       }
     } catch (err) {
       const now = Math.trunc(clock.nowMs());
@@ -617,6 +631,22 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     },
 
     scheduleDrain,
+
+    waitForJob(jobId) {
+      const current = store.get(jobId);
+      if (!current) return Promise.resolve(null);
+      if (current.status !== "queued" && current.status !== "running") {
+        return Promise.resolve(current);
+      }
+      if (closed) {
+        return Promise.resolve(current);
+      }
+      return new Promise<ExecutionJob | null>((resolve) => {
+        const set = jobWaiters.get(jobId) ?? new Set<(job: ExecutionJob | null) => void>();
+        set.add(resolve);
+        jobWaiters.set(jobId, set);
+      });
+    },
 
     waitForIdle() {
       if (activeRuns.size === 0 && !drainScheduled) {
@@ -817,6 +847,18 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       }
       if (inflight.length > 0) {
         await Promise.allSettled(inflight);
+      }
+      for (const [jobId, waiters] of [...jobWaiters.entries()]) {
+        jobWaiters.delete(jobId);
+        let latest: ExecutionJob | null = null;
+        try {
+          latest = store.get(jobId);
+        } catch {
+          latest = null;
+        }
+        for (const resolve of waiters) {
+          resolve(latest);
+        }
       }
       maybeNotifyIdle();
     },

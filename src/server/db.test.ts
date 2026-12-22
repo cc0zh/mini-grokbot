@@ -611,4 +611,184 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
       db3.close();
     }
   });
+
+  it("keeps KERNEL_SCHEMA_VERSION=200 compatible with execution_jobs table and reconciles orphan decisions & runs", () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "compat-jobs-recovery.sqlite");
+
+    // 1. Simulate pre-1D v200 DB lacking execution_jobs, reopen and verify idempotent creation + compatibility
+    const db1 = openKernelDb(dbPath);
+    expect(db1.listSchemaObjects().tables).toContain("execution_jobs");
+    db1.raw.exec("DROP TABLE execution_jobs;");
+    db1.close();
+
+    const db2 = openKernelDb(dbPath);
+    try {
+      expect(db2.listSchemaObjects().tables).toContain("execution_jobs");
+
+      const now = 1_700_000_000_000;
+      db2.upsertTopic({
+        id: "t_rec",
+        title: "Recovery Topic",
+        workspacePath: "/tmp/ws-rec",
+        createdAt: now,
+        updatedAt: now,
+      });
+      db2.upsertThread({
+        id: "th_rec",
+        topicId: "t_rec",
+        title: "Recovery Thread",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // (a) Running run -> failed (interrupted_by_restart)
+      db2.insertRun({
+        id: "run_running",
+        threadId: "th_rec",
+        status: "running",
+        policy: {},
+        decision: null,
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      });
+
+      // (b) Overdue pending decision bound to waiting_decision run -> decision expired + run canceled (decision_expired)
+      db2.insertRun({
+        id: "run_wait_expired",
+        threadId: "th_rec",
+        status: "waiting_decision",
+        policy: {},
+        decision: {
+          id: "dec_overdue",
+          title: "Overdue",
+          blocks: [],
+          options: [{ id: "ok", label: "OK" }],
+          status: "pending",
+          meta: { expiresAt: now + 1000 },
+        },
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      });
+
+      // (c) Pending decision whose bound run is already terminal (completed) -> decision CAS canceled
+      db2.insertRun({
+        id: "run_terminal_with_pending_dec",
+        threadId: "th_rec",
+        status: "completed",
+        policy: {},
+        decision: null,
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: now + 10,
+      });
+      db2.upsertDecision({
+        id: "dec_orphan_terminal_run",
+        runId: "run_terminal_with_pending_dec",
+        threadId: "th_rec",
+        topicId: "t_rec",
+        owner: { kind: "run", id: "run_terminal_with_pending_dec" },
+        title: "Orphan Pending",
+        blocks: [],
+        options: [{ id: "ok", label: "OK" }],
+        status: "pending",
+        expiresAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // (d1) Waiting run pointing to canceled decision -> run canceled (decision_canceled)
+      db2.insertRun({
+        id: "run_wait_canceled_dec",
+        threadId: "th_rec",
+        status: "waiting_decision",
+        policy: {},
+        decision: {
+          id: "dec_already_canceled",
+          title: "Canceled",
+          blocks: [],
+          options: [{ id: "ok", label: "OK" }],
+          status: "canceled",
+        },
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      });
+
+      // (d2) Waiting run with missing decision_id (NULL) -> run canceled (decision_canceled)
+      db2.insertRun({
+        id: "run_wait_missing_dec",
+        threadId: "th_rec",
+        status: "waiting_decision",
+        policy: {},
+        decision: null,
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      });
+
+      // (e) Valid waiting_decision run with non-expired pending decision -> preserved!
+      db2.insertRun({
+        id: "run_wait_valid",
+        threadId: "th_rec",
+        status: "waiting_decision",
+        policy: {},
+        decision: {
+          id: "dec_valid_pending",
+          title: "Valid Pending",
+          blocks: [],
+          options: [{ id: "ok", label: "OK" }],
+          status: "pending",
+          meta: { expiresAt: now + 60_000 },
+        },
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      });
+
+      const recoveryAt = now + 5_000;
+      const report = db2.recoverOrphanDecisionsAndRuns(recoveryAt);
+      expect(report).toEqual({
+        recoveredRuns: 1,
+        expiredDecisions: 1,
+        canceledOrphanDecisions: 1,
+        reconciledWaitingRuns: 3,
+      });
+
+      expect(db2.getRun("run_running")).toMatchObject({
+        status: "failed",
+        error: "interrupted_by_restart",
+        finishedAt: recoveryAt,
+      });
+      expect(db2.getDecision("dec_overdue")?.status).toBe("expired");
+      expect(db2.getRun("run_wait_expired")).toMatchObject({
+        status: "canceled",
+        error: "decision_expired",
+        finishedAt: recoveryAt,
+      });
+      expect(db2.getDecision("dec_orphan_terminal_run")?.status).toBe("canceled");
+      expect(db2.getRun("run_wait_canceled_dec")).toMatchObject({
+        status: "canceled",
+        error: "decision_canceled",
+        finishedAt: recoveryAt,
+      });
+      expect(db2.getRun("run_wait_missing_dec")).toMatchObject({
+        status: "canceled",
+        error: "decision_canceled",
+        finishedAt: recoveryAt,
+      });
+      expect(db2.getDecision("dec_valid_pending")?.status).toBe("pending");
+      expect(db2.getRun("run_wait_valid")?.status).toBe("waiting_decision");
+    } finally {
+      db2.close();
+    }
+  });
 });

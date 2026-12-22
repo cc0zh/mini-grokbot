@@ -40,6 +40,14 @@ export type {
   DecisionRecordStatus,
   DecisionResolution,
 } from "./decisions.js";
+export type {
+  ExecutionJob,
+  ExecutionJobEvent,
+  ExecutionJobEventType,
+  ExecutionJobStatus,
+  TerminalExecutionJobStatus,
+} from "./jobs.js";
+export { isTerminalExecutionJobStatus } from "./jobs.js";
 export type { Schedule, ScheduleKind } from "./schedule.js";
 export type {
   ExecutionEvent,

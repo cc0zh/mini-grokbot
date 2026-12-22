@@ -22,6 +22,7 @@ import type {
   TodoItem,
   Topic,
 } from "../shared/protocol.js";
+import { EXECUTION_JOBS_SCHEMA_SQL } from "./core/jobs.js";
 import {
   createExecutionTraceRecorder,
   createExecutionTraceStore,
@@ -169,6 +170,7 @@ const EXPECTED_TABLES = new Set([
   "schedules",
   "messages_fts",
   "execution_events",
+  "execution_jobs",
 ]);
 
 const REGISTERED_MODULE_TABLES = new Set<string>(["workflows", "workflow_runs"]);
@@ -399,6 +401,13 @@ export interface OpenKernelDbOptions {
   readonly trackLifecycle?: boolean;
 }
 
+export interface OrphanRecoveryReport {
+  readonly recoveredRuns: number;
+  readonly expiredDecisions: number;
+  readonly canceledOrphanDecisions: number;
+  readonly reconciledWaitingRuns: number;
+}
+
 export interface KernelDb {
   readonly raw: DatabaseSync;
   readonly dbPath: string;
@@ -456,6 +465,7 @@ export interface KernelDb {
     },
   ): Run | null;
   recoverOrphanRuns(nowMs?: number): number;
+  recoverOrphanDecisionsAndRuns(nowMs?: number): OrphanRecoveryReport;
 
   // Decisions (first-class universal decision records)
   upsertDecision(
@@ -534,6 +544,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     raw.exec("PRAGMA foreign_keys = ON;");
     raw.exec(SCHEMA_SQL);
     raw.exec(EXECUTION_EVENTS_SCHEMA_SQL);
+    raw.exec(EXECUTION_JOBS_SCHEMA_SQL);
     const topicCols = raw.prepare("PRAGMA table_info(topics)").all() as { name: string }[];
     if (!topicCols.some((col) => col.name === "default_policy_json")) {
       raw.exec("ALTER TABLE topics ADD COLUMN default_policy_json TEXT NOT NULL DEFAULT '{}';");
@@ -1073,6 +1084,61 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         )
         .run(nowMs);
       return Number(info.changes ?? 0);
+    },
+    recoverOrphanDecisionsAndRuns(nowMs = clock.nowMs()) {
+      return db.transaction(() => {
+        const recoveredRuns = db.recoverOrphanRuns(nowMs);
+        const expiredDecisions = db.expireDecisions(nowMs);
+
+        let canceledOrphanDecisions = 0;
+        const orphanDecisionRows = raw
+          .prepare(
+            `SELECT d.id
+             FROM decisions d
+             JOIN runs r ON r.id = d.run_id
+             WHERE d.status = 'pending'
+               AND d.run_id IS NOT NULL
+               AND r.status IN ('completed', 'failed', 'canceled')`,
+          )
+          .all() as Array<{ id: string }>;
+        for (const row of orphanDecisionRows) {
+          const canceled = db.transitionDecisionStatus({
+            id: String(row.id),
+            expectedStatuses: ["pending"],
+            status: "canceled",
+            updatedAt: nowMs,
+          });
+          if (canceled) canceledOrphanDecisions += 1;
+        }
+
+        let reconciledWaitingRuns = 0;
+        const orphanWaitingRows = raw
+          .prepare(
+            `SELECT r.id AS run_id, d.status AS decision_status
+             FROM runs r
+             LEFT JOIN decisions d ON d.id = r.decision_id
+             WHERE r.status = 'waiting_decision'
+               AND (r.decision_id IS NULL OR d.id IS NULL OR d.status IN ('expired', 'canceled'))`,
+          )
+          .all() as Array<{ run_id: string; decision_status: string | null }>;
+        for (const row of orphanWaitingRows) {
+          const err = row.decision_status === "expired" ? "decision_expired" : "decision_canceled";
+          const updated = db.updateRun(String(row.run_id), {
+            status: "canceled",
+            error: err,
+            finishedAt: nowMs,
+            expectedStatuses: ["waiting_decision"],
+          });
+          if (updated) reconciledWaitingRuns += 1;
+        }
+
+        return {
+          recoveredRuns,
+          expiredDecisions,
+          canceledOrphanDecisions,
+          reconciledWaitingRuns,
+        };
+      });
     },
 
     upsertDecision(decision) {

@@ -1378,4 +1378,236 @@ steps:
     const runTrace = (await runTraceRes.json()) as { traceId: string };
     expect(runTrace.traceId).toBe(finalRun.traceId);
   });
+
+  it("recovers orphan running workflow runs to failed (interrupted_by_restart) on createKernelApp startup while preserving valid waiting_decision runs", async () => {
+    const tmp = makeTempDir("mgb-wf-restart-recovery-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const dbPath = path.join(tmp, "wf-recovery.sqlite");
+    const clock = createDeterministicVirtualClock(50_000, Date.UTC(2026, 6, 4, 0, 0, 0));
+    const authHeaders = {
+      Authorization: "Bearer tok-wf-rec",
+      "Content-Type": "application/json",
+    };
+
+    // Phase 1: Boot app1, create a real waiting_decision workflow + inject an orphan running workflow
+    // and a waiting_decision workflow whose decision is expired.
+    const app1 = createKernelApp({
+      dbPath,
+      accessToken: "tok-wf-rec",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async () => sseText("step completed"),
+    });
+
+    let waitingWfId: string;
+    let waitingDecisionId: string;
+    let topicId: string;
+    try {
+      const topicRes = await app1.app.request("/api/topics", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ title: "WF Recovery Topic", workspacePath: ws }),
+      });
+      expect(topicRes.status).toBe(201);
+      topicId = ((await topicRes.json()) as { topic: { id: string } }).topic.id;
+
+      const gateYaml = `
+name: gate-survives-restart
+steps:
+  - id: confirm
+    title: Confirm Release
+    kind: decision
+  - id: ship
+    title: Ship Release
+    kind: agent
+    prompt: Finalize release
+`;
+      const startRes = await app1.app.request("/api/workflows/runs", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ topicId, yaml: gateYaml }),
+      });
+      expect(startRes.status).toBe(201);
+      const { run: paused } = (await startRes.json()) as { run: WorkflowRun };
+      expect(paused.status).toBe("waiting_decision");
+      expect(paused.decisionId).toBeTruthy();
+      waitingWfId = paused.id;
+      waitingDecisionId = paused.decisionId!;
+
+      const now = clock.nowMs();
+      const orphanRunningTemplate: WorkflowTemplate = {
+        name: "orphan-running-wf",
+        steps: [
+          { id: "build", title: "Build", kind: "agent", prompt: "Build project" },
+          { id: "verify", title: "Verify", kind: "verify", command: ["echo", "ok"] },
+        ],
+      };
+      // Seed an orphan `running` workflow_run directly in SQLite (simulating mid-step crash)
+      app1.db.raw
+        .prepare(
+          `INSERT INTO workflow_runs (
+             id, topic_id, thread_id, trace_id, template_name, template_json,
+             status, current_step_id, decision_id, steps_json, error,
+             created_at, updated_at, finished_at
+           ) VALUES (?, ?, NULL, ?, ?, ?, 'running', 'build', NULL, ?, NULL, ?, ?, NULL)`,
+        )
+        .run(
+          "wf_orphan_running",
+          topicId,
+          "tr_orphan_wf",
+          orphanRunningTemplate.name,
+          JSON.stringify(orphanRunningTemplate),
+          JSON.stringify([
+            {
+              stepId: "build",
+              title: "Build",
+              kind: "agent",
+              status: "running",
+              attempts: 1,
+              threadId: null,
+              runId: null,
+              decisionId: null,
+              lastError: null,
+              outputSummary: null,
+              startedAt: now,
+              finishedAt: null,
+            },
+            {
+              stepId: "verify",
+              title: "Verify",
+              kind: "verify",
+              status: "pending",
+              attempts: 0,
+              threadId: null,
+              runId: null,
+              decisionId: null,
+              lastError: null,
+              outputSummary: null,
+              startedAt: null,
+              finishedAt: null,
+            },
+          ]),
+          now,
+          now,
+        );
+
+      // Seed a waiting_decision workflow whose decision expires before restart
+      app1.db.upsertDecision({
+        id: "dec_wf_expired",
+        runId: null,
+        threadId: null,
+        topicId,
+        owner: { kind: "workflow", id: "wf_waiting_expired" },
+        title: "Expired Gate",
+        blocks: [],
+        options: [{ id: "approve", label: "Approve" }],
+        status: "pending",
+        expiresAt: now + 1_000,
+        createdAt: now,
+        updatedAt: now,
+      });
+      app1.db.raw
+        .prepare(
+          `INSERT INTO workflow_runs (
+             id, topic_id, thread_id, trace_id, template_name, template_json,
+             status, current_step_id, decision_id, steps_json, error,
+             created_at, updated_at, finished_at
+           ) VALUES (?, ?, NULL, ?, ?, ?, 'waiting_decision', 'confirm', 'dec_wf_expired', ?, NULL, ?, ?, NULL)`,
+        )
+        .run(
+          "wf_waiting_expired",
+          topicId,
+          "tr_expired_wf",
+          "expired-gate-wf",
+          JSON.stringify({
+            name: "expired-gate-wf",
+            steps: [{ id: "confirm", title: "Confirm", kind: "decision" }],
+          }),
+          JSON.stringify([
+            {
+              stepId: "confirm",
+              title: "Confirm",
+              kind: "decision",
+              status: "waiting_decision",
+              attempts: 1,
+              threadId: null,
+              runId: null,
+              decisionId: "dec_wf_expired",
+              lastError: null,
+              outputSummary: null,
+              startedAt: now,
+              finishedAt: null,
+            },
+          ]),
+          now,
+          now,
+        );
+    } finally {
+      await app1.close();
+    }
+
+    // Phase 2: Advance clock past expiration and restart with a fresh KernelApp
+    clock.advanceByMs(5_000);
+    const restartTime = clock.nowMs();
+    const app2 = createKernelApp({
+      dbPath,
+      accessToken: "tok-wf-rec",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async () => sseText("shipped after restart"),
+    });
+    onTestFinished(async () => {
+      await app2.close();
+    });
+
+    // 1. Orphan `running` workflow recovered to `failed` with `interrupted_by_restart`
+    const orphanRes = await app2.app.request("/api/workflows/runs/wf_orphan_running", {
+      headers: authHeaders,
+    });
+    expect(orphanRes.status).toBe(200);
+    const { run: recoveredOrphan } = (await orphanRes.json()) as { run: WorkflowRun };
+    expect(recoveredOrphan.status).toBe("failed");
+    expect(recoveredOrphan.error).toBe("interrupted_by_restart");
+    expect(recoveredOrphan.finishedAt).toBe(restartTime);
+    expect(recoveredOrphan.steps[0]?.status).toBe("failed");
+    expect(recoveredOrphan.steps[0]?.lastError).toBe("interrupted_by_restart");
+    expect(recoveredOrphan.steps[1]?.status).toBe("pending");
+
+    // 2. Expired waiting_decision workflow transitioned to `canceled` (`decision_expired`)
+    const expiredWfRes = await app2.app.request("/api/workflows/runs/wf_waiting_expired", {
+      headers: authHeaders,
+    });
+    expect(expiredWfRes.status).toBe(200);
+    const { run: recoveredExpired } = (await expiredWfRes.json()) as { run: WorkflowRun };
+    expect(recoveredExpired.status).toBe("canceled");
+    expect(recoveredExpired.error).toBe("decision_expired");
+    expect(recoveredExpired.decisionId).toBeNull();
+    expect(recoveredExpired.finishedAt).toBe(restartTime);
+    expect(recoveredExpired.steps[0]?.status).toBe("canceled");
+
+    // 3. Valid waiting_decision workflow is PRESERVED and still resolvable after restart
+    const preservedRes = await app2.app.request(`/api/workflows/runs/${waitingWfId}`, {
+      headers: authHeaders,
+    });
+    expect(preservedRes.status).toBe(200);
+    const { run: preservedWf } = (await preservedRes.json()) as { run: WorkflowRun };
+    expect(preservedWf.status).toBe("waiting_decision");
+    expect(preservedWf.decisionId).toBe(waitingDecisionId);
+
+    const resolveRes = await app2.app.request(`/api/decisions/${waitingDecisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "approve" }),
+    });
+    expect(resolveRes.status).toBe(200);
+
+    const completedRes = await app2.app.request(`/api/workflows/runs/${waitingWfId}`, {
+      headers: authHeaders,
+    });
+    const { run: completedWf } = (await completedRes.json()) as { run: WorkflowRun };
+    expect(completedWf.status).toBe("completed");
+  });
 });

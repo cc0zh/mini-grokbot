@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { DecisionCard, DecisionRecord, Run, SseEvent } from "../../shared/protocol.js";
@@ -6,11 +7,13 @@ import { type KernelDb, openKernelDb } from "../db.js";
 import { createDeterministicGate, flushMicrotasks } from "../infra/sim-harness.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { rmSafeSync } from "../workspace.js";
 import {
   createDecisionService,
   type DecisionContinuationHandler,
   type DecisionLifecycleEvent,
 } from "./decisions.js";
+import { createJobRunner } from "./jobs.js";
 
 function seedRunBoundDecision(
   db: KernelDb,
@@ -554,6 +557,130 @@ describe("DecisionService protocol invariants", () => {
     }
     expect(lifecycleEvents).toHaveLength(1);
     expect(lifecycleEvents[0]?.type).toBe("decision.canceled");
+  });
+
+  it("crash-window B: atomically committed decision_continue job replays & completes on restart and idempotencyKey prevents duplicate execution", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "mgb-dec-crash-b-"));
+    onTestFinished(() => rmSafeSync(tmp, true));
+    const dbPath = path.join(tmp, "crash-window-b.sqlite");
+    const clock = createDeterministicVirtualClock(10_000, 1_765_800_000_000);
+
+    // Phase 1: Settle decision atomically committing decision=resolved + run=completed + queued job,
+    // then simulate process crash BEFORE scheduleDrain() ever runs.
+    const db1 = openKernelDb(dbPath, { clock, trackLifecycle: false });
+    const runner1 = createJobRunner({ rawDb: db1.raw, clock });
+    const { decision, run } = seedRunBoundDecision(db1, {
+      decisionId: "dec_crash_b",
+      runId: "run_crash_b",
+      threadId: "th_crash_b",
+      topicId: "topic_crash_b",
+      now: clock.nowMs(),
+    });
+
+    let enqueuedJobId: string | null = null;
+    const service1 = createDecisionService({
+      db: db1,
+      clock,
+      resolveDecision: async () => ({
+        kind: "continue_turn",
+        decisionStatus: "resolved",
+        inputText: "User approved — continue work",
+      }),
+      enqueueContinuationInTx: ({
+        decision: d,
+        run: r,
+        workspacePath,
+        inputText,
+        traceId,
+        parentSpanId,
+      }) => {
+        const sub = runner1.submit({
+          traceId,
+          idempotencyKey: `decision_continue:${d.id}`,
+          kind: "decision_continue",
+          targetThreadId: r.threadId,
+          payload: {
+            decisionId: d.id,
+            sourceRunId: r.id,
+            threadId: r.threadId,
+            workspacePath,
+            inputText,
+            policy: r.policy,
+            parentSpanId,
+          },
+          deferSchedule: true,
+        });
+        enqueuedJobId = sub.job.id;
+        // Deliberately omit afterCommit drain to simulate crash immediately after SQLite COMMIT
+      },
+    });
+
+    const settleRes = await service1.settle({
+      decisionId: decision.id,
+      optionId: "approve",
+      answeredBy: "operator",
+    });
+    expect(settleRes.ok).toBe(true);
+    expect(enqueuedJobId).toBeTruthy();
+
+    // Verify pre-crash persisted state: decision=resolved, run=completed, job=queued
+    expect(db1.getDecision(decision.id)?.status).toBe("resolved");
+    expect(db1.getRun(run.id)?.status).toBe("completed");
+    expect(runner1.inspect(enqueuedJobId!)?.status).toBe("queued");
+
+    // Simulate hard process crash (close without draining)
+    await runner1.close();
+    db1.close();
+
+    // Phase 2: Reopen same SQLite DB with a fresh JobRunner and run recover()
+    clock.advanceByMs(5_000);
+    const db2 = openKernelDb(dbPath, { clock, trackLifecycle: false });
+    onTestFinished(() => db2.close());
+    const runner2 = createJobRunner({ rawDb: db2.raw, clock });
+    onTestFinished(() => runner2.close());
+
+    let continuationExecCount = 0;
+    const observedPayloads: Array<Record<string, unknown>> = [];
+    runner2.registerHandler("decision_continue", ({ job }) => {
+      continuationExecCount += 1;
+      observedPayloads.push(job.payload);
+      return {
+        status: "completed",
+        runId: "run_replayed_cont_1",
+        outcome: { continuedRunId: "run_replayed_cont_1", replyText: "Replayed continuation done" },
+      };
+    });
+
+    const recoveryReport = runner2.recover(clock.nowMs());
+    expect(recoveryReport.queuedReplayIds).toEqual([enqueuedJobId]);
+
+    const settledJob = await runner2.waitForJob(enqueuedJobId!);
+    expect(settledJob?.status).toBe("completed");
+    expect(settledJob?.runId).toBe("run_replayed_cont_1");
+    expect(settledJob?.outcome).toEqual({
+      continuedRunId: "run_replayed_cont_1",
+      replyText: "Replayed continuation done",
+    });
+    expect(continuationExecCount).toBe(1);
+    expect(observedPayloads[0]).toMatchObject({
+      decisionId: decision.id,
+      sourceRunId: run.id,
+      threadId: run.threadId,
+      inputText: "User approved — continue work",
+    });
+
+    // Submitting again with the same idempotencyKey deduplicates and does NOT re-execute
+    const dupSubmit = runner2.submit({
+      idempotencyKey: `decision_continue:${decision.id}`,
+      kind: "decision_continue",
+      targetThreadId: run.threadId,
+      payload: { inputText: "duplicate attempt" },
+    });
+    expect(dupSubmit.deduplicated).toBe(true);
+    expect(dupSubmit.job.id).toBe(enqueuedJobId);
+    expect(dupSubmit.job.status).toBe("completed");
+    await runner2.waitForIdle();
+    expect(continuationExecCount).toBe(1);
   });
 
   it("AC-16: src/server/core/decisions.ts contains zero business imports or business-word references", () => {
