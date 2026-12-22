@@ -178,17 +178,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
 
   const relatedFiles = [];
   for (const file of normalizedChanged) {
-    if (file.startsWith("scripts/verify/traces/") && file.endsWith(".trace.json")) {
-      relatedFiles.push("scripts/verify/trace-replay-engine.test.mjs");
-      continue;
-    }
-    if (file === "scripts/replay-trace.mjs") {
-      relatedFiles.push(
-        "scripts/cli-options.test.mjs",
-        "scripts/verify/trace-replay-engine.test.mjs",
-      );
-      continue;
-    }
     if (!CODE_OR_TEST_RE.test(file) || AMBIENT_DTS_RE.test(file)) continue;
     // A deleted module is absent from Vitest's import graph, even in a mixed diff.
     if (!isExistingFile(file)) {

@@ -99,17 +99,6 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     expect(planAffectedVerification(["README.md"], { fileExists })).toMatchObject({
       vitestMode: "none",
     });
-
-    expect(
-      planAffectedVerification(["scripts/verify/traces/sample.trace.json"], { fileExists })
-        .relatedFiles,
-    ).toEqual(["scripts/verify/trace-replay-engine.test.mjs"]);
-    expect(
-      planAffectedVerification([
-        "scripts/replay-trace.mjs",
-        "scripts/verify/traces/sample.trace.json",
-      ]).relatedFiles,
-    ).toEqual(["scripts/cli-options.test.mjs", "scripts/verify/trace-replay-engine.test.mjs"]);
   });
 
   describe("Git change collection", () => {

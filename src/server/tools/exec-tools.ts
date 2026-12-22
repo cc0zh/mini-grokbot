@@ -9,7 +9,7 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
   terminateProcessTree,
 } from "../infra/exec-argv.js";
-import { computeWorkspaceTreeSha256, resolveWorkspacePathChecked } from "../workspace.js";
+import { resolveWorkspacePathChecked } from "../workspace.js";
 import type { ToolDefinition } from "./types.js";
 
 const TOOL_OUTPUT_SPILL_MAX_BYTES = 1024 * 1024;
@@ -169,8 +169,6 @@ function runDirectScript(params: {
 }): Promise<{
   ok: boolean;
   exitCode: number;
-  stdoutPreview: string;
-  stderrPreview: string;
   outputText: string;
   truncated: boolean;
   spilledOutputPath?: string;
@@ -185,10 +183,6 @@ function runDirectScript(params: {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const combinedBuf = new BoundedStreamBuffer(params.workspacePath);
-    const errPreviewChunks: Buffer[] = [];
-    let errPreviewBytes = 0;
-    let outPreviewChunks: Buffer[] = [];
-    let outPreviewBytes = 0;
     let wroteStderrHeader = false;
     let settled = false;
 
@@ -207,14 +201,9 @@ function runDirectScript(params: {
         combinedBuf.push(Buffer.from(extraError, "utf8"));
       }
       const fin = combinedBuf.finalize();
-      const stdoutPreview = Buffer.concat(outPreviewChunks).toString("utf8");
-      const stderrPreview = `${Buffer.concat(errPreviewChunks).toString("utf8")}${extraError ?? ""}`;
-      outPreviewChunks = [];
       resolve({
         ok,
         exitCode,
-        stdoutPreview,
-        stderrPreview,
         outputText: fin.text,
         truncated: fin.truncated,
         ...(fin.spilledOutputPath ? { spilledOutputPath: fin.spilledOutputPath } : {}),
@@ -224,12 +213,6 @@ function runDirectScript(params: {
 
     child.stdout?.on("data", (c: Buffer) => {
       combinedBuf.push(c);
-      if (outPreviewBytes < TOOL_OUTPUT_MAX_BYTES) {
-        const rem = TOOL_OUTPUT_MAX_BYTES - outPreviewBytes;
-        const slice = c.byteLength > rem ? c.subarray(0, rem) : c;
-        outPreviewChunks.push(slice);
-        outPreviewBytes += slice.byteLength;
-      }
     });
     child.stderr?.on("data", (c: Buffer) => {
       if (!wroteStderrHeader) {
@@ -237,12 +220,6 @@ function runDirectScript(params: {
         combinedBuf.push(Buffer.from("\n[stderr]\n", "utf8"));
       }
       combinedBuf.push(c);
-      if (errPreviewBytes < TOOL_OUTPUT_MAX_BYTES) {
-        const rem = TOOL_OUTPUT_MAX_BYTES - errPreviewBytes;
-        const slice = c.byteLength > rem ? c.subarray(0, rem) : c;
-        errPreviewChunks.push(slice);
-        errPreviewBytes += slice.byteLength;
-      }
     });
     child.on("error", (err) => {
       finish(false, -1, err.message);
@@ -290,31 +267,6 @@ export const runProjectScriptTool: ToolDefinition = {
       resolvedCwd = cwdCheck.absPath;
     }
 
-    if (ctx.externalTape?.resolveProjectScript) {
-      const taped = ctx.externalTape.resolveProjectScript({
-        command: parsed.rawBin,
-        args: parsed.argList,
-        ...(cwdArg ? { cwd: cwdArg } : {}),
-      }) as {
-        ok: boolean;
-        exitCode?: number;
-        stdout?: string;
-        stderr?: string;
-        timedOut?: boolean;
-        code?: string;
-      };
-      const treeSha = await computeWorkspaceTreeSha256(ctx.workspacePath);
-      ctx.onScriptExecuted?.({
-        command: parsed.rawBin,
-        args: parsed.argList,
-        result: { ...taped, postExecTreeSha256: treeSha },
-      });
-      return {
-        content: JSON.stringify({ ...taped, postExecTreeSha256: treeSha }),
-        isError: !taped.ok,
-      };
-    }
-
     const execRes = await runDirectScript({
       workspacePath: ctx.workspacePath,
       ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
@@ -322,28 +274,12 @@ export const runProjectScriptTool: ToolDefinition = {
       args: parsed.argList,
       signal: ctx.signal,
     });
-    const treeSha = await computeWorkspaceTreeSha256(ctx.workspacePath);
-    ctx.onScriptExecuted?.({
-      command: parsed.rawBin,
-      args: parsed.argList,
-      result: {
-        ok: execRes.ok,
-        exitCode: execRes.exitCode,
-        stdout: execRes.stdoutPreview,
-        stderr: execRes.stderrPreview,
-        timedOut: execRes.timedOut,
-        outputTruncated: execRes.truncated,
-        ...(execRes.spilledOutputPath ? { spilledOutputPath: execRes.spilledOutputPath } : {}),
-        postExecTreeSha256: treeSha,
-      },
-    });
     const payload = {
       ok: execRes.ok,
       exitCode: execRes.exitCode,
       timedOut: execRes.timedOut,
       outputTruncated: execRes.truncated,
       ...(execRes.spilledOutputPath ? { spilledOutputPath: execRes.spilledOutputPath } : {}),
-      postExecTreeSha256: treeSha,
       output: execRes.outputText,
     };
     return { content: JSON.stringify(payload), isError: !execRes.ok };

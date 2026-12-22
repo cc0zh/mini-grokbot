@@ -7,6 +7,7 @@ import { CoreSessionEngine } from "../core/session.js";
 import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
 import { sseText, sseTools } from "../http/openai-stream-fixture.js";
+import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { corePrimitiveTools } from "../tools/registry.js";
 import type { ToolExecutionContext } from "../tools/types.js";
 import { rmSafeSync } from "../workspace.js";
@@ -414,5 +415,90 @@ describe("Secretary vertical business module", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("AC-12: orchestratorOnly secretary dispatch and proxy-answer record answeredBy='secretary'", async () => {
+    const tmp = makeTempDir("mgb-sec-ac12-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+
+    db.upsertTopic({ id: "top_1", title: "Proj", workspacePath: ws });
+    let engine!: CoreSessionEngine<ToolExecutionContext>;
+    const sec = createSecretaryModule({
+      db,
+      getEngine: () => engine,
+      resolveDecision: (ctx) => reg.resolveDecision(ctx),
+      defaultWorkspacePath: tmp,
+      canContinueTurn: false,
+    });
+    sec.initDb?.(db);
+    const reg = createToolRegistry<ToolExecutionContext>([
+      ...corePrimitiveTools,
+      ...(sec.createTools?.() ?? []),
+    ]);
+    engine = new CoreSessionEngine<ToolExecutionContext>({
+      db,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "m",
+      toolRegistry: reg,
+      llmFetch: async () =>
+        sseTools([
+          {
+            name: "ask_user",
+            args: {
+              title: "Approve?",
+              markdown: "Proceed?",
+              options: [{ id: "ok", label: "OK" }],
+            },
+          },
+        ]),
+    });
+
+    // Non-orchestrator cannot dispatch
+    const blocked = await reg.execute(
+      {
+        db,
+        threadId: "th_non_orch",
+        runId: "r0",
+        workspacePath: ws,
+        policy: {},
+        signal: new AbortController().signal,
+      },
+      "dispatch_to_project",
+      { topicId: "top_1", prompt: "do work" },
+    );
+    expect(blocked.isError).toBe(true);
+    expect(blocked.blockedCode).toBe("orchestrator_only");
+
+    // Orchestrator dispatches and proxy-answers
+    const orchCtx: ToolExecutionContext = {
+      db,
+      threadId: GLOBAL_THREAD_ID,
+      runId: "r_orch",
+      workspacePath: tmp,
+      policy: { orchestrator: true },
+      signal: new AbortController().signal,
+    };
+    const dispatched = await reg.execute(orchCtx, "dispatch_to_project", {
+      topicId: "top_1",
+      prompt: "ask user",
+    });
+    expect(dispatched.isError).toBe(false);
+    const { decisionId, effectivePolicy } = JSON.parse(dispatched.content) as {
+      decisionId: string;
+      effectivePolicy: { orchestrator?: boolean };
+    };
+    expect(effectivePolicy.orchestrator).toBe(false);
+    expect(decisionId).toBeTruthy();
+
+    const answered = await reg.execute(orchCtx, "answer_decision_on_behalf", {
+      decisionId,
+      optionId: "ok",
+    });
+    expect(answered.isError).toBe(false);
+    expect(db.getDecision(decisionId)?.resolution?.answeredBy).toBe("secretary");
   });
 });

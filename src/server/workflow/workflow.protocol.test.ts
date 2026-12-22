@@ -1,0 +1,949 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import type { DecisionRecord, Run, RunPolicy } from "../../shared/protocol.js";
+import type { WorkflowRun, WorkflowTemplate } from "../../shared/workflow.js";
+import { createKernelApp } from "../app.js";
+import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
+import { type KernelDb, openKernelDb } from "../db.js";
+import { sseText } from "../http/openai-stream-fixture.js";
+import {
+  createDeterministicGate,
+  exploreBoundedModel,
+  flushMicrotasks,
+  resolveFormalBounds,
+  runPropertyTraces,
+} from "../infra/sim-harness.js";
+import { onTestFinished } from "../infra/test-scope-fixture.js";
+import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { rmSafeSync } from "../workspace.js";
+import { WorkflowEngine } from "./engine.js";
+
+const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "canceled"]);
+const ACTIVE_STEP_STATUSES = new Set(["running", "waiting_decision", "retrying"]);
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  onTestFinished(() => rmSafeSync(dir, true));
+  return dir;
+}
+
+function makeStubTurnResult(
+  req: CoreRunTurnRequest,
+  now: number,
+  opts?: {
+    readonly status?: Run["status"];
+    readonly replyText?: string | null;
+    readonly error?: string | null;
+  },
+): CoreRunTurnResult {
+  const status = opts?.status ?? "completed";
+  const run: Run = {
+    id: `run_wf_${Math.random().toString(36).slice(2, 10)}`,
+    threadId: req.threadId,
+    status,
+    policy: req.policy ?? {},
+    decision: null,
+    usage: null,
+    error: opts?.error ?? (status === "failed" ? "agent_step_failed" : null),
+    startedAt: now,
+    finishedAt: now,
+  };
+  return {
+    run,
+    replyText: opts?.replyText ?? (status === "completed" ? "step-ok" : null),
+    failureCode: status === "failed" ? "error" : status === "canceled" ? "aborted" : null,
+    stopReason: status === "failed" ? "error" : status === "canceled" ? "aborted" : "stop",
+    livenessReason: null,
+    systemPromptHash: "wf-stub-hash",
+    changedFiles: [],
+    blockedToolAttempts: [],
+    llmTurnCount: 1,
+    toolCallCount: 0,
+    decisionCard: null,
+  };
+}
+
+function assertWorkflowInvariants(
+  db: KernelDb,
+  run: WorkflowRun | null,
+  template: WorkflowTemplate,
+  observedAgentPolicies: readonly RunPolicy[],
+): true | string {
+  if (!run) return true;
+
+  // 1. Retry cap never exceeded for any step with onFail.
+  // Note: If a downstream step (e.g. decision gate) ALSO has an onFail loopback targeting
+  // an earlier step before stepDef, that downstream loopback can legitimately re-enter stepDef
+  // up to downstreamMaxRetries extra times (and stepDef's OWN onFail still never triggers
+  // once stepState.attempts > stepDef.onFail.maxRetries).
+  for (let i = 0; i < template.steps.length; i += 1) {
+    const stepDef = template.steps[i];
+    if (!stepDef) continue;
+    const stepState = run.steps.find((s) => s.stepId === stepDef.id);
+    if (!stepState) return `Missing step state for ${stepDef.id}`;
+    if (stepDef.onFail) {
+      let extraReentriesFromDownstream = 0;
+      for (let j = i + 1; j < template.steps.length; j += 1) {
+        const downstream = template.steps[j];
+        if (!downstream?.onFail) continue;
+        const gotoIdx = template.steps.findIndex((s) => s.id === downstream.onFail?.goto);
+        if (gotoIdx >= 0 && gotoIdx <= i) {
+          extraReentriesFromDownstream += downstream.onFail.maxRetries ?? 2;
+        }
+      }
+      const cap = (stepDef.onFail.maxRetries ?? 2) + 1 + extraReentriesFromDownstream;
+      if (stepState.attempts > cap) {
+        return `Retry cap exceeded on step ${stepDef.id}: attempts=${stepState.attempts} > maxAllowed=${cap}`;
+      }
+    }
+  }
+
+  // 2. Policy attenuation: workflow agent turns must NEVER get orchestrator: true
+  for (const pol of observedAgentPolicies) {
+    if (pol.orchestrator === true) {
+      return "Workflow agent step received orchestrator: true";
+    }
+  }
+
+  const pendingDecisions = db
+    .listPendingDecisions(db.clock.nowMs())
+    .filter((d) => d.owner.kind === "workflow" && d.owner.id === run.id);
+
+  // 3. Terminal state invariants: finishedAt set, decisionId null, zero orphan active steps, zero pending decisions
+  if (TERMINAL_RUN_STATUSES.has(run.status)) {
+    if (run.finishedAt === null) {
+      return `Terminal workflow ${run.id} (${run.status}) missing finishedAt`;
+    }
+    if (run.decisionId !== null) {
+      return `Terminal workflow ${run.id} (${run.status}) still references decisionId=${run.decisionId}`;
+    }
+    const orphanSteps = run.steps.filter((s) => ACTIVE_STEP_STATUSES.has(s.status));
+    if (orphanSteps.length > 0) {
+      return `Terminal workflow ${run.id} (${run.status}) has orphan active steps: ${orphanSteps.map((s) => `${s.stepId}:${s.status}`).join(", ")}`;
+    }
+    if (pendingDecisions.length > 0) {
+      return `Terminal workflow ${run.id} (${run.status}) left ${pendingDecisions.length} pending decision(s)`;
+    }
+  }
+
+  // 4. Waiting-decision invariants
+  if (run.status === "waiting_decision") {
+    if (!run.decisionId) {
+      return `waiting_decision workflow ${run.id} has null decisionId`;
+    }
+    const dec = db.getDecision(run.decisionId);
+    if (dec?.status !== "pending") {
+      return `waiting_decision workflow ${run.id} decision ${run.decisionId} is not pending (${dec?.status ?? "missing"})`;
+    }
+    const waitingSteps = run.steps.filter((s) => s.status === "waiting_decision");
+    if (waitingSteps.length !== 1) {
+      return `waiting_decision workflow ${run.id} expected 1 waiting step, found ${waitingSteps.length}`;
+    }
+  }
+
+  return true;
+}
+
+describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
+  it("BMC: explores agent -> verify(pass/fail/retry) -> decision(approve/reject/cancel/crash-restart) on real disk SQLite", async () => {
+    type BmcAction =
+      | {
+          readonly kind: "start";
+          readonly agentOk: boolean;
+          readonly verifyFailsBeforePass: number;
+          readonly gateHasLoopback: boolean;
+        }
+      | {
+          readonly kind: "resolve_gate";
+          readonly optionId: "approve" | "reject";
+          readonly shipOk: boolean;
+        }
+      | { readonly kind: "crash_restart_db" }
+      | { readonly kind: "cancel_run" };
+
+    interface BmcState {
+      readonly tmpDir: string;
+      readonly dbPath: string;
+      readonly ws: string;
+      readonly clock: ReturnType<typeof createDeterministicVirtualClock>;
+      db: KernelDb;
+      engine: WorkflowEngine;
+      template: WorkflowTemplate | null;
+      runId: string | null;
+      restarted: boolean;
+      verifyRemainingFails: number;
+      nextAgentOk: boolean;
+      observedPolicies: RunPolicy[];
+    }
+
+    const createEngineForDb = (
+      db: KernelDb,
+      clock: ReturnType<typeof createDeterministicVirtualClock>,
+      stateRef: { current: BmcState },
+    ): WorkflowEngine =>
+      new WorkflowEngine({
+        db,
+        clock,
+        executor: {
+          async runTurn(req) {
+            stateRef.current.observedPolicies.push(req.policy ?? {});
+            const ok = stateRef.current.nextAgentOk;
+            return makeStubTurnResult(req, clock.nowMs(), {
+              status: ok ? "completed" : "failed",
+            });
+          },
+        },
+        verifiers: {
+          sim_verify: async () => {
+            if (stateRef.current.verifyRemainingFails > 0) {
+              stateRef.current.verifyRemainingFails -= 1;
+              return {
+                ok: false,
+                exitCode: 1,
+                stdout: "",
+                stderr: "assertion failed",
+                summary: `verify failed (remaining=${stateRef.current.verifyRemainingFails})`,
+                timedOut: false,
+              };
+            }
+            return {
+              ok: true,
+              exitCode: 0,
+              stdout: "all tests passed",
+              stderr: "",
+              summary: "verify passed",
+              timedOut: false,
+            };
+          },
+        },
+      });
+
+    const maxVerifyFailsVariants = resolveFormalBounds([0, 2, 3], [0, 1, 2, 3]);
+    const loopbackVariants = resolveFormalBounds([false, true], [false, true]);
+
+    const res = await exploreBoundedModel<BmcState, BmcAction>({
+      name: "workflow-state-machine-bmc",
+      replayFromInitial: true,
+      bounds: { maxDepth: 5, maxStates: 90, strategy: "bfs" },
+      fullBounds: { maxDepth: 6, maxStates: 180, strategy: "bfs" },
+      initialState() {
+        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-wf-bmc-"));
+        const ws = path.join(tmpDir, "ws");
+        mkdirSync(ws, { recursive: true });
+        const dbPath = path.join(tmpDir, "wf.sqlite");
+        const clock = createDeterministicVirtualClock(10_000, Date.UTC(2026, 6, 1, 0, 0, 0));
+        const db = openKernelDb(dbPath, { clock });
+        db.upsertTopic({
+          id: "t_wf",
+          title: "Workflow BMC",
+          workspacePath: ws,
+          defaultPolicy: { network: false, writableGlobs: ["src/**"] },
+        });
+        const ref = { current: null as unknown as BmcState };
+        const state: BmcState = {
+          tmpDir,
+          dbPath,
+          ws,
+          clock,
+          db,
+          engine: null as unknown as WorkflowEngine,
+          template: null,
+          runId: null,
+          restarted: false,
+          verifyRemainingFails: 0,
+          nextAgentOk: true,
+          observedPolicies: [],
+        };
+        ref.current = state;
+        state.engine = createEngineForDb(db, clock, ref);
+        return state;
+      },
+      stateKey(s) {
+        if (!s.runId) return "unstarted";
+        const run = s.engine.store.getRun(s.runId);
+        if (!run) return "missing";
+        const stepSig = run.steps.map((st) => `${st.stepId}:${st.status}:${st.attempts}`).join(",");
+        const loopback = s.template?.steps[2]?.onFail ? "lb" : "nolb";
+        return `${loopback}|r=${s.restarted ? 1 : 0}|st=${run.status}|cur=${run.currentStepId ?? "-"}|${stepSig}`;
+      },
+      actions(s) {
+        if (!s.runId) {
+          const starts: BmcAction[] = [];
+          for (const gateHasLoopback of loopbackVariants) {
+            for (const verifyFailsBeforePass of maxVerifyFailsVariants) {
+              starts.push({
+                kind: "start",
+                agentOk: true,
+                verifyFailsBeforePass,
+                gateHasLoopback,
+              });
+            }
+          }
+          starts.push({
+            kind: "start",
+            agentOk: false,
+            verifyFailsBeforePass: 0,
+            gateHasLoopback: false,
+          });
+          return starts;
+        }
+        const run = s.engine.store.getRun(s.runId);
+        if (!run || TERMINAL_RUN_STATUSES.has(run.status)) {
+          return [];
+        }
+        if (run.status === "waiting_decision") {
+          const next: BmcAction[] = [
+            { kind: "resolve_gate", optionId: "approve", shipOk: true },
+            { kind: "resolve_gate", optionId: "approve", shipOk: false },
+            { kind: "resolve_gate", optionId: "reject", shipOk: true },
+            { kind: "cancel_run" },
+          ];
+          if (!s.restarted) {
+            next.push({ kind: "crash_restart_db" });
+          }
+          return next;
+        }
+        return [];
+      },
+      async apply(s, action) {
+        s.clock.advanceByMs(1_000);
+        if (action.kind === "start") {
+          const template: WorkflowTemplate = {
+            name: action.gateHasLoopback ? "ship-with-gate-loop" : "ship-strict-gate",
+            steps: [
+              {
+                id: "implement",
+                title: "Implement",
+                kind: "agent",
+                prompt: "Implement feature",
+                policy: { writableGlobs: ["src/app/**"], orchestrator: true },
+              },
+              {
+                id: "verify",
+                title: "Verify",
+                kind: "verify",
+                verifier: "sim_verify",
+                onFail: { goto: "implement", maxRetries: 2 },
+              },
+              {
+                id: "gate",
+                title: "Human Gate",
+                kind: "decision",
+                options: [
+                  { id: "approve", label: "Approve", tone: "primary" },
+                  { id: "reject", label: "Reject", tone: "danger" },
+                ],
+                ...(action.gateHasLoopback ? { onFail: { goto: "implement", maxRetries: 1 } } : {}),
+              },
+              {
+                id: "ship",
+                title: "Ship",
+                kind: "agent",
+                prompt: "Finalize release",
+              },
+            ],
+          };
+          s.template = template;
+          s.nextAgentOk = action.agentOk;
+          s.verifyRemainingFails = action.verifyFailsBeforePass;
+          const run = await s.engine.startRun({ topicId: "t_wf", template, input: "go" });
+          s.runId = run.id;
+          return s;
+        }
+
+        if (action.kind === "crash_restart_db") {
+          // Simulate abrupt process restart: close engine & disk DB, reopen fresh instances on same SQLite file
+          s.engine.close();
+          s.db.close();
+          const reopenedDb = openKernelDb(s.dbPath, { clock: s.clock });
+          reopenedDb.recoverOrphanRuns(s.clock.nowMs());
+          const ref = { current: s };
+          s.db = reopenedDb;
+          s.engine = createEngineForDb(reopenedDb, s.clock, ref);
+          s.restarted = true;
+          return s;
+        }
+
+        if (action.kind === "cancel_run" && s.runId) {
+          s.engine.cancelRun(s.runId);
+          return s;
+        }
+
+        if (action.kind === "resolve_gate" && s.runId) {
+          const run = s.engine.store.getRun(s.runId);
+          if (!run?.decisionId) return s;
+          const decisionRecord = s.db.getDecision(run.decisionId);
+          if (!decisionRecord) return s;
+
+          s.nextAgentOk = action.shipOk;
+          const resolver = s.engine.createDecisionResolver();
+          const now = s.clock.nowMs();
+          const outcome = await resolver.resolve({
+            run: null,
+            decisionRecord,
+            decision: {
+              id: decisionRecord.id,
+              title: decisionRecord.title,
+              blocks: decisionRecord.blocks,
+              options: decisionRecord.options,
+              status: decisionRecord.status,
+              ...(decisionRecord.meta ? { meta: decisionRecord.meta } : {}),
+            },
+            optionId: action.optionId,
+            text: action.optionId === "reject" ? "needs rework" : "looks good",
+            now,
+          });
+          if (outcome.kind === "settled") {
+            s.db.upsertDecision({
+              ...decisionRecord,
+              status: outcome.decisionStatus,
+              resolution: { optionId: action.optionId, resolvedAt: now },
+              updatedAt: now,
+            });
+          }
+          return s;
+        }
+
+        return s;
+      },
+      teardown(s) {
+        s.engine.close();
+        s.db.close();
+        rmSafeSync(s.tmpDir, true);
+      },
+      invariants: [
+        {
+          name: "workflow_safety_invariants",
+          check(s) {
+            if (!s.runId || !s.template) return true;
+            const run = s.engine.store.getRun(s.runId);
+            return assertWorkflowInvariants(s.db, run, s.template, s.observedPolicies);
+          },
+        },
+        {
+          name: "crash_restart_preserves_waiting_decision",
+          check(s) {
+            if (!s.restarted || !s.runId) return true;
+            const run = s.engine.store.getRun(s.runId);
+            if (!run) return "Workflow run vanished after disk SQLite restart";
+            return true;
+          },
+        },
+      ],
+      liveness: [
+        {
+          name: "valid_terminal_state_on_quiescence",
+          check(s) {
+            if (!s.runId) return true;
+            const run = s.engine.store.getRun(s.runId);
+            if (!run) return "Workflow run missing at quiescence";
+            if (!TERMINAL_RUN_STATUSES.has(run.status)) {
+              return `Quiescent workflow ended in non-terminal status=${run.status}`;
+            }
+            return true;
+          },
+        },
+      ],
+    });
+
+    expect(res.statesExplored).toBeGreaterThanOrEqual(25);
+    expect(res.quiescentStatesChecked).toBeGreaterThanOrEqual(12);
+  }, 120_000);
+
+  it("property traces: randomized retry caps, gate rejections, cancellations, and DB restarts converge cleanly", async () => {
+    interface TraceState {
+      readonly tmpDir: string;
+      readonly dbPath: string;
+      readonly ws: string;
+      readonly clock: ReturnType<typeof createDeterministicVirtualClock>;
+      readonly template: WorkflowTemplate;
+      db: KernelDb;
+      engine: WorkflowEngine;
+      runId: string;
+      verifyFailBudget: number;
+      agentFailBudget: number;
+      observedPolicies: RunPolicy[];
+    }
+
+    type TraceAction =
+      | { readonly kind: "restart_db" }
+      | { readonly kind: "approve"; readonly shipOk: boolean }
+      | { readonly kind: "reject" }
+      | { readonly kind: "cancel" };
+
+    const makeEngine = (
+      db: KernelDb,
+      clock: ReturnType<typeof createDeterministicVirtualClock>,
+      ref: { current: TraceState },
+    ): WorkflowEngine =>
+      new WorkflowEngine({
+        db,
+        clock,
+        executor: {
+          async runTurn(req) {
+            ref.current.observedPolicies.push(req.policy ?? {});
+            if (ref.current.agentFailBudget > 0) {
+              ref.current.agentFailBudget -= 1;
+              return makeStubTurnResult(req, clock.nowMs(), { status: "failed" });
+            }
+            return makeStubTurnResult(req, clock.nowMs(), { status: "completed" });
+          },
+        },
+        verifiers: {
+          prop_verify: async () => {
+            if (ref.current.verifyFailBudget > 0) {
+              ref.current.verifyFailBudget -= 1;
+              return {
+                ok: false,
+                exitCode: 1,
+                stdout: "",
+                stderr: "check failed",
+                summary: "prop_verify failed",
+                timedOut: false,
+              };
+            }
+            return {
+              ok: true,
+              exitCode: 0,
+              stdout: "ok",
+              stderr: "",
+              summary: "prop_verify passed",
+              timedOut: false,
+            };
+          },
+        },
+      });
+
+    const traceRes = await runPropertyTraces<TraceState, TraceAction>({
+      name: "workflow-randomized-protocol-traces",
+      baseSeed: "wf-protocol-v1",
+      bounds: { runs: 20, maxSteps: 10 },
+      fullBounds: { runs: 60, maxSteps: 18 },
+      async setup(rng) {
+        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-wf-prop-"));
+        const ws = path.join(tmpDir, "ws");
+        mkdirSync(ws, { recursive: true });
+        const dbPath = path.join(tmpDir, "prop.sqlite");
+        const clock = createDeterministicVirtualClock(10_000, Date.UTC(2026, 6, 1, 0, 0, 0));
+        const db = openKernelDb(dbPath, { clock });
+        db.upsertTopic({
+          id: "t_prop",
+          title: "Prop WF",
+          workspacePath: ws,
+          defaultPolicy: { writableGlobs: ["src/**"] },
+        });
+
+        const verifyMaxRetries = rng.int(0, 3);
+        const gateLoopback = rng.bool(0.5);
+        const gateMaxRetries = rng.int(0, 2);
+
+        const template: WorkflowTemplate = {
+          name: `prop-${rng.nextId("wf")}`,
+          steps: [
+            {
+              id: "build",
+              title: "Build",
+              kind: "agent",
+              prompt: "build code",
+              policy: { orchestrator: true },
+            },
+            {
+              id: "check",
+              title: "Check",
+              kind: "verify",
+              verifier: "prop_verify",
+              onFail: { goto: "build", maxRetries: verifyMaxRetries },
+            },
+            {
+              id: "confirm",
+              title: "Confirm",
+              kind: "decision",
+              options: [
+                { id: "approve", label: "Approve", tone: "primary" },
+                { id: "reject", label: "Reject", tone: "danger" },
+              ],
+              ...(gateLoopback ? { onFail: { goto: "build", maxRetries: gateMaxRetries } } : {}),
+            },
+            {
+              id: "deploy",
+              title: "Deploy",
+              kind: "agent",
+              prompt: "deploy build",
+            },
+          ],
+        };
+
+        const ref = { current: null as unknown as TraceState };
+        const state: TraceState = {
+          tmpDir,
+          dbPath,
+          ws,
+          clock,
+          template,
+          db,
+          engine: null as unknown as WorkflowEngine,
+          runId: "",
+          verifyFailBudget: rng.int(0, verifyMaxRetries + 2),
+          agentFailBudget: rng.bool(0.15) ? 1 : 0,
+          observedPolicies: [],
+        };
+        ref.current = state;
+        state.engine = makeEngine(db, clock, ref);
+        const started = await state.engine.startRun({ topicId: "t_prop", template });
+        state.runId = started.id;
+        return state;
+      },
+      nextAction(s, rng) {
+        const run = s.engine.store.getRun(s.runId);
+        if (!run || TERMINAL_RUN_STATUSES.has(run.status)) return null;
+        if (run.status !== "waiting_decision") return null;
+        return rng.pickWeighted<TraceAction>([
+          { value: { kind: "restart_db" }, weight: 25 },
+          { value: { kind: "approve", shipOk: rng.bool(0.8) }, weight: 30 },
+          { value: { kind: "reject" }, weight: 30 },
+          { value: { kind: "cancel" }, weight: 15 },
+        ]);
+      },
+      async apply(s, action) {
+        s.clock.advanceByMs(500);
+        if (action.kind === "restart_db") {
+          s.engine.close();
+          s.db.close();
+          const reopened = openKernelDb(s.dbPath, { clock: s.clock });
+          reopened.recoverOrphanRuns(s.clock.nowMs());
+          s.db = reopened;
+          s.engine = makeEngine(reopened, s.clock, { current: s });
+          return s;
+        }
+        if (action.kind === "cancel") {
+          s.engine.cancelRun(s.runId);
+          return s;
+        }
+
+        const run = s.engine.store.getRun(s.runId);
+        if (!run?.decisionId) return s;
+        const dec = s.db.getDecision(run.decisionId);
+        if (!dec) return s;
+
+        if (action.kind === "approve") {
+          s.agentFailBudget = action.shipOk ? 0 : 1;
+        }
+        const optionId = action.kind === "approve" ? "approve" : "reject";
+        const now = s.clock.nowMs();
+        const outcome = await s.engine.createDecisionResolver().resolve({
+          run: null,
+          decisionRecord: dec,
+          decision: {
+            id: dec.id,
+            title: dec.title,
+            blocks: dec.blocks,
+            options: dec.options,
+            status: dec.status,
+            ...(dec.meta ? { meta: dec.meta } : {}),
+          },
+          optionId,
+          now,
+        });
+        if (outcome.kind === "settled") {
+          s.db.upsertDecision({
+            ...dec,
+            status: outcome.decisionStatus,
+            resolution: { optionId, resolvedAt: now },
+            updatedAt: now,
+          });
+        }
+        return s;
+      },
+      async quiesce(s) {
+        // If still paused at decision gate when maxSteps ran out, resolve with approve to test terminal convergence
+        const run = s.engine.store.getRun(s.runId);
+        if (run && run.status === "waiting_decision" && run.decisionId) {
+          const dec = s.db.getDecision(run.decisionId);
+          if (dec) {
+            const now = s.clock.nowMs();
+            const outcome = await s.engine.createDecisionResolver().resolve({
+              run: null,
+              decisionRecord: dec,
+              decision: {
+                id: dec.id,
+                title: dec.title,
+                blocks: dec.blocks,
+                options: dec.options,
+                status: dec.status,
+                ...(dec.meta ? { meta: dec.meta } : {}),
+              },
+              optionId: "approve",
+              now,
+            });
+            if (outcome.kind === "settled") {
+              s.db.upsertDecision({
+                ...dec,
+                status: outcome.decisionStatus,
+                resolution: { optionId: "approve", resolvedAt: now },
+                updatedAt: now,
+              });
+            }
+          }
+        }
+        return s;
+      },
+      teardown(s) {
+        s.engine.close();
+        s.db.close();
+        rmSafeSync(s.tmpDir, true);
+      },
+      invariants: [
+        {
+          name: "workflow_safety_and_retry_cap",
+          check: (s) =>
+            assertWorkflowInvariants(
+              s.db,
+              s.engine.store.getRun(s.runId),
+              s.template,
+              s.observedPolicies,
+            ),
+        },
+      ],
+      liveness: [
+        {
+          name: "converges_to_terminal_with_no_orphan_steps",
+          check(s) {
+            const run = s.engine.store.getRun(s.runId);
+            if (!run) return "Workflow run missing";
+            if (!TERMINAL_RUN_STATUSES.has(run.status)) {
+              return `Expected terminal status, got ${run.status}`;
+            }
+            return assertWorkflowInvariants(s.db, run, s.template, s.observedPolicies);
+          },
+        },
+      ],
+    });
+
+    expect(traceRes.runsExecuted).toBeGreaterThanOrEqual(20);
+  }, 120_000);
+
+  it("survives full KernelApp process restart and resumes via /api/decisions/:id/resolve (approve + reject + idempotent 409)", async () => {
+    const tmp = makeTempDir("mgb-wf-http-restart-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(path.join(ws, "marker.txt"), "initial\n", "utf8");
+    const dbPath = path.join(tmp, "desk.sqlite");
+    const clock = createDeterministicVirtualClock(10_000, Date.UTC(2026, 6, 1, 0, 0, 0));
+
+    const authHeaders = {
+      Authorization: "Bearer tok-wf",
+      "Content-Type": "application/json",
+    };
+
+    const templateYaml = `
+name: release-gate
+steps:
+  - id: draft
+    title: Draft release notes
+    kind: agent
+    prompt: Draft the release notes
+  - id: approve_gate
+    title: Release Confirmation
+    kind: decision
+    prompt: Confirm shipping release
+    options:
+      - id: approve
+        label: Ship Now
+        tone: primary
+      - id: reject
+        label: Reject Release
+        tone: danger
+  - id: publish
+    title: Publish release
+    kind: agent
+    prompt: Publish the release
+`;
+
+    // Boot App Instance #1, start two workflows (one to approve after restart, one to reject after restart)
+    const app1 = createKernelApp({
+      dbPath,
+      accessToken: "tok-wf",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async () => sseText("drafted release notes"),
+    });
+    let app1Closed = false;
+    onTestFinished(async () => {
+      if (!app1Closed) await app1.close();
+    });
+
+    const topicRes = await app1.app.request("/api/topics", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ title: "Release Topic", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { topic } = (await topicRes.json()) as { topic: { id: string } };
+
+    const start1Res = await app1.app.request("/api/workflows/runs", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ topicId: topic.id, yaml: templateYaml, input: "v1.0" }),
+    });
+    expect(start1Res.status).toBe(201);
+    const { run: wfApprove } = (await start1Res.json()) as { run: WorkflowRun };
+    expect(wfApprove.status).toBe("waiting_decision");
+    expect(wfApprove.decisionId).toBeTruthy();
+
+    const start2Res = await app1.app.request("/api/workflows/runs", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ topicId: topic.id, yaml: templateYaml, input: "v1.1" }),
+    });
+    expect(start2Res.status).toBe(201);
+    const { run: wfReject } = (await start2Res.json()) as { run: WorkflowRun };
+    expect(wfReject.status).toBe("waiting_decision");
+    expect(wfReject.decisionId).toBeTruthy();
+
+    // Crash / shutdown App Instance #1 completely
+    await app1.close();
+    app1Closed = true;
+    clock.advanceByMs(5_000);
+
+    // Boot fresh App Instance #2 against the SAME disk SQLite file
+    let postRestartLlmCalls = 0;
+    const app2 = createKernelApp({
+      dbPath,
+      accessToken: "tok-wf",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async () => {
+        postRestartLlmCalls += 1;
+        return sseText("published successfully after restart");
+      },
+    });
+    onTestFinished(async () => {
+      await app2.close();
+    });
+
+    // Both paused workflows and their pending decisions MUST survive restart
+    const inboxRes = await app2.app.request("/api/inbox", { headers: authHeaders });
+    expect(inboxRes.status).toBe(200);
+    const { decisions } = (await inboxRes.json()) as { decisions: DecisionRecord[] };
+    const decisionIds = decisions.map((d) => d.id);
+    expect(decisionIds).toContain(wfApprove.decisionId);
+    expect(decisionIds).toContain(wfReject.decisionId);
+
+    // 1. Approve first workflow via HTTP /api/decisions/:id/resolve -> runs `publish` -> completed
+    const approveRes = await app2.app.request(`/api/decisions/${wfApprove.decisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "approve", text: "LGTM ship it" }),
+    });
+    expect(approveRes.status).toBe(200);
+    expect(postRestartLlmCalls).toBe(1);
+
+    const wfApproveAfterRes = await app2.app.request(`/api/workflows/runs/${wfApprove.id}`, {
+      headers: authHeaders,
+    });
+    expect(wfApproveAfterRes.status).toBe(200);
+    const { run: wfApproveAfter } = (await wfApproveAfterRes.json()) as { run: WorkflowRun };
+    expect(wfApproveAfter.status).toBe("completed");
+    expect(wfApproveAfter.decisionId).toBeNull();
+    expect(wfApproveAfter.finishedAt).not.toBeNull();
+    expect(wfApproveAfter.steps.every((st) => st.status === "passed")).toBe(true);
+
+    // Double-resolve MUST be rejected with 409 decision_already_resolved
+    const dupRes = await app2.app.request(`/api/decisions/${wfApprove.decisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "approve" }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // 2. Reject second workflow via HTTP /api/decisions/:id/resolve -> canceled with ZERO orphan active steps
+    const rejectRes = await app2.app.request(`/api/decisions/${wfReject.decisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "reject", text: "Aborting release" }),
+    });
+    expect(rejectRes.status).toBe(200);
+    expect(postRestartLlmCalls).toBe(1);
+
+    const wfRejectAfterRes = await app2.app.request(`/api/workflows/runs/${wfReject.id}`, {
+      headers: authHeaders,
+    });
+    expect(wfRejectAfterRes.status).toBe(200);
+    const { run: wfRejectAfter } = (await wfRejectAfterRes.json()) as { run: WorkflowRun };
+    expect(wfRejectAfter.status).toBe("canceled");
+    expect(wfRejectAfter.decisionId).toBeNull();
+    expect(wfRejectAfter.finishedAt).not.toBeNull();
+    expect(wfRejectAfter.steps.some((st) => ACTIVE_STEP_STATUSES.has(st.status))).toBe(false);
+    expect(wfRejectAfter.steps[1]?.status).toBe("canceled");
+    expect(wfRejectAfter.steps[2]?.status).toBe("pending");
+
+    // Global inbox MUST now be empty
+    const inboxAfterRes = await app2.app.request("/api/inbox", { headers: authHeaders });
+    const inboxAfter = (await inboxAfterRes.json()) as { decisions: DecisionRecord[] };
+    expect(inboxAfter.decisions).toEqual([]);
+  });
+
+  it("cancels an in-flight running agent step cleanly without leaving orphan active steps", async () => {
+    const tmp = makeTempDir("mgb-wf-inflight-cancel-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const clock = createDeterministicVirtualClock();
+    const db = openKernelDb(path.join(tmp, "cancel.sqlite"), { clock });
+    onTestFinished(() => db.close());
+
+    db.upsertTopic({ id: "t_cancel", title: "Cancel WF", workspacePath: ws });
+
+    const stepStarted = createDeterministicGate<void>();
+    const engine = new WorkflowEngine({
+      db,
+      clock,
+      executor: {
+        async runTurn(req) {
+          stepStarted.resolve();
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) {
+              resolve();
+              return;
+            }
+            req.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return makeStubTurnResult(req, clock.nowMs(), { status: "canceled" });
+        },
+      },
+    });
+    onTestFinished(() => engine.close());
+
+    const template: WorkflowTemplate = {
+      name: "cancel-in-flight",
+      steps: [
+        { id: "work", title: "Long Work", kind: "agent", prompt: "do work" },
+        { id: "after", title: "After", kind: "agent", prompt: "never reached" },
+      ],
+    };
+
+    const runPromise = engine.startRun({ topicId: "t_cancel", template });
+    await stepStarted.promise;
+    await flushMicrotasks(8);
+
+    const runningList = engine.store.listRuns({ topicId: "t_cancel", status: "running" });
+    expect(runningList).toHaveLength(1);
+    const activeRunId = runningList[0]?.id;
+    expect(activeRunId).toBeTruthy();
+
+    if (activeRunId) {
+      engine.cancelRun(activeRunId);
+    }
+    const finalRun = await runPromise;
+
+    expect(finalRun.status).toBe("canceled");
+    expect(finalRun.finishedAt).not.toBeNull();
+    expect(finalRun.steps.some((st) => ACTIVE_STEP_STATUSES.has(st.status))).toBe(false);
+    expect(finalRun.steps[0]?.status).toBe("canceled");
+    expect(finalRun.steps[1]?.status).toBe("pending");
+    expect(clock.pendingDelays()).toEqual([]);
+  });
+});

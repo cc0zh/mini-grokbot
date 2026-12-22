@@ -19,6 +19,7 @@ import type { RewindMode } from "../shared/protocol.js";
 import { matchesWritableGlobs, normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import type { KernelDb } from "./db.js";
 import { spawnSafeChild } from "./infra/exec-argv.js";
+import { type Clock, systemClock } from "./infra/timers.js";
 import {
   createWorkspaceEntryFilter,
   isMandatoryWorkspaceIgnored,
@@ -518,9 +519,10 @@ export async function createSnapshot(
   threadId: string,
   snapshotId?: string,
   message = "desk checkpoint",
+  clock: Clock = systemClock,
 ): Promise<SnapshotResult> {
   const repo = await ensureWorkspaceRepo(workspacePath);
-  const id = sanitizeRefSegment(snapshotId ?? `${Date.now()}-${randomUUID().slice(0, 8)}`);
+  const id = sanitizeRefSegment(snapshotId ?? `${clock.nowMs()}-${randomUUID().slice(0, 8)}`);
   const ref = `refs/desk/checkpoints/${sanitizeRefSegment(threadId)}/${id}`;
   const tmp = makeTempIndexEnv(repo);
   try {
@@ -790,9 +792,10 @@ export async function snapshotIsolatedWorktree(
   threadId: string,
   snapshotId?: string,
   refOverride?: string,
+  clock: Clock = systemClock,
 ): Promise<SnapshotResult> {
   const repo = await ensureWorkspaceRepo(mainWorkspacePath);
-  const id = sanitizeRefSegment(snapshotId ?? `wt-${Date.now()}-${randomUUID().slice(0, 8)}`);
+  const id = sanitizeRefSegment(snapshotId ?? `wt-${clock.nowMs()}-${randomUUID().slice(0, 8)}`);
   const ref = refOverride ?? `refs/desk/checkpoints/${sanitizeRefSegment(threadId)}/${id}`;
   const tmp = makeTempIndexEnv(repo);
   try {
@@ -957,13 +960,17 @@ export async function rewindWorkspace(params: {
   db?: KernelDb;
   fromMessageId?: number;
   nowMs?: number;
+  clock?: Clock;
 }): Promise<RewindResult> {
+  const clock = params.clock ?? params.db?.clock ?? systemClock;
+  const nowMs = params.nowMs ?? clock.nowMs();
   const repo = await ensureWorkspaceRepo(params.workspacePath);
   const preSnap = await createSnapshot(
     params.workspacePath,
     params.threadId,
-    `pre-rewind-${Date.now()}-${randomUUID().slice(0, 6)}`,
+    `pre-rewind-${nowMs}-${randomUUID().slice(0, 6)}`,
     "pre-rewind safety snapshot",
+    clock,
   );
   await restoreDirectoryToRef(repo, params.targetCheckpointRef, repo.workTree, preSnap.commitSha);
 
@@ -972,7 +979,7 @@ export async function rewindWorkspace(params: {
     rewoundMessageCount = params.db.rewindMessagesFrom(
       params.threadId,
       params.fromMessageId,
-      params.nowMs ?? Date.now(),
+      nowMs,
     );
   }
 

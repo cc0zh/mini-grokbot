@@ -11,7 +11,7 @@ import { intersectRunPolicy } from "../core/policy.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import type { KernelDb } from "../db.js";
 import { spawnSafeChild, terminateProcessTree } from "../infra/exec-argv.js";
-import { systemClock } from "../infra/timers.js";
+import { type Clock, systemClock } from "../infra/timers.js";
 import {
   applySnapshotToWorkspace,
   createIsolatedWorktree,
@@ -36,6 +36,7 @@ export interface DelegateTaskInput {
   readonly prompt: string;
   readonly policy?: RunPolicy;
   readonly isolated?: boolean;
+  readonly clock?: Clock;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SseEvent) => void;
 }
@@ -83,6 +84,7 @@ export interface CompareCandidatesInput {
   readonly candidates: readonly CandidateSpec[];
   readonly verifyCommand?: { command: string; args?: string[] };
   readonly policy?: RunPolicy;
+  readonly clock?: Clock;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SseEvent) => void;
 }
@@ -113,6 +115,7 @@ function runVerifyCommand(
   args: readonly string[],
   signal?: AbortSignal,
   timeoutMs: number = DEFAULT_VERIFY_TIMEOUT_MS,
+  clock: Clock = systemClock,
 ): Promise<{ ok: boolean; exitCode: number; summary: string }> {
   return new Promise((resolve) => {
     const child = spawnSafeChild(command, args, {
@@ -135,7 +138,7 @@ function runVerifyCommand(
 
     const timer =
       timeoutMs > 0
-        ? systemClock.timer(() => {
+        ? clock.timer(() => {
             timedOut = true;
             terminateProcessTree(child);
           }, timeoutMs)
@@ -182,6 +185,7 @@ export function isCompareCandidatesMeta(value: unknown): value is CompareCandida
  * Executes a single delegated task on a child thread (optionally inside an isolated git worktree).
  */
 export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTaskResult> {
+  const clock = input.clock ?? input.db.clock ?? systemClock;
   const threadId = `th_${randomUUID().slice(0, 10)}`;
   const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
   const childPolicy = mergeChildPolicy(effectiveParent, input.policy);
@@ -193,6 +197,8 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
       input.workspacePath,
       input.parentThread.id,
       `base-${threadId}`,
+      undefined,
+      clock,
     );
     baseRef = snap.commitSha;
     worktreePath = await createIsolatedWorktree(input.workspacePath, baseRef);
@@ -220,9 +226,16 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
     });
 
     if (worktreePath && baseRef) {
-      const wtSnap = await snapshotIsolatedWorktree(input.workspacePath, worktreePath, threadId);
+      const wtSnap = await snapshotIsolatedWorktree(
+        input.workspacePath,
+        worktreePath,
+        threadId,
+        undefined,
+        undefined,
+        clock,
+      );
       const diffRes = await diffRefs(input.workspacePath, baseRef, wtSnap.commitSha);
-      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, Date.now());
+      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, clock.nowMs());
       return {
         thread: input.db.getThread(threadId) ?? childThread,
         replyText: res.replyText,
@@ -263,11 +276,14 @@ export async function compareCandidates(
     throw new Error("compare_candidates requires between 2 and 4 candidates.");
   }
 
+  const clock = input.clock ?? input.db.clock ?? systemClock;
   const decisionId = `dec_cmp_${randomUUID().slice(0, 8)}`;
   const baseSnap = await createSnapshot(
     input.workspacePath,
     input.parentThread.id,
     `cmp-${decisionId}`,
+    undefined,
+    clock,
   );
   const baseRef = baseSnap.commitSha;
   const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
@@ -321,6 +337,7 @@ export async function compareCandidates(
             input.verifyCommand.args ?? [],
             input.signal,
             candPolicy.timeoutMs,
+            clock,
           );
           verifyOk = v.ok;
           verifySummary = v.summary;
@@ -335,13 +352,14 @@ export async function compareCandidates(
             threadId,
             `${decisionId}-${optionId}`,
             candidateRef,
+            clock,
           );
           snapshotRef = wtSnap.commitSha;
           const diffRes = await diffRefs(input.workspacePath, baseRef, snapshotRef);
           diff = diffRes.diff;
           stats = diffRes.stats;
           changedFiles = diffRes.changedFiles;
-          input.db.updateThreadRefs(threadId, { headRef: snapshotRef }, Date.now());
+          input.db.updateThreadRefs(threadId, { headRef: snapshotRef }, clock.nowMs());
         } finally {
           destroyIsolatedWorktree(worktreePath);
         }
@@ -436,8 +454,10 @@ export async function resolveCompareDecision(params: {
   optionId: string;
   threadId: string;
   meta: CompareCandidatesMetadata;
+  clock?: Clock;
 }): Promise<{ ok: boolean; conflicts: string[]; appliedRef?: string; checkpointRef?: string }> {
   const { meta } = params;
+  const clock = params.clock ?? systemClock;
   if (params.optionId === "discard_all") {
     await deleteGitRefsByPrefix(meta.workspacePath, candidateRefPrefix(params.decisionId)).catch(
       () => {},
@@ -458,6 +478,7 @@ export async function resolveCompareDecision(params: {
     params.threadId,
     `cmp-applied-${params.decisionId}`,
     `applied candidate ${winner.label}`,
+    clock,
   );
   await deleteGitRefsByPrefix(meta.workspacePath, candidateRefPrefix(params.decisionId)).catch(
     () => {},
@@ -481,6 +502,7 @@ export interface DeriveCandidateInput {
   readonly prompt?: string;
   readonly policy?: RunPolicy;
   readonly isolated?: boolean;
+  readonly clock?: Clock;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SseEvent) => void;
 }
@@ -501,10 +523,11 @@ export interface DeriveCandidateResult {
  * can continue iterating on a candidate without mutating the parent workspace.
  */
 export async function deriveCandidate(input: DeriveCandidateInput): Promise<DeriveCandidateResult> {
+  const clock = input.clock ?? input.db.clock ?? systemClock;
   const threadId = `th_drv_${randomUUID().slice(0, 8)}`;
   const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
   const childPolicy = mergeChildPolicy(effectiveParent, input.policy);
-  const now = Date.now();
+  const now = clock.nowMs();
 
   const childThread = input.db.upsertThread({
     id: threadId,
@@ -549,9 +572,16 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
     });
 
     if (worktreePath) {
-      const wtSnap = await snapshotIsolatedWorktree(input.workspacePath, worktreePath, threadId);
+      const wtSnap = await snapshotIsolatedWorktree(
+        input.workspacePath,
+        worktreePath,
+        threadId,
+        undefined,
+        undefined,
+        clock,
+      );
       const diffRes = await diffRefs(input.workspacePath, input.snapshotRef, wtSnap.commitSha);
-      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, Date.now());
+      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, clock.nowMs());
       return {
         thread: input.db.getThread(threadId) ?? childThread,
         baseRef: input.snapshotRef,
@@ -588,7 +618,9 @@ export function createCollaborationCallbacks(deps: {
   readonly db: KernelDb;
   readonly getEngine: () => DelegationTurnExecutor;
   readonly emit: (event: SseEvent) => void;
+  readonly clock?: Clock;
 }) {
+  const clock = deps.clock ?? deps.db.clock ?? systemClock;
   return {
     onDelegateTask: async (input: {
       parentThreadId: string;
@@ -618,6 +650,7 @@ export function createCollaborationCallbacks(deps: {
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
         ...(input.isolatedWorktree !== undefined ? { isolated: input.isolatedWorktree } : {}),
+        clock,
         signal: input.signal,
         onEvent: deps.emit,
       });
@@ -661,6 +694,7 @@ export function createCollaborationCallbacks(deps: {
         candidates: input.candidates,
         ...(verifyCmd ? { verifyCommand: verifyCmd } : {}),
         ...(input.timeoutMs !== undefined ? { policy: { timeoutMs: input.timeoutMs } } : {}),
+        clock,
         signal: input.signal,
         onEvent: deps.emit,
       });
@@ -700,6 +734,7 @@ export function createCollaborationCallbacks(deps: {
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
         ...(input.isolatedWorktree !== undefined ? { isolated: input.isolatedWorktree } : {}),
+        clock,
         signal: input.signal,
         onEvent: deps.emit,
       });

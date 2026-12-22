@@ -53,31 +53,9 @@ export type WebSearchImpl = (
     }
 >;
 
-export interface ExternalTapeResolver {
-  resolveProjectScript?(input: { command: string; args: string[]; cwd?: string }): unknown;
-  resolveWebFetch?(url: string): unknown;
-}
-
-export interface ScriptExecutionRecord {
-  readonly command: string;
-  readonly args: string[];
-  readonly result: {
-    readonly ok: boolean;
-    readonly exitCode?: number;
-    readonly stdout?: string;
-    readonly stderr?: string;
-    readonly timedOut?: boolean;
-    readonly outputTruncated?: boolean;
-    readonly spilledOutputPath?: string;
-    readonly postExecTreeSha256?: string;
-    readonly code?: string;
-  };
-}
-
 export interface ToolExecutionContext extends KernelToolContext {
   readonly globalDataDir?: string | null;
   readonly skills?: SkillContextOptions;
-  readonly externalTape?: ExternalTapeResolver;
   readonly webSearch?: WebSearchImpl;
   readonly webFetchImpl?: WebFetchFn;
   readonly webLookupImpl?: WebFetchDnsLookup;
@@ -103,7 +81,6 @@ export interface ToolExecutionContext extends KernelToolContext {
     timeoutMs?: number;
     isolatedWorktree?: boolean;
   }) => Promise<{ content: string; isError: boolean }>;
-  readonly onScriptExecuted?: (record: ScriptExecutionRecord) => void;
 }
 
 export type ToolDefinition = KernelToolDefinition<ToolExecutionContext>;

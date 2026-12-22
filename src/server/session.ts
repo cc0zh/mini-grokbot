@@ -4,7 +4,6 @@ import type {
   CompactionStrategy,
   EphemeralReminderProvider,
   TurnLifecycleHook,
-  TurnToolObserver,
 } from "./core/context.js";
 import type { BusinessModule, DecisionResolver } from "./core/module.js";
 import {
@@ -30,15 +29,8 @@ import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
 import { createMemoryContextContributor } from "./memory/context.js";
 import { createSkillInputAugmenter } from "./skills/context.js";
 import type { SkillScanOptions } from "./skills/skills.js";
-import type {
-  ExternalTapeResolver,
-  ScriptExecutionRecord,
-  ToolDefinition,
-  ToolExecutionContext,
-  WebSearchImpl,
-} from "./tools/types.js";
+import type { ToolDefinition, ToolExecutionContext, WebSearchImpl } from "./tools/types.js";
 import { corePrimitiveTools, defaultToolRegistry } from "./tools.js";
-import { computeWorkspaceTreeSha256 } from "./workspace.js";
 
 export { findSafeCompactionCutoff, type SideQueryRequest, type SideQueryResult };
 
@@ -56,7 +48,6 @@ export interface SessionConfig
   readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
   readonly globalDataDir?: string | null;
   readonly skills?: SkillScanOptions;
-  readonly externalTape?: ExternalTapeResolver;
   readonly webSearch?: WebSearchImpl;
   readonly webFetchImpl?: WebFetchFn;
   readonly webLookupImpl?: WebFetchDnsLookup;
@@ -100,23 +91,12 @@ export interface SessionConfig
 
 export type RunTurnRequest = Omit<CoreRunTurnRequest, "observers" | "enhanceToolContext">;
 
-export interface RunTurnResult extends CoreRunTurnResult {
-  readonly scriptRecords: ScriptExecutionRecord[];
-  readonly verificationStatus: "passed" | "unverified" | null;
-  readonly treeVerified: boolean | null;
-  readonly verifiedTreeSha256: string | null;
-}
-
-function isVerificationCommand(command: string, args: readonly string[]): boolean {
-  const joined = [command, ...args].join(" ").toLowerCase();
-  if (/arch-check|biome|prettier|format/.test(joined)) return false;
-  return /--test|\bvitest\b|\bjest\b|\bpytest\b|\btsc\b|test\.mjs|typecheck/.test(joined);
-}
+export type RunTurnResult = CoreRunTurnResult;
 
 /**
  * Default composed SessionEngine assembling the business-agnostic `CoreSessionEngine`
  * from core primitive tools + registered `BusinessModule`s (or legacy defaults when
- * `modules` is omitted), plus attachment data-URL injection and verification tracking.
+ * `modules` is omitted), plus attachment data-URL injection.
  */
 export class SessionEngine {
   private readonly core: CoreSessionEngine<ToolExecutionContext>;
@@ -210,7 +190,6 @@ export class SessionEngine {
       globalDataDir: cfg.globalDataDir ?? null,
       skills: cfg.skills ?? { workspacePath: meta.workspacePath },
       delegationDepth: meta.delegationDepth,
-      ...(cfg.externalTape ? { externalTape: cfg.externalTape } : {}),
       ...(cfg.webSearch ? { webSearch: cfg.webSearch } : {}),
       ...(cfg.webFetchImpl ? { webFetchImpl: cfg.webFetchImpl } : {}),
       ...(cfg.webLookupImpl ? { webLookupImpl: cfg.webLookupImpl } : {}),
@@ -292,63 +271,7 @@ export class SessionEngine {
     return this.core.invokeLlmSideQuery(req);
   }
 
-  async runTurn(req: RunTurnRequest): Promise<RunTurnResult> {
-    const scriptRecords: ScriptExecutionRecord[] = [];
-    const verifiedHashes = new Set<string>();
-    let lastObservedTreeHash: string | null = null;
-    let preExecTree: string | null = null;
-
-    const scriptObserver: TurnToolObserver = {
-      async beforeTool({ toolName, workspacePath }) {
-        preExecTree =
-          toolName === "run_project_script"
-            ? await computeWorkspaceTreeSha256(workspacePath)
-            : null;
-        return preExecTree;
-      },
-    };
-
-    const result = await this.core.runTurn({
-      ...req,
-      observers: [scriptObserver],
-      enhanceToolContext: (base) => ({
-        ...base,
-        onScriptExecuted: (rec: ScriptExecutionRecord) => {
-          scriptRecords.push(rec);
-          const postHash = rec.result.postExecTreeSha256 ?? null;
-          if (postHash) {
-            lastObservedTreeHash = postHash;
-            if (preExecTree && preExecTree !== postHash) {
-              verifiedHashes.clear();
-            }
-            if (rec.result.ok && isVerificationCommand(rec.command, rec.args)) {
-              verifiedHashes.add(postHash);
-            }
-          }
-        },
-      }),
-    });
-
-    let verificationStatus: "passed" | "unverified" | null = null;
-    let treeVerified: boolean | null = null;
-    let verifiedTreeSha256: string | null = null;
-    if (lastObservedTreeHash !== null && result.changedFiles.length > 0) {
-      if (verifiedHashes.has(lastObservedTreeHash)) {
-        verificationStatus = "passed";
-        treeVerified = true;
-        verifiedTreeSha256 = lastObservedTreeHash;
-      } else {
-        verificationStatus = "unverified";
-        treeVerified = false;
-      }
-    }
-
-    return {
-      ...result,
-      scriptRecords,
-      verificationStatus,
-      treeVerified,
-      verifiedTreeSha256,
-    };
+  runTurn(req: RunTurnRequest): Promise<RunTurnResult> {
+    return this.core.runTurn(req);
   }
 }

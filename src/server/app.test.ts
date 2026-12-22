@@ -1,20 +1,37 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
 import { compareCandidates, delegateTask } from "./collaboration/delegation.js";
+import { onTestFinished } from "./infra/test-scope-fixture.js";
 import { createSnapshot, rmSafeSync } from "./workspace.js";
-
-const tempDirs: string[] = [];
-const openApps: KernelAppInstance[] = [];
 
 function makeTempDir(prefix = "fp-app-test-"): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
+  onTestFinished(() => rmSafeSync(dir, true));
   return dir;
+}
+
+function trackApp(inst: KernelAppInstance): KernelAppInstance {
+  let closed = false;
+  onTestFinished(async () => {
+    if (!closed) {
+      closed = true;
+      await inst.close();
+    }
+  });
+  return {
+    ...inst,
+    async close() {
+      if (!closed) {
+        closed = true;
+        await inst.close();
+      }
+    },
+  };
 }
 
 function sseTextResponse(text: string): Response {
@@ -51,17 +68,6 @@ function sseToolCallResponse(id: string, name: string, args: Record<string, unkn
   return new Response(payload, { headers: { "content-type": "text/event-stream" } });
 }
 
-afterEach(async () => {
-  // Explicitly close SQLite WAL handles BEFORE removing temp dirs (Windows EBUSY safety)
-  while (openApps.length > 0) {
-    await openApps.pop()?.close();
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSafeSync(dir, true);
-  }
-});
-
 describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
   const TOKEN = "test-secret-token";
   const auth = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
@@ -69,14 +75,15 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
   it("enforces Bearer auth, Cache-Control: no-store, and rejects NUL/lone-surrogate JSON with 400", async () => {
     const ws = makeTempDir();
     const dbPath = path.join(ws, ".desk", "test.sqlite");
-    const inst = createKernelApp({
-      dbPath,
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-      llmFetch: async () => sseTextResponse("ok"),
-    });
-    openApps.push(inst);
+    const inst = trackApp(
+      createKernelApp({
+        dbPath,
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async () => sseTextResponse("ok"),
+      }),
+    );
 
     const unauth = await inst.app.request("/api/state");
     expect(unauth.status).toBe(401);
@@ -104,14 +111,15 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
   it("creates topic, runs turn with checkpoint, rewinds files+context, and edits RULES/MEMORY", async () => {
     const ws = makeTempDir();
     writeFileSync(path.join(ws, "README.md"), "# Original\n", "utf8");
-    const inst = createKernelApp({
-      dbPath: ":memory:",
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-      llmFetch: async () => sseTextResponse("done"),
-    });
-    openApps.push(inst);
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async () => sseTextResponse("done"),
+      }),
+    );
 
     const topicRes = await inst.app.request("/api/topics", {
       method: "POST",
@@ -164,36 +172,37 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     await createSnapshot(ws, "parent", "init");
 
     let callIdx = 0;
-    const inst = createKernelApp({
-      dbPath: ":memory:",
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-      llmFetch: async (_url, init) => {
-        const body = String(init.body ?? "");
-        // Candidate 1 writes v = 1; Candidate 2 writes v = 2; subsequent tool results return text
-        if (body.includes('"role":"tool"')) {
-          return sseTextResponse("updated");
-        }
-        if (body.includes("CANDIDATE_A")) {
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async (_url, init) => {
+          const body = String(init.body ?? "");
+          // Candidate 1 writes v = 1; Candidate 2 writes v = 2; subsequent tool results return text
+          if (body.includes('"role":"tool"')) {
+            return sseTextResponse("updated");
+          }
+          if (body.includes("CANDIDATE_A")) {
+            return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
+              path: "calc.js",
+              content: "export const v = 1;\n",
+            });
+          }
+          if (body.includes("CANDIDATE_B")) {
+            return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
+              path: "calc.js",
+              content: "export const v = 2;\n",
+            });
+          }
           return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
             path: "calc.js",
-            content: "export const v = 1;\n",
+            content: "export const v = 99;\n",
           });
-        }
-        if (body.includes("CANDIDATE_B")) {
-          return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
-            path: "calc.js",
-            content: "export const v = 2;\n",
-          });
-        }
-        return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
-          path: "calc.js",
-          content: "export const v = 99;\n",
-        });
-      },
-    });
-    openApps.push(inst);
+        },
+      }),
+    );
 
     const parent = inst.db.getThread("global");
     expect(parent).toBeTruthy();
@@ -262,27 +271,28 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     const tmpRoot = makeTempDir();
     const ws = path.join(tmpRoot, "ws");
     const dbPath = path.join(tmpRoot, "desk.sqlite");
-    const { mkdirSync } = await import("node:fs");
     mkdirSync(ws, { recursive: true });
     writeFileSync(path.join(ws, "calc.js"), "export const v = 0;\n", "utf8");
     await createSnapshot(ws, "parent", "init");
 
     let callIdx = 0;
-    const app1 = createKernelApp({
-      dbPath,
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-      llmFetch: async (_url, init) => {
-        const body = String(init.body ?? "");
-        if (body.includes('"role":"tool"')) return sseTextResponse("done");
-        const val = body.includes("CAND_A") ? 10 : 20;
-        return sseToolCallResponse(`r_${callIdx++}`, "write_project_file", {
-          path: "calc.js",
-          content: `export const v = ${val};\n`,
-        });
-      },
-    });
+    const app1 = trackApp(
+      createKernelApp({
+        dbPath,
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async (_url, init) => {
+          const body = String(init.body ?? "");
+          if (body.includes('"role":"tool"')) return sseTextResponse("done");
+          const val = body.includes("CAND_A") ? 10 : 20;
+          return sseToolCallResponse(`r_${callIdx++}`, "write_project_file", {
+            path: "calc.js",
+            content: `export const v = ${val};\n`,
+          });
+        },
+      }),
+    );
     const parent = app1.db.upsertThread({
       id: "parent-restart",
       title: "Restart parent",
@@ -313,13 +323,14 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     // Simulate full process restart
     await app1.close();
 
-    const app2 = createKernelApp({
-      dbPath,
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-    });
-    openApps.push(app2);
+    const app2 = trackApp(
+      createKernelApp({
+        dbPath,
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+      }),
+    );
     const res = await app2.app.request("/api/runs/run_restart_cmp/decision", {
       method: "POST",
       headers: auth,
@@ -332,25 +343,26 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
   it("auto-continues ask_user decision with human selection and original policy", async () => {
     const ws = makeTempDir();
     const capturedPolicies: string[] = [];
-    const inst = createKernelApp({
-      dbPath: ":memory:",
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-      llmFetch: async (_url, init) => {
-        const body = String(init.body ?? "");
-        capturedPolicies.push(body);
-        if (body.includes("opt_continue")) {
-          return sseTextResponse("FOLLOWUP_COMPLETED");
-        }
-        return sseToolCallResponse("ask_1", "ask_user", {
-          title: "Confirm",
-          markdown: "Pick one",
-          options: [{ id: "opt_continue", label: "Continue" }],
-        });
-      },
-    });
-    openApps.push(inst);
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async (_url, init) => {
+          const body = String(init.body ?? "");
+          capturedPolicies.push(body);
+          if (body.includes("opt_continue")) {
+            return sseTextResponse("FOLLOWUP_COMPLETED");
+          }
+          return sseToolCallResponse("ask_1", "ask_user", {
+            title: "Confirm",
+            markdown: "Pick one",
+            options: [{ id: "opt_continue", label: "Continue" }],
+          });
+        },
+      }),
+    );
     const th = inst.db.upsertThread({
       id: "th_ask",
       title: "Ask thread",
@@ -383,12 +395,14 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
 
     const tmpRoot = makeTempDir();
     const dbPath = path.join(tmpRoot, "orphan.sqlite");
-    const app1 = createKernelApp({
-      dbPath,
-      accessToken: TOKEN,
-      defaultWorkspacePath: tmpRoot,
-      disableScheduleRunner: true,
-    });
+    const app1 = trackApp(
+      createKernelApp({
+        dbPath,
+        accessToken: TOKEN,
+        defaultWorkspacePath: tmpRoot,
+        disableScheduleRunner: true,
+      }),
+    );
     app1.db.insertRun({
       id: "run_orphan",
       threadId: "global",
@@ -402,13 +416,14 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     });
     await app1.close();
 
-    const app2 = createKernelApp({
-      dbPath,
-      accessToken: TOKEN,
-      defaultWorkspacePath: tmpRoot,
-      disableScheduleRunner: true,
-    });
-    openApps.push(app2);
+    const app2 = trackApp(
+      createKernelApp({
+        dbPath,
+        accessToken: TOKEN,
+        defaultWorkspacePath: tmpRoot,
+        disableScheduleRunner: true,
+      }),
+    );
     expect(app2.db.getRun("run_orphan")?.status).toBe("failed");
   });
 
@@ -430,14 +445,15 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
   it("deduplicates schedules by workspace tree digest", async () => {
     const ws = makeTempDir();
     writeFileSync(path.join(ws, "a.txt"), "v1\n", "utf8");
-    const inst = createKernelApp({
-      dbPath: ":memory:",
-      accessToken: TOKEN,
-      defaultWorkspacePath: ws,
-      disableScheduleRunner: true,
-      llmFetch: async () => sseTextResponse("checked"),
-    });
-    openApps.push(inst);
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async () => sseTextResponse("checked"),
+      }),
+    );
 
     inst.db.upsertTopic({
       id: "top_s",

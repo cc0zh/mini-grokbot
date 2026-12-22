@@ -191,10 +191,6 @@ export const webFetchTool: ToolDefinition = {
   },
   async execute(args, ctx, { fail }) {
     const url = String(args.url ?? "");
-    if (ctx.externalTape?.resolveWebFetch) {
-      const res = ctx.externalTape.resolveWebFetch(url);
-      return { content: JSON.stringify(res), isError: false };
-    }
     try {
       const res = await guardedWebFetch(url, {
         signal: ctx.signal,

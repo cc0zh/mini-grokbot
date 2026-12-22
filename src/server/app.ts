@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { Hono } from "hono";
 import type { SseEvent } from "../shared/protocol.js";
@@ -51,13 +52,15 @@ export interface KernelAppInstance {
   close(): Promise<void>;
 }
 
+const serviceCreatedChannel = channel("mini-grokbot.service.created");
+
 /**
  * Thin HTTP composition root: wires the minimal execution kernel with vertically closed
  * business modules via the uniform `BusinessModule` self-registration contract.
  */
 export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance {
   const clock = opts.clock ?? systemClock;
-  const db = openKernelDb(opts.dbPath);
+  const db = openKernelDb(opts.dbPath, { clock, trackLifecycle: false });
   db.recoverOrphanRuns(clock.nowMs());
 
   const defaultWs = path.resolve(opts.defaultWorkspacePath);
@@ -219,21 +222,38 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
   }
   app.get("*", createStaticWebUiHandler(webUiDir));
 
-  return {
+  const closedController = new AbortController();
+  let closePromise: Promise<void> | null = null;
+  const instance: KernelAppInstance = {
     app,
     db,
     engine,
     schedules: schedulesModule.manager,
     emit,
-    async close() {
-      for (const set of activeThreadAborts.values()) {
-        for (const controller of set) controller.abort(new Error("server_shutdown"));
-      }
-      activeThreadAborts.clear();
-      for (const mod of modules) await mod.close?.();
-      if (inFlightRuns.size > 0) await Promise.allSettled([...inFlightRuns]);
-      listeners.clear();
-      db.close();
+    close() {
+      closePromise ??= (async () => {
+        try {
+          for (const set of activeThreadAborts.values()) {
+            for (const controller of set) controller.abort(new Error("server_shutdown"));
+          }
+          activeThreadAborts.clear();
+          for (const mod of modules) await mod.close?.();
+          if (inFlightRuns.size > 0) await Promise.allSettled([...inFlightRuns]);
+          listeners.clear();
+          db.close();
+        } finally {
+          closedController.abort();
+        }
+      })();
+      return closePromise;
     },
   };
+  if (serviceCreatedChannel.hasSubscribers) {
+    serviceCreatedChannel.publish({
+      close: () => instance.close(),
+      signal: closedController.signal,
+      label: `KernelApp(${opts.dbPath})`,
+    });
+  }
+  return instance;
 }

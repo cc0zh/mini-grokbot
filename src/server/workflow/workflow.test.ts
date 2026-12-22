@@ -4,9 +4,11 @@ import path from "node:path";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Run, RunPolicy, SseEvent } from "../../shared/protocol.js";
+import { createKernelApp } from "../app.js";
 import { createCoreRoutes } from "../core/routes.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { type KernelDb, openKernelDb } from "../db.js";
+import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { systemClock } from "../infra/timers.js";
 import { rmSafeSync } from "../workspace.js";
 import { WorkflowEngine } from "./engine.js";
@@ -623,5 +625,103 @@ steps:
     expect(attempts).toBe(2);
     expect(run.steps[1]?.status).toBe("passed");
     expect(run.steps[2]?.status).toBe("passed");
+  });
+
+  it("AC-14: workflow auto-reject loop runs cleanly in isolation and via app composition", async () => {
+    const tmp = makeTempDir("mgb-wf-ac14-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(path.join(ws, "index.ts"), "export const v = 1;\n", "utf8");
+
+    // 1. Standalone workflow auto-reject loop with only KernelDb + stub executor + stub verifyRunner
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+
+    db.upsertTopic({ id: "t_iso", title: "IsolatedWF", workspacePath: ws });
+    const prompts: string[] = [];
+    let verifyCalls = 0;
+    const wfMod = createWorkflowModule({
+      db,
+      defaultWorkspacePath: ws,
+      engine: {
+        async runTurn(req) {
+          prompts.push(req.inputText);
+          return makeStubTurnResult(req, { replyText: `attempt ${prompts.length}` });
+        },
+      },
+      verifyRunner: async () => {
+        verifyCalls += 1;
+        if (verifyCalls === 1) {
+          return {
+            ok: false,
+            exitCode: 1,
+            stdout: "",
+            stderr: "unit test failed: expected 2",
+            summary: "unit test failed: expected 2",
+            timedOut: false,
+          };
+        }
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "all tests passed",
+          stderr: "",
+          summary: "all tests passed",
+          timedOut: false,
+        };
+      },
+    });
+    wfMod.initDb?.(db);
+
+    const parsedTemplate = parseWorkflowTemplateYaml(
+      [
+        "name: auto-reject-demo",
+        "description: Agent + verify rejection loop",
+        "steps:",
+        "  - id: impl",
+        "    title: Implement",
+        "    kind: agent",
+        "    prompt: Fix the bug",
+        "  - id: verify",
+        "    title: Verify",
+        "    kind: verify",
+        "    command: [node, -e, 'process.exit(0)']",
+        "    onFail:",
+        "      goto: impl",
+        "      maxRetries: 2",
+      ].join("\n"),
+    );
+    expect(parsedTemplate.ok).toBe(true);
+    if (!parsedTemplate.ok) throw new Error(parsedTemplate.error);
+
+    const wfRun = await wfMod.workflowEngine.startRun({
+      topicId: "t_iso",
+      template: parsedTemplate.template,
+    });
+    expect(wfRun.status).toBe("completed");
+    expect(verifyCalls).toBe(2);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("unit test failed: expected 2");
+
+    // 2. Verify app.ts mounts workflow routes cleanly
+    const inst = createKernelApp({
+      dbPath: path.join(tmp, "app.sqlite"),
+      accessToken: "tok",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+    });
+    onTestFinished(() => inst.close());
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: { Authorization: "Bearer tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Composed", workspacePath: ws }),
+    });
+    const { topic } = (await topicRes.json()) as { topic: { id: string } };
+
+    const wfTemplatesRes = await inst.app.request(`/api/workflows/templates?topicId=${topic.id}`, {
+      headers: { Authorization: "Bearer tok" },
+    });
+    expect(wfTemplatesRes.status).toBe(200);
   });
 });

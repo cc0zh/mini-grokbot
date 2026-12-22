@@ -21,9 +21,12 @@ ACCESS_TOKEN=dev-local-token pnpm start
 ## Verification
 
 ```bash
-pnpm run verify:ci   # lint, format, typecheck, unit tests, and build
-pnpm run trace       # replay 8 historical incident traces
-pnpm run verify:e2e  # headless Chromium end-to-end test
+pnpm run test:changed    # incremental Vitest run for changed files
+pnpm test                # full Vitest suite (unit + small-bound protocol tests)
+pnpm run test:formal     # full-bound core protocol verification (FORMAL_FULL=1)
+pnpm run test:e2e:server # thin server-only E2E with local OpenAI fixture
+pnpm run verify:ci       # lint, format, typecheck, tests, and build
+pnpm run verify:e2e      # headless Chromium end-to-end test
 ```
 
 See `AGENTS.md` and `docs/ARCHITECTURE_MAP.md` for architecture details.

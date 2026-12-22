@@ -22,14 +22,26 @@ if (Object.getOwnPropertyDescriptor(globalThis, "fetch")?.configurable !== false
   });
 }
 
+const serviceLabels = new WeakMap<() => void | Promise<void>, string>();
+
 function tracker() {
-  return { services: new Set<() => void>(), errors: [] as unknown[], finished: false };
+  return {
+    services: new Set<() => void | Promise<void>>(),
+    errors: [] as unknown[],
+    finished: false,
+  };
 }
 
 async function verify(scope: ReturnType<typeof tracker>) {
   scope.finished = true;
   const { services, errors } = scope;
-  if (services.size) errors.push(new Error(`Unclosed Service instances: ${services.size}`));
+  if (services.size) {
+    const labels = Array.from(services, (close) => serviceLabels.get(close)).filter(
+      (label): label is string => Boolean(label),
+    );
+    const suffix = labels.length > 0 ? ` (${labels.join(", ")})` : "";
+    errors.push(new Error(`Unclosed Service instances: ${services.size}${suffix}`));
+  }
   const results = await Promise.allSettled(Array.from(services, async (close) => close()));
   for (const r of results) if (r.status === "rejected") errors.push(r.reason);
   if (errors.length) throw new AggregateError(errors, errors.map(String).join("\n"));
@@ -44,7 +56,13 @@ beforeAll(() => {
   };
   const capture = (error: unknown) => owner().errors.push(error);
   const track = (message: unknown) => {
-    const { close, signal } = message as { close: () => void; signal: AbortSignal };
+    const { close, signal, label } = message as {
+      close: () => void | Promise<void>;
+      signal: AbortSignal;
+      label?: string;
+    };
+    if (signal.aborted) return;
+    if (label) serviceLabels.set(close, label);
     const { services } = owner();
     services.add(close);
     signal.addEventListener("abort", () => services.delete(close), { once: true });

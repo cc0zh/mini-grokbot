@@ -3,7 +3,7 @@ import type { TestContext } from "vitest";
 
 export const testScope = new AsyncLocalStorage<{
   onTestFinished: TestContext["onTestFinished"];
-  services: Set<() => void>;
+  services: Set<() => void | Promise<void>>;
   errors: unknown[];
   finished: boolean;
 }>();

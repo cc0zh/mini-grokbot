@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +22,9 @@ import type {
   TodoItem,
   Topic,
 } from "../shared/protocol.js";
+import { type Clock, systemClock } from "./infra/timers.js";
+
+const serviceCreatedChannel = channel("mini-grokbot.service.created");
 
 export const KERNEL_SCHEMA_VERSION = 200;
 
@@ -383,11 +387,15 @@ function assertCompatibleExistingDb(
 
 export interface OpenKernelDbOptions {
   readonly moduleTables?: readonly string[];
+  readonly clock?: Clock;
+  /** Set false when lifecycle is managed by a parent service (e.g. createKernelApp). */
+  readonly trackLifecycle?: boolean;
 }
 
 export interface KernelDb {
   readonly raw: DatabaseSync;
   readonly dbPath: string;
+  readonly clock: Clock;
   close(): void;
   registerModuleTable(tableName: string): void;
   applyModuleSchema(sql: string, tableNames?: readonly string[]): void;
@@ -484,6 +492,7 @@ export interface KernelDb {
 }
 
 export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): KernelDb {
+  const clock = opts?.clock ?? systemClock;
   if (dbPath !== ":memory:") {
     mkdirSync(path.dirname(dbPath), { recursive: true });
   }
@@ -690,10 +699,17 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     });
   };
 
+  const closedController = new AbortController();
+  let closed = false;
+
   const db: KernelDb = {
     raw,
     dbPath,
+    clock,
     close() {
+      if (closed) return;
+      closed = true;
+      closedController.abort();
       raw.close();
     },
     registerModuleTable(tableName) {
@@ -709,7 +725,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     },
 
     upsertTopic(topic) {
-      const now = Date.now();
+      const now = clock.nowMs();
       const hasPolicy = topic.defaultPolicy && Object.keys(topic.defaultPolicy).length > 0;
       const normalized: Topic = {
         id: topic.id,
@@ -755,7 +771,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     },
 
     upsertThread(thread) {
-      const now = Date.now();
+      const now = clock.nowMs();
       const normalized: Thread = {
         id: thread.id,
         topicId: thread.topicId ?? null,
@@ -945,7 +961,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
             current.threadId,
             current.startedAt,
             patch.decision,
-            patch.finishedAt ?? Date.now(),
+            patch.finishedAt ?? clock.nowMs(),
           );
           nextDecisionId = patch.decision.id;
         }
@@ -994,7 +1010,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       }
       return db.getRun(id);
     },
-    recoverOrphanRuns(nowMs = Date.now()) {
+    recoverOrphanRuns(nowMs = clock.nowMs()) {
       const info = raw
         .prepare(
           `UPDATE runs
@@ -1006,7 +1022,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     },
 
     upsertDecision(decision) {
-      const now = Date.now();
+      const now = clock.nowMs();
       const existingRow = getDecisionStmt.get(decision.id) as Record<string, unknown> | undefined;
       const existing = existingRow ? rowToDecision(existingRow) : null;
       const normalized: DecisionRecord = {
@@ -1055,7 +1071,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       const rows = raw.prepare(sql).all(...params) as Record<string, unknown>[];
       return rows.map(rowToDecision);
     },
-    expireDecisions(nowMs = Date.now()) {
+    expireDecisions(nowMs = clock.nowMs()) {
       const info = raw
         .prepare(
           `UPDATE decisions
@@ -1065,7 +1081,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         .run(nowMs, nowMs);
       return Number(info.changes ?? 0);
     },
-    listPendingDecisions(nowMs = Date.now()) {
+    listPendingDecisions(nowMs = clock.nowMs()) {
       db.expireDecisions(nowMs);
       const rows = raw
         .prepare(
@@ -1078,7 +1094,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     },
 
     appendMessage(input) {
-      const createdAt = input.createdAt ?? Date.now();
+      const createdAt = input.createdAt ?? clock.nowMs();
       const contentJson = JSON.stringify(input.content ?? {});
       const info = raw
         .prepare(
@@ -1276,6 +1292,14 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       return { tables, virtualTables };
     },
   };
+
+  if (opts?.trackLifecycle !== false && serviceCreatedChannel.hasSubscribers) {
+    serviceCreatedChannel.publish({
+      close: () => db.close(),
+      signal: closedController.signal,
+      label: `KernelDb(${dbPath})`,
+    });
+  }
 
   return db;
 }
