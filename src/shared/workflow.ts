@@ -69,6 +69,7 @@ export interface WorkflowRun {
   id: string;
   topicId: string;
   threadId: string | null;
+  traceId?: string | null;
   templateName: string;
   template: WorkflowTemplate;
   status: WorkflowRunStatus;

@@ -505,6 +505,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
         run: result.run,
         replyText: result.replyText,
         decisionCard: result.decisionCard,
+        ...(result.traceId ? { traceId: result.traceId } : {}),
       });
     } finally {
       deps.unregisterThreadAbort(threadId, abortController);
@@ -732,6 +733,23 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
       ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
     });
     return formatSettleResponse(c, res);
+  });
+
+  // Read-only execution trace diagnostics
+  routes.get("/traces/:traceId", (c) => {
+    const traceId = c.req.param("traceId");
+    const summary = deps.db.trace.getTrace(traceId);
+    if (!summary) return c.json({ error: "Trace not found" }, 404);
+    return c.json(summary);
+  });
+
+  routes.get("/runs/:id/trace", (c) => {
+    const runId = c.req.param("id");
+    const traceId = deps.db.trace.findTraceIdByRunId(runId);
+    if (!traceId) return c.json({ error: "Trace not found" }, 404);
+    const summary = deps.db.trace.getTrace(traceId);
+    if (!summary) return c.json({ error: "Trace not found" }, 404);
+    return c.json(summary);
   });
 
   // Workspace inspector (uses single authoritative workspace traversal & path guard)

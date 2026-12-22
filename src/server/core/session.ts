@@ -3,6 +3,7 @@ import { createParser } from "eventsource-parser";
 import type {
   DecisionCard,
   DecisionRecord,
+  ExecutionEventType,
   ExecutionEvidence,
   ExecutionFailureCode,
   ExecutionOutcome,
@@ -38,6 +39,7 @@ import {
   type ToolCallResult,
   type ToolRegistry,
 } from "./tools.js";
+import { createSpanId, createTraceId, type ExecutionTraceRecorder } from "./trace.js";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_TURNS = 24;
@@ -84,6 +86,7 @@ export interface CoreSessionConfig<TContext extends KernelToolContext = KernelTo
   readonly compactionStrategy?: CompactionStrategy;
   readonly enhanceToolContext?: ToolContextEnhancer<TContext>;
   readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
+  readonly trace?: ExecutionTraceRecorder;
   readonly onEvent?: (event: SseEvent) => void;
 }
 
@@ -134,6 +137,7 @@ export interface CoreRunTurnResult {
   readonly llmTurnCount: number;
   readonly toolCallCount: number;
   readonly decisionCard: DecisionCard | null;
+  readonly traceId?: string;
 }
 
 interface FrozenThreadPrefix {
@@ -413,6 +417,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
   private readonly injectedQueues = new Map<string, string[]>();
   private readonly toolRegistry: ToolRegistry<TContext>;
   private readonly baseSystemPrompt: string;
+  private readonly trace: ExecutionTraceRecorder;
 
   constructor(private readonly cfg: CoreSessionConfig<TContext>) {
     this.clock = cfg.clock ?? systemClock;
@@ -421,6 +426,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     );
     this.toolRegistry = cfg.toolRegistry ?? createToolRegistry<TContext>([]);
     this.baseSystemPrompt = cfg.baseSystemPrompt ?? DEFAULT_BASE_SYSTEM_PROMPT;
+    this.trace = cfg.trace ?? cfg.db.trace;
   }
 
   runWithThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
@@ -973,6 +979,9 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
 
       const runId = req.runId ?? `run_${randomUUID().slice(0, 12)}`;
       const currentDepth = req.delegationDepth ?? 0;
+      const traceId = req.traceId ?? createTraceId();
+      const parentSpanId = req.parentSpanId ?? null;
+      const runSpanId = createSpanId();
 
       let releaseSlot: (() => void) | null = null;
       if (currentDepth === 0) {
@@ -994,6 +1003,19 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           };
           this.cfg.db.insertRun(canceledRun);
           this.cfg.onEvent?.({ type: "run.upsert", run: canceledRun });
+          this.trace.record({
+            traceId,
+            spanId: runSpanId,
+            parentSpanId,
+            threadId: req.threadId,
+            runId,
+            eventType: "run.canceled",
+            status: "canceled",
+            durationMs: 0,
+            errorCode: "aborted",
+            summary: { reason: "semaphore_aborted" },
+            createdAt: abortedNow,
+          });
           const evidence: ExecutionEvidence = {
             runId,
             threadId: req.threadId,
@@ -1021,6 +1043,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
             llmTurnCount: 0,
             toolCallCount: 0,
             decisionCard: null,
+            traceId,
           };
         }
       }
@@ -1051,6 +1074,20 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
       this.activeRuns.set(req.threadId, runId);
       this.cfg.db.insertRun(run);
       this.cfg.onEvent?.({ type: "run.upsert", run });
+      this.trace.record({
+        traceId,
+        spanId: runSpanId,
+        parentSpanId,
+        threadId: req.threadId,
+        runId,
+        eventType: "run.started",
+        status: "running",
+        summary: {
+          model: effectiveModel.model,
+          delegationDepth: currentDepth,
+        },
+        createdAt: now,
+      });
 
       const isStaleWriteback = (): boolean => {
         if (this.latestRunIdByThread.get(req.threadId) !== runId) return true;
@@ -1118,6 +1155,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           : (opts.error ?? null);
 
         finalStopReason = effectiveStopReason;
+        const finishedAt = this.clock.nowMs();
         const staleWriteback = isStaleWriteback();
         if (!staleWriteback) {
           const updated = this.cfg.db.updateRun(runId, {
@@ -1125,7 +1163,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
             decision: decisionCard,
             usage: hasUsage ? cumulativeUsage : null,
             error: effectiveError,
-            finishedAt: this.clock.nowMs(),
+            finishedAt,
             expectedStatuses: ["running", "waiting_decision"],
           });
           if (updated) {
@@ -1136,6 +1174,38 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           const latest = this.cfg.db.getRun(runId);
           if (latest) run = latest;
         }
+
+        const terminalEventType: ExecutionEventType = staleWriteback
+          ? "run.canceled"
+          : effectiveStatus === "completed"
+            ? "run.completed"
+            : effectiveStatus === "waiting_decision"
+              ? "run.waiting_decision"
+              : effectiveStatus === "canceled"
+                ? "run.canceled"
+                : "run.failed";
+        const terminalStatus = staleWriteback ? "canceled" : effectiveStatus;
+        const terminalErrorCode = staleWriteback ? "stale_run_superseded" : effectiveFailureCode;
+        this.trace.record({
+          traceId,
+          spanId: runSpanId,
+          parentSpanId,
+          threadId: req.threadId,
+          runId,
+          ...(decisionCard ? { decisionId: decisionCard.id } : {}),
+          eventType: terminalEventType,
+          status: terminalStatus,
+          durationMs: Math.max(0, finishedAt - now),
+          ...(terminalErrorCode ? { errorCode: terminalErrorCode } : {}),
+          summary: {
+            llmTurnCount,
+            toolCallCount,
+            changedFileCount: changedFilesSet.size,
+            stopReason: effectiveStopReason,
+            ...(opts.livenessReason ? { livenessReason: opts.livenessReason } : {}),
+          },
+          createdAt: finishedAt,
+        });
 
         const changedFiles = [...changedFilesSet];
         const evidence: ExecutionEvidence = {
@@ -1202,6 +1272,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           llmTurnCount,
           toolCallCount,
           decisionCard,
+          traceId,
         };
       };
 
@@ -1573,6 +1644,23 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               });
             }
             toolCallCount += 1;
+            const toolSpanId = createSpanId();
+            const toolStartedAt = this.clock.nowMs();
+            this.trace.record({
+              traceId,
+              spanId: toolSpanId,
+              parentSpanId: runSpanId,
+              threadId: req.threadId,
+              runId,
+              eventType: "tool.started",
+              status: "running",
+              summary: {
+                toolName: call.name,
+                toolCallId: call.id,
+                args: call.arguments,
+              },
+              createdAt: toolStartedAt,
+            });
             this.cfg.onEvent?.({
               type: "run.tool",
               runId,
@@ -1638,6 +1726,8 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 workspacePath: req.workspacePath,
                 policy: effectivePolicy,
                 signal,
+                traceId,
+                spanId: toolSpanId,
                 onThreadUpdated: (updatedThread) => {
                   this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
                 },
@@ -1658,6 +1748,8 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 policy: effectivePolicy,
                 delegationDepth: currentDepth,
                 signal,
+                traceId,
+                spanId: toolSpanId,
               };
               let toolCtx: TContext = this.cfg.enhanceToolContext
                 ? this.cfg.enhanceToolContext(baseCtx, meta)
@@ -1703,6 +1795,34 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               }
             }
 
+            const toolFinishedAt = this.clock.nowMs();
+            const toolEventType: ExecutionEventType = res.blockedCode
+              ? "tool.blocked"
+              : res.isError
+                ? "tool.failed"
+                : "tool.completed";
+            const toolStatus = res.blockedCode ? "blocked" : res.isError ? "failed" : "completed";
+            const toolErrorCode = res.blockedCode ?? (res.isError ? "tool_error" : null);
+            this.trace.record({
+              traceId,
+              spanId: toolSpanId,
+              parentSpanId: runSpanId,
+              threadId: req.threadId,
+              runId,
+              ...(res.decisionCard ? { decisionId: res.decisionCard.id } : {}),
+              eventType: toolEventType,
+              status: toolStatus,
+              durationMs: Math.max(0, toolFinishedAt - toolStartedAt),
+              ...(toolErrorCode ? { errorCode: toolErrorCode } : {}),
+              summary: {
+                toolName: call.name,
+                toolCallId: call.id,
+                isError: res.isError,
+                ...(res.blockedCode ? { blockedCode: res.blockedCode } : {}),
+              },
+              createdAt: toolFinishedAt,
+            });
+
             if (isStaleWriteback()) {
               return finishWith("canceled", {
                 replyText: cleanText || null,
@@ -1713,32 +1833,57 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
             }
 
             if (res.decisionCard) {
-              decisionCard = res.decisionCard;
+              const decisionMeta: Record<string, unknown> = {
+                ...(res.decisionCard.meta ?? {}),
+                ...(typeof res.decisionCard.meta?.traceId === "string" ? {} : { traceId }),
+                ...(typeof res.decisionCard.meta?.parentSpanId === "string"
+                  ? {}
+                  : { parentSpanId: toolSpanId }),
+              };
+              const enrichedCard: DecisionCard = {
+                ...res.decisionCard,
+                meta: decisionMeta,
+              };
+              decisionCard = enrichedCard;
               const decisionNow = this.clock.nowMs();
               const decisionRecord: DecisionRecord = {
-                id: res.decisionCard.id,
+                id: enrichedCard.id,
                 runId,
                 threadId: req.threadId,
                 topicId: thread.topicId,
                 owner: { kind: "run", id: runId },
-                title: res.decisionCard.title,
-                blocks: res.decisionCard.blocks,
-                options: res.decisionCard.options,
-                ...(res.decisionCard.allowFreeText !== undefined
-                  ? { allowFreeText: res.decisionCard.allowFreeText }
+                title: enrichedCard.title,
+                blocks: enrichedCard.blocks,
+                options: enrichedCard.options,
+                ...(enrichedCard.allowFreeText !== undefined
+                  ? { allowFreeText: enrichedCard.allowFreeText }
                   : {}),
-                status: res.decisionCard.status,
+                status: enrichedCard.status,
                 expiresAt:
-                  typeof res.decisionCard.meta?.expiresAt === "number"
-                    ? res.decisionCard.meta.expiresAt
+                  typeof enrichedCard.meta?.expiresAt === "number"
+                    ? enrichedCard.meta.expiresAt
                     : null,
-                ...(res.decisionCard.resolution ? { resolution: res.decisionCard.resolution } : {}),
-                ...(res.decisionCard.meta ? { meta: res.decisionCard.meta } : {}),
+                ...(enrichedCard.resolution ? { resolution: enrichedCard.resolution } : {}),
+                meta: decisionMeta,
                 createdAt: decisionNow,
                 updatedAt: decisionNow,
               };
               const persistedDecision = this.cfg.db.upsertDecision(decisionRecord);
               this.cfg.onEvent?.({ type: "decision.upsert", decision: persistedDecision });
+              this.trace.record({
+                traceId,
+                parentSpanId: toolSpanId,
+                threadId: req.threadId,
+                runId,
+                decisionId: persistedDecision.id,
+                eventType: "decision.created",
+                status: persistedDecision.status,
+                summary: {
+                  ownerKind: persistedDecision.owner.kind,
+                  title: persistedDecision.title,
+                },
+                createdAt: decisionNow,
+              });
             }
 
             const toolParts: MessagePart[] = [

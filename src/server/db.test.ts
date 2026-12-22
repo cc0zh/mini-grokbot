@@ -27,6 +27,7 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
     try {
       const objects = db.listSchemaObjects();
       expect(objects.tables.length).toBeGreaterThan(0);
+      expect(objects.tables).toContain("execution_events");
       expect(objects.virtualTables).toContain("messages_fts");
 
       const ver = db.raw.prepare("PRAGMA user_version").get() as { user_version: number };
@@ -575,5 +576,39 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
       updatedAt: now + 10,
     });
     expect(expired?.resolution).toBeUndefined();
+  });
+
+  it("keeps KERNEL_SCHEMA_VERSION=200 compatible with existing DBs lacking or containing execution_events", () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "compat-trace.sqlite");
+
+    // 1. Open fresh DB, drop execution_events to simulate a pre-1C v200 DB, and reopen
+    const db1 = openKernelDb(dbPath);
+    db1.raw.exec("DROP TABLE execution_events;");
+    db1.close();
+
+    const db2 = openKernelDb(dbPath);
+    try {
+      expect(db2.listSchemaObjects().tables).toContain("execution_events");
+      const evt = db2.trace.record({
+        traceId: "tr_compat_1",
+        runId: "run_compat_1",
+        eventType: "run.completed",
+        status: "completed",
+        summary: { ok: true },
+      });
+      expect(evt.seq).toBe(1);
+    } finally {
+      db2.close();
+    }
+
+    // 2. Reopen DB that now contains execution_events — must pass compatibility guard
+    const db3 = openKernelDb(dbPath);
+    try {
+      expect(db3.trace.findTraceIdByRunId("run_compat_1")).toBe("tr_compat_1");
+      expect(db3.trace.getTrace("tr_compat_1")?.eventCount).toBe(1);
+    } finally {
+      db3.close();
+    }
   });
 });

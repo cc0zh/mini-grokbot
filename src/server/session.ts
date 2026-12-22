@@ -62,6 +62,9 @@ export interface SessionConfig
     timeoutMs?: number;
     isolatedWorktree?: boolean;
     signal: AbortSignal;
+    traceId?: string;
+    parentSpanId?: string;
+    parentRunId?: string;
   }) => Promise<{ content: string; isError: boolean }>;
   readonly onCompareCandidates?: (input: {
     parentThreadId: string;
@@ -73,6 +76,9 @@ export interface SessionConfig
     verifyCommand?: string[];
     timeoutMs?: number;
     signal: AbortSignal;
+    traceId?: string;
+    parentSpanId?: string;
+    parentRunId?: string;
   }) => Promise<{ content: string; isError: boolean; decisionCard?: DecisionCard }>;
   readonly onDeriveCandidate?: (input: {
     parentThreadId: string;
@@ -86,6 +92,9 @@ export interface SessionConfig
     timeoutMs?: number;
     isolatedWorktree?: boolean;
     signal: AbortSignal;
+    traceId?: string;
+    parentSpanId?: string;
+    parentRunId?: string;
   }) => Promise<{ content: string; isError: boolean }>;
 }
 
@@ -182,9 +191,16 @@ export class SessionEngine {
       readonly policy: RunPolicy;
       readonly delegationDepth: number;
       readonly signal: AbortSignal;
+      readonly traceId?: string;
+      readonly spanId?: string;
     },
   ): ToolExecutionContext {
     const { cfg } = this;
+    const traceMeta = {
+      ...(meta.traceId ? { traceId: meta.traceId } : {}),
+      ...(meta.spanId ? { parentSpanId: meta.spanId } : {}),
+      parentRunId: meta.runId,
+    };
     return {
       ...base,
       globalDataDir: cfg.globalDataDir ?? null,
@@ -198,6 +214,7 @@ export class SessionEngine {
             onDelegateTask: (input) =>
               cfg.onDelegateTask!({
                 ...input,
+                ...traceMeta,
                 parentThreadId: meta.threadId,
                 parentPolicy: meta.policy,
                 workspacePath: meta.workspacePath,
@@ -211,6 +228,7 @@ export class SessionEngine {
             onCompareCandidates: (input) =>
               cfg.onCompareCandidates!({
                 ...input,
+                ...traceMeta,
                 parentThreadId: meta.threadId,
                 parentPolicy: meta.policy,
                 workspacePath: meta.workspacePath,
@@ -224,6 +242,7 @@ export class SessionEngine {
             onDeriveCandidate: (input) =>
               cfg.onDeriveCandidate!({
                 ...input,
+                ...traceMeta,
                 parentThreadId: meta.threadId,
                 parentPolicy: meta.policy,
                 workspacePath: meta.workspacePath,

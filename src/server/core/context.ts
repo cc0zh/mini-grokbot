@@ -158,5 +158,7 @@ export type ToolContextEnhancer<TContext extends KernelToolContext = KernelToolC
     readonly policy: RunPolicy;
     readonly delegationDepth: number;
     readonly signal: AbortSignal;
+    readonly traceId?: string;
+    readonly spanId?: string;
   },
 ) => TContext;

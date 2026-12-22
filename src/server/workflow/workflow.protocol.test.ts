@@ -1334,5 +1334,48 @@ steps:
     });
     const { run: finalRun } = (await finalRes.json()) as { run: WorkflowRun };
     expect(finalRun.status).toBe("completed");
+
+    // Single traceId links workflow gate decision, step events, and post-gate agent run
+    expect(finalRun.traceId).toMatch(/^tr_[0-9a-f]{16}$/);
+    const traceRes = await app.app.request(`/api/traces/${finalRun.traceId}`, {
+      headers: authHeaders,
+    });
+    expect(traceRes.status).toBe(200);
+    const trace = (await traceRes.json()) as {
+      traceId: string;
+      terminalStatus: string | null;
+      events: Array<{
+        seq: number;
+        eventType: string;
+        durationMs: number | null;
+        runId: string | null;
+        decisionId: string | null;
+      }>;
+    };
+    expect(trace.traceId).toBe(finalRun.traceId);
+    expect(trace.terminalStatus).toBe("completed");
+    expect(trace.events.map((e) => e.seq)).toEqual(trace.events.map((_e, idx) => idx + 1));
+
+    const eventTypes = trace.events.map((e) => e.eventType);
+    expect(eventTypes).toEqual([
+      "step.started",
+      "decision.created",
+      "step.waiting_decision",
+      "decision.resolved",
+      "step.completed",
+      "step.started",
+      "run.started",
+      "run.completed",
+      "step.completed",
+    ]);
+
+    const postGateRunId = finalRun.steps[1]?.runId;
+    expect(postGateRunId).toBeTruthy();
+    const runTraceRes = await app.app.request(`/api/runs/${postGateRunId}/trace`, {
+      headers: authHeaders,
+    });
+    expect(runTraceRes.status).toBe(200);
+    const runTrace = (await runTraceRes.json()) as { traceId: string };
+    expect(runTrace.traceId).toBe(finalRun.traceId);
   });
 });

@@ -22,6 +22,12 @@ import type {
   TodoItem,
   Topic,
 } from "../shared/protocol.js";
+import {
+  createExecutionTraceRecorder,
+  createExecutionTraceStore,
+  EXECUTION_EVENTS_SCHEMA_SQL,
+  type ExecutionTraceRecorder,
+} from "./core/trace.js";
 import { type Clock, systemClock } from "./infra/timers.js";
 
 const serviceCreatedChannel = channel("mini-grokbot.service.created");
@@ -162,6 +168,7 @@ const EXPECTED_TABLES = new Set([
   "decisions",
   "schedules",
   "messages_fts",
+  "execution_events",
 ]);
 
 const REGISTERED_MODULE_TABLES = new Set<string>(["workflows", "workflow_runs"]);
@@ -396,6 +403,7 @@ export interface KernelDb {
   readonly raw: DatabaseSync;
   readonly dbPath: string;
   readonly clock: Clock;
+  readonly trace: ExecutionTraceRecorder;
   close(): void;
   transaction<T>(fn: () => T): T;
   registerModuleTable(tableName: string): void;
@@ -525,6 +533,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     raw.exec("PRAGMA busy_timeout = 5000;");
     raw.exec("PRAGMA foreign_keys = ON;");
     raw.exec(SCHEMA_SQL);
+    raw.exec(EXECUTION_EVENTS_SCHEMA_SQL);
     const topicCols = raw.prepare("PRAGMA table_info(topics)").all() as { name: string }[];
     if (!topicCols.some((col) => col.name === "default_policy_json")) {
       raw.exec("ALTER TABLE topics ADD COLUMN default_policy_json TEXT NOT NULL DEFAULT '{}';");
@@ -711,11 +720,14 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
   const closedController = new AbortController();
   let closed = false;
   let txDepth = 0;
+  const traceStore = createExecutionTraceStore(raw, clock);
+  const trace = createExecutionTraceRecorder({ store: traceStore, clock });
 
   const db: KernelDb = {
     raw,
     dbPath,
     clock,
+    trace,
     close() {
       if (closed) return;
       closed = true;

@@ -10,6 +10,7 @@ import type {
 } from "../../shared/protocol.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
+import { createSpanId, createTraceId } from "../core/trace.js";
 import type { KernelDb } from "../db.js";
 import { spawnSafeChild, terminateProcessTree } from "../infra/exec-argv.js";
 import { type Clock, systemClock } from "../infra/timers.js";
@@ -40,6 +41,9 @@ export interface DelegateTaskInput {
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SseEvent) => void;
+  readonly traceId?: string;
+  readonly parentSpanId?: string;
+  readonly parentRunId?: string;
 }
 
 export interface DelegateTaskResult {
@@ -90,6 +94,9 @@ export interface CompareCandidatesInput {
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SseEvent) => void;
+  readonly traceId?: string;
+  readonly parentSpanId?: string;
+  readonly parentRunId?: string;
 }
 
 export interface CompareCandidatesResult {
@@ -218,6 +225,27 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
   });
   input.onEvent?.({ type: "thread.upsert", thread: childThread });
 
+  const traceId = input.traceId ?? createTraceId();
+  const parentSpanId = input.parentSpanId ?? null;
+  const delegationSpanId = createSpanId();
+  const delegationStartedAt = clock.nowMs();
+  input.db.trace.record({
+    traceId,
+    spanId: delegationSpanId,
+    parentSpanId,
+    threadId: childThread.id,
+    runId: input.parentRunId ?? null,
+    eventType: "delegation.created",
+    status: "running",
+    summary: {
+      kind: "delegate_task",
+      parentThreadId: input.parentThread.id,
+      childThreadId: childThread.id,
+      isolated: Boolean(input.isolated),
+    },
+    createdAt: delegationStartedAt,
+  });
+
   try {
     const execWorkspace = worktreePath ?? input.workspacePath;
     const res = await input.engine.runTurn({
@@ -225,10 +253,32 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
       workspacePath: execWorkspace,
       inputText: input.prompt,
       policy: childPolicy,
+      traceId,
+      parentSpanId: delegationSpanId,
       ...(input.signal ? { signal: input.signal } : {}),
     });
 
     const decisionId = res.outcome.kind === "waiting_decision" ? res.outcome.decisionId : null;
+    const delegationFinishedAt = clock.nowMs();
+    input.db.trace.record({
+      traceId,
+      spanId: delegationSpanId,
+      parentSpanId,
+      threadId: childThread.id,
+      runId: res.run.id,
+      ...(decisionId ? { decisionId } : {}),
+      eventType: "delegation.completed",
+      status: res.outcome.kind,
+      durationMs: Math.max(0, delegationFinishedAt - delegationStartedAt),
+      ...(res.failureCode ? { errorCode: res.failureCode } : {}),
+      summary: {
+        kind: "delegate_task",
+        parentThreadId: input.parentThread.id,
+        childThreadId: childThread.id,
+        outcome: res.outcome.kind,
+      },
+      createdAt: delegationFinishedAt,
+    });
 
     if (worktreePath && baseRef) {
       const wtSnap = await snapshotIsolatedWorktree(
@@ -305,6 +355,26 @@ export async function compareCandidates(
   const baseRef = baseSnap.commitSha;
   const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
   const baseChildPolicy = mergeChildPolicy(effectiveParent, input.policy);
+  const traceId = input.traceId ?? createTraceId();
+  const parentSpanId = input.parentSpanId ?? null;
+  const delegationSpanId = createSpanId();
+  const compareStartedAt = clock.nowMs();
+  input.db.trace.record({
+    traceId,
+    spanId: delegationSpanId,
+    parentSpanId,
+    threadId: input.parentThread.id,
+    runId: input.parentRunId ?? null,
+    decisionId,
+    eventType: "delegation.created",
+    status: "running",
+    summary: {
+      kind: "compare_candidates",
+      parentThreadId: input.parentThread.id,
+      candidateCount: input.candidates.length,
+    },
+    createdAt: compareStartedAt,
+  });
 
   const results = await Promise.all(
     input.candidates.map(async (spec, idx) => {
@@ -342,6 +412,8 @@ export async function compareCandidates(
           workspacePath: worktreePath,
           inputText: spec.prompt,
           policy: candPolicy,
+          traceId,
+          parentSpanId: delegationSpanId,
           ...(input.signal ? { signal: input.signal } : {}),
         });
         timedOut = turn.failureCode === "timeout";
@@ -456,8 +528,31 @@ export async function compareCandidates(
     options,
     allowFreeText: true,
     status: "pending",
-    meta: meta as unknown as Record<string, unknown>,
+    meta: {
+      ...(meta as unknown as Record<string, unknown>),
+      traceId,
+      parentSpanId: delegationSpanId,
+    },
   };
+
+  const compareFinishedAt = clock.nowMs();
+  input.db.trace.record({
+    traceId,
+    spanId: delegationSpanId,
+    parentSpanId,
+    threadId: input.parentThread.id,
+    runId: input.parentRunId ?? null,
+    decisionId,
+    eventType: "delegation.completed",
+    status: "completed",
+    durationMs: Math.max(0, compareFinishedAt - compareStartedAt),
+    summary: {
+      kind: "compare_candidates",
+      parentThreadId: input.parentThread.id,
+      candidateCount: results.length,
+    },
+    createdAt: compareFinishedAt,
+  });
 
   return { decisionCard, meta };
 }
@@ -522,6 +617,9 @@ export interface DeriveCandidateInput {
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SseEvent) => void;
+  readonly traceId?: string;
+  readonly parentSpanId?: string;
+  readonly parentRunId?: string;
 }
 
 export interface DeriveCandidateResult {
@@ -582,6 +680,26 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
       ? await createIsolatedWorktree(input.workspacePath, input.snapshotRef)
       : null;
 
+  const traceId = input.traceId ?? createTraceId();
+  const parentSpanId = input.parentSpanId ?? null;
+  const delegationSpanId = createSpanId();
+  const deriveStartedAt = clock.nowMs();
+  input.db.trace.record({
+    traceId,
+    spanId: delegationSpanId,
+    parentSpanId,
+    threadId: childThread.id,
+    runId: input.parentRunId ?? null,
+    eventType: "delegation.created",
+    status: "running",
+    summary: {
+      kind: "derive_candidate",
+      parentThreadId: input.parentThread.id,
+      childThreadId: childThread.id,
+    },
+    createdAt: deriveStartedAt,
+  });
+
   try {
     const execWorkspace = worktreePath ?? input.workspacePath;
     const res = await input.engine.runTurn({
@@ -589,10 +707,32 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
       workspacePath: execWorkspace,
       inputText: trimmedPrompt,
       policy: childPolicy,
+      traceId,
+      parentSpanId: delegationSpanId,
       ...(input.signal ? { signal: input.signal } : {}),
     });
 
     const decisionId = res.outcome.kind === "waiting_decision" ? res.outcome.decisionId : null;
+    const deriveFinishedAt = clock.nowMs();
+    input.db.trace.record({
+      traceId,
+      spanId: delegationSpanId,
+      parentSpanId,
+      threadId: childThread.id,
+      runId: res.run.id,
+      ...(decisionId ? { decisionId } : {}),
+      eventType: "delegation.completed",
+      status: res.outcome.kind,
+      durationMs: Math.max(0, deriveFinishedAt - deriveStartedAt),
+      ...(res.failureCode ? { errorCode: res.failureCode } : {}),
+      summary: {
+        kind: "derive_candidate",
+        parentThreadId: input.parentThread.id,
+        childThreadId: childThread.id,
+        outcome: res.outcome.kind,
+      },
+      createdAt: deriveFinishedAt,
+    });
 
     if (worktreePath) {
       const wtSnap = await snapshotIsolatedWorktree(
@@ -674,6 +814,9 @@ export function createCollaborationCallbacks(deps: {
       timeoutMs?: number;
       isolatedWorktree?: boolean;
       signal: AbortSignal;
+      traceId?: string;
+      parentSpanId?: string;
+      parentRunId?: string;
     }) => {
       const parentThread = deps.db.getThread(input.parentThreadId);
       if (!parentThread) {
@@ -692,6 +835,9 @@ export function createCollaborationCallbacks(deps: {
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
         ...(input.isolatedWorktree !== undefined ? { isolated: input.isolatedWorktree } : {}),
+        ...(input.traceId ? { traceId: input.traceId } : {}),
+        ...(input.parentSpanId ? { parentSpanId: input.parentSpanId } : {}),
+        ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
         clock,
         signal: input.signal,
         onEvent: deps.emit,
@@ -720,6 +866,9 @@ export function createCollaborationCallbacks(deps: {
       verifyCommand?: string[];
       timeoutMs?: number;
       signal: AbortSignal;
+      traceId?: string;
+      parentSpanId?: string;
+      parentRunId?: string;
     }) => {
       const parentThread = deps.db.getThread(input.parentThreadId);
       if (!parentThread) {
@@ -739,6 +888,9 @@ export function createCollaborationCallbacks(deps: {
         candidates: input.candidates,
         ...(verifyCmd ? { verifyCommand: verifyCmd } : {}),
         ...(input.timeoutMs !== undefined ? { policy: { timeoutMs: input.timeoutMs } } : {}),
+        ...(input.traceId ? { traceId: input.traceId } : {}),
+        ...(input.parentSpanId ? { parentSpanId: input.parentSpanId } : {}),
+        ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
         clock,
         signal: input.signal,
         onEvent: deps.emit,
@@ -760,6 +912,9 @@ export function createCollaborationCallbacks(deps: {
       timeoutMs?: number;
       isolatedWorktree?: boolean;
       signal: AbortSignal;
+      traceId?: string;
+      parentSpanId?: string;
+      parentRunId?: string;
     }) => {
       const parentThread = deps.db.getThread(input.parentThreadId);
       if (!parentThread) {
@@ -779,6 +934,9 @@ export function createCollaborationCallbacks(deps: {
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
         ...(input.isolatedWorktree !== undefined ? { isolated: input.isolatedWorktree } : {}),
+        ...(input.traceId ? { traceId: input.traceId } : {}),
+        ...(input.parentSpanId ? { parentSpanId: input.parentSpanId } : {}),
+        ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
         clock,
         signal: input.signal,
         onEvent: deps.emit,

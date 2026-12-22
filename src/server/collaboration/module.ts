@@ -34,39 +34,49 @@ export function createCollaborationModule(
   }
 
   const callbacks = createCollaborationCallbacks(deps);
-  const withBoundCallbacks = (ctx: ToolExecutionContext): ToolExecutionContext => ({
-    ...ctx,
-    onDelegateTask:
-      ctx.onDelegateTask ??
-      ((input) =>
-        callbacks.onDelegateTask({
-          ...input,
-          parentThreadId: ctx.threadId,
-          parentPolicy: ctx.policy,
-          workspacePath: ctx.workspacePath,
-          signal: ctx.signal,
-        })),
-    onCompareCandidates:
-      ctx.onCompareCandidates ??
-      ((input) =>
-        callbacks.onCompareCandidates({
-          ...input,
-          parentThreadId: ctx.threadId,
-          parentPolicy: ctx.policy,
-          workspacePath: ctx.workspacePath,
-          signal: ctx.signal,
-        })),
-    onDeriveCandidate:
-      ctx.onDeriveCandidate ??
-      ((input) =>
-        callbacks.onDeriveCandidate({
-          ...input,
-          parentThreadId: ctx.threadId,
-          parentPolicy: ctx.policy,
-          workspacePath: ctx.workspacePath,
-          signal: ctx.signal,
-        })),
-  });
+  const withBoundCallbacks = (ctx: ToolExecutionContext): ToolExecutionContext => {
+    const traceMeta = {
+      ...(ctx.traceId ? { traceId: ctx.traceId } : {}),
+      ...(ctx.spanId ? { parentSpanId: ctx.spanId } : {}),
+      parentRunId: ctx.runId,
+    };
+    return {
+      ...ctx,
+      onDelegateTask:
+        ctx.onDelegateTask ??
+        ((input) =>
+          callbacks.onDelegateTask({
+            ...input,
+            ...traceMeta,
+            parentThreadId: ctx.threadId,
+            parentPolicy: ctx.policy,
+            workspacePath: ctx.workspacePath,
+            signal: ctx.signal,
+          })),
+      onCompareCandidates:
+        ctx.onCompareCandidates ??
+        ((input) =>
+          callbacks.onCompareCandidates({
+            ...input,
+            ...traceMeta,
+            parentThreadId: ctx.threadId,
+            parentPolicy: ctx.policy,
+            workspacePath: ctx.workspacePath,
+            signal: ctx.signal,
+          })),
+      onDeriveCandidate:
+        ctx.onDeriveCandidate ??
+        ((input) =>
+          callbacks.onDeriveCandidate({
+            ...input,
+            ...traceMeta,
+            parentThreadId: ctx.threadId,
+            parentPolicy: ctx.policy,
+            workspacePath: ctx.workspacePath,
+            signal: ctx.signal,
+          })),
+    };
+  };
 
   const wrap = (def: ToolDefinition): ToolDefinition => ({
     ...def,

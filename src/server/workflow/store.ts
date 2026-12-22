@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
   id TEXT PRIMARY KEY,
   topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
   thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+  trace_id TEXT,
   template_name TEXT NOT NULL,
   template_json TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending','running','waiting_decision','completed','failed','canceled')),
@@ -39,10 +40,12 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 function rowToWorkflowRun(row: Record<string, unknown>): WorkflowRun {
+  const traceId = row.trace_id === null || row.trace_id === undefined ? null : String(row.trace_id);
   return {
     id: String(row.id),
     topicId: String(row.topic_id),
     threadId: row.thread_id === null ? null : String(row.thread_id),
+    ...(traceId ? { traceId } : {}),
     templateName: String(row.template_name),
     template: parseJson<WorkflowTemplate>(row.template_json as string, {
       name: String(row.template_name),
@@ -64,6 +67,10 @@ function rowToWorkflowRun(row: Record<string, unknown>): WorkflowRun {
  */
 export function initWorkflowDb(db: KernelDb): void {
   db.applyModuleSchema(WORKFLOW_SCHEMA_SQL, [WORKFLOW_RUNS_TABLE]);
+  const cols = db.raw.prepare("PRAGMA table_info(workflow_runs)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "trace_id")) {
+    db.raw.exec("ALTER TABLE workflow_runs ADD COLUMN trace_id TEXT;");
+  }
 }
 
 export interface WorkflowStore {
@@ -96,13 +103,14 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
       db.raw
         .prepare(
           `INSERT INTO workflow_runs (
-             id, topic_id, thread_id, template_name, template_json,
+             id, topic_id, thread_id, trace_id, template_name, template_json,
              status, current_step_id, decision_id, steps_json, error,
              created_at, updated_at, finished_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              topic_id = excluded.topic_id,
              thread_id = excluded.thread_id,
+             trace_id = COALESCE(excluded.trace_id, workflow_runs.trace_id),
              template_name = excluded.template_name,
              template_json = excluded.template_json,
              status = excluded.status,
@@ -117,6 +125,7 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
           run.id,
           run.topicId,
           run.threadId,
+          run.traceId ?? null,
           run.templateName,
           JSON.stringify(run.template),
           run.status,

@@ -42,6 +42,11 @@ export type {
 } from "./decisions.js";
 export type { Schedule, ScheduleKind } from "./schedule.js";
 export type {
+  ExecutionEvent,
+  ExecutionEventType,
+  ExecutionTraceSummary,
+} from "./trace.js";
+export type {
   WorkflowRun,
   WorkflowRunStatus,
   WorkflowStep,

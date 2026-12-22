@@ -3,11 +3,13 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import type { ExecutionTraceSummary } from "../shared/protocol.js";
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
 import { compareCandidates, delegateTask } from "./collaboration/delegation.js";
 import { createDeterministicGate, flushMicrotasks } from "./infra/sim-harness.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
+import { createDeterministicVirtualClock } from "./infra/virtual-clock.js";
 import { GLOBAL_THREAD_ID } from "./secretary/module.js";
 import { createSnapshot, rmSafeSync } from "./workspace.js";
 
@@ -589,5 +591,238 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     expect(readFileSync(path.join(ws, "approved-once.txt"), "utf8")).toBe("executed once\n");
     expect(inst.db.getDecision(decisionId!)?.status).toBe("resolved");
     expect(inst.db.listPendingDecisions()).toEqual([]);
+  });
+
+  it("links message turn -> tool call -> decision -> resolve -> continuation under one traceId with redaction and diagnostics HTTP APIs", async () => {
+    const ws = makeTempDir("fp-trace-e2e-");
+    writeFileSync(path.join(ws, "README.md"), "# Trace E2E\n", "utf8");
+    const clock = createDeterministicVirtualClock(10_000, 1_770_000_000_000);
+
+    let llmStep = 0;
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        clock,
+        llmFetch: async () => {
+          llmStep += 1;
+          clock.advanceByMs(25);
+          if (llmStep === 1) {
+            return sseToolCallResponse("tc_read_1", "read_project_file", {
+              path: "README.md",
+              apiKey: "sk-live-secret-999",
+              authorization: "Bearer top-secret-token",
+            });
+          }
+          if (llmStep === 2) {
+            return sseToolCallResponse("tc_ask_1", "ask_user", {
+              title: "Confirm deployment?",
+              prompt: "Proceed with release?",
+              options: [
+                { id: "yes", label: "Yes", tone: "primary" },
+                { id: "no", label: "No", tone: "danger" },
+              ],
+            });
+          }
+          return sseTextResponse("Deployment confirmed and finished.");
+        },
+      }),
+    );
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Trace Topic", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { thread } = (await topicRes.json()) as { thread: { id: string } };
+
+    // Missing trace / run lookups return 404
+    const missingTraceRes = await inst.app.request("/api/traces/tr_does_not_exist", {
+      headers: auth,
+    });
+    expect(missingTraceRes.status).toBe(404);
+    expect(await missingTraceRes.json()).toEqual({ error: "Trace not found" });
+
+    const missingRunTraceRes = await inst.app.request("/api/runs/run_does_not_exist/trace", {
+      headers: auth,
+    });
+    expect(missingRunTraceRes.status).toBe(404);
+    expect(await missingRunTraceRes.json()).toEqual({ error: "Trace not found" });
+
+    // Initial turn triggers tool call + ask_user decision pause
+    const msgRes = await inst.app.request(`/api/threads/${thread.id}/messages`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ text: "Check README and confirm deployment" }),
+    });
+    expect(msgRes.status).toBe(200);
+    const msgBody = (await msgRes.json()) as {
+      run: { id: string; status: string };
+      decisionCard: { id: string } | null;
+      traceId?: string;
+    };
+    expect(msgBody.run.status).toBe("waiting_decision");
+    expect(msgBody.decisionCard?.id).toBeTruthy();
+    expect(msgBody.traceId).toMatch(/^tr_[0-9a-f]{16}$/);
+
+    const traceId = msgBody.traceId!;
+    const initialRunId = msgBody.run.id;
+    const decisionId = msgBody.decisionCard!.id;
+
+    // Query trace before decision resolution
+    const pausedTraceRes = await inst.app.request(`/api/traces/${traceId}`, { headers: auth });
+    expect(pausedTraceRes.status).toBe(200);
+    const pausedTrace = (await pausedTraceRes.json()) as ExecutionTraceSummary;
+    expect(pausedTrace.traceId).toBe(traceId);
+    expect(pausedTrace.terminalStatus).toBe("waiting_decision");
+
+    // Advance clock and resolve decision -> continuation run must share the exact same traceId
+    clock.advanceByMs(100);
+    const resolveRes = await inst.app.request(`/api/decisions/${decisionId}/resolve`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ optionId: "yes", answeredBy: "operator" }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolveBody = (await resolveRes.json()) as {
+      ok: boolean;
+      continuedRun: { id: string; status: string } | null;
+      replyText: string | null;
+    };
+    expect(resolveBody.ok).toBe(true);
+    expect(resolveBody.continuedRun?.status).toBe("completed");
+    expect(resolveBody.replyText).toBe("Deployment confirmed and finished.");
+    const continuedRunId = resolveBody.continuedRun!.id;
+
+    // Query via GET /api/traces/:traceId AND GET /api/runs/:id/trace for both initial and continued runs
+    const byTraceRes = await inst.app.request(`/api/traces/${traceId}`, { headers: auth });
+    const byInitialRunRes = await inst.app.request(`/api/runs/${initialRunId}/trace`, {
+      headers: auth,
+    });
+    const byContRunRes = await inst.app.request(`/api/runs/${continuedRunId}/trace`, {
+      headers: auth,
+    });
+    expect(byTraceRes.status).toBe(200);
+    expect(byInitialRunRes.status).toBe(200);
+    expect(byContRunRes.status).toBe(200);
+
+    const traceById = (await byTraceRes.json()) as ExecutionTraceSummary;
+    const traceByInitialRun = (await byInitialRunRes.json()) as ExecutionTraceSummary;
+    const traceByContRun = (await byContRunRes.json()) as ExecutionTraceSummary;
+
+    expect(traceByInitialRun).toEqual(traceById);
+    expect(traceByContRun).toEqual(traceById);
+    expect(traceById.traceId).toBe(traceId);
+    expect(traceById.terminalStatus).toBe("completed");
+    expect(traceById.totalDurationMs).toBeGreaterThan(0);
+
+    // Strictly monotonic seq [1..N]
+    expect(traceById.events.map((e) => e.seq)).toEqual(traceById.events.map((_e, idx) => idx + 1));
+
+    // Causal event sequence across initial run, tool calls, decision lifecycle, and continuation run
+    const eventTypes = traceById.events.map((e) => e.eventType);
+    expect(eventTypes).toEqual([
+      "run.started",
+      "tool.started",
+      "tool.completed",
+      "tool.started",
+      "tool.completed",
+      "decision.created",
+      "run.waiting_decision",
+      "decision.resolved",
+      "run.started",
+      "run.completed",
+    ]);
+
+    // Non-negative durationMs on all timed events, and positive on runs/decisions where clock advanced
+    for (const evt of traceById.events) {
+      if (evt.durationMs !== null) {
+        expect(evt.durationMs).toBeGreaterThanOrEqual(0);
+      }
+    }
+    const completedRunEvent = traceById.events.find((e) => e.eventType === "run.completed");
+    expect(completedRunEvent?.runId).toBe(continuedRunId);
+    expect(completedRunEvent?.durationMs).toBeGreaterThan(0);
+
+    const decisionResolvedEvent = traceById.events.find((e) => e.eventType === "decision.resolved");
+    expect(decisionResolvedEvent?.decisionId).toBe(decisionId);
+    expect(decisionResolvedEvent?.durationMs).toBeGreaterThan(0);
+
+    // Sensitive keys in tool arguments must be redacted and raw secrets must never appear
+    const serialized = JSON.stringify(traceById);
+    expect(serialized).not.toContain("sk-live-secret-999");
+    expect(serialized).not.toContain("top-secret-token");
+    const firstToolStarted = traceById.events.find((e) => e.eventType === "tool.started");
+    expect(firstToolStarted?.summary.toolName).toBe("read_project_file");
+    expect((firstToolStarted?.summary.args as Record<string, unknown>)?.apiKey).toBe("[REDACTED]");
+    expect((firstToolStarted?.summary.args as Record<string, unknown>)?.authorization).toBe(
+      "[REDACTED]",
+    );
+  });
+
+  it("propagates parent traceId and records delegation.created / delegation.completed for delegate_task", async () => {
+    const ws = makeTempDir("fp-trace-deleg-");
+    writeFileSync(path.join(ws, "note.txt"), "hello\n", "utf8");
+    const clock = createDeterministicVirtualClock(10_000, 1_770_000_000_000);
+
+    let callCount = 0;
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        clock,
+        llmFetch: async (_url, init) => {
+          callCount += 1;
+          clock.advanceByMs(15);
+          const body = String(init.body ?? "");
+          if (callCount === 1) {
+            return sseToolCallResponse("tc_deleg_1", "delegate_task", {
+              title: "Subtask",
+              prompt: "CHILD_SUBTASK_PROMPT",
+              readOnly: true,
+            });
+          }
+          if (body.includes("CHILD_SUBTASK_PROMPT")) {
+            return sseTextResponse("child subtask done");
+          }
+          return sseTextResponse("parent finished with child result");
+        },
+      }),
+    );
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Deleg Trace Topic", workspacePath: ws }),
+    });
+    const { thread } = (await topicRes.json()) as { thread: { id: string } };
+
+    const msgRes = await inst.app.request(`/api/threads/${thread.id}/messages`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ text: "Delegate a quick check" }),
+    });
+    expect(msgRes.status).toBe(200);
+    const { traceId, run } = (await msgRes.json()) as { traceId: string; run: { id: string } };
+    expect(traceId).toMatch(/^tr_[0-9a-f]{16}$/);
+
+    const traceRes = await inst.app.request(`/api/runs/${run.id}/trace`, { headers: auth });
+    expect(traceRes.status).toBe(200);
+    const trace = (await traceRes.json()) as ExecutionTraceSummary;
+    expect(trace.traceId).toBe(traceId);
+    expect(trace.terminalStatus).toBe("completed");
+    const types = trace.events.map((e) => e.eventType);
+    expect(types).toContain("delegation.created");
+    expect(types).toContain("delegation.completed");
+    // Both parent run and child delegated run share the exact same traceId
+    const startedRuns = trace.events.filter((e) => e.eventType === "run.started");
+    expect(startedRuns).toHaveLength(2);
+    expect(startedRuns.every((e) => e.traceId === traceId)).toBe(true);
+    expect(startedRuns[1]?.runId).not.toBe(startedRuns[0]?.runId);
   });
 });

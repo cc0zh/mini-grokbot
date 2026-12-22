@@ -92,7 +92,7 @@ export function createTrackedContinueTurn(
     "registerThreadAbort" | "unregisterThreadAbort" | "trackInFlight"
   >,
 ): (params: DecisionContinueTurnParams) => Promise<DecisionContinueTurnResult | null> {
-  return async ({ run, workspacePath, inputText, signal }) => {
+  return async ({ run, workspacePath, inputText, signal, traceId, parentSpanId }) => {
     const abortController = new AbortController();
     const onExternalAbort = () => abortController.abort(signal?.reason);
     if (signal) {
@@ -109,6 +109,8 @@ export function createTrackedContinueTurn(
           policy: run.policy,
           signal: abortController.signal,
           takeCheckpoint: true,
+          ...(traceId ? { traceId } : {}),
+          ...(parentSpanId ? { parentSpanId } : {}),
         }),
       );
       return { run: contRes.run, replyText: contRes.replyText };

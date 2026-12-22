@@ -15,6 +15,7 @@ import type {
   DecisionResolver,
   ToolCallResult,
 } from "./tools.js";
+import { createSpanId, createTraceId, type ExecutionTraceRecorder } from "./trace.js";
 
 export interface DecisionContinuationClaimContext {
   readonly decision: DecisionRecord;
@@ -69,6 +70,8 @@ export interface DecisionContinueTurnParams {
   readonly inputText: string;
   readonly answeredBy?: string;
   readonly signal?: AbortSignal;
+  readonly traceId?: string;
+  readonly parentSpanId?: string;
 }
 
 export interface DecisionContinueTurnResult {
@@ -79,6 +82,7 @@ export interface DecisionContinueTurnResult {
 export interface DecisionServiceDeps {
   readonly db: KernelDb;
   readonly clock?: Clock;
+  readonly trace?: ExecutionTraceRecorder;
   readonly defaultWorkspacePath?: string;
   readonly emit?: (event: SseEvent) => void;
   readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
@@ -157,7 +161,25 @@ function decisionRecordToCard(record: DecisionRecord): DecisionCard {
  */
 export function createDecisionService(deps: DecisionServiceDeps): DecisionService {
   const clock = deps.clock ?? systemClock;
+  const trace = deps.trace ?? deps.db.trace;
   const mutex = createKeyedAsyncMutex();
+
+  const resolveTraceId = (decision: DecisionRecord, runId: string | null): string => {
+    const metaTraceId = decision.meta?.traceId;
+    if (typeof metaTraceId === "string" && metaTraceId.trim()) {
+      return metaTraceId.trim();
+    }
+    if (runId) {
+      const fromRun = trace.findTraceIdByRunId(runId);
+      if (fromRun) return fromRun;
+    }
+    return createTraceId();
+  };
+
+  const resolveParentSpanId = (decision: DecisionRecord): string | null => {
+    const raw = decision.meta?.parentSpanId;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  };
 
   const resolveThreadWorkspacePath = (thread: Thread): string => {
     const topic = thread.topicId ? deps.db.getTopic(thread.topicId) : null;
@@ -195,6 +217,18 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       });
       if (expired) {
         deps.emit?.({ type: "decision.upsert", decision: expired });
+        trace.record({
+          traceId: resolveTraceId(expired, expired.runId),
+          parentSpanId: resolveParentSpanId(expired),
+          threadId: expired.threadId,
+          runId: expired.runId,
+          decisionId: expired.id,
+          eventType: "decision.expired",
+          status: "expired",
+          durationMs: Math.max(0, now - expired.createdAt),
+          summary: { ownerKind: expired.owner.kind },
+          createdAt: now,
+        });
         deps.onDecisionEvent?.({
           type: "decision.expired",
           decision: expired,
@@ -332,8 +366,29 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     if (committed.run) {
       deps.emit?.({ type: "run.upsert", run: committed.run });
     }
+    const decisionTraceId = resolveTraceId(committed.decision, committed.decision.runId);
+    const decisionParentSpanId = resolveParentSpanId(committed.decision);
+    const decisionSpanId = createSpanId();
+    const isCanceled = committed.decision.status === "canceled";
+    trace.record({
+      traceId: decisionTraceId,
+      spanId: decisionSpanId,
+      parentSpanId: decisionParentSpanId,
+      threadId: committed.decision.threadId,
+      runId: committed.decision.runId,
+      decisionId: committed.decision.id,
+      eventType: isCanceled ? "decision.canceled" : "decision.resolved",
+      status: committed.decision.status,
+      durationMs: Math.max(0, now - committed.decision.createdAt),
+      summary: {
+        ownerKind: committed.decision.owner.kind,
+        ...(optionId ? { optionId } : {}),
+        ...(answeredBy ? { answeredBy } : {}),
+      },
+      createdAt: now,
+    });
     deps.onDecisionEvent?.({
-      type: committed.decision.status === "canceled" ? "decision.canceled" : "decision.resolved",
+      type: isCanceled ? "decision.canceled" : "decision.resolved",
       decision: committed.decision,
       runId: committed.decision.runId,
     });
@@ -363,6 +418,8 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
           inputText: outcome.inputText,
           ...(answeredBy !== undefined ? { answeredBy } : {}),
           ...(signal ? { signal } : {}),
+          traceId: decisionTraceId,
+          parentSpanId: decisionSpanId,
         });
         if (contRes) {
           continuedRun = contRes.run;

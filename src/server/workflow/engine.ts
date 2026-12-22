@@ -11,6 +11,7 @@ import type { DecisionContinuationHandler, DecisionResolver } from "../core/modu
 import { intersectRunPolicy } from "../core/policy.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { formatDecisionAnswerText } from "../core/tools.js";
+import { createSpanId, createTraceId } from "../core/trace.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
 import { createWorkflowStore, type WorkflowStore } from "./store.js";
@@ -165,6 +166,7 @@ export class WorkflowEngine {
       id: `wf_${randomUUID().slice(0, 8)}`,
       topicId: topic.id,
       threadId: params.threadId ?? null,
+      traceId: createTraceId(),
       templateName: params.template.name,
       template: params.template,
       status: "pending",
@@ -545,6 +547,7 @@ export class WorkflowEngine {
             typeof apply.feedbackContext === "string" ? apply.feedbackContext : null;
 
           let preparedRun: WorkflowRun | null = null;
+          let stepStartedAt: number | null = null;
           let nextAdvance: {
             readonly startIndex: number;
             readonly feedbackContext: string | null;
@@ -570,6 +573,7 @@ export class WorkflowEngine {
               const step = stepIdx >= 0 ? run.template.steps[stepIdx] : undefined;
               const stepState = stepIdx >= 0 ? run.steps[stepIdx] : undefined;
               if (!step || !stepState) return;
+              stepStartedAt = stepState.startedAt ?? null;
 
               if (action === "retry") {
                 const targetIdx =
@@ -620,6 +624,35 @@ export class WorkflowEngine {
               nextAdvance = { startIndex: nextIndex, feedbackContext };
             },
             afterCommit: async () => {
+              if (preparedRun) {
+                const traceId = this.resolveRunTraceId(preparedRun);
+                const parentSpanId =
+                  typeof meta.parentSpanId === "string" ? meta.parentSpanId : null;
+                const durationMs =
+                  stepStartedAt !== null ? Math.max(0, ctx.now - stepStartedAt) : 0;
+                this.db.trace.record({
+                  traceId,
+                  parentSpanId,
+                  threadId: preparedRun.threadId,
+                  decisionId: ctx.decision.id,
+                  jobId: preparedRun.id,
+                  eventType: action === "approve" ? "step.completed" : "step.failed",
+                  status:
+                    action === "approve"
+                      ? "completed"
+                      : action === "cancel"
+                        ? "canceled"
+                        : "failed",
+                  durationMs,
+                  ...(action === "cancel"
+                    ? { errorCode: "rejected" }
+                    : action === "retry"
+                      ? { errorCode: "retry_requested" }
+                      : {}),
+                  summary: { stepId, kind: "decision", action },
+                  createdAt: ctx.now,
+                });
+              }
               if (nextAdvance) {
                 const resumed = await this.advanceRun(workflowRunId, nextAdvance);
                 return {
@@ -659,6 +692,7 @@ export class WorkflowEngine {
         const workflowRunId = waitingRun.id;
         const stepId = waitingStep.id;
         let preparedRun: WorkflowRun | null = null;
+        let stepStartedAt: number | null = waitingStepState.startedAt ?? null;
         let nextAdvance: {
           readonly startIndex: number;
           readonly feedbackContext: string | null;
@@ -674,6 +708,7 @@ export class WorkflowEngine {
             const loadedStepState = stepIdx >= 0 ? loaded.steps[stepIdx] : undefined;
             if (!step || !loadedStepState || step.kind !== "agent") return;
             if (loadedStepState.status !== "waiting_decision") return;
+            stepStartedAt = loadedStepState.startedAt ?? stepStartedAt;
 
             const run: WorkflowRun = {
               ...loaded,
@@ -722,6 +757,24 @@ export class WorkflowEngine {
             nextAdvance = { startIndex: nextIndex, feedbackContext: null };
           },
           afterCommit: async () => {
+            if (preparedRun && outcome.kind !== "continue_turn") {
+              const traceId = this.resolveRunTraceId(preparedRun);
+              const durationMs = stepStartedAt !== null ? Math.max(0, ctx.now - stepStartedAt) : 0;
+              const isCanceled = outcome.decisionStatus === "canceled";
+              this.db.trace.record({
+                traceId,
+                threadId: preparedRun.threadId,
+                runId: ctx.decision.runId,
+                decisionId: ctx.decision.id,
+                jobId: preparedRun.id,
+                eventType: isCanceled ? "step.failed" : "step.completed",
+                status: isCanceled ? "canceled" : "completed",
+                durationMs,
+                ...(isCanceled ? { errorCode: "canceled" } : {}),
+                summary: { stepId, kind: "agent" },
+                createdAt: ctx.now,
+              });
+            }
             if (nextAdvance) {
               const resumed = await this.advanceRun(workflowRunId, nextAdvance);
               return {
@@ -742,6 +795,13 @@ export class WorkflowEngine {
         };
       },
     };
+  }
+
+  private resolveRunTraceId(run: WorkflowRun): string {
+    if (run.traceId) return run.traceId;
+    const generated = createTraceId();
+    run.traceId = generated;
+    return generated;
   }
 
   private ensureWorkflowThread(run: WorkflowRun, step: WorkflowStep): Thread {
@@ -800,6 +860,7 @@ export class WorkflowEngine {
           ...loaded,
           steps: loaded.steps.map((s) => ({ ...s })),
         };
+        const traceId = this.resolveRunTraceId(run);
         const topic = this.db.getTopic(run.topicId);
         if (!topic) {
           const now = this.clock.nowMs();
@@ -843,6 +904,7 @@ export class WorkflowEngine {
             if (!step || !stepState) break;
 
             const startNow = this.clock.nowMs();
+            const stepSpanId = createSpanId();
             stepState.status = "running";
             stepState.attempts += 1;
             stepState.startedAt = startNow;
@@ -852,6 +914,20 @@ export class WorkflowEngine {
             run.currentStepId = step.id;
             run.updatedAt = startNow;
             this.store.upsertRun(run);
+            this.db.trace.record({
+              traceId,
+              spanId: stepSpanId,
+              threadId: run.threadId,
+              jobId: run.id,
+              eventType: "step.started",
+              status: "running",
+              summary: {
+                stepId: step.id,
+                kind: step.kind,
+                attempt: stepState.attempts,
+              },
+              createdAt: startNow,
+            });
 
             if (step.kind === "agent") {
               const thread = this.ensureWorkflowThread(run, step);
@@ -868,10 +944,24 @@ export class WorkflowEngine {
                   policy: effectivePolicy,
                   signal: abortController.signal,
                   takeCheckpoint: true,
+                  traceId,
+                  parentSpanId: stepSpanId,
                 });
               } catch (err) {
                 const failNow = this.clock.nowMs();
                 const errMsg = err instanceof Error ? err.message : String(err);
+                this.db.trace.record({
+                  traceId,
+                  spanId: stepSpanId,
+                  threadId: thread.id,
+                  jobId: run.id,
+                  eventType: "step.failed",
+                  status: "failed",
+                  durationMs: Math.max(0, failNow - startNow),
+                  errorCode: "error",
+                  summary: { stepId: step.id, kind: step.kind },
+                  createdAt: failNow,
+                });
                 stepState.status = "failed";
                 stepState.lastError = errMsg;
                 stepState.finishedAt = failNow;
@@ -889,6 +979,19 @@ export class WorkflowEngine {
                 (turnRes.outcome.replyText ?? turnRes.replyText ?? "").slice(0, 2_000) || null;
 
               if (abortController.signal.aborted) {
+                this.db.trace.record({
+                  traceId,
+                  spanId: stepSpanId,
+                  threadId: thread.id,
+                  runId: turnRes.run.id,
+                  jobId: run.id,
+                  eventType: "step.failed",
+                  status: "canceled",
+                  durationMs: Math.max(0, endNow - startNow),
+                  errorCode: "canceled",
+                  summary: { stepId: step.id, kind: step.kind },
+                  createdAt: endNow,
+                });
                 stepState.status = "canceled";
                 stepState.decisionId = null;
                 stepState.finishedAt = endNow;
@@ -902,6 +1005,18 @@ export class WorkflowEngine {
               const outcome = turnRes.outcome;
               switch (outcome.kind) {
                 case "completed": {
+                  this.db.trace.record({
+                    traceId,
+                    spanId: stepSpanId,
+                    threadId: thread.id,
+                    runId: turnRes.run.id,
+                    jobId: run.id,
+                    eventType: "step.completed",
+                    status: "completed",
+                    durationMs: Math.max(0, endNow - startNow),
+                    summary: { stepId: step.id, kind: step.kind },
+                    createdAt: endNow,
+                  });
                   stepState.status = "passed";
                   stepState.decisionId = null;
                   stepState.finishedAt = endNow;
@@ -913,6 +1028,19 @@ export class WorkflowEngine {
                   continue;
                 }
                 case "waiting_decision": {
+                  this.db.trace.record({
+                    traceId,
+                    spanId: stepSpanId,
+                    threadId: thread.id,
+                    runId: turnRes.run.id,
+                    decisionId: outcome.decisionId,
+                    jobId: run.id,
+                    eventType: "step.waiting_decision",
+                    status: "waiting_decision",
+                    durationMs: Math.max(0, endNow - startNow),
+                    summary: { stepId: step.id, kind: step.kind },
+                    createdAt: endNow,
+                  });
                   stepState.status = "waiting_decision";
                   stepState.decisionId = outcome.decisionId;
                   run.status = "waiting_decision";
@@ -922,6 +1050,19 @@ export class WorkflowEngine {
                   return this.store.upsertRun(run);
                 }
                 case "canceled": {
+                  this.db.trace.record({
+                    traceId,
+                    spanId: stepSpanId,
+                    threadId: thread.id,
+                    runId: turnRes.run.id,
+                    jobId: run.id,
+                    eventType: "step.failed",
+                    status: "canceled",
+                    durationMs: Math.max(0, endNow - startNow),
+                    errorCode: "canceled",
+                    summary: { stepId: step.id, kind: step.kind },
+                    createdAt: endNow,
+                  });
                   stepState.status = "canceled";
                   stepState.decisionId = null;
                   stepState.finishedAt = endNow;
@@ -938,6 +1079,19 @@ export class WorkflowEngine {
                     turnRes.livenessReason ||
                     `Agent step "${step.id}" failed (${outcome.failureCode})`;
                   const routed = this.tryRouteOnFail(run, step, stepState, errMsg, endNow);
+                  this.db.trace.record({
+                    traceId,
+                    spanId: stepSpanId,
+                    threadId: thread.id,
+                    runId: turnRes.run.id,
+                    jobId: run.id,
+                    eventType: "step.failed",
+                    status: "failed",
+                    durationMs: Math.max(0, endNow - startNow),
+                    errorCode: outcome.failureCode,
+                    summary: { stepId: step.id, kind: step.kind, retrying: Boolean(routed) },
+                    createdAt: endNow,
+                  });
                   if (routed) {
                     stepIndex = routed.targetIdx;
                     feedbackContext = routed.feedback;
@@ -990,6 +1144,18 @@ export class WorkflowEngine {
               stepState.outputSummary = verifyRes.summary;
 
               if (abortController.signal.aborted) {
+                this.db.trace.record({
+                  traceId,
+                  spanId: stepSpanId,
+                  threadId: run.threadId,
+                  jobId: run.id,
+                  eventType: "step.failed",
+                  status: "canceled",
+                  durationMs: Math.max(0, endNow - startNow),
+                  errorCode: "canceled",
+                  summary: { stepId: step.id, kind: step.kind },
+                  createdAt: endNow,
+                });
                 stepState.status = "canceled";
                 stepState.finishedAt = endNow;
                 run.status = "canceled";
@@ -999,6 +1165,17 @@ export class WorkflowEngine {
               }
 
               if (verifyRes.ok) {
+                this.db.trace.record({
+                  traceId,
+                  spanId: stepSpanId,
+                  threadId: run.threadId,
+                  jobId: run.id,
+                  eventType: "step.completed",
+                  status: "completed",
+                  durationMs: Math.max(0, endNow - startNow),
+                  summary: { stepId: step.id, kind: step.kind, exitCode: verifyRes.exitCode },
+                  createdAt: endNow,
+                });
                 stepState.status = "passed";
                 stepState.finishedAt = endNow;
                 feedbackContext = null;
@@ -1009,6 +1186,23 @@ export class WorkflowEngine {
               }
 
               const routed = this.tryRouteOnFail(run, step, stepState, verifyRes.summary, endNow);
+              this.db.trace.record({
+                traceId,
+                spanId: stepSpanId,
+                threadId: run.threadId,
+                jobId: run.id,
+                eventType: "step.failed",
+                status: "failed",
+                durationMs: Math.max(0, endNow - startNow),
+                errorCode: verifyRes.timedOut ? "timeout" : "verify_failed",
+                summary: {
+                  stepId: step.id,
+                  kind: step.kind,
+                  exitCode: verifyRes.exitCode,
+                  retrying: Boolean(routed),
+                },
+                createdAt: endNow,
+              });
               if (routed) {
                 stepIndex = routed.targetIdx;
                 feedbackContext = routed.feedback;
@@ -1053,11 +1247,36 @@ export class WorkflowEngine {
                   kind: "workflow_gate",
                   workflowRunId: run.id,
                   stepId: step.id,
+                  traceId,
+                  parentSpanId: stepSpanId,
                 },
                 createdAt: gateNow,
                 updatedAt: gateNow,
               });
               this.onEvent?.({ type: "decision.upsert", decision: decisionRecord });
+              this.db.trace.record({
+                traceId,
+                parentSpanId: stepSpanId,
+                threadId: run.threadId,
+                decisionId,
+                jobId: run.id,
+                eventType: "decision.created",
+                status: "pending",
+                summary: { ownerKind: "workflow", stepId: step.id, title: step.title },
+                createdAt: gateNow,
+              });
+              this.db.trace.record({
+                traceId,
+                spanId: stepSpanId,
+                threadId: run.threadId,
+                decisionId,
+                jobId: run.id,
+                eventType: "step.waiting_decision",
+                status: "waiting_decision",
+                durationMs: Math.max(0, gateNow - startNow),
+                summary: { stepId: step.id, kind: step.kind },
+                createdAt: gateNow,
+              });
 
               stepState.status = "waiting_decision";
               stepState.decisionId = decisionId;

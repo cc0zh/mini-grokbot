@@ -32,6 +32,8 @@ export interface KernelToolContext {
   readonly workspacePath: string;
   readonly policy: RunPolicy;
   readonly signal: AbortSignal;
+  readonly traceId?: string;
+  readonly spanId?: string;
   readonly bypassApproval?: boolean;
   readonly onFileChanged?: (relPath: string) => void;
   readonly onDecisionRequested?: (card: DecisionCard) => void;
