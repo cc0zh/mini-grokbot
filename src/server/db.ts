@@ -397,6 +397,7 @@ export interface KernelDb {
   readonly dbPath: string;
   readonly clock: Clock;
   close(): void;
+  transaction<T>(fn: () => T): T;
   registerModuleTable(tableName: string): void;
   applyModuleSchema(sql: string, tableNames?: readonly string[]): void;
 
@@ -453,6 +454,14 @@ export interface KernelDb {
     decision: Omit<DecisionRecord, "createdAt" | "updatedAt"> &
       Partial<Pick<DecisionRecord, "createdAt" | "updatedAt">>,
   ): DecisionRecord;
+  transitionDecisionStatus(params: {
+    readonly id: string;
+    readonly expectedStatuses: readonly DecisionRecordStatus[];
+    readonly status: DecisionRecordStatus;
+    readonly resolution?: DecisionResolution;
+    readonly meta?: Record<string, unknown>;
+    readonly updatedAt?: number;
+  }): DecisionRecord | null;
   getDecision(id: string): DecisionRecord | null;
   listDecisions(filter?: {
     status?: DecisionRecordStatus;
@@ -701,6 +710,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
 
   const closedController = new AbortController();
   let closed = false;
+  let txDepth = 0;
 
   const db: KernelDb = {
     raw,
@@ -711,6 +721,38 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       closed = true;
       closedController.abort();
       raw.close();
+    },
+    transaction<T>(fn: () => T): T {
+      const depth = txDepth;
+      if (depth === 0) {
+        raw.exec("BEGIN IMMEDIATE");
+      } else {
+        raw.exec(`SAVEPOINT sp_${depth}`);
+      }
+      txDepth = depth + 1;
+      try {
+        const result = fn();
+        if (depth === 0) {
+          raw.exec("COMMIT");
+        } else {
+          raw.exec(`RELEASE SAVEPOINT sp_${depth}`);
+        }
+        return result;
+      } catch (err) {
+        try {
+          if (depth === 0) {
+            raw.exec("ROLLBACK");
+          } else {
+            raw.exec(`ROLLBACK TO SAVEPOINT sp_${depth}`);
+            raw.exec(`RELEASE SAVEPOINT sp_${depth}`);
+          }
+        } catch {
+          // Ignore rollback failure if SQLite already aborted the transaction
+        }
+        throw err;
+      } finally {
+        txDepth = depth;
+      }
     },
     registerModuleTable(tableName) {
       registerModuleTable(tableName);
@@ -1039,6 +1081,37 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
           .run(normalized.id, normalized.runId, normalized.id);
       }
       return normalized;
+    },
+    transitionDecisionStatus(params) {
+      if (params.expectedStatuses.length === 0) {
+        return null;
+      }
+      const updatedAt = params.updatedAt ?? clock.nowMs();
+      const resolutionJson =
+        params.resolution !== undefined ? JSON.stringify(params.resolution) : null;
+      const metaJson = params.meta !== undefined ? JSON.stringify(params.meta) : null;
+      const placeholders = params.expectedStatuses.map(() => "?").join(", ");
+      const info = raw
+        .prepare(
+          `UPDATE decisions
+           SET status = ?,
+               resolution_json = COALESCE(?, resolution_json),
+               meta_json = COALESCE(?, meta_json),
+               updated_at = ?
+           WHERE id = ? AND status IN (${placeholders})`,
+        )
+        .run(
+          params.status,
+          resolutionJson,
+          metaJson,
+          updatedAt,
+          params.id,
+          ...params.expectedStatuses,
+        );
+      if (Number(info.changes ?? 0) === 0) {
+        return null;
+      }
+      return db.getDecision(params.id);
     },
     getDecision(id) {
       const row = getDecisionStmt.get(id) as Record<string, unknown> | undefined;

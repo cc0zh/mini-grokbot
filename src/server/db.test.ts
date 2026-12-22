@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { IncompatibleDatabaseError, KERNEL_SCHEMA_VERSION, openKernelDb } from "./db.js";
+import { onTestFinished } from "./infra/test-scope-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -329,5 +330,250 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
     rogue.raw.exec("CREATE TABLE rogue_unknown_tbl (id TEXT PRIMARY KEY) STRICT;");
     rogue.close();
     expect(() => openKernelDb(roguePath)).toThrow(IncompatibleDatabaseError);
+  });
+
+  it("supports transaction() commit, rollback on error, and nested savepoint partial rollback", () => {
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+
+    const now = 1_700_000_000_000;
+
+    // 1. Top-level commit returns callback result and persists all writes
+    const committedTitle = db.transaction(() => {
+      db.upsertTopic({
+        id: "tx-topic-1",
+        title: "Committed Topic",
+        workspacePath: "/tmp/ws-tx-1",
+        createdAt: now,
+        updatedAt: now,
+      });
+      db.upsertThread({
+        id: "tx-th-1",
+        topicId: "tx-topic-1",
+        title: "Committed Thread",
+        createdAt: now,
+        updatedAt: now,
+      });
+      return "ok-committed";
+    });
+    expect(committedTitle).toBe("ok-committed");
+    expect(db.getTopic("tx-topic-1")?.title).toBe("Committed Topic");
+    expect(db.getThread("tx-th-1")?.title).toBe("Committed Thread");
+
+    // 2. Top-level error rolls back all writes and resets transaction depth cleanly
+    expect(() =>
+      db.transaction(() => {
+        db.upsertTopic({
+          id: "tx-topic-rollback",
+          title: "Should Roll Back",
+          workspacePath: "/tmp/ws-tx-rb",
+          createdAt: now,
+          updatedAt: now,
+        });
+        throw new Error("boom_top_level");
+      }),
+    ).toThrow("boom_top_level");
+    expect(db.getTopic("tx-topic-rollback")).toBeNull();
+
+    // Subsequent top-level transaction succeeds (depth cleanly reset to 0)
+    db.transaction(() => {
+      db.upsertTopic({
+        id: "tx-topic-after-err",
+        title: "After Error",
+        workspacePath: "/tmp/ws-tx-after",
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+    expect(db.getTopic("tx-topic-after-err")?.title).toBe("After Error");
+
+    // 3. Nested savepoint partial rollback + outer commit (and repeated savepoint reuse)
+    db.transaction(() => {
+      db.upsertThread({
+        id: "tx-outer-keep-1",
+        topicId: "tx-topic-1",
+        title: "Outer Keep 1",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      expect(() =>
+        db.transaction(() => {
+          db.upsertThread({
+            id: "tx-inner-rollback",
+            topicId: "tx-topic-1",
+            title: "Inner Rolled Back",
+            createdAt: now,
+            updatedAt: now,
+          });
+          throw new Error("boom_savepoint");
+        }),
+      ).toThrow("boom_savepoint");
+
+      // Second nested savepoint at the same depth commits cleanly
+      db.transaction(() => {
+        db.upsertThread({
+          id: "tx-inner-commit",
+          topicId: "tx-topic-1",
+          title: "Inner Committed",
+          createdAt: now,
+          updatedAt: now,
+        });
+      });
+
+      db.upsertThread({
+        id: "tx-outer-keep-2",
+        topicId: "tx-topic-1",
+        title: "Outer Keep 2",
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    expect(db.getThread("tx-outer-keep-1")?.title).toBe("Outer Keep 1");
+    expect(db.getThread("tx-inner-rollback")).toBeNull();
+    expect(db.getThread("tx-inner-commit")?.title).toBe("Inner Committed");
+    expect(db.getThread("tx-outer-keep-2")?.title).toBe("Outer Keep 2");
+
+    // 4. Uncaught nested error rolls back both inner and outer writes
+    expect(() =>
+      db.transaction(() => {
+        db.upsertThread({
+          id: "tx-outer-aborted",
+          topicId: "tx-topic-1",
+          title: "Outer Aborted",
+          createdAt: now,
+          updatedAt: now,
+        });
+        db.transaction(() => {
+          db.upsertThread({
+            id: "tx-inner-aborted",
+            topicId: "tx-topic-1",
+            title: "Inner Aborted",
+            createdAt: now,
+            updatedAt: now,
+          });
+          throw new Error("boom_uncaught_nested");
+        });
+      }),
+    ).toThrow("boom_uncaught_nested");
+
+    expect(db.getThread("tx-outer-aborted")).toBeNull();
+    expect(db.getThread("tx-inner-aborted")).toBeNull();
+  });
+
+  it("performs atomic CAS via transitionDecisionStatus and rejects duplicate or mismatched transitions", () => {
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+
+    const now = 1_700_000_000_000;
+    db.upsertDecision({
+      id: "dec-cas-1",
+      runId: null,
+      threadId: null,
+      topicId: null,
+      owner: { kind: "test", id: "o-1" },
+      title: "CAS Gate",
+      blocks: [{ kind: "markdown", text: "Confirm?" }],
+      options: [{ id: "yes", label: "Yes" }],
+      status: "pending",
+      expiresAt: null,
+      meta: { kind: "gate", seq: 1 },
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // Empty expectedStatuses always returns null
+    expect(
+      db.transitionDecisionStatus({
+        id: "dec-cas-1",
+        expectedStatuses: [],
+        status: "resolved",
+        updatedAt: now + 1,
+      }),
+    ).toBeNull();
+
+    // Non-existent id returns null
+    expect(
+      db.transitionDecisionStatus({
+        id: "dec-does-not-exist",
+        expectedStatuses: ["pending"],
+        status: "resolved",
+        updatedAt: now + 1,
+      }),
+    ).toBeNull();
+
+    // Mismatched expected status returns null and leaves row intact
+    expect(
+      db.transitionDecisionStatus({
+        id: "dec-cas-1",
+        expectedStatuses: ["resolved", "canceled"],
+        status: "expired",
+        updatedAt: now + 2,
+      }),
+    ).toBeNull();
+    expect(db.getDecision("dec-cas-1")?.status).toBe("pending");
+
+    // First matching CAS succeeds and updates status, resolution, meta, and updatedAt
+    const first = db.transitionDecisionStatus({
+      id: "dec-cas-1",
+      expectedStatuses: ["pending"],
+      status: "resolved",
+      resolution: { optionId: "yes", answeredBy: "operator", resolvedAt: now + 10 },
+      meta: { kind: "gate", seq: 1, answeredBy: "operator" },
+      updatedAt: now + 10,
+    });
+    expect(first).toMatchObject({
+      id: "dec-cas-1",
+      status: "resolved",
+      resolution: { optionId: "yes", answeredBy: "operator", resolvedAt: now + 10 },
+      meta: { kind: "gate", seq: 1, answeredBy: "operator" },
+      updatedAt: now + 10,
+    });
+
+    // Second attempt with expectedStatuses: ["pending"] returns null (strictly once)
+    const second = db.transitionDecisionStatus({
+      id: "dec-cas-1",
+      expectedStatuses: ["pending"],
+      status: "canceled",
+      resolution: { optionId: "no", resolvedAt: now + 20 },
+      updatedAt: now + 20,
+    });
+    expect(second).toBeNull();
+    expect(db.getDecision("dec-cas-1")).toMatchObject({
+      status: "resolved",
+      resolution: { optionId: "yes", answeredBy: "operator", resolvedAt: now + 10 },
+      updatedAt: now + 10,
+    });
+
+    // Omitting resolution/meta preserves existing JSON via COALESCE
+    db.upsertDecision({
+      id: "dec-cas-2",
+      runId: null,
+      threadId: null,
+      topicId: null,
+      owner: { kind: "test", id: "o-2" },
+      title: "Expiring Gate",
+      blocks: [],
+      options: [],
+      status: "pending",
+      expiresAt: now + 5,
+      meta: { keepMe: true },
+      createdAt: now,
+      updatedAt: now,
+    });
+    const expired = db.transitionDecisionStatus({
+      id: "dec-cas-2",
+      expectedStatuses: ["pending"],
+      status: "expired",
+      updatedAt: now + 10,
+    });
+    expect(expired).toMatchObject({
+      id: "dec-cas-2",
+      status: "expired",
+      meta: { keepMe: true },
+      updatedAt: now + 10,
+    });
+    expect(expired?.resolution).toBeUndefined();
   });
 });
