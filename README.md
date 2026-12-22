@@ -29,4 +29,4 @@ pnpm run verify:ci       # unified CI gate: check, test, test:formal, build, and
 pnpm run verify:e2e      # headless Chromium end-to-end test
 ```
 
-See `AGENTS.md` and `docs/ARCHITECTURE_MAP.md` for architecture details.
+See `AGENTS.md` for engineering and testing guardrails.
