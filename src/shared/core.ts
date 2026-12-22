@@ -1,0 +1,121 @@
+/**
+ * Core execution kernel domain types (Topic, Thread, Run, RunPolicy, Message).
+ * Zero Node/runtime imports.
+ */
+
+import type { DecisionCard } from "./decisions.js";
+
+export interface RunPolicy {
+  readOnly?: boolean;
+  network?: boolean;
+  allowDelegation?: boolean;
+  timeoutMs?: number;
+  allowedTools?: string[];
+  deniedTools?: string[];
+  writableGlobs?: string[];
+  maxTurns?: number;
+  orchestrator?: boolean;
+  requireApprovalFor?: string[];
+}
+
+export interface Topic {
+  id: string;
+  title: string;
+  workspacePath: string;
+  defaultPolicy?: RunPolicy;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type TodoStatus = "pending" | "in_progress" | "done";
+
+export interface TodoItem {
+  id: string;
+  text: string;
+  status: TodoStatus;
+}
+
+export interface Thread {
+  id: string;
+  topicId: string | null;
+  parentThreadId: string | null;
+  title: string;
+  defaultPolicy: RunPolicy;
+  worktreePath: string | null;
+  baseRef: string | null;
+  headRef: string | null;
+  compactedSummary: string | null;
+  compactedBeforeId: number | null;
+  todos: TodoItem[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type RunStatus = "running" | "waiting_decision" | "completed" | "failed" | "canceled";
+
+export interface RunUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export interface Run {
+  id: string;
+  threadId: string;
+  status: RunStatus;
+  policy: RunPolicy;
+  decisionId?: string | null;
+  decision: DecisionCard | null;
+  usage: RunUsage | null;
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export type MessageRole = "user" | "assistant" | "tool" | "system";
+
+export interface MessageAttachmentRef {
+  sha256: string;
+  mimeType: string;
+  name: string;
+  width: number;
+  height: number;
+  bytes: number;
+  relPath: string;
+}
+
+export interface ToolCallContent {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type MessagePart =
+  | { type: "text"; text: string }
+  | { type: "thinking"; text: string }
+  | { type: "tool_call"; call: ToolCallContent }
+  | { type: "tool_result"; toolCallId: string; name: string; content: string; isError?: boolean }
+  | { type: "image"; attachment: MessageAttachmentRef }
+  | { type: "decision_ref"; decisionId: string; title: string; status: string }
+  | { type: "artifact_ref"; label: string; ref: string; kind: string };
+
+export interface MessageContent {
+  text?: string;
+  parts?: MessagePart[];
+  attachments?: MessageAttachmentRef[];
+  meta?: Record<string, unknown>;
+}
+
+export interface Message {
+  id: number;
+  threadId: string;
+  runId: string | null;
+  role: MessageRole;
+  content: MessageContent;
+  checkpointRef: string | null;
+  rewoundAt: number | null;
+  createdAt: number;
+}
+
+export type RewindMode = "files_and_context" | "files_only";

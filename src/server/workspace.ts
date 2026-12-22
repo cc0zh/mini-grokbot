@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type Dirent,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -8,15 +9,21 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { RewindMode } from "../shared/protocol.js";
-import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
+import { matchesWritableGlobs, normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import type { KernelDb } from "./db.js";
 import { spawnSafeChild } from "./infra/exec-argv.js";
+import {
+  createWorkspaceEntryFilter,
+  isMandatoryWorkspaceIgnored,
+  isSafeWorkspaceLink,
+} from "./infra/workspace-ignore.js";
 
 const SHADOW_EXCLUDE_CONTENT = [
   ".desk/",
@@ -79,50 +86,199 @@ function resolveRealPathWithExistingAncestor(absCandidate: string): string {
   return missingSegments.length > 0 ? path.join(realBase, ...missingSegments) : realBase;
 }
 
+function isRulesBasename(candidatePath: string): boolean {
+  const normalized = candidatePath.replaceAll("\\", "/").trim();
+  return path.posix.basename(normalized).toLowerCase() === "rules.md";
+}
+
+export interface ResolveWorkspacePathOptions {
+  readonly allowRoot?: boolean;
+  readonly forWrite?: boolean;
+  readonly allowSpillRead?: boolean;
+  readonly writableGlobs?: readonly string[];
+}
+
+export type ResolveWorkspacePathResult =
+  | { readonly ok: true; readonly absPath: string; readonly relPath: string }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
 /**
- * Single shared workspace path resolver with traversal, `.git`/`.desk`, and ancestor symlink escape protection.
+ * Single authoritative workspace path guard across HTTP routes, workspace tools, and exec tools.
+ * Enforces traversal, `.git`/`.desk`/`.mgb-tmp`, `RULES.md` write ban, ancestor symlink escape,
+ * and dual requested-path + realpath `RunPolicy.writableGlobs` checks.
  */
-export function resolveSafeWorkspacePath(
+export function resolveWorkspacePathChecked(
   workspacePath: string,
   relPath: string,
-  opts?: { readonly allowRoot?: boolean; readonly forWrite?: boolean },
-): string {
+  opts?: ResolveWorkspacePathOptions,
+): ResolveWorkspacePathResult {
   const rootReal = existsSync(workspacePath)
     ? realpathSync.native(workspacePath)
     : path.resolve(workspacePath);
   const trimmed = relPath.trim();
   if (opts?.allowRoot && (trimmed === "" || trimmed === "." || trimmed === "./")) {
-    return rootReal;
+    return { ok: true, absPath: rootReal, relPath: "." };
+  }
+  if (opts?.forWrite && isRulesBasename(relPath)) {
+    return {
+      ok: false,
+      code: "rules_write_forbidden",
+      reason: `Invalid workspace path "${relPath}": rules_write_forbidden (agents cannot modify RULES.md).`,
+    };
   }
   const norm = normalizeWorkspaceRelPath(trimmed);
   if (!norm.ok) {
-    throw new Error(`Invalid workspace path "${relPath}": ${norm.code}`);
+    return {
+      ok: false,
+      code: norm.code,
+      reason: `Invalid workspace path "${relPath}": ${norm.code}`,
+    };
   }
-  const normalized = norm.relPath;
-  const candidate = path.resolve(rootReal, normalized);
-  const rel = path.relative(rootReal, candidate);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`Path escapes workspace: ${relPath}`);
+  const cleanRel = norm.relPath;
+  if (opts?.forWrite && isRulesBasename(cleanRel)) {
+    return {
+      ok: false,
+      code: "rules_write_forbidden",
+      reason: `Invalid workspace path "${cleanRel}": rules_write_forbidden (agents cannot modify RULES.md).`,
+    };
   }
-  const realTarget = resolveRealPathWithExistingAncestor(candidate);
-  const realRel = path.relative(rootReal, realTarget);
+  if (opts?.forWrite && opts.writableGlobs !== undefined) {
+    if (!matchesWritableGlobs(cleanRel, opts.writableGlobs)) {
+      return {
+        ok: false,
+        code: "write_scope_forbidden",
+        reason: `Write path "${cleanRel}" is forbidden by RunPolicy.writableGlobs.`,
+      };
+    }
+  }
+  if (cleanRel.toLowerCase().startsWith(".desk/") || cleanRel.toLowerCase() === ".desk") {
+    return {
+      ok: false,
+      code: "desk_meta_forbidden",
+      reason: `Invalid workspace path "${cleanRel}": desk_meta_forbidden`,
+    };
+  }
+  if (!opts?.allowSpillRead && (cleanRel.startsWith(".mgb-tmp/") || cleanRel === ".mgb-tmp")) {
+    return {
+      ok: false,
+      code: "tmp_forbidden",
+      reason: `Access to "${cleanRel}" is forbidden.`,
+    };
+  }
+  const absPath = path.resolve(rootReal, cleanRel);
+  const relCheck = path.relative(rootReal, absPath);
+  if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    return { ok: false, code: "path_escape", reason: `Path escapes workspace: ${relPath}` };
+  }
+  const targetReal = resolveRealPathWithExistingAncestor(absPath);
+  const realRel = path.relative(rootReal, targetReal);
   if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
-    throw new Error(`Symlink escapes workspace: ${relPath}`);
+    return {
+      ok: false,
+      code: "symlink_escape",
+      reason: `Symlink escapes workspace: ${relPath}`,
+    };
   }
   const realRelPosix = realRel.replaceAll("\\", "/");
   if (realRelPosix) {
     const segs = realRelPosix.split("/");
     if (segs.some((s) => s.toLowerCase() === ".git")) {
-      throw new Error(`Invalid workspace path "${relPath}": git_meta_forbidden`);
+      return {
+        ok: false,
+        code: "git_meta_forbidden",
+        reason: `Invalid workspace path "${relPath}": git_meta_forbidden`,
+      };
     }
     if (segs[0]?.toLowerCase() === ".desk") {
-      throw new Error(`Invalid workspace path "${relPath}": desk_meta_forbidden`);
+      return {
+        ok: false,
+        code: "desk_meta_forbidden",
+        reason: `Invalid workspace path "${relPath}": desk_meta_forbidden`,
+      };
     }
-    if (opts?.forWrite && segs[segs.length - 1]?.toLowerCase() === "rules.md") {
-      throw new Error(`Invalid workspace path "${relPath}": rules_write_forbidden`);
+    if (opts?.forWrite && isRulesBasename(realRelPosix)) {
+      return {
+        ok: false,
+        code: "rules_write_forbidden",
+        reason: `Invalid workspace path "${relPath}": rules_write_forbidden`,
+      };
+    }
+    if (opts?.forWrite && opts.writableGlobs !== undefined) {
+      if (!matchesWritableGlobs(realRelPosix, opts.writableGlobs)) {
+        return {
+          ok: false,
+          code: "write_scope_forbidden",
+          reason: `Symlink "${relPath}" resolves to "${realRelPosix}", which is forbidden by RunPolicy.writableGlobs.`,
+        };
+      }
     }
   }
-  return realTarget;
+  return { ok: true, absPath: targetReal, relPath: cleanRel };
+}
+
+/**
+ * Throwing convenience wrapper around `resolveWorkspacePathChecked`.
+ */
+export function resolveSafeWorkspacePath(
+  workspacePath: string,
+  relPath: string,
+  opts?: ResolveWorkspacePathOptions,
+): string {
+  const checked = resolveWorkspacePathChecked(workspacePath, relPath, opts);
+  if (!checked.ok) {
+    throw new Error(checked.reason);
+  }
+  return checked.absPath;
+}
+
+/**
+ * Single authoritative workspace file listing respecting `.gitignore`, mandatory ignored trees
+ * (`.git`, `.desk`, `node_modules`, `.mgb-tmp`), and safe symlink checks.
+ */
+export function listWorkspaceRelativeFiles(
+  workspacePath: string,
+  opts?: { readonly maxFiles?: number; readonly maxDepth?: number },
+): string[] {
+  const maxFiles = opts?.maxFiles ?? 500;
+  const maxDepth = opts?.maxDepth ?? 10;
+  if (!existsSync(workspacePath)) return [];
+  const rootReal = realpathSync.native(workspacePath);
+  const rootSt = statSync(rootReal, { throwIfNoEntry: false });
+  if (!rootSt?.isDirectory()) return [];
+
+  const isIgnored = createWorkspaceEntryFilter(rootReal);
+  const results: string[] = [];
+
+  const walk = (dirAbs: string, relPrefix: string, depth: number) => {
+    if (depth > maxDepth || results.length >= maxFiles) return;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dirAbs, { withFileTypes: true, encoding: "utf8" }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      return;
+    }
+    for (const dirent of entries) {
+      if (results.length >= maxFiles) break;
+      if (isMandatoryWorkspaceIgnored(dirent.name)) continue;
+      const fullAbs = path.join(dirAbs, dirent.name);
+      const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (dirent.isSymbolicLink() && !isSafeWorkspaceLink(rootReal, fullAbs)) continue;
+      const st = statSync(fullAbs, { throwIfNoEntry: false });
+      if (!st) continue;
+      const isDir = st.isDirectory();
+      if (isIgnored(relPath, isDir)) continue;
+      if (isDir) {
+        walk(fullAbs, relPath, depth + 1);
+      } else if (st.isFile()) {
+        results.push(relPath);
+      }
+    }
+  };
+
+  walk(rootReal, "", 0);
+  return results.sort();
 }
 
 export interface WorkspaceRepoInfo {
@@ -259,20 +415,31 @@ function findNestedGitDirs(rootDir: string): string[] {
   return nested;
 }
 
+function isSameFsPath(a: string, b: string): boolean {
+  const normA = (existsSync(a) ? realpathSync.native(a) : path.resolve(a)).replaceAll("\\", "/");
+  const normB = (existsSync(b) ? realpathSync.native(b) : path.resolve(b)).replaceAll("\\", "/");
+  return process.platform === "win32"
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
+}
+
 /**
- * Ensures the workspace is managed by either its real Git repo (without touching HEAD/index)
+ * Ensures the workspace is managed by either its own root Git repo (without touching HEAD/index)
  * or an isolated shadow bare repo at `<workspace>/.desk/shadow.git`.
+ * Subdirectories inside a parent Git repo use an isolated shadow repo so `refs/desk/*` never
+ * leak into or mutate the parent repository.
  */
 export async function ensureWorkspaceRepo(workspacePath: string): Promise<WorkspaceRepoInfo> {
   const workTree = path.resolve(workspacePath);
   mkdirSync(workTree, { recursive: true });
 
-  const probe = await runGit(["rev-parse", "--is-inside-work-tree", "--absolute-git-dir"], {
-    cwd: workTree,
-  });
+  const probe = await runGit(
+    ["rev-parse", "--is-inside-work-tree", "--absolute-git-dir", "--show-toplevel"],
+    { cwd: workTree },
+  );
   if (probe.code === 0) {
     const lines = probe.stdout.trim().split(/\r?\n/);
-    if (lines[0] === "true" && lines[1]) {
+    if (lines[0] === "true" && lines[1] && lines[2] && isSameFsPath(lines[2], workTree)) {
       return {
         mode: "git",
         gitDir: path.resolve(workTree, lines[1]),
@@ -325,7 +492,15 @@ async function stageWorkspaceToTempIndex(
   if (addRes.code !== 0) {
     throw new Error(`git add failed: ${addRes.stderr.trim()}`);
   }
-  const toRemove = [".desk", ".mgb-tmp", "node_modules", ".env", ...nestedGitDirs, ...extraUnstage];
+  const toRemove = [
+    ".desk",
+    ".mgb-tmp",
+    "node_modules",
+    ".env",
+    ".env.*",
+    ...nestedGitDirs,
+    ...extraUnstage,
+  ];
   const rmRes = await runGit(["rm", "--cached", "-r", "--ignore-unmatch", "--", ...toRemove], {
     cwd: destDir,
     env: scopedEnv,
@@ -400,6 +575,19 @@ export async function computeWorkspaceTreeSha256(workspacePath: string): Promise
   } finally {
     tmp.cleanup();
   }
+}
+
+/**
+ * Reads the resolved commit/object revision for a Git ref (e.g. `HEAD`, `refs/heads/main`)
+ * without mutating the workspace. Returns `"missing"` if the ref does not exist.
+ */
+export async function readGitRefRevision(workspacePath: string, ref = "HEAD"): Promise<string> {
+  const repo = await ensureWorkspaceRepo(workspacePath);
+  const res = await runGit(["rev-parse", "--verify", "--quiet", ref], {
+    cwd: repo.workTree,
+    env: { GIT_DIR: repo.gitDir },
+  });
+  return res.code === 0 ? res.stdout.trim() || "missing" : "missing";
 }
 
 export async function diffRefs(
@@ -640,8 +828,11 @@ export async function snapshotIsolatedWorktree(
 
 /**
  * Applies a winning worktree snapshot back to the main workspace.
- * Detects dirty conflicts when main workspace modified the same file(s) since `baseRef`,
- * verifies every `checkout-index` exit code, and rolls back on failure.
+ * When main workspace and winner both touched the same file(s) since `baseRef`,
+ * attempts a clean Git 3-way merge (`git merge-tree --write-tree --merge-base=...`)
+ * so non-overlapping edits in the same file merge cleanly, falling back safely
+ * to conflict reporting on true line conflicts or unsupported Git versions.
+ * Verifies every `checkout-index` exit code and rolls back on failure.
  */
 export async function applySnapshotToWorkspace(
   workspacePath: string,
@@ -653,15 +844,51 @@ export async function applySnapshotToWorkspace(
     const mainDiff = await diffRefs(workspacePath, baseRef, currentSnap.commitSha);
     const winnerDiff = await diffRefs(workspacePath, baseRef, winnerRef);
     const winnerSet = new Set(winnerDiff.changedFiles);
-    const conflicts = mainDiff.changedFiles.filter((file) => winnerSet.has(file));
-    if (conflicts.length > 0) {
-      return { ok: false, conflicts };
+    const overlappingFiles = mainDiff.changedFiles.filter((file) => winnerSet.has(file));
+
+    let sourceTreeRef = winnerRef;
+    if (overlappingFiles.length > 0) {
+      const mergeRes = await runGit(
+        [
+          "merge-tree",
+          "--write-tree",
+          "--name-only",
+          "--no-messages",
+          `--merge-base=${baseRef}`,
+          currentSnap.commitSha,
+          winnerRef,
+        ],
+        {
+          cwd: repo.workTree,
+          env: { GIT_DIR: repo.gitDir },
+        },
+      );
+      const lines = mergeRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const mergedTreeSha = lines[0] ?? "";
+      if (mergeRes.code === 0 && /^[0-9a-f]{40,64}$/i.test(mergedTreeSha)) {
+        sourceTreeRef = mergedTreeSha;
+      } else if (mergeRes.code === 1) {
+        const conflicted = lines
+          .slice(1)
+          .map((line) => line.replaceAll("\\", "/"))
+          .filter(Boolean);
+        return {
+          ok: false,
+          conflicts: conflicted.length > 0 ? conflicted : overlappingFiles,
+        };
+      } else {
+        // Older Git version without `merge-tree --write-tree --merge-base`: fall back safely
+        return { ok: false, conflicts: overlappingFiles };
+      }
     }
 
     const tmp = makeTempIndexEnv(repo);
     const appliedFiles: string[] = [];
     try {
-      const readTreeRes = await runGit(["read-tree", winnerRef], {
+      const readTreeRes = await runGit(["read-tree", sourceTreeRef], {
         cwd: repo.workTree,
         env: tmp.env,
       });
@@ -670,11 +897,11 @@ export async function applySnapshotToWorkspace(
       }
       for (const file of winnerDiff.changedFiles) {
         if (isProtectedRelPath(file)) continue;
-        const existsInWinner = await runGit(["cat-file", "-e", `${winnerRef}:${file}`], {
+        const existsInSource = await runGit(["cat-file", "-e", `${sourceTreeRef}:${file}`], {
           cwd: repo.workTree,
           env: { GIT_DIR: repo.gitDir },
         });
-        if (existsInWinner.code === 0) {
+        if (existsInSource.code === 0) {
           const coRes = await runGit(["checkout-index", "-f", "--", file], {
             cwd: repo.workTree,
             env: tmp.env,

@@ -1,0 +1,1364 @@
+import { createHash, randomUUID } from "node:crypto";
+import { createParser } from "eventsource-parser";
+import type {
+  DecisionCard,
+  DecisionRecord,
+  Message,
+  MessageAttachmentRef,
+  MessagePart,
+  Run,
+  RunPolicy,
+  RunUsage,
+  SseEvent,
+} from "../../shared/protocol.js";
+import type { KernelDb } from "../db.js";
+import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
+import { createSnapshot } from "../workspace.js";
+import type {
+  ContextContributor,
+  ToolContextEnhancer,
+  TurnInputAugmenter,
+  TurnToolObserver,
+} from "./context.js";
+import { intersectRunPolicy } from "./policy.js";
+import {
+  createToolRegistry,
+  ErrorCircuitBreaker,
+  type KernelToolContext,
+  type OpenAiToolSchema,
+  type ToolCallResult,
+  type ToolRegistry,
+} from "./tools.js";
+
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_TURNS = 24;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_MS = 400;
+const DEFAULT_COMPACT_CHAR_THRESHOLD = 48_000;
+const DEFAULT_KEEP_RECENT_MESSAGES = 6;
+const DEFAULT_MAX_CONCURRENT_RUNS = 8;
+const MAX_SINGLE_MESSAGE_CHARS = 32_000;
+
+export const DEFAULT_BASE_SYSTEM_PROMPT = [
+  "You are an autonomous engineering agent operating inside an isolated workspace.",
+  "Use provided tools carefully and report exact verified results.",
+].join("\n");
+
+export type AttachmentDataUrlLoader = (
+  workspacePath: string,
+  att: MessageAttachmentRef,
+) => string | null;
+
+export interface CoreSessionConfig<TContext extends KernelToolContext = KernelToolContext> {
+  readonly db: KernelDb;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly model: string;
+  readonly baseSystemPrompt?: string;
+  readonly maxTokens?: number;
+  readonly reasoningEffort?: string;
+  readonly contextWindow?: number;
+  readonly maxConcurrentRuns?: number;
+  readonly clock?: Clock;
+  readonly llmFetch?: (input: string, init: RequestInit) => Promise<Response>;
+  readonly retryRandom?: () => number;
+  readonly idleTimeoutMs?: number;
+  readonly maxRetries?: number;
+  readonly retryBaseMs?: number;
+  readonly compactCharThreshold?: number;
+  readonly toolRegistry?: ToolRegistry<TContext>;
+  readonly contextContributors?: readonly ContextContributor[];
+  readonly inputAugmenters?: readonly TurnInputAugmenter[];
+  readonly toolObservers?: readonly TurnToolObserver[];
+  readonly enhanceToolContext?: ToolContextEnhancer<TContext>;
+  readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
+  readonly onEvent?: (event: SseEvent) => void;
+}
+
+export interface CoreRunTurnRequest {
+  readonly threadId: string;
+  readonly workspacePath: string;
+  readonly inputText: string;
+  readonly attachments?: MessageAttachmentRef[];
+  readonly runId?: string;
+  readonly policy?: RunPolicy;
+  readonly signal?: AbortSignal;
+  readonly takeCheckpoint?: boolean;
+  readonly delegationDepth?: number;
+  readonly observers?: readonly TurnToolObserver[];
+  readonly enhanceToolContext?: ToolContextEnhancer<KernelToolContext>;
+}
+
+export interface CoreRunTurnResult {
+  readonly run: Run;
+  readonly replyText: string | null;
+  readonly failureCode: null | "timeout" | "context_overflow" | "max_turns" | "aborted" | "error";
+  readonly stopReason: "stop" | "aborted" | "error";
+  readonly livenessReason: string | null;
+  readonly systemPromptHash: string;
+  readonly changedFiles: string[];
+  readonly blockedToolAttempts: Array<{ toolName: string; code: string }>;
+  readonly llmTurnCount: number;
+  readonly toolCallCount: number;
+  readonly decisionCard: DecisionCard | null;
+}
+
+interface FrozenThreadPrefix {
+  readonly systemPrompt: string;
+  readonly systemPromptHash: string;
+  readonly fingerprints: ReadonlyMap<string, string>;
+}
+
+interface ParsedToolCall {
+  id: string;
+  name: string;
+  rawArguments: string;
+}
+
+interface StreamTurnSuccess {
+  readonly ok: true;
+  readonly rawText: string;
+  readonly toolCalls: ParsedToolCall[];
+  readonly finishReason: string;
+  readonly usage: RunUsage;
+}
+
+interface StreamTurnFailure {
+  readonly ok: false;
+  readonly code: "timeout" | "context_overflow" | "aborted" | "transient" | "permanent";
+  readonly message: string;
+}
+
+type StreamTurnOutcome = StreamTurnSuccess | StreamTurnFailure;
+
+type OpenAiContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+interface OpenAiMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | OpenAiContentPart[] | null;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function extractThinkingAndText(text: string): { thinking: string; cleanText: string } {
+  const thinkParts: string[] = [];
+  const cleanText = text
+    .replace(/<think>([\s\S]*?)<\/think>\s*/gi, (_match, body: string) => {
+      const trimmed = body.trim();
+      if (trimmed) thinkParts.push(trimmed);
+      return "";
+    })
+    .trim();
+  return { thinking: thinkParts.join("\n\n"), cleanText };
+}
+
+function isContextOverflowError(status: number, bodyText: string): boolean {
+  if (status === 400 || status === 413) {
+    return /context_length_exceeded|context_overflow|maximum context length|input_too_large/i.test(
+      bodyText,
+    );
+  }
+  return false;
+}
+
+function isTransientStreamError(message: string): boolean {
+  return /unexpected EOF|\bEOF\b|ECONNRESET|socket hang up|premature close|502|503|504|429/i.test(
+    message,
+  );
+}
+
+function createAbortSignalWithTimeout(
+  clock: Clock,
+  timeoutMs: number | undefined,
+  callerSignal: AbortSignal | undefined,
+): { signal: AbortSignal; didTimeout(): boolean; cleanup(): void } {
+  const controller = new AbortController();
+  let timer: { clear(): void } | undefined;
+  let timedOut = false;
+
+  const onCallerAbort = () => controller.abort(callerSignal?.reason ?? new Error("aborted"));
+  if (callerSignal?.aborted) {
+    onCallerAbort();
+  } else if (callerSignal) {
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  if (timeoutMs !== undefined && timeoutMs > 0) {
+    timer = clock.timer(() => {
+      timedOut = true;
+      controller.abort(new Error("policy_timeout"));
+    }, timeoutMs);
+  }
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup() {
+      timer?.clear();
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
+function truncateOversizedContent(text: string): string {
+  if (text.length <= MAX_SINGLE_MESSAGE_CHARS) return text;
+  const head = text.slice(0, MAX_SINGLE_MESSAGE_CHARS - 120);
+  return `${head}\n... [message truncated: ${text.length} chars]`;
+}
+
+/**
+ * Slides a candidate compaction cutoff index so that the retained tail NEVER starts
+ * with an orphaned `tool` message and the compacted prefix never leaves a dangling
+ * `assistant(tool_calls)` without its matching `tool` results.
+ */
+export function findSafeCompactionCutoff(
+  messages: readonly Pick<Message, "role" | "content">[],
+  targetCutoff: number,
+): number {
+  let idx = Math.max(0, Math.min(targetCutoff, messages.length));
+  while (idx > 0 && messages[idx]?.role === "tool") {
+    idx -= 1;
+  }
+  if (
+    idx > 0 &&
+    messages[idx]?.role === "assistant" &&
+    (messages[idx]?.content.parts ?? []).some((p) => p.type === "tool_call") &&
+    messages[idx + 1]?.role === "tool"
+  ) {
+    return idx;
+  }
+  return idx;
+}
+
+class AsyncSemaphore {
+  private active = 0;
+  private readonly waiters: Array<{
+    resolve: (release: () => void) => void;
+    reject: (err: Error) => void;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  }> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  private release = () => {
+    this.active = Math.max(0, this.active - 1);
+    while (this.waiters.length > 0 && this.active < this.maxConcurrent) {
+      const next = this.waiters.shift();
+      if (!next) break;
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      if (next.signal?.aborted) continue;
+      this.active += 1;
+      let released = false;
+      next.resolve(() => {
+        if (released) return;
+        released = true;
+        this.release();
+      });
+    }
+  };
+
+  acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error("aborted"));
+    }
+    if (this.active < this.maxConcurrent) {
+      this.active += 1;
+      let released = false;
+      return Promise.resolve(() => {
+        if (released) return;
+        released = true;
+        this.release();
+      });
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: {
+        resolve: (release: () => void) => void;
+        reject: (err: Error) => void;
+        signal?: AbortSignal;
+        onAbort?: () => void;
+      } = { resolve, reject, ...(signal ? { signal } : {}) };
+      if (signal) {
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(new Error("aborted"));
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.waiters.push(waiter);
+    });
+  }
+}
+
+function dbMessagesToOpenAi(
+  messages: readonly Message[],
+  workspacePath?: string,
+  loadAttachmentDataUrl?: AttachmentDataUrlLoader,
+): OpenAiMessage[] {
+  const out: OpenAiMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "user") {
+      const text = truncateOversizedContent(msg.content.text ?? "");
+      const imageParts = (msg.content.parts ?? []).filter(
+        (p): p is { type: "image"; attachment: MessageAttachmentRef } => p.type === "image",
+      );
+      if (imageParts.length > 0 && workspacePath && loadAttachmentDataUrl) {
+        const contentParts: OpenAiContentPart[] = [{ type: "text", text }];
+        for (const img of imageParts) {
+          const dataUrl = loadAttachmentDataUrl(workspacePath, img.attachment);
+          if (dataUrl) {
+            contentParts.push({ type: "image_url", image_url: { url: dataUrl } });
+          }
+        }
+        out.push({ role: "user", content: contentParts });
+      } else {
+        out.push({ role: "user", content: text });
+      }
+    } else if (msg.role === "system") {
+      out.push({ role: "system", content: truncateOversizedContent(msg.content.text ?? "") });
+    } else if (msg.role === "assistant") {
+      const toolCalls = (msg.content.parts ?? [])
+        .filter(
+          (
+            p,
+          ): p is {
+            type: "tool_call";
+            call: { id: string; name: string; arguments: Record<string, unknown> };
+          } => p.type === "tool_call",
+        )
+        .map((p) => ({
+          id: p.call.id,
+          type: "function" as const,
+          function: { name: p.call.name, arguments: JSON.stringify(p.call.arguments) },
+        }));
+      const text = msg.content.text ? truncateOversizedContent(msg.content.text) : null;
+      out.push({
+        role: "assistant",
+        content: text ?? (toolCalls.length ? null : ""),
+        ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+      });
+    } else if (msg.role === "tool") {
+      const part = (msg.content.parts ?? []).find((p) => p.type === "tool_result");
+      if (part && part.type === "tool_result") {
+        out.push({
+          role: "tool",
+          tool_call_id: part.toolCallId,
+          content: truncateOversizedContent(part.content),
+        });
+      } else {
+        out.push({ role: "tool", content: truncateOversizedContent(msg.content.text ?? "") });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Business-agnostic execution kernel for Thread + Run + Message + Decision + Policy + Workspace.
+ * Knows nothing about concrete business modules (memory, skills, schedules, delegation, workflow).
+ */
+export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolContext> {
+  private readonly clock: Clock;
+  private readonly threadMutex = createKeyedAsyncMutex();
+  private readonly semaphore: AsyncSemaphore;
+  private readonly frozenPrefixes = new Map<string, FrozenThreadPrefix>();
+  private readonly activeRuns = new Map<string, string>();
+  private readonly latestRunIdByThread = new Map<string, string>();
+  private readonly injectedQueues = new Map<string, string[]>();
+  private readonly toolRegistry: ToolRegistry<TContext>;
+  private readonly baseSystemPrompt: string;
+
+  constructor(private readonly cfg: CoreSessionConfig<TContext>) {
+    this.clock = cfg.clock ?? systemClock;
+    this.semaphore = new AsyncSemaphore(
+      Math.max(1, cfg.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS),
+    );
+    this.toolRegistry = cfg.toolRegistry ?? createToolRegistry<TContext>([]);
+    this.baseSystemPrompt = cfg.baseSystemPrompt ?? DEFAULT_BASE_SYSTEM_PROMPT;
+  }
+
+  runWithThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    return this.threadMutex.withLock(threadId, fn);
+  }
+
+  resetThreadPrefix(threadId: string): void {
+    this.frozenPrefixes.delete(threadId);
+  }
+
+  hasActiveRun(threadId: string): boolean {
+    return this.activeRuns.has(threadId);
+  }
+
+  /**
+   * Queues a steering user message for an active run on `threadId`.
+   * Drained, persisted, and emitted at the start of the next LLM turn (or before early exit).
+   */
+  injectMessage(threadId: string, text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed || !this.activeRuns.has(threadId)) return false;
+    const queue = this.injectedQueues.get(threadId) ?? [];
+    queue.push(trimmed);
+    this.injectedQueues.set(threadId, queue);
+    return true;
+  }
+
+  /**
+   * Executes a tool that was previously paused by the policy-driven approval gate,
+   * bypassing the approval pause once approved while still enforcing all hard policy gates.
+   */
+  async executeApprovedTool(params: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly workspacePath: string;
+    readonly policy: RunPolicy;
+    readonly toolName: string;
+    readonly args: Record<string, unknown>;
+    readonly signal?: AbortSignal;
+  }): Promise<ToolCallResult> {
+    const signal = params.signal ?? new AbortController().signal;
+    const baseCtx: KernelToolContext = {
+      db: this.cfg.db,
+      threadId: params.threadId,
+      runId: params.runId,
+      workspacePath: params.workspacePath,
+      policy: params.policy,
+      signal,
+      bypassApproval: true,
+      onThreadUpdated: (updatedThread) => {
+        this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
+      },
+    };
+    const meta = {
+      threadId: params.threadId,
+      runId: params.runId,
+      workspacePath: params.workspacePath,
+      policy: params.policy,
+      delegationDepth: 0,
+      signal,
+    };
+    const toolCtx: TContext = this.cfg.enhanceToolContext
+      ? this.cfg.enhanceToolContext(baseCtx, meta)
+      : (baseCtx as TContext);
+    return await this.toolRegistry.execute(toolCtx, params.toolName, params.args);
+  }
+
+  private getOrFreezePrefix(
+    threadId: string,
+    workspacePath: string,
+  ): {
+    prefix: FrozenThreadPrefix;
+    changedNotices: string[];
+  } {
+    const contributors = this.cfg.contextContributors ?? [];
+    const fragments = contributors.map((contributor) => ({
+      contributor,
+      fragment: contributor.readSystemFragment({ workspacePath }),
+    }));
+
+    const existing = this.frozenPrefixes.get(threadId);
+    if (existing) {
+      const changedNotices: string[] = [];
+      for (const { contributor, fragment } of fragments) {
+        if (existing.fingerprints.get(contributor.id) !== fragment.fingerprint) {
+          const notice = contributor.formatChangedNotice?.();
+          if (notice) changedNotices.push(notice);
+        }
+      }
+      return { prefix: existing, changedNotices };
+    }
+
+    const extraBlocks = fragments
+      .map((entry) => entry.fragment.content.trim())
+      .filter((content) => content.length > 0);
+    const systemPrompt =
+      extraBlocks.length > 0
+        ? `${this.baseSystemPrompt}\n\n${extraBlocks.join("\n\n")}`
+        : this.baseSystemPrompt;
+    const fingerprints = new Map<string, string>(
+      fragments.map(({ contributor, fragment }) => [contributor.id, fragment.fingerprint]),
+    );
+    const created: FrozenThreadPrefix = {
+      systemPrompt,
+      systemPromptHash: sha256Hex(systemPrompt),
+      fingerprints,
+    };
+    this.frozenPrefixes.set(threadId, created);
+    return { prefix: created, changedNotices: [] };
+  }
+
+  private async streamSingleLlmTurn(params: {
+    messages: OpenAiMessage[];
+    tools: OpenAiToolSchema[];
+    signal: AbortSignal;
+    onDelta?: (text: string) => void;
+  }): Promise<StreamTurnOutcome> {
+    const fetchFn = this.cfg.llmFetch;
+    if (!fetchFn) {
+      return { ok: false, code: "permanent", message: "No llmFetch transport configured." };
+    }
+    const idleMs = this.cfg.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    const turnAbort = new AbortController();
+    let idleTimedOut = false;
+
+    const onParentAbort = () => turnAbort.abort(params.signal.reason ?? new Error("aborted"));
+    if (params.signal.aborted) {
+      onParentAbort();
+    } else {
+      params.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+
+    let idleTimer: { clear(): void } | undefined;
+    const resetWatchdog = () => {
+      idleTimer?.clear();
+      if (idleMs > 0) {
+        idleTimer = this.clock.timer(() => {
+          idleTimedOut = true;
+          turnAbort.abort(new Error("watchdog_idle_model"));
+        }, idleMs);
+      }
+    };
+
+    try {
+      const endpoint = `${this.cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+      resetWatchdog();
+      const response = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${this.cfg.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.cfg.model,
+          stream: true,
+          max_tokens: this.cfg.maxTokens ?? 16_384,
+          ...(this.cfg.reasoningEffort ? { reasoning_effort: this.cfg.reasoningEffort } : {}),
+          messages: params.messages,
+          ...(params.tools.length > 0 ? { tools: params.tools } : {}),
+        }),
+        signal: turnAbort.signal,
+      });
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        if (isContextOverflowError(response.status, errText)) {
+          return {
+            ok: false,
+            code: "context_overflow",
+            message: `${response.status} ${errText || "context_length_exceeded"}`.trim(),
+          };
+        }
+        return {
+          ok: false,
+          code: response.status >= 500 || response.status === 429 ? "transient" : "permanent",
+          message: `HTTP ${response.status} ${errText}`.trim(),
+        };
+      }
+
+      if (!response.body) {
+        return { ok: false, code: "permanent", message: "Empty response body from LLM endpoint." };
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let rawText = "";
+      let finishReason = "stop";
+      const toolCallsMap = new Map<number, ParsedToolCall>();
+      const usage: RunUsage = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      };
+
+      const parser = createParser({
+        onEvent(event) {
+          const payload = event.data.trim();
+          if (!payload || payload === "[DONE]") return;
+          let chunk: Record<string, unknown>;
+          try {
+            chunk = JSON.parse(payload) as Record<string, unknown>;
+          } catch {
+            // Incomplete / corrupt JSON chunk mid-stream; ignore safely
+            return;
+          }
+          const choices = Array.isArray(chunk.choices)
+            ? (chunk.choices as Array<Record<string, unknown>>)
+            : [];
+          const choice = choices[0];
+          if (choice) {
+            if (typeof choice.finish_reason === "string") {
+              finishReason = choice.finish_reason;
+            }
+            const delta = choice.delta as Record<string, unknown> | undefined;
+            if (delta && typeof delta.content === "string" && delta.content.length > 0) {
+              rawText += delta.content;
+              params.onDelta?.(delta.content);
+            }
+            const deltaTools = Array.isArray(delta?.tool_calls)
+              ? (delta.tool_calls as Array<Record<string, unknown>>)
+              : [];
+            for (const tc of deltaTools) {
+              const index = typeof tc.index === "number" ? tc.index : 0;
+              const existing = toolCallsMap.get(index) ?? {
+                id: typeof tc.id === "string" ? tc.id : `call_${index}`,
+                name: "",
+                rawArguments: "",
+              };
+              if (typeof tc.id === "string" && tc.id) existing.id = tc.id;
+              const fn = tc.function as Record<string, unknown> | undefined;
+              if (fn) {
+                if (typeof fn.name === "string") existing.name += fn.name;
+                if (typeof fn.arguments === "string") existing.rawArguments += fn.arguments;
+              }
+              toolCallsMap.set(index, existing);
+            }
+          }
+          const rawUsage = chunk.usage as Record<string, unknown> | undefined;
+          if (rawUsage) {
+            if (typeof rawUsage.prompt_tokens === "number")
+              usage.inputTokens = rawUsage.prompt_tokens;
+            if (typeof rawUsage.completion_tokens === "number")
+              usage.outputTokens = rawUsage.completion_tokens;
+          }
+        },
+      });
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        // Any received bytes (including SSE `: keepalive` comments) prove upstream liveness.
+        resetWatchdog();
+        parser.feed(decoder.decode(value, { stream: true }));
+      }
+      const trailing = decoder.decode();
+      if (trailing) {
+        parser.feed(trailing);
+      }
+      // Flush any final SSE event that ended without a trailing blank line before EOF
+      parser.feed("\n\n");
+
+      const toolCalls = [...toolCallsMap.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, call]) => call);
+      return { ok: true, rawText, toolCalls, finishReason, usage };
+    } catch (err) {
+      if (idleTimedOut) {
+        return { ok: false, code: "timeout", message: "watchdog_idle_model" };
+      }
+      if (params.signal.aborted) {
+        return { ok: false, code: "aborted", message: "aborted" };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isTransientStreamError(msg)) {
+        return { ok: false, code: "transient", message: msg };
+      }
+      return { ok: false, code: "permanent", message: msg };
+    } finally {
+      idleTimer?.clear();
+      params.signal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  private async maybeCompactThread(threadId: string, opts?: { force?: boolean }): Promise<boolean> {
+    const threshold = this.cfg.compactCharThreshold ?? DEFAULT_COMPACT_CHAR_THRESHOLD;
+    const thread = this.cfg.db.getThread(threadId);
+    if (!thread) return false;
+    const active = this.cfg.db.listActiveMessages(threadId, {
+      afterId: thread.compactedBeforeId ?? 0,
+    });
+    if (active.length === 0) return false;
+    const totalChars = active.reduce((sum, m) => sum + JSON.stringify(m.content).length, 0);
+    const force = opts?.force === true;
+    if (!force && (totalChars <= threshold || active.length <= DEFAULT_KEEP_RECENT_MESSAGES)) {
+      return false;
+    }
+
+    const keepRecent = force ? Math.min(2, active.length - 1) : DEFAULT_KEEP_RECENT_MESSAGES;
+    const rawCutoff = active.length - keepRecent;
+    let cutoffIdx = findSafeCompactionCutoff(active, rawCutoff);
+
+    if (force && cutoffIdx <= 0) {
+      cutoffIdx = active.length > 1 ? active.length - 1 : 1;
+    }
+    if (cutoffIdx <= 0) return false;
+
+    const older = active.slice(0, cutoffIdx);
+    const lastOlder = older[older.length - 1];
+    if (!lastOlder) return false;
+
+    const digestLines = older.map((m) => {
+      const chunks: string[] = [];
+      if (m.content.text) {
+        chunks.push(m.content.text.replace(/\s+/g, " ").slice(0, 140));
+      }
+      for (const p of m.content.parts ?? []) {
+        if (p.type === "tool_result") {
+          const preview = p.content.replace(/\s+/g, " ").slice(0, 160);
+          chunks.push(`tool_result(${p.name}${p.isError ? ":ERR" : ""}): ${preview}`);
+        } else if (p.type === "tool_call") {
+          chunks.push(`tool_call(${p.call.name})`);
+        } else if (p.type === "image") {
+          chunks.push(`[image:${p.attachment.name}]`);
+        } else if (p.type === "decision_ref") {
+          chunks.push(`[decision:${p.decisionId}:${p.status}] ${p.title}`);
+        } else if (p.type === "artifact_ref") {
+          chunks.push(`[artifact:${p.kind}] ${p.label} (${p.ref})`);
+        }
+      }
+      return `- [${m.role}#${m.id}] ${chunks.join(" | ")}`;
+    });
+    const nextSummary = [
+      thread.compactedSummary ?? "",
+      `Compacted messages up to #${lastOlder.id}:`,
+      ...digestLines,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    this.cfg.db.updateThreadCompaction(threadId, nextSummary, lastOlder.id, this.clock.nowMs());
+    return true;
+  }
+
+  async runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult> {
+    return this.threadMutex.withLock(req.threadId, async () => {
+      const thread = this.cfg.db.getThread(req.threadId);
+      if (!thread) {
+        throw new Error(`Thread not found: ${req.threadId}`);
+      }
+      // Monotonic policy intersection: topic.defaultPolicy ∩ thread.defaultPolicy ∩ req.policy.
+      const topic = thread.topicId ? this.cfg.db.getTopic(thread.topicId) : null;
+      const threadCeiling: RunPolicy = topic?.defaultPolicy
+        ? intersectRunPolicy(topic.defaultPolicy, thread.defaultPolicy)
+        : thread.defaultPolicy;
+      const effectivePolicy: RunPolicy = intersectRunPolicy(threadCeiling, req.policy);
+      // Filter model-visible tool declarations by the thread's stable ceiling
+      // (keeps Prompt Cache prefix stable across temporary per-turn policy restrictions).
+      const modelTools = this.toolRegistry.getOpenAiToolSchemas(threadCeiling);
+
+      const runId = req.runId ?? `run_${randomUUID().slice(0, 12)}`;
+      const currentDepth = req.delegationDepth ?? 0;
+
+      let releaseSlot: (() => void) | null = null;
+      if (currentDepth === 0) {
+        try {
+          releaseSlot = await this.semaphore.acquire(req.signal);
+        } catch {
+          const abortedNow = this.clock.nowMs();
+          const { prefix } = this.getOrFreezePrefix(req.threadId, req.workspacePath);
+          const canceledRun: Run = {
+            id: runId,
+            threadId: req.threadId,
+            status: "canceled",
+            policy: effectivePolicy,
+            decision: null,
+            usage: null,
+            error: "aborted",
+            startedAt: abortedNow,
+            finishedAt: abortedNow,
+          };
+          this.cfg.db.insertRun(canceledRun);
+          this.cfg.onEvent?.({ type: "run.upsert", run: canceledRun });
+          return {
+            run: canceledRun,
+            replyText: null,
+            failureCode: "aborted",
+            stopReason: "aborted",
+            livenessReason: null,
+            systemPromptHash: prefix.systemPromptHash,
+            changedFiles: [],
+            blockedToolAttempts: [],
+            llmTurnCount: 0,
+            toolCallCount: 0,
+            decisionCard: null,
+          };
+        }
+      }
+
+      const now = this.clock.nowMs();
+      const maxTurns = effectivePolicy.maxTurns ?? DEFAULT_MAX_TURNS;
+      const maxRetries = this.cfg.maxRetries ?? DEFAULT_MAX_RETRIES;
+      const retryBaseMs = this.cfg.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
+
+      const { signal, didTimeout, cleanup } = createAbortSignalWithTimeout(
+        this.clock,
+        effectivePolicy.timeoutMs,
+        req.signal,
+      );
+
+      let run: Run = {
+        id: runId,
+        threadId: req.threadId,
+        status: "running",
+        policy: effectivePolicy,
+        decision: null,
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      };
+      this.latestRunIdByThread.set(req.threadId, runId);
+      this.activeRuns.set(req.threadId, runId);
+      this.cfg.db.insertRun(run);
+      this.cfg.onEvent?.({ type: "run.upsert", run });
+
+      const isStaleWriteback = (): boolean => {
+        if (this.latestRunIdByThread.get(req.threadId) !== runId) return true;
+        const dbRun = this.cfg.db.getRun(runId);
+        if (!dbRun) return true;
+        return (
+          dbRun.status === "completed" || dbRun.status === "failed" || dbRun.status === "canceled"
+        );
+      };
+
+      const changedFilesSet = new Set<string>();
+      const blockedToolAttempts: Array<{ toolName: string; code: string }> = [];
+      let llmTurnCount = 0;
+      let toolCallCount = 0;
+      let decisionCard: DecisionCard | null = null;
+      const breaker = new ErrorCircuitBreaker(3);
+
+      const { prefix, changedNotices } = this.getOrFreezePrefix(req.threadId, req.workspacePath);
+      const observers: readonly TurnToolObserver[] = [
+        ...(this.cfg.toolObservers ?? []),
+        ...(req.observers ?? []),
+      ];
+
+      try {
+        let checkpointRef: string | null = null;
+        if (req.takeCheckpoint) {
+          const snap = await createSnapshot(req.workspacePath, req.threadId, runId);
+          checkpointRef = snap.ref;
+        }
+
+        const tailNotices: string[] = [];
+        for (const augmenter of this.cfg.inputAugmenters ?? []) {
+          const extra = augmenter.augment({
+            threadId: req.threadId,
+            workspacePath: req.workspacePath,
+            inputText: req.inputText,
+            policy: effectivePolicy,
+          });
+          for (const item of extra) {
+            if (item) tailNotices.push(item);
+          }
+        }
+        if (effectivePolicy.readOnly) {
+          tailNotices.push(
+            "[Policy notice: readOnly=true for this turn; mutating tools are blocked.]",
+          );
+        }
+        if (effectivePolicy.network === false) {
+          tailNotices.push(
+            "[Policy notice: network=false for this turn; network tools are blocked.]",
+          );
+        }
+        if (effectivePolicy.allowDelegation === false) {
+          tailNotices.push(
+            "[Policy notice: allowDelegation=false for this turn; delegation tools are blocked.]",
+          );
+        }
+        for (const notice of changedNotices) {
+          tailNotices.push(notice);
+        }
+        const userText =
+          tailNotices.length > 0 ? `${req.inputText}\n\n${tailNotices.join("\n")}` : req.inputText;
+
+        const attachments =
+          req.attachments && req.attachments.length > 0 ? req.attachments : undefined;
+        const userParts: MessagePart[] | undefined = attachments
+          ? [
+              { type: "text", text: userText },
+              ...attachments.map((attachment) => ({ type: "image" as const, attachment })),
+            ]
+          : undefined;
+
+        const userMsg = this.cfg.db.appendMessage({
+          threadId: req.threadId,
+          runId,
+          role: "user",
+          content: {
+            text: userText,
+            ...(userParts ? { parts: userParts } : {}),
+            ...(attachments ? { attachments } : {}),
+          },
+          checkpointRef,
+          createdAt: this.clock.nowMs(),
+        });
+        this.cfg.onEvent?.({ type: "message.upsert", message: userMsg });
+
+        const cumulativeUsage: RunUsage = {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        };
+        let hasUsage = false;
+
+        const finishWith = (
+          status: Run["status"],
+          opts: {
+            replyText: string | null;
+            failureCode: CoreRunTurnResult["failureCode"];
+            stopReason: CoreRunTurnResult["stopReason"];
+            livenessReason?: string | null;
+            error?: string | null;
+          },
+        ): CoreRunTurnResult => {
+          if (!isStaleWriteback()) {
+            const updated = this.cfg.db.updateRun(runId, {
+              status,
+              decision: decisionCard,
+              usage: hasUsage ? cumulativeUsage : null,
+              error: opts.error ?? null,
+              finishedAt: this.clock.nowMs(),
+              expectedStatuses: ["running", "waiting_decision"],
+            });
+            if (updated) {
+              run = updated;
+              this.cfg.onEvent?.({ type: "run.upsert", run });
+            }
+          } else {
+            const latest = this.cfg.db.getRun(runId);
+            if (latest) run = latest;
+          }
+
+          return {
+            run,
+            replyText: opts.replyText,
+            failureCode: opts.failureCode,
+            stopReason: opts.stopReason,
+            livenessReason: opts.livenessReason ?? null,
+            systemPromptHash: prefix.systemPromptHash,
+            changedFiles: [...changedFilesSet],
+            blockedToolAttempts,
+            llmTurnCount,
+            toolCallCount,
+            decisionCard,
+          };
+        };
+
+        const drainInjectedMessages = (): number => {
+          if (isStaleWriteback()) return 0;
+          const queued = this.injectedQueues.get(req.threadId);
+          if (!queued || queued.length === 0) return 0;
+          const items = queued.splice(0, queued.length);
+          for (const injectedText of items) {
+            const injectedMsg = this.cfg.db.appendMessage({
+              threadId: req.threadId,
+              runId,
+              role: "user",
+              content: { text: injectedText, meta: { injected: true } },
+              createdAt: this.clock.nowMs(),
+            });
+            this.cfg.onEvent?.({ type: "message.upsert", message: injectedMsg });
+          }
+          return items.length;
+        };
+
+        let finalReply: string | null = null;
+
+        const buildWireMessages = (): OpenAiMessage[] => {
+          const currentThread = this.cfg.db.getThread(req.threadId);
+          const activeMessages = this.cfg.db.listActiveMessages(req.threadId, {
+            afterId: currentThread?.compactedBeforeId ?? 0,
+          });
+          const msgs: OpenAiMessage[] = [{ role: "system", content: prefix.systemPrompt }];
+          if (currentThread?.compactedSummary) {
+            msgs.push({
+              role: "system",
+              content: `Earlier conversation summary:\n${currentThread.compactedSummary}`,
+            });
+          }
+          msgs.push(
+            ...dbMessagesToOpenAi(
+              activeMessages,
+              req.workspacePath,
+              this.cfg.loadAttachmentDataUrl,
+            ),
+          );
+          return msgs;
+        };
+
+        for (let turn = 0; turn < maxTurns; turn += 1) {
+          drainInjectedMessages();
+          await this.maybeCompactThread(req.threadId);
+          let wireMessages = buildWireMessages();
+
+          llmTurnCount += 1;
+          let streamResult: StreamTurnOutcome | null = null;
+          let overflowRetried = false;
+
+          for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+            if (attempt > 0) {
+              this.cfg.onEvent?.({
+                type: "run.delta.reset",
+                runId,
+                threadId: req.threadId,
+              });
+            }
+            streamResult = await this.streamSingleLlmTurn({
+              messages: wireMessages,
+              tools: modelTools,
+              signal,
+              onDelta: (delta) =>
+                this.cfg.onEvent?.({
+                  type: "run.delta",
+                  runId,
+                  threadId: req.threadId,
+                  text: delta,
+                }),
+            });
+            if (streamResult.ok) break;
+
+            if (streamResult.code === "context_overflow" && !overflowRetried) {
+              overflowRetried = true;
+              const compacted = await this.maybeCompactThread(req.threadId, { force: true });
+              if (compacted) {
+                this.cfg.onEvent?.({
+                  type: "run.delta.reset",
+                  runId,
+                  threadId: req.threadId,
+                });
+                wireMessages = buildWireMessages();
+                attempt -= 1;
+                continue;
+              }
+              break;
+            }
+
+            if (streamResult.code !== "transient" || attempt === maxRetries) {
+              break;
+            }
+            const rng = this.cfg.retryRandom ?? Math.random;
+            const jitter = 0.85 + rng() * 0.3;
+            const backoffMs = Math.max(1, Math.round(retryBaseMs * 2.5 ** attempt * jitter));
+            const slept = await this.clock.sleep(backoffMs, signal);
+            if (!slept) {
+              streamResult = { ok: false, code: "aborted", message: "aborted" };
+              break;
+            }
+          }
+
+          if (!streamResult || !streamResult.ok) {
+            if (streamResult?.code === "timeout") {
+              return finishWith("failed", {
+                replyText: null,
+                failureCode: "timeout",
+                stopReason: "aborted",
+                livenessReason: "watchdog_idle_model",
+                error: "watchdog_idle_model",
+              });
+            }
+            if (streamResult?.code === "context_overflow") {
+              return finishWith("failed", {
+                replyText: null,
+                failureCode: "context_overflow",
+                stopReason: "error",
+                error: streamResult.message,
+              });
+            }
+            if (streamResult?.code === "aborted") {
+              if (didTimeout()) {
+                return finishWith("failed", {
+                  replyText: null,
+                  failureCode: "timeout",
+                  stopReason: "aborted",
+                  livenessReason: "policy_timeout",
+                  error: "policy_timeout",
+                });
+              }
+              return finishWith("canceled", {
+                replyText: null,
+                failureCode: "aborted",
+                stopReason: "aborted",
+                error: "aborted",
+              });
+            }
+            return finishWith("failed", {
+              replyText: null,
+              failureCode: "error",
+              stopReason: "error",
+              error: streamResult?.message ?? "Unknown LLM error",
+            });
+          }
+
+          if (
+            streamResult.usage.inputTokens > 0 ||
+            streamResult.usage.outputTokens > 0 ||
+            streamResult.usage.cacheReadTokens > 0 ||
+            streamResult.usage.cacheWriteTokens > 0
+          ) {
+            hasUsage = true;
+            cumulativeUsage.inputTokens += streamResult.usage.inputTokens;
+            cumulativeUsage.outputTokens += streamResult.usage.outputTokens;
+            cumulativeUsage.cacheReadTokens += streamResult.usage.cacheReadTokens;
+            cumulativeUsage.cacheWriteTokens += streamResult.usage.cacheWriteTokens;
+          }
+
+          const { thinking, cleanText } = extractThinkingAndText(streamResult.rawText);
+          const parsedToolCalls = streamResult.toolCalls.map((tc) => {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              const value = JSON.parse(tc.rawArguments || "{}");
+              if (value && typeof value === "object") {
+                parsedArgs = value as Record<string, unknown>;
+              }
+            } catch {
+              parsedArgs = {};
+            }
+            return { id: tc.id, name: tc.name, arguments: parsedArgs };
+          });
+
+          if (isStaleWriteback()) {
+            return finishWith("canceled", {
+              replyText: null,
+              failureCode: "aborted",
+              stopReason: "aborted",
+              error: "stale_run_superseded",
+            });
+          }
+
+          const assistantParts = [
+            ...(thinking ? [{ type: "thinking" as const, text: thinking }] : []),
+            ...parsedToolCalls.map((call) => ({ type: "tool_call" as const, call })),
+          ];
+          const assistantMsg = this.cfg.db.appendMessage({
+            threadId: req.threadId,
+            runId,
+            role: "assistant",
+            content: {
+              text: cleanText,
+              ...(assistantParts.length ? { parts: assistantParts } : {}),
+            },
+            createdAt: this.clock.nowMs(),
+          });
+          this.cfg.onEvent?.({ type: "message.upsert", message: assistantMsg });
+
+          if (parsedToolCalls.length === 0) {
+            if (drainInjectedMessages() > 0 && turn + 1 < maxTurns) {
+              continue;
+            }
+            finalReply = cleanText;
+            return finishWith("completed", {
+              replyText: finalReply,
+              failureCode: null,
+              stopReason: "stop",
+            });
+          }
+
+          for (const call of parsedToolCalls) {
+            if (signal.aborted) {
+              if (didTimeout()) {
+                return finishWith("failed", {
+                  replyText: cleanText || null,
+                  failureCode: "timeout",
+                  stopReason: "aborted",
+                  livenessReason: "policy_timeout",
+                  error: "policy_timeout",
+                });
+              }
+              return finishWith("canceled", {
+                replyText: cleanText || null,
+                failureCode: "aborted",
+                stopReason: "aborted",
+                error: "aborted",
+              });
+            }
+            toolCallCount += 1;
+            this.cfg.onEvent?.({
+              type: "run.tool",
+              runId,
+              threadId: req.threadId,
+              phase: "started",
+              toolCallId: call.id,
+              toolName: call.name,
+            });
+
+            const beforeTokens: unknown[] = [];
+            for (const obs of observers) {
+              beforeTokens.push(
+                obs.beforeTool
+                  ? await obs.beforeTool({
+                      toolName: call.name,
+                      args: call.arguments,
+                      workspacePath: req.workspacePath,
+                      runId,
+                    })
+                  : undefined,
+              );
+            }
+
+            const currentDepth = req.delegationDepth ?? 0;
+            const baseCtx: KernelToolContext = {
+              db: this.cfg.db,
+              threadId: req.threadId,
+              runId,
+              workspacePath: req.workspacePath,
+              policy: effectivePolicy,
+              signal,
+              onThreadUpdated: (updatedThread) => {
+                this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
+              },
+              onFileChanged: (rel) => {
+                changedFilesSet.add(rel);
+              },
+              onDecisionRequested: (card) => {
+                decisionCard = card;
+              },
+              onBlockedAttempt: (toolName, code) => {
+                blockedToolAttempts.push({ toolName, code });
+              },
+            };
+            const meta = {
+              threadId: req.threadId,
+              runId,
+              workspacePath: req.workspacePath,
+              policy: effectivePolicy,
+              delegationDepth: currentDepth,
+              signal,
+            };
+            let toolCtx: TContext = this.cfg.enhanceToolContext
+              ? this.cfg.enhanceToolContext(baseCtx, meta)
+              : (baseCtx as TContext);
+            if (req.enhanceToolContext) {
+              toolCtx = req.enhanceToolContext(toolCtx, meta) as TContext;
+            }
+
+            const res = await this.toolRegistry.execute(
+              toolCtx,
+              call.name,
+              call.arguments,
+              breaker,
+            );
+
+            for (let i = 0; i < observers.length; i += 1) {
+              const obs = observers[i];
+              if (obs?.afterTool) {
+                await obs.afterTool({
+                  toolName: call.name,
+                  args: call.arguments,
+                  result: res,
+                  workspacePath: req.workspacePath,
+                  runId,
+                  beforeToken: beforeTokens[i],
+                });
+              }
+            }
+
+            if (isStaleWriteback()) {
+              return finishWith("canceled", {
+                replyText: cleanText || null,
+                failureCode: "aborted",
+                stopReason: "aborted",
+                error: "stale_run_superseded",
+              });
+            }
+
+            if (res.decisionCard) {
+              decisionCard = res.decisionCard;
+              const decisionNow = this.clock.nowMs();
+              const decisionRecord: DecisionRecord = {
+                id: res.decisionCard.id,
+                runId,
+                threadId: req.threadId,
+                topicId: thread.topicId,
+                owner: { kind: "run", id: runId },
+                title: res.decisionCard.title,
+                blocks: res.decisionCard.blocks,
+                options: res.decisionCard.options,
+                ...(res.decisionCard.allowFreeText !== undefined
+                  ? { allowFreeText: res.decisionCard.allowFreeText }
+                  : {}),
+                status: res.decisionCard.status,
+                expiresAt:
+                  typeof res.decisionCard.meta?.expiresAt === "number"
+                    ? res.decisionCard.meta.expiresAt
+                    : null,
+                ...(res.decisionCard.resolution ? { resolution: res.decisionCard.resolution } : {}),
+                ...(res.decisionCard.meta ? { meta: res.decisionCard.meta } : {}),
+                createdAt: decisionNow,
+                updatedAt: decisionNow,
+              };
+              const persistedDecision = this.cfg.db.upsertDecision(decisionRecord);
+              this.cfg.onEvent?.({ type: "decision.upsert", decision: persistedDecision });
+            }
+
+            const toolParts: MessagePart[] = [
+              {
+                type: "tool_result",
+                toolCallId: call.id,
+                name: call.name,
+                content: res.content,
+                isError: res.isError,
+              },
+              ...(res.decisionCard
+                ? [
+                    {
+                      type: "decision_ref" as const,
+                      decisionId: res.decisionCard.id,
+                      title: res.decisionCard.title,
+                      status: res.decisionCard.status,
+                    },
+                  ]
+                : []),
+            ];
+
+            const toolMsg = this.cfg.db.appendMessage({
+              threadId: req.threadId,
+              runId,
+              role: "tool",
+              content: {
+                parts: toolParts,
+              },
+              createdAt: this.clock.nowMs(),
+            });
+            this.cfg.onEvent?.({ type: "message.upsert", message: toolMsg });
+            this.cfg.onEvent?.({
+              type: "run.tool",
+              runId,
+              threadId: req.threadId,
+              phase: "finished",
+              toolCallId: call.id,
+              toolName: call.name,
+              isError: res.isError,
+            });
+
+            if (res.decisionCard) {
+              return finishWith("waiting_decision", {
+                replyText: cleanText || null,
+                failureCode: null,
+                stopReason: "stop",
+              });
+            }
+          }
+        }
+
+        return finishWith("failed", {
+          replyText: finalReply,
+          failureCode: "max_turns",
+          stopReason: "error",
+          error: `Exceeded maxTurns (${maxTurns})`,
+        });
+      } finally {
+        if (this.activeRuns.get(req.threadId) === runId) {
+          this.activeRuns.delete(req.threadId);
+          this.injectedQueues.delete(req.threadId);
+        }
+        cleanup();
+        releaseSlot?.();
+      }
+    });
+  }
+}

@@ -9,9 +9,8 @@ import {
   TOOL_OUTPUT_SPILL_REL_DIR,
   terminateProcessTree,
 } from "../infra/exec-argv.js";
-import { computeWorkspaceTreeSha256 } from "../workspace.js";
+import { computeWorkspaceTreeSha256, resolveWorkspacePathChecked } from "../workspace.js";
 import type { ToolDefinition } from "./types.js";
-import { resolveSafeWorkspacePath } from "./workspace-tools.js";
 
 const TOOL_OUTPUT_SPILL_MAX_BYTES = 1024 * 1024;
 const STREAM_MEM_CAP_BYTES = TOOL_OUTPUT_MAX_BYTES * 4;
@@ -280,7 +279,7 @@ export const runProjectScriptTool: ToolDefinition = {
     }
     let resolvedCwd: string | undefined;
     if (cwdArg) {
-      const cwdCheck = resolveSafeWorkspacePath(ctx.workspacePath, cwdArg, {
+      const cwdCheck = resolveWorkspacePathChecked(ctx.workspacePath, cwdArg, {
         forWrite: false,
         allowRoot: true,
       });

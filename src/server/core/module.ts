@@ -1,0 +1,27 @@
+import type { Hono } from "hono";
+import type { KernelDb } from "../db.js";
+import type { ContextContributor, TurnInputAugmenter, TurnToolObserver } from "./context.js";
+import type { DecisionResolver, KernelToolContext, KernelToolDefinition } from "./tools.js";
+
+export type { DecisionResolver };
+
+/**
+ * Standard self-registration contract for vertically closed business modules.
+ * Business modules compose ONLY the minimal execution kernel (Thread, Run, Message,
+ * Decision, Policy, Workspace) and never require kernel edits to register.
+ */
+// biome-ignore lint/suspicious/noExplicitAny: heterogeneous module tool contexts are composed by the root
+export interface BusinessModule<TContext extends KernelToolContext = any> {
+  readonly id: string;
+  readonly protectedThreadIds?: readonly string[];
+  initDb?(db: KernelDb): void;
+  start?(): void;
+  createTools?(): readonly KernelToolDefinition<TContext>[];
+  createDecisionResolvers?(): readonly DecisionResolver[];
+  createContextContributors?(): readonly ContextContributor[];
+  createInputAugmenters?(): readonly TurnInputAugmenter[];
+  createToolObservers?(): readonly TurnToolObserver[];
+  createRoutes?(): Hono;
+  getExtraState?(): Record<string, unknown>;
+  close?(): Promise<void> | void;
+}

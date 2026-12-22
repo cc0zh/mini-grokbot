@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
-import { compareCandidates, delegateTask } from "./delegation.js";
+import { compareCandidates, delegateTask } from "./collaboration/delegation.js";
 import { createSnapshot, rmSafeSync } from "./workspace.js";
 
 const tempDirs: string[] = [];

@@ -1,0 +1,687 @@
+import { randomUUID } from "node:crypto";
+import type { DecisionOption } from "../../shared/decisions.js";
+import type { SseEvent, Thread } from "../../shared/protocol.js";
+import type {
+  WorkflowRun,
+  WorkflowStep,
+  WorkflowStepState,
+  WorkflowTemplate,
+} from "../../shared/workflow.js";
+import type { DecisionResolver } from "../core/module.js";
+import { intersectRunPolicy } from "../core/policy.js";
+import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
+import { formatDecisionAnswerText } from "../core/tools.js";
+import type { KernelDb } from "../db.js";
+import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
+import { createWorkflowStore, type WorkflowStore } from "./store.js";
+import {
+  createVerifyCommandRunner,
+  DEFAULT_WORKFLOW_VERIFIER,
+  getWorkflowVerifier,
+  type VerifyCommandRunner,
+  type WorkflowVerifierFn,
+} from "./verify-runner.js";
+
+const DEFAULT_MAX_RETRIES = 2;
+const MAX_TOTAL_STEP_TRANSITIONS = 64;
+
+export interface WorkflowTurnExecutor {
+  runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
+}
+
+export interface WorkflowEngineConfig {
+  readonly db: KernelDb;
+  readonly store?: WorkflowStore;
+  readonly executor?: WorkflowTurnExecutor;
+  readonly getExecutor?: () => WorkflowTurnExecutor;
+  readonly clock?: Clock;
+  readonly onEvent?: (event: SseEvent) => void;
+  readonly verifyRunner?: VerifyCommandRunner;
+  readonly verifiers?: Readonly<Record<string, WorkflowVerifierFn>>;
+}
+
+export interface StartWorkflowRunParams {
+  readonly topicId: string;
+  readonly template: WorkflowTemplate;
+  readonly threadId?: string | null;
+  readonly input?: string;
+}
+
+function isRejectionOption(
+  optionId: string | undefined,
+  options: readonly DecisionOption[],
+): boolean {
+  if (!optionId) return false;
+  const normalized = optionId.trim().toLowerCase();
+  if (normalized === "reject" || normalized === "cancel" || normalized === "deny") {
+    return true;
+  }
+  const matched = options.find((opt) => opt.id === optionId);
+  return matched?.tone === "danger";
+}
+
+function buildDecisionGateMarkdown(run: WorkflowRun, step: WorkflowStep): string {
+  const parts: string[] = [
+    `Workflow **${run.templateName}** paused at human confirmation gate **${step.title}** (\`${step.id}\`).`,
+  ];
+  if (step.prompt?.trim()) {
+    parts.push(step.prompt.trim());
+  }
+  const completedSteps = run.steps.filter((s) => s.status === "passed");
+  if (completedSteps.length > 0) {
+    const summaryLines = completedSteps.map((s) => {
+      const label = s.title ?? s.stepId;
+      const snippet = s.outputSummary?.trim() ? `: ${s.outputSummary.trim().slice(0, 240)}` : "";
+      return `- **${label}** (${s.attempts} attempt${s.attempts === 1 ? "" : "s"})${snippet}`;
+    });
+    parts.push(`Completed steps:\n${summaryLines.join("\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
+function buildAgentInput(step: WorkflowStep, feedbackContext: string | null): string {
+  const basePrompt = (step.prompt ?? "").trim();
+  if (!feedbackContext?.trim()) return basePrompt;
+  if (!basePrompt) return feedbackContext.trim();
+  return `${basePrompt}\n\n---\nContext / Feedback:\n${feedbackContext.trim()}`;
+}
+
+/**
+ * Executes declarative YAML workflows by composing ONLY the minimal execution kernel
+ * (Topics, Threads, CoreSessionEngine.runTurn, RunPolicy intersection, and DecisionRecord).
+ */
+export class WorkflowEngine {
+  readonly store: WorkflowStore;
+  private readonly db: KernelDb;
+  private readonly resolveExecutor: () => WorkflowTurnExecutor;
+  private readonly clock: Clock;
+  private readonly onEvent?: (event: SseEvent) => void;
+  private readonly verifyRunner: VerifyCommandRunner;
+  private readonly customVerifiers: Readonly<Record<string, WorkflowVerifierFn>>;
+  private readonly runMutex = createKeyedAsyncMutex();
+  private readonly activeAborts = new Map<string, AbortController>();
+
+  constructor(config: WorkflowEngineConfig) {
+    this.db = config.db;
+    this.store = config.store ?? createWorkflowStore(config.db);
+    this.clock = config.clock ?? systemClock;
+    if (config.onEvent) this.onEvent = config.onEvent;
+    this.verifyRunner = config.verifyRunner ?? createVerifyCommandRunner(this.clock);
+    this.customVerifiers = config.verifiers ?? {};
+    if (config.getExecutor) {
+      this.resolveExecutor = config.getExecutor;
+    } else if (config.executor) {
+      const exec = config.executor;
+      this.resolveExecutor = () => exec;
+    } else {
+      this.resolveExecutor = () => {
+        throw new Error("WorkflowEngine requires an executor or getExecutor");
+      };
+    }
+  }
+
+  /**
+   * Starts a new workflow run and executes steps until completion, failure, cancellation,
+   * or a human confirmation `decision` gate.
+   */
+  async startRun(params: StartWorkflowRunParams): Promise<WorkflowRun> {
+    const topic = this.db.getTopic(params.topicId);
+    if (!topic) {
+      throw new Error(`Topic not found: ${params.topicId}`);
+    }
+    if (params.template.steps.length === 0) {
+      throw new Error(`Workflow template "${params.template.name}" has no steps`);
+    }
+
+    const now = this.clock.nowMs();
+    const initialSteps: WorkflowStepState[] = params.template.steps.map((step) => ({
+      stepId: step.id,
+      title: step.title,
+      kind: step.kind,
+      status: "pending",
+      attempts: 0,
+      threadId: null,
+      runId: null,
+      decisionId: null,
+      lastError: null,
+      outputSummary: null,
+      startedAt: null,
+      finishedAt: null,
+    }));
+
+    const run: WorkflowRun = {
+      id: `wf_${randomUUID().slice(0, 8)}`,
+      topicId: topic.id,
+      threadId: params.threadId ?? null,
+      templateName: params.template.name,
+      template: params.template,
+      status: "pending",
+      currentStepId: params.template.steps[0]?.id ?? null,
+      decisionId: null,
+      steps: initialSteps,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+      finishedAt: null,
+    };
+    this.store.upsertRun(run);
+    return await this.advanceRun(run.id, {
+      startIndex: 0,
+      feedbackContext: params.input?.trim() ? params.input.trim() : null,
+    });
+  }
+
+  /**
+   * Cancels an active or paused workflow run, aborting any in-flight step and canceling
+   * any pending decision gate.
+   */
+  cancelRun(workflowRunId: string): WorkflowRun | null {
+    const existing = this.store.getRun(workflowRunId);
+    if (!existing) return null;
+    const activeAbort = this.activeAborts.get(workflowRunId);
+    if (activeAbort) {
+      activeAbort.abort(new Error("workflow_canceled"));
+    }
+
+    if (
+      existing.status === "completed" ||
+      existing.status === "failed" ||
+      existing.status === "canceled"
+    ) {
+      return existing;
+    }
+
+    const now = this.clock.nowMs();
+    if (existing.decisionId) {
+      const dec = this.db.getDecision(existing.decisionId);
+      if (dec && dec.status === "pending") {
+        const canceledDec = this.db.upsertDecision({
+          ...dec,
+          status: "canceled",
+          updatedAt: now,
+        });
+        this.onEvent?.({ type: "decision.upsert", decision: canceledDec });
+      }
+    }
+
+    const updatedSteps: WorkflowStepState[] = existing.steps.map((st) =>
+      st.status === "running" || st.status === "waiting_decision" || st.status === "retrying"
+        ? { ...st, status: "canceled", finishedAt: now }
+        : st,
+    );
+
+    const updated: WorkflowRun = {
+      ...existing,
+      status: "canceled",
+      decisionId: null,
+      steps: updatedSteps,
+      updatedAt: now,
+      finishedAt: now,
+    };
+    return this.store.upsertRun(updated);
+  }
+
+  /**
+   * Aborts all currently executing workflow runs cleanly (called on module shutdown).
+   */
+  close(): void {
+    for (const controller of this.activeAborts.values()) {
+      controller.abort(new Error("workflow_shutdown"));
+    }
+    this.activeAborts.clear();
+  }
+
+  /**
+   * Returns a kernel `DecisionResolver` that handles `meta.kind === "workflow_gate"`
+   * decisions resolved through `/api/decisions/:id/resolve` or the global Inbox.
+   */
+  createDecisionResolver(): DecisionResolver {
+    return {
+      canResolve: (meta) =>
+        meta?.kind === "workflow_gate" &&
+        typeof meta.workflowRunId === "string" &&
+        typeof meta.stepId === "string",
+
+      resolve: async (ctx) => {
+        const workflowRunId = String(ctx.decision.meta?.workflowRunId ?? "");
+        const stepId = String(ctx.decision.meta?.stepId ?? "");
+        const run = this.store.getRun(workflowRunId);
+        if (!run) {
+          return {
+            kind: "settled",
+            decisionStatus: "canceled",
+            applyResult: { workflowRunId, status: "not_found" },
+          };
+        }
+
+        const stepIdx = run.template.steps.findIndex((s) => s.id === stepId);
+        const step = stepIdx >= 0 ? run.template.steps[stepIdx] : undefined;
+        const stepState = stepIdx >= 0 ? run.steps[stepIdx] : undefined;
+        if (!step || !stepState) {
+          return {
+            kind: "settled",
+            decisionStatus: "canceled",
+            applyResult: { workflowRunId, status: "invalid_step" },
+          };
+        }
+
+        const answerText = formatDecisionAnswerText(ctx.decision, ctx.optionId, ctx.text);
+        const rejected = isRejectionOption(ctx.optionId, ctx.decision.options);
+
+        if (rejected) {
+          const maxRetries = step.onFail?.maxRetries ?? DEFAULT_MAX_RETRIES;
+          const targetIdx = step.onFail
+            ? run.template.steps.findIndex((s) => s.id === step.onFail?.goto)
+            : -1;
+
+          if (step.onFail && targetIdx >= 0 && stepState.attempts <= maxRetries) {
+            stepState.status = "retrying";
+            stepState.lastError = answerText;
+            stepState.finishedAt = ctx.now;
+            const nextRun: WorkflowRun = {
+              ...run,
+              status: "running",
+              decisionId: null,
+              currentStepId: step.onFail.goto,
+              updatedAt: ctx.now,
+            };
+            this.store.upsertRun(nextRun);
+            const resumed = await this.advanceRun(workflowRunId, {
+              startIndex: targetIdx,
+              feedbackContext: `Decision gate "${step.title}" rejected (${answerText}). Please revise and retry.`,
+            });
+            return {
+              kind: "settled",
+              decisionStatus: "resolved",
+              applyResult: {
+                workflowRunId,
+                status: resumed.status,
+                routedTo: step.onFail.goto,
+                workflowRun: resumed,
+              },
+            };
+          }
+
+          stepState.status = "canceled";
+          stepState.outputSummary = answerText;
+          stepState.finishedAt = ctx.now;
+          const canceledRun: WorkflowRun = {
+            ...run,
+            status: "canceled",
+            decisionId: null,
+            error: `Rejected at decision gate "${step.title}": ${answerText}`,
+            updatedAt: ctx.now,
+            finishedAt: ctx.now,
+          };
+          this.store.upsertRun(canceledRun);
+          return {
+            kind: "settled",
+            decisionStatus: "canceled",
+            applyResult: {
+              workflowRunId,
+              status: canceledRun.status,
+              workflowRun: canceledRun,
+            },
+          };
+        }
+
+        // Approved — mark gate passed and continue executing subsequent steps
+        stepState.status = "passed";
+        stepState.outputSummary = answerText;
+        stepState.finishedAt = ctx.now;
+        const nextIndex = stepIdx + 1;
+        const prepared: WorkflowRun = {
+          ...run,
+          status: "running",
+          decisionId: null,
+          currentStepId: run.template.steps[nextIndex]?.id ?? null,
+          updatedAt: ctx.now,
+        };
+        this.store.upsertRun(prepared);
+
+        const resumed = await this.advanceRun(workflowRunId, {
+          startIndex: nextIndex,
+          feedbackContext: ctx.text?.trim() ? `Reviewer/Approver note: ${ctx.text.trim()}` : null,
+        });
+        return {
+          kind: "settled",
+          decisionStatus: "resolved",
+          applyResult: {
+            workflowRunId,
+            status: resumed.status,
+            workflowRun: resumed,
+          },
+        };
+      },
+    };
+  }
+
+  private ensureWorkflowThread(run: WorkflowRun, step: WorkflowStep): Thread {
+    const topic = this.db.getTopic(run.topicId);
+    if (!topic) {
+      throw new Error(`Topic not found: ${run.topicId}`);
+    }
+    if (run.threadId) {
+      const existing = this.db.getThread(run.threadId);
+      if (existing) return existing;
+    }
+    const now = this.clock.nowMs();
+    const initialPolicy = intersectRunPolicy(topic.defaultPolicy ?? {}, step.policy, {
+      stripOrchestrator: true,
+    });
+    const thread: Thread = {
+      id: `wf_th_${randomUUID().slice(0, 8)}`,
+      topicId: topic.id,
+      parentThreadId: null,
+      title: `Workflow: ${run.templateName}`,
+      defaultPolicy: initialPolicy,
+      worktreePath: null,
+      baseRef: null,
+      headRef: null,
+      compactedSummary: null,
+      compactedBeforeId: null,
+      todos: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.upsertThread(thread);
+    this.onEvent?.({ type: "thread.upsert", thread });
+    run.threadId = thread.id;
+    return thread;
+  }
+
+  private async advanceRun(
+    workflowRunId: string,
+    opts: { readonly startIndex: number; readonly feedbackContext: string | null },
+  ): Promise<WorkflowRun> {
+    return await this.runMutex.withLock(workflowRunId, async () => {
+      const loaded = this.store.getRun(workflowRunId);
+      if (!loaded) {
+        throw new Error(`Workflow run not found: ${workflowRunId}`);
+      }
+      if (
+        loaded.status === "completed" ||
+        loaded.status === "failed" ||
+        loaded.status === "canceled"
+      ) {
+        return loaded;
+      }
+
+      const run: WorkflowRun = {
+        ...loaded,
+        steps: loaded.steps.map((s) => ({ ...s })),
+      };
+      const topic = this.db.getTopic(run.topicId);
+      if (!topic) {
+        const now = this.clock.nowMs();
+        run.status = "failed";
+        run.error = `Topic not found: ${run.topicId}`;
+        run.updatedAt = now;
+        run.finishedAt = now;
+        return this.store.upsertRun(run);
+      }
+
+      const abortController = new AbortController();
+      this.activeAborts.set(workflowRunId, abortController);
+      let stepIndex = opts.startIndex;
+      let feedbackContext = opts.feedbackContext;
+      let transitions = 0;
+
+      try {
+        while (stepIndex < run.template.steps.length) {
+          transitions += 1;
+          if (transitions > MAX_TOTAL_STEP_TRANSITIONS) {
+            const now = this.clock.nowMs();
+            run.status = "failed";
+            run.error = `Workflow exceeded maximum step transitions (${MAX_TOTAL_STEP_TRANSITIONS}).`;
+            run.updatedAt = now;
+            run.finishedAt = now;
+            return this.store.upsertRun(run);
+          }
+
+          const latestPersisted = this.store.getRun(workflowRunId);
+          if (abortController.signal.aborted || latestPersisted?.status === "canceled") {
+            const now = this.clock.nowMs();
+            run.status = "canceled";
+            run.decisionId = null;
+            run.updatedAt = now;
+            run.finishedAt = now;
+            return this.store.upsertRun(run);
+          }
+
+          const step = run.template.steps[stepIndex];
+          const stepState = run.steps[stepIndex];
+          if (!step || !stepState) break;
+
+          const startNow = this.clock.nowMs();
+          stepState.status = "running";
+          stepState.attempts += 1;
+          stepState.startedAt = startNow;
+          stepState.finishedAt = null;
+          stepState.lastError = null;
+          run.status = "running";
+          run.currentStepId = step.id;
+          run.updatedAt = startNow;
+          this.store.upsertRun(run);
+
+          if (step.kind === "agent") {
+            const thread = this.ensureWorkflowThread(run, step);
+            const effectivePolicy = intersectRunPolicy(topic.defaultPolicy ?? {}, step.policy, {
+              stripOrchestrator: true,
+            });
+            const inputText = buildAgentInput(step, feedbackContext);
+            let turnRes: CoreRunTurnResult;
+            try {
+              turnRes = await this.resolveExecutor().runTurn({
+                threadId: thread.id,
+                workspacePath: thread.worktreePath ?? topic.workspacePath,
+                inputText,
+                policy: effectivePolicy,
+                signal: abortController.signal,
+                takeCheckpoint: true,
+              });
+            } catch (err) {
+              const failNow = this.clock.nowMs();
+              const errMsg = err instanceof Error ? err.message : String(err);
+              stepState.status = "failed";
+              stepState.lastError = errMsg;
+              stepState.finishedAt = failNow;
+              run.status = "failed";
+              run.error = errMsg;
+              run.updatedAt = failNow;
+              run.finishedAt = failNow;
+              return this.store.upsertRun(run);
+            }
+
+            const endNow = this.clock.nowMs();
+            stepState.threadId = thread.id;
+            stepState.runId = turnRes.run.id;
+            stepState.outputSummary = (turnRes.replyText ?? "").slice(0, 2_000) || null;
+
+            if (abortController.signal.aborted || turnRes.run.status === "canceled") {
+              stepState.status = "canceled";
+              stepState.finishedAt = endNow;
+              run.status = "canceled";
+              run.updatedAt = endNow;
+              run.finishedAt = endNow;
+              return this.store.upsertRun(run);
+            }
+
+            if (turnRes.run.status === "failed" || turnRes.failureCode) {
+              const errMsg =
+                turnRes.run.error ??
+                turnRes.livenessReason ??
+                `Agent step "${step.id}" failed (${turnRes.failureCode ?? "error"})`;
+              const routed = this.tryRouteOnFail(run, step, stepState, errMsg, endNow);
+              if (routed) {
+                stepIndex = routed.targetIdx;
+                feedbackContext = routed.feedback;
+                this.store.upsertRun(run);
+                continue;
+              }
+              stepState.status = "failed";
+              stepState.lastError = errMsg;
+              stepState.finishedAt = endNow;
+              run.status = "failed";
+              run.error = errMsg;
+              run.updatedAt = endNow;
+              run.finishedAt = endNow;
+              return this.store.upsertRun(run);
+            }
+
+            stepState.status = "passed";
+            stepState.finishedAt = endNow;
+            feedbackContext = null;
+            run.updatedAt = endNow;
+            this.store.upsertRun(run);
+            stepIndex += 1;
+            continue;
+          }
+
+          if (step.kind === "verify") {
+            const verifierName = step.verifier ?? DEFAULT_WORKFLOW_VERIFIER;
+            const verifierFn =
+              this.customVerifiers[verifierName] ?? getWorkflowVerifier(verifierName);
+            const verifyRes = verifierFn
+              ? await verifierFn({
+                  workspacePath: topic.workspacePath,
+                  step,
+                  ...(step.policy?.timeoutMs !== undefined
+                    ? { timeoutMs: step.policy.timeoutMs }
+                    : {}),
+                  signal: abortController.signal,
+                  runCommand: this.verifyRunner,
+                })
+              : {
+                  ok: false,
+                  exitCode: -1,
+                  stdout: "",
+                  stderr: `Unknown workflow verifier "${verifierName}".`,
+                  summary: `Unknown workflow verifier "${verifierName}".`,
+                  timedOut: false,
+                };
+            const endNow = this.clock.nowMs();
+            stepState.outputSummary = verifyRes.summary;
+
+            if (abortController.signal.aborted) {
+              stepState.status = "canceled";
+              stepState.finishedAt = endNow;
+              run.status = "canceled";
+              run.updatedAt = endNow;
+              run.finishedAt = endNow;
+              return this.store.upsertRun(run);
+            }
+
+            if (verifyRes.ok) {
+              stepState.status = "passed";
+              stepState.finishedAt = endNow;
+              feedbackContext = null;
+              run.updatedAt = endNow;
+              this.store.upsertRun(run);
+              stepIndex += 1;
+              continue;
+            }
+
+            const routed = this.tryRouteOnFail(run, step, stepState, verifyRes.summary, endNow);
+            if (routed) {
+              stepIndex = routed.targetIdx;
+              feedbackContext = routed.feedback;
+              this.store.upsertRun(run);
+              continue;
+            }
+
+            stepState.status = "failed";
+            stepState.lastError = verifyRes.summary;
+            stepState.finishedAt = endNow;
+            run.status = "failed";
+            run.error = verifyRes.summary;
+            run.updatedAt = endNow;
+            run.finishedAt = endNow;
+            return this.store.upsertRun(run);
+          }
+
+          if (step.kind === "decision") {
+            const gateNow = this.clock.nowMs();
+            const decisionId = `dec_wf_${randomUUID().slice(0, 8)}`;
+            const options: DecisionOption[] =
+              step.options && step.options.length > 0
+                ? step.options
+                : [
+                    { id: "approve", label: "Approve & Continue", tone: "primary" },
+                    { id: "reject", label: "Reject & Cancel", tone: "danger" },
+                  ];
+
+            const decisionRecord = this.db.upsertDecision({
+              id: decisionId,
+              runId: null,
+              threadId: run.threadId,
+              topicId: run.topicId,
+              owner: { kind: "workflow", id: run.id },
+              title: step.title,
+              blocks: [{ kind: "markdown", text: buildDecisionGateMarkdown(run, step) }],
+              options,
+              allowFreeText: true,
+              status: "pending",
+              expiresAt: null,
+              meta: {
+                kind: "workflow_gate",
+                workflowRunId: run.id,
+                stepId: step.id,
+              },
+              createdAt: gateNow,
+              updatedAt: gateNow,
+            });
+            this.onEvent?.({ type: "decision.upsert", decision: decisionRecord });
+
+            stepState.status = "waiting_decision";
+            stepState.decisionId = decisionId;
+            run.status = "waiting_decision";
+            run.decisionId = decisionId;
+            run.currentStepId = step.id;
+            run.updatedAt = gateNow;
+            return this.store.upsertRun(run);
+          }
+        }
+
+        const doneNow = this.clock.nowMs();
+        run.status = "completed";
+        run.currentStepId = null;
+        run.decisionId = null;
+        run.updatedAt = doneNow;
+        run.finishedAt = doneNow;
+        return this.store.upsertRun(run);
+      } finally {
+        if (this.activeAborts.get(workflowRunId) === abortController) {
+          this.activeAborts.delete(workflowRunId);
+        }
+      }
+    });
+  }
+
+  private tryRouteOnFail(
+    run: WorkflowRun,
+    step: WorkflowStep,
+    stepState: WorkflowStepState,
+    failureSummary: string,
+    now: number,
+  ): { readonly targetIdx: number; readonly feedback: string } | null {
+    if (!step.onFail) return null;
+    const maxRetries = step.onFail.maxRetries ?? DEFAULT_MAX_RETRIES;
+    if (stepState.attempts > maxRetries) {
+      return null;
+    }
+    const targetIdx = run.template.steps.findIndex((s) => s.id === step.onFail?.goto);
+    if (targetIdx < 0) return null;
+
+    stepState.status = "retrying";
+    stepState.lastError = failureSummary;
+    stepState.finishedAt = now;
+    run.updatedAt = now;
+    const feedback = [
+      `Automatic verification rejection from step "${step.title}" (${step.id}) — retry ${stepState.attempts}/${maxRetries}.`,
+      "Fix the failure below before proceeding:",
+      failureSummary,
+    ].join("\n\n");
+    return { targetIdx, feedback };
+  }
+}

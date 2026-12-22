@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { DecisionCard, TodoItem, TodoStatus } from "../../shared/protocol.js";
-import type { DecisionResolveContext, DecisionResolveOutcome, ToolDefinition } from "./types.js";
+import {
+  type DecisionResolveContext,
+  type DecisionResolveOutcome,
+  formatDecisionAnswerText,
+  type ToolDefinition,
+} from "./types.js";
+
+export { formatDecisionAnswerText };
 
 const MAX_TODOS = 10;
 const MAX_TODO_TEXT_CHARS = 120;
@@ -50,23 +57,6 @@ export function normalizeTodos(raw: unknown): TodoItem[] {
   }
 
   return normalized;
-}
-
-export function formatDecisionAnswerText(
-  decision: DecisionCard,
-  optionId?: string,
-  text?: string,
-): string {
-  const chosenOpt = optionId ? decision.options.find((o) => o.id === optionId) : undefined;
-  const answerParts = [
-    chosenOpt
-      ? `Selected option: ${chosenOpt.label} (${chosenOpt.id})`
-      : optionId
-        ? `Selected option: ${optionId}`
-        : "",
-    text ? text.trim() : "",
-  ].filter(Boolean);
-  return answerParts.join("\n") || "Proceed.";
 }
 
 export const askUserTool: ToolDefinition = {

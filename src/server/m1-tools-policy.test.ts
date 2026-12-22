@@ -4,8 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SseEvent } from "../shared/protocol.js";
 import { matchesWritableGlobs } from "../shared/workspace-path.js";
+import { mergeChildPolicy } from "./collaboration/delegation.js";
 import { openKernelDb } from "./db.js";
-import { mergeChildPolicy } from "./delegation.js";
 import { executeToolCall, getSortedToolDeclarations } from "./tools.js";
 
 function makeTempDir(prefix: string): string {
@@ -97,7 +97,17 @@ describe("M1 writableGlobs, readOnly exploration, web_search, and todo_write", (
       mkdirSync(path.join(ws, "src"), { recursive: true });
       mkdirSync(path.join(ws, "tests"), { recursive: true });
       writeFileSync(path.join(ws, "src/index.ts"), "export const v = 1;\n", "utf8");
-      symlinkSync(path.join(ws, "src/index.ts"), path.join(ws, "tests/link.test.ts"));
+      let linkedTargetPath = "tests/link.test.ts";
+      try {
+        symlinkSync(path.join(ws, "src/index.ts"), path.join(ws, "tests/link.test.ts"));
+      } catch (err) {
+        if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+          symlinkSync(path.join(ws, "src"), path.join(ws, "tests/link-src"), "junction");
+          linkedTargetPath = "tests/link-src/index.ts";
+        } else {
+          throw err;
+        }
+      }
 
       const policy = { writableGlobs: ["tests/**"] };
       const ctx = {
@@ -124,16 +134,16 @@ describe("M1 writableGlobs, readOnly exploration, web_search, and todo_write", (
       expect(blockedDirect.isError).toBe(true);
       expect(blockedDirect.blockedCode).toBe("write_scope_forbidden");
 
-      // Symlink tests/link.test.ts -> src/index.ts blocked at realpath gate
+      // Symlink targeting src/index.ts from inside tests/** blocked at realpath gate
       const blockedLinkWrite = await executeToolCall(ctx, "write_project_file", {
-        path: "tests/link.test.ts",
+        path: linkedTargetPath,
         content: "escape\n",
       });
       expect(blockedLinkWrite.isError).toBe(true);
       expect(blockedLinkWrite.blockedCode).toBe("write_scope_forbidden");
 
       const blockedLinkEdit = await executeToolCall(ctx, "edit_project_file", {
-        path: "tests/link.test.ts",
+        path: linkedTargetPath,
         oldText: "1",
         newText: "2",
       });
@@ -169,7 +179,17 @@ describe("M1 writableGlobs, readOnly exploration, web_search, and todo_write", (
       writeFileSync(path.join(ws, "bin.dat"), Buffer.from([0x61, 0x00, 0x62]));
       writeFileSync(path.join(ws, "big.txt"), "needle\n".repeat(90_000));
       writeFileSync(path.join(outside, "secret.txt"), "needle_outside\n", "utf8");
-      symlinkSync(path.join(outside, "secret.txt"), path.join(ws, "escape.txt"));
+      let escapeLinkName = "escape.txt";
+      try {
+        symlinkSync(path.join(outside, "secret.txt"), path.join(ws, "escape.txt"));
+      } catch (err) {
+        if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+          symlinkSync(outside, path.join(ws, "escape-dir"), "junction");
+          escapeLinkName = "escape-dir";
+        } else {
+          throw err;
+        }
+      }
 
       const ctx = {
         db,
@@ -189,7 +209,7 @@ describe("M1 writableGlobs, readOnly exploration, web_search, and todo_write", (
       expect(listedPaths).not.toContain("ignored.log");
       expect(listedPaths).not.toContain(".git");
       expect(listedPaths).not.toContain("node_modules");
-      expect(listedPaths).not.toContain("escape.txt");
+      expect(listedPaths).not.toContain(escapeLinkName);
 
       // find_project_files works with glob and substring
       const findGlob = await executeToolCall(ctx, "find_project_files", { pattern: "*.ts" });

@@ -129,6 +129,8 @@ export function reduceSseEvent(state: WorkbenchState, event: SseEvent): Workbenc
         },
       };
     }
+    case "decision.upsert":
+      return state;
     case "schedule.upsert":
       return { ...state, schedules: upsertById(state.schedules, event.schedule) };
     case "schedule.deleted":

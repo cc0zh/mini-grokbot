@@ -3,9 +3,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createKernelApp } from "./app.js";
-import { nextCronTimeMs, parseCronExpression } from "./cron.js";
 import { openKernelDb } from "./db.js";
-import { ScheduleManager } from "./schedules.js";
+import { nextCronTimeMs, parseCronExpression } from "./schedules/cron.js";
+import {
+  registerScheduleProbe,
+  ScheduleManager,
+  unregisterScheduleProbe,
+} from "./schedules/schedules.js";
 import { SessionEngine } from "./session.js";
 
 const tempDirs: string[] = [];
@@ -44,6 +48,31 @@ describe("standard 5-field cron parser & schedule lifecycle", () => {
     expect(d.getHours()).toBe(9);
     expect(d.getMinutes()).toBe(0);
     expect(next).toBeGreaterThan(ref);
+  });
+
+  it("supports native Intl IANA timeZone scheduling (UTC, Asia/Shanghai, America/New_York, DST)", () => {
+    // 2026-06-10T00:30:00Z is 08:30 in Asia/Shanghai (UTC+8) and 20:30 on June 9 in America/New_York (UTC-4)
+    const refUtc = Date.UTC(2026, 5, 10, 0, 30, 0);
+
+    // 09:00 Asia/Shanghai => 01:00 UTC same day
+    const nextShanghai = nextCronTimeMs("0 9 * * *", refUtc, "Asia/Shanghai");
+    expect(nextShanghai).toBe(Date.UTC(2026, 5, 10, 1, 0, 0));
+
+    // 09:00 UTC => 09:00 UTC same day
+    const nextUtc = nextCronTimeMs("0 9 * * *", refUtc, "UTC");
+    expect(nextUtc).toBe(Date.UTC(2026, 5, 10, 9, 0, 0));
+
+    // 09:00 America/New_York (EDT, UTC-4) => 13:00 UTC on June 10
+    const nextNy = nextCronTimeMs("0 9 * * *", refUtc, "America/New_York");
+    expect(nextNy).toBe(Date.UTC(2026, 5, 10, 13, 0, 0));
+
+    // DST spring-forward in America/New_York: 2026-03-08 02:00 jumps to 03:00 (EST UTC-5 -> EDT UTC-4)
+    const preDst = Date.UTC(2026, 2, 8, 6, 30, 0); // 01:30 EST
+    const nextDst = nextCronTimeMs("30 3 * * *", preDst, "America/New_York");
+    expect(nextDst).toBe(Date.UTC(2026, 2, 8, 7, 30, 0)); // 03:30 EDT
+
+    // Rejects invalid IANA timeZone
+    expect(() => nextCronTimeMs("0 9 * * *", refUtc, "Invalid/Zone_Name")).toThrow();
   });
 
   it("supports cron/once/interval create and PATCH via HTTP API", async () => {
@@ -136,6 +165,88 @@ describe("standard 5-field cron parser & schedule lifecycle", () => {
       db.close();
     } finally {
       await inst.close();
+    }
+  });
+
+  it("supports declarative schedule probe registry with SQLite persistence and change deduplication", async () => {
+    const ws = mkdtempSync(path.join(tmpdir(), "fp-probe-ws-"));
+    tempDirs.push(ws);
+    writeFileSync(path.join(ws, "README.md"), "# probe\n", "utf8");
+
+    let rev = "v1";
+    registerScheduleProbe(
+      "test_custom_rev",
+      async ({ config }) => `${String(config.prefix)}:${rev}`,
+    );
+    const db = openKernelDb(":memory:");
+    try {
+      db.upsertTopic({ id: "t_probe", title: "Probe Topic", workspacePath: ws });
+      const runs: string[] = [];
+      const mgr = new ScheduleManager({
+        db,
+        engine: {
+          async runTurn(req) {
+            runs.push(req.inputText);
+            return {
+              run: {
+                id: `r_${runs.length}`,
+                threadId: req.threadId,
+                status: "completed",
+                policy: req.policy ?? {},
+                decision: null,
+                usage: null,
+                error: null,
+                startedAt: 1,
+                finishedAt: 2,
+              },
+              replyText: "ok",
+              failureCode: null,
+              stopReason: "stop",
+              livenessReason: null,
+              systemPromptHash: "h",
+              changedFiles: [],
+              blockedToolAttempts: [],
+              llmTurnCount: 1,
+              toolCallCount: 0,
+              decisionCard: null,
+            };
+          },
+        },
+      });
+
+      const sch = mgr.create({
+        topicId: "t_probe",
+        title: "Ref Watcher",
+        prompt: "Inspect revision",
+        kind: "interval",
+        intervalMs: 60_000,
+        onlyOnWorkspaceChange: true,
+        probeType: "test_custom_rev",
+        probeConfig: { prefix: "rel" },
+      });
+
+      const reloaded = db.getSchedule(sch.id);
+      expect(reloaded?.probeType).toBe("test_custom_rev");
+      expect(reloaded?.probeConfig).toEqual({ prefix: "rel" });
+
+      const r1 = await mgr.runNow(sch.id);
+      expect(r1.triggered).toBe(true);
+      expect(r1.digest).toBe("rel:v1");
+
+      // Unchanged digest -> skipped
+      const r2 = await mgr.runNow(sch.id);
+      expect(r2.triggered).toBe(false);
+      expect(r2.skippedReason).toBe("workspace_unchanged");
+
+      // Digest changes -> triggered
+      rev = "v2";
+      const r3 = await mgr.runNow(sch.id);
+      expect(r3.triggered).toBe(true);
+      expect(r3.digest).toBe("rel:v2");
+      expect(runs).toHaveLength(2);
+    } finally {
+      unregisterScheduleProbe("test_custom_rev");
+      db.close();
     }
   });
 });

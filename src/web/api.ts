@@ -75,6 +75,7 @@ const SSE_EVENT_TYPES_MAP = {
   "run.tool": true,
   "message.upsert": true,
   "messages.rewound": true,
+  "decision.upsert": true,
   "schedule.upsert": true,
   "schedule.deleted": true,
 } satisfies Record<SseEvent["type"], true>;
@@ -281,3 +282,5 @@ export function createApiClient(token: string, fetchImpl: typeof fetch = fetch) 
     },
   };
 }
+
+export type ApiClient = ReturnType<typeof createApiClient>;

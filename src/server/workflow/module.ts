@@ -1,0 +1,66 @@
+import type { SseEvent } from "../../shared/protocol.js";
+import type { BusinessModule } from "../core/module.js";
+import type { KernelDb } from "../db.js";
+import type { Clock } from "../infra/timers.js";
+import { WorkflowEngine, type WorkflowTurnExecutor } from "./engine.js";
+import { createWorkflowRoutes } from "./routes.js";
+import { createWorkflowStore, initWorkflowDb, type WorkflowStore } from "./store.js";
+import type { VerifyCommandRunner } from "./verify-runner.js";
+
+export interface CreateWorkflowModuleDeps {
+  readonly db: KernelDb;
+  readonly defaultWorkspacePath: string;
+  readonly engine?: WorkflowTurnExecutor;
+  readonly getEngine?: () => WorkflowTurnExecutor;
+  readonly clock?: Clock;
+  readonly emit?: (event: SseEvent) => void;
+  readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
+  readonly verifyRunner?: VerifyCommandRunner;
+}
+
+export interface WorkflowBusinessModule extends BusinessModule {
+  readonly store: WorkflowStore;
+  readonly workflowEngine: WorkflowEngine;
+}
+
+/**
+ * Vertically closed Workflow BusinessModule:
+ * - Registers `workflow_runs` SQLite table via `initDb`
+ * - Exposes `workflow_gate` `DecisionResolver` for human confirmation gates
+ * - Mounts `/workflows/*` Hono routes
+ */
+export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBusinessModule {
+  const store = createWorkflowStore(deps.db);
+  const workflowEngine = new WorkflowEngine({
+    db: deps.db,
+    store,
+    ...(deps.engine ? { executor: deps.engine } : {}),
+    ...(deps.getEngine ? { getExecutor: deps.getEngine } : {}),
+    ...(deps.clock ? { clock: deps.clock } : {}),
+    ...(deps.emit ? { onEvent: deps.emit } : {}),
+    ...(deps.verifyRunner ? { verifyRunner: deps.verifyRunner } : {}),
+  });
+
+  return {
+    id: "workflow",
+    store,
+    workflowEngine,
+    initDb(db) {
+      initWorkflowDb(db);
+    },
+    createDecisionResolvers() {
+      return [workflowEngine.createDecisionResolver()];
+    },
+    createRoutes() {
+      return createWorkflowRoutes({
+        db: deps.db,
+        engine: workflowEngine,
+        defaultWorkspacePath: deps.defaultWorkspacePath,
+        ...(deps.trackInFlight ? { trackInFlight: deps.trackInFlight } : {}),
+      });
+    },
+    close() {
+      workflowEngine.close();
+    },
+  };
+}

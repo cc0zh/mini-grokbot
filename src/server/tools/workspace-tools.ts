@@ -9,13 +9,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { matchesWritableGlobs, normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
   createWorkspaceEntryFilter,
   isMandatoryWorkspaceIgnored,
   isSafeWorkspaceLink,
 } from "../infra/workspace-ignore.js";
-import { isRulesFilePath } from "../memory.js";
+import { resolveWorkspacePathChecked } from "../workspace.js";
 import type { ToolDefinition } from "./types.js";
 
 const MAX_TREE_ENTRIES = 500;
@@ -25,129 +24,6 @@ const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_SKIPPED_OVERSIZE_PATHS = 8;
 const MAX_GREP_LINE_CHARS = 300;
 const BINARY_PROBE_BYTES = 8192;
-
-function resolveRealPathWithExistingAncestor(absCandidate: string): string {
-  const missingSegments: string[] = [];
-  let cursor = path.resolve(absCandidate);
-  while (!existsSync(cursor)) {
-    const parent = path.dirname(cursor);
-    if (parent === cursor) return path.resolve(absCandidate);
-    missingSegments.unshift(path.basename(cursor));
-    cursor = parent;
-  }
-  const realBase = realpathSync.native(cursor);
-  return missingSegments.length > 0 ? path.join(realBase, ...missingSegments) : realBase;
-}
-
-export function resolveSafeWorkspacePath(
-  workspacePath: string,
-  relPath: string,
-  opts?: {
-    allowSpillRead?: boolean;
-    forWrite?: boolean;
-    allowRoot?: boolean;
-    writableGlobs?: readonly string[];
-  },
-): { ok: true; absPath: string; relPath: string } | { ok: false; code: string; reason: string } {
-  const rootReal = existsSync(workspacePath)
-    ? realpathSync.native(workspacePath)
-    : path.resolve(workspacePath);
-  const trimmed = relPath.trim();
-  if (opts?.allowRoot && (trimmed === "" || trimmed === "." || trimmed === "./")) {
-    return { ok: true, absPath: rootReal, relPath: "." };
-  }
-  if (opts?.forWrite && isRulesFilePath(relPath)) {
-    return {
-      ok: false,
-      code: "rules_write_forbidden",
-      reason: `Agents are forbidden from modifying RULES.md (${relPath}).`,
-    };
-  }
-  const norm = normalizeWorkspaceRelPath(relPath);
-  if (!norm.ok) {
-    return { ok: false, code: norm.code, reason: `Invalid path "${relPath}": ${norm.code}` };
-  }
-  const cleanRel = norm.relPath;
-  if (opts?.forWrite && isRulesFilePath(cleanRel)) {
-    return {
-      ok: false,
-      code: "rules_write_forbidden",
-      reason: `Agents are forbidden from modifying RULES.md (${cleanRel}).`,
-    };
-  }
-  if (opts?.forWrite && opts.writableGlobs !== undefined) {
-    if (!matchesWritableGlobs(cleanRel, opts.writableGlobs)) {
-      return {
-        ok: false,
-        code: "write_scope_forbidden",
-        reason: `Write path "${cleanRel}" is forbidden by RunPolicy.writableGlobs.`,
-      };
-    }
-  }
-  if (cleanRel.toLowerCase().startsWith(".desk/") || cleanRel.toLowerCase() === ".desk") {
-    return {
-      ok: false,
-      code: "desk_meta_forbidden",
-      reason: `Access to internal directory "${cleanRel}" is forbidden.`,
-    };
-  }
-  if (!opts?.allowSpillRead && (cleanRel.startsWith(".mgb-tmp/") || cleanRel === ".mgb-tmp")) {
-    return {
-      ok: false,
-      code: "tmp_forbidden",
-      reason: `Writing to "${cleanRel}" is forbidden.`,
-    };
-  }
-  const absPath = path.resolve(rootReal, cleanRel);
-  const relCheck = path.relative(rootReal, absPath);
-  if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-    return { ok: false, code: "path_escape", reason: `Path "${relPath}" escapes workspace.` };
-  }
-  const targetReal = resolveRealPathWithExistingAncestor(absPath);
-  const realRel = path.relative(rootReal, targetReal);
-  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
-    return {
-      ok: false,
-      code: "symlink_escape",
-      reason: `Symlink "${relPath}" escapes workspace.`,
-    };
-  }
-  const realRelPosix = realRel.replaceAll("\\", "/");
-  if (realRelPosix) {
-    const segs = realRelPosix.split("/");
-    if (segs.some((s) => s.toLowerCase() === ".git")) {
-      return {
-        ok: false,
-        code: "git_meta_forbidden",
-        reason: `Access to .git metadata via "${relPath}" is forbidden.`,
-      };
-    }
-    if (segs[0]?.toLowerCase() === ".desk") {
-      return {
-        ok: false,
-        code: "desk_meta_forbidden",
-        reason: `Symlink "${relPath}" targets internal .desk metadata.`,
-      };
-    }
-    if (opts?.forWrite && isRulesFilePath(realRelPosix)) {
-      return {
-        ok: false,
-        code: "rules_write_forbidden",
-        reason: `Symlink "${relPath}" targets protected RULES.md.`,
-      };
-    }
-    if (opts?.forWrite && opts.writableGlobs !== undefined) {
-      if (!matchesWritableGlobs(realRelPosix, opts.writableGlobs)) {
-        return {
-          ok: false,
-          code: "write_scope_forbidden",
-          reason: `Symlink "${relPath}" resolves to "${realRelPosix}", which is forbidden by RunPolicy.writableGlobs.`,
-        };
-      }
-    }
-  }
-  return { ok: true, absPath: targetReal, relPath: cleanRel };
-}
 
 function globToCaseInsensitiveRegExp(rawGlob: string): RegExp {
   const cleaned = rawGlob
@@ -175,7 +51,7 @@ function walkWorkspaceFiles(
     return { ok: false, code: "workspace_not_found", reason: "Workspace directory not found." };
   }
   const rootReal = realpathSync.native(workspacePath);
-  const resolved = resolveSafeWorkspacePath(rootReal, startSubPath ?? "", {
+  const resolved = resolveWorkspacePathChecked(rootReal, startSubPath ?? "", {
     allowRoot: true,
     forWrite: false,
   });
@@ -264,7 +140,7 @@ export const listProjectFilesTool: ToolDefinition = {
     }
     const rootReal = realpathSync.native(ctx.workspacePath);
     const subPath = typeof args.path === "string" ? args.path : "";
-    const resolved = resolveSafeWorkspacePath(rootReal, subPath, {
+    const resolved = resolveWorkspacePathChecked(rootReal, subPath, {
       allowRoot: true,
       forWrite: false,
     });
@@ -517,7 +393,7 @@ export const readProjectFileTool: ToolDefinition = {
   },
   async execute(args, ctx, { fail }) {
     const target = String(args.path ?? "");
-    const resolved = resolveSafeWorkspacePath(ctx.workspacePath, target, {
+    const resolved = resolveWorkspacePathChecked(ctx.workspacePath, target, {
       allowSpillRead: true,
       forWrite: false,
     });
@@ -561,7 +437,7 @@ export const writeProjectFileTool: ToolDefinition = {
   async execute(args, ctx, { fail }) {
     const target = String(args.path ?? "");
     const content = String(args.content ?? "");
-    const resolved = resolveSafeWorkspacePath(ctx.workspacePath, target, {
+    const resolved = resolveWorkspacePathChecked(ctx.workspacePath, target, {
       forWrite: true,
       ...(ctx.policy.writableGlobs !== undefined
         ? { writableGlobs: ctx.policy.writableGlobs }
@@ -600,7 +476,7 @@ export const editProjectFileTool: ToolDefinition = {
     const target = String(args.path ?? "");
     const oldText = String(args.oldText ?? "");
     const newText = String(args.newText ?? "");
-    const resolved = resolveSafeWorkspacePath(ctx.workspacePath, target, {
+    const resolved = resolveWorkspacePathChecked(ctx.workspacePath, target, {
       forWrite: true,
       ...(ctx.policy.writableGlobs !== undefined
         ? { writableGlobs: ctx.policy.writableGlobs }

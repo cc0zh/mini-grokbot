@@ -6,12 +6,12 @@ import type {
   RunPolicy,
   SseEvent,
   Thread,
-} from "../shared/protocol.js";
-import { intersectWritableGlobs } from "../shared/workspace-path.js";
-import type { KernelDb } from "./db.js";
-import { spawnSafeChild, terminateProcessTree } from "./infra/exec-argv.js";
-import { systemClock } from "./infra/timers.js";
-import type { SessionEngine } from "./session.js";
+} from "../../shared/protocol.js";
+import { intersectRunPolicy } from "../core/policy.js";
+import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
+import type { KernelDb } from "../db.js";
+import { spawnSafeChild, terminateProcessTree } from "../infra/exec-argv.js";
+import { systemClock } from "../infra/timers.js";
 import {
   applySnapshotToWorkspace,
   createIsolatedWorktree,
@@ -20,11 +20,15 @@ import {
   destroyIsolatedWorktree,
   diffRefs,
   snapshotIsolatedWorktree,
-} from "./workspace.js";
+} from "../workspace.js";
+
+export interface DelegationTurnExecutor {
+  runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
+}
 
 export interface DelegateTaskInput {
   readonly db: KernelDb;
-  readonly engine: SessionEngine;
+  readonly engine: DelegationTurnExecutor;
   readonly parentThread: Thread;
   readonly parentPolicy?: RunPolicy;
   readonly workspacePath: string;
@@ -71,7 +75,7 @@ export interface CompareCandidatesMetadata {
 
 export interface CompareCandidatesInput {
   readonly db: KernelDb;
-  readonly engine: SessionEngine;
+  readonly engine: DelegationTurnExecutor;
   readonly parentThread: Thread;
   readonly parentPolicy?: RunPolicy;
   readonly workspacePath: string;
@@ -89,49 +93,14 @@ export interface CompareCandidatesResult {
 }
 
 /**
- * Policy inheritance rule: children can only monotonically tighten policy:
- * - readOnly: OR (once true, always true)
- * - allowedTools: strict intersection (empty array stays [], never widens to undefined)
- * - deniedTools: union
- * - writableGlobs: monotonic intersection (disjoint patterns prune to [])
- * - maxTurns / timeoutMs: Math.min
- * - orchestrator: always false (no grandchild unbounded delegation)
+ * Policy inheritance rule backed by the single kernel `intersectRunPolicy` algorithm.
+ * Always strips `orchestrator` to `false` so children cannot spawn unbounded orchestrators.
  */
 export function mergeChildPolicy(parent: RunPolicy, requested?: RunPolicy): RunPolicy {
-  const timeoutMs =
-    parent.timeoutMs !== undefined && requested?.timeoutMs !== undefined
-      ? Math.min(parent.timeoutMs, requested.timeoutMs)
-      : (requested?.timeoutMs ?? parent.timeoutMs);
-  const maxTurns =
-    parent.maxTurns !== undefined && requested?.maxTurns !== undefined
-      ? Math.min(parent.maxTurns, requested.maxTurns)
-      : (requested?.maxTurns ?? parent.maxTurns);
-  const readOnly = Boolean(parent.readOnly || requested?.readOnly);
-
-  let allowedTools: string[] | undefined;
-  if (parent.allowedTools !== undefined && requested?.allowedTools !== undefined) {
-    const reqSet = new Set(requested.allowedTools);
-    allowedTools = parent.allowedTools.filter((t) => reqSet.has(t));
-  } else if (parent.allowedTools !== undefined) {
-    allowedTools = [...parent.allowedTools];
-  } else if (requested?.allowedTools !== undefined) {
-    allowedTools = [...requested.allowedTools];
-  }
-
-  let deniedTools: string[] | undefined;
-  if (parent.deniedTools !== undefined || requested?.deniedTools !== undefined) {
-    deniedTools = [...new Set([...(parent.deniedTools ?? []), ...(requested?.deniedTools ?? [])])];
-  }
-
-  const writableGlobs = intersectWritableGlobs(parent.writableGlobs, requested?.writableGlobs);
-
+  const merged = intersectRunPolicy(parent, requested, { stripOrchestrator: true });
   return {
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(maxTurns !== undefined ? { maxTurns } : {}),
-    ...(allowedTools !== undefined ? { allowedTools } : {}),
-    ...(deniedTools !== undefined ? { deniedTools } : {}),
-    ...(writableGlobs !== undefined ? { writableGlobs } : {}),
-    readOnly,
+    ...merged,
+    readOnly: Boolean(merged.readOnly),
     orchestrator: false,
   };
 }
@@ -460,11 +429,7 @@ export async function compareCandidates(
 
 /**
  * Resolves a persisted `compare_candidates` decision directly from `DecisionCard.meta`
- * (survives full process restarts with zero in-memory Map state):
- * - Applies the winning candidate snapshot ref back to main workspace (checking dirty conflicts).
- * - Creates a fresh checkpoint snapshot after applying.
- * - Cleans up `refs/desk/candidates/<decisionId>/*` ONLY on explicit discard or successful apply.
- *   On merge conflict, candidate refs are preserved so the user can fix conflicts and retry.
+ * (survives full process restarts with zero in-memory Map state).
  */
 export async function resolveCompareDecision(params: {
   decisionId: string;
@@ -502,5 +467,256 @@ export async function resolveCompareDecision(params: {
     conflicts: [],
     appliedRef: targetRef,
     checkpointRef: postSnap.ref,
+  };
+}
+
+export interface DeriveCandidateInput {
+  readonly db: KernelDb;
+  readonly engine?: DelegationTurnExecutor;
+  readonly parentThread: Thread;
+  readonly parentPolicy?: RunPolicy;
+  readonly workspacePath: string;
+  readonly snapshotRef: string;
+  readonly title: string;
+  readonly prompt?: string;
+  readonly policy?: RunPolicy;
+  readonly isolated?: boolean;
+  readonly signal?: AbortSignal;
+  readonly onEvent?: (event: SseEvent) => void;
+}
+
+export interface DeriveCandidateResult {
+  readonly thread: Thread;
+  readonly baseRef: string;
+  readonly snapshotRef: string;
+  readonly replyText: string | null;
+  readonly status: string;
+  readonly changedFiles: string[];
+  readonly diff: string;
+  readonly stats: { files: number; insertions: number; deletions: number };
+}
+
+/**
+ * Forks a new child Thread rooted at a candidate snapshot ref so users or agents
+ * can continue iterating on a candidate without mutating the parent workspace.
+ */
+export async function deriveCandidate(input: DeriveCandidateInput): Promise<DeriveCandidateResult> {
+  const threadId = `th_drv_${randomUUID().slice(0, 8)}`;
+  const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
+  const childPolicy = mergeChildPolicy(effectiveParent, input.policy);
+  const now = Date.now();
+
+  const childThread = input.db.upsertThread({
+    id: threadId,
+    topicId: input.parentThread.topicId,
+    parentThreadId: input.parentThread.id,
+    title: input.title,
+    defaultPolicy: childPolicy,
+    baseRef: input.snapshotRef,
+    headRef: input.snapshotRef,
+    createdAt: now,
+    updatedAt: now,
+  });
+  input.onEvent?.({ type: "thread.upsert", thread: childThread });
+
+  const trimmedPrompt = input.prompt?.trim();
+  if (!trimmedPrompt || !input.engine) {
+    return {
+      thread: childThread,
+      baseRef: input.snapshotRef,
+      snapshotRef: input.snapshotRef,
+      replyText: null,
+      status: "created",
+      changedFiles: [],
+      diff: "",
+      stats: { files: 0, insertions: 0, deletions: 0 },
+    };
+  }
+
+  const worktreePath =
+    input.isolated !== false
+      ? await createIsolatedWorktree(input.workspacePath, input.snapshotRef)
+      : null;
+
+  try {
+    const execWorkspace = worktreePath ?? input.workspacePath;
+    const res = await input.engine.runTurn({
+      threadId,
+      workspacePath: execWorkspace,
+      inputText: trimmedPrompt,
+      policy: childPolicy,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+
+    if (worktreePath) {
+      const wtSnap = await snapshotIsolatedWorktree(input.workspacePath, worktreePath, threadId);
+      const diffRes = await diffRefs(input.workspacePath, input.snapshotRef, wtSnap.commitSha);
+      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, Date.now());
+      return {
+        thread: input.db.getThread(threadId) ?? childThread,
+        baseRef: input.snapshotRef,
+        snapshotRef: wtSnap.commitSha,
+        replyText: res.replyText,
+        status: res.run.status,
+        changedFiles: diffRes.changedFiles,
+        diff: diffRes.diff,
+        stats: diffRes.stats,
+      };
+    }
+
+    return {
+      thread: input.db.getThread(threadId) ?? childThread,
+      baseRef: input.snapshotRef,
+      snapshotRef: input.snapshotRef,
+      replyText: res.replyText,
+      status: res.run.status,
+      changedFiles: res.changedFiles,
+      diff: "",
+      stats: { files: res.changedFiles.length, insertions: 0, deletions: 0 },
+    };
+  } finally {
+    if (worktreePath) {
+      destroyIsolatedWorktree(worktreePath);
+    }
+  }
+}
+
+/**
+ * Wires `delegate_task`, `compare_candidates`, and `derive_candidate` session tool callbacks for the composition root.
+ */
+export function createCollaborationCallbacks(deps: {
+  readonly db: KernelDb;
+  readonly getEngine: () => DelegationTurnExecutor;
+  readonly emit: (event: SseEvent) => void;
+}) {
+  return {
+    onDelegateTask: async (input: {
+      parentThreadId: string;
+      parentPolicy: RunPolicy;
+      workspacePath: string;
+      title: string;
+      prompt: string;
+      readOnly?: boolean;
+      timeoutMs?: number;
+      isolatedWorktree?: boolean;
+      signal: AbortSignal;
+    }) => {
+      const parentThread = deps.db.getThread(input.parentThreadId);
+      if (!parentThread) {
+        return { content: `Parent thread not found: ${input.parentThreadId}`, isError: true };
+      }
+      const res = await delegateTask({
+        db: deps.db,
+        engine: deps.getEngine(),
+        parentThread,
+        parentPolicy: input.parentPolicy,
+        workspacePath: input.workspacePath,
+        title: input.title,
+        prompt: input.prompt,
+        policy: {
+          ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+        ...(input.isolatedWorktree !== undefined ? { isolated: input.isolatedWorktree } : {}),
+        signal: input.signal,
+        onEvent: deps.emit,
+      });
+      return {
+        content: JSON.stringify({
+          threadId: res.thread.id,
+          status: res.status,
+          replyText: res.replyText,
+          changedFiles: res.changedFiles,
+          stats: res.stats,
+          diff: res.diff,
+        }),
+        isError: res.status === "failed",
+      };
+    },
+    onCompareCandidates: async (input: {
+      parentThreadId: string;
+      parentPolicy: RunPolicy;
+      workspacePath: string;
+      title: string;
+      candidates: Array<{ id: string; label: string; prompt: string }>;
+      verifyCommand?: string[];
+      timeoutMs?: number;
+      signal: AbortSignal;
+    }) => {
+      const parentThread = deps.db.getThread(input.parentThreadId);
+      if (!parentThread) {
+        return { content: `Parent thread not found: ${input.parentThreadId}`, isError: true };
+      }
+      const verifyCmd =
+        input.verifyCommand && input.verifyCommand.length > 0
+          ? { command: input.verifyCommand[0]!, args: input.verifyCommand.slice(1) }
+          : undefined;
+      const res = await compareCandidates({
+        db: deps.db,
+        engine: deps.getEngine(),
+        parentThread,
+        parentPolicy: input.parentPolicy,
+        workspacePath: input.workspacePath,
+        title: input.title,
+        candidates: input.candidates,
+        ...(verifyCmd ? { verifyCommand: verifyCmd } : {}),
+        ...(input.timeoutMs !== undefined ? { policy: { timeoutMs: input.timeoutMs } } : {}),
+        signal: input.signal,
+        onEvent: deps.emit,
+      });
+      return {
+        content: JSON.stringify({ waitingDecision: true, decisionId: res.decisionCard.id }),
+        isError: false,
+        decisionCard: res.decisionCard,
+      };
+    },
+    onDeriveCandidate: async (input: {
+      parentThreadId: string;
+      parentPolicy: RunPolicy;
+      workspacePath: string;
+      snapshotRef: string;
+      title: string;
+      prompt?: string;
+      readOnly?: boolean;
+      timeoutMs?: number;
+      isolatedWorktree?: boolean;
+      signal: AbortSignal;
+    }) => {
+      const parentThread = deps.db.getThread(input.parentThreadId);
+      if (!parentThread) {
+        return { content: `Parent thread not found: ${input.parentThreadId}`, isError: true };
+      }
+      const res = await deriveCandidate({
+        db: deps.db,
+        engine: deps.getEngine(),
+        parentThread,
+        parentPolicy: input.parentPolicy,
+        workspacePath: input.workspacePath,
+        snapshotRef: input.snapshotRef,
+        title: input.title,
+        ...(input.prompt ? { prompt: input.prompt } : {}),
+        policy: {
+          ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+        ...(input.isolatedWorktree !== undefined ? { isolated: input.isolatedWorktree } : {}),
+        signal: input.signal,
+        onEvent: deps.emit,
+      });
+      return {
+        content: JSON.stringify({
+          threadId: res.thread.id,
+          title: res.thread.title,
+          baseRef: res.baseRef,
+          snapshotRef: res.snapshotRef,
+          status: res.status,
+          replyText: res.replyText,
+          changedFiles: res.changedFiles,
+          stats: res.stats,
+          diff: res.diff,
+        }),
+        isError: res.status === "failed",
+      };
+    },
   };
 }

@@ -177,4 +177,94 @@ describe("git-native workspace engine", () => {
       expect(existsSync(wt)).toBe(false);
     }
   });
+
+  it("performs clean 3-way merge for non-overlapping edits to the same file and reports true line conflicts", async () => {
+    const ws = makeTempDir("fp-ws-3way-");
+    const baseLines = [
+      "line 1: header",
+      "line 2",
+      "line 3",
+      "line 4",
+      "line 5",
+      "line 6",
+      "line 7",
+      "line 8",
+      "line 9",
+      "line 10: footer",
+      "",
+    ];
+    writeFileSync(path.join(ws, "shared.txt"), baseLines.join("\n"), "utf8");
+    const base = await createSnapshot(ws, "main", "base-3way");
+
+    const wt = await createIsolatedWorktree(ws, base.commitSha);
+    try {
+      // Candidate edits line 10 (footer)
+      const winnerLines = [...baseLines];
+      winnerLines[9] = "line 10: footer-from-candidate";
+      writeFileSync(path.join(wt, "shared.txt"), winnerLines.join("\n"), "utf8");
+      const wtSnap = await snapshotIsolatedWorktree(ws, wt, "cand-3way", "s1");
+
+      // Main edits line 1 (header) — non-overlapping!
+      const mainLines = [...baseLines];
+      mainLines[0] = "line 1: header-from-main";
+      writeFileSync(path.join(ws, "shared.txt"), mainLines.join("\n"), "utf8");
+
+      const merged = await applySnapshotToWorkspace(ws, base.commitSha, wtSnap.commitSha);
+      expect(merged.ok).toBe(true);
+      expect(merged.conflicts).toEqual([]);
+      const content = readFileSync(path.join(ws, "shared.txt"), "utf8");
+      expect(content).toContain("line 1: header-from-main");
+      expect(content).toContain("line 10: footer-from-candidate");
+
+      // True conflict: main also edits line 10 differently
+      const conflictingMain = [...baseLines];
+      conflictingMain[9] = "line 10: footer-from-main-conflict";
+      writeFileSync(path.join(ws, "shared.txt"), conflictingMain.join("\n"), "utf8");
+
+      const conflictRes = await applySnapshotToWorkspace(ws, base.commitSha, wtSnap.commitSha);
+      expect(conflictRes.ok).toBe(false);
+      expect(conflictRes.conflicts).toContain("shared.txt");
+      // Workspace content was NOT corrupted with conflict markers
+      expect(readFileSync(path.join(ws, "shared.txt"), "utf8")).toBe(conflictingMain.join("\n"));
+    } finally {
+      destroyIsolatedWorktree(wt);
+    }
+  });
+
+  it("isolates a subdirectory of a parent git repo into its own shadow repo and excludes .env.*", async () => {
+    const parent = makeTempDir("fp-ws-parent-git-");
+    const sub = path.join(parent, "sub-app");
+    mkdirSync(sub, { recursive: true });
+    execFileSync("git", ["init"], { cwd: parent, stdio: "ignore" });
+    writeFileSync(path.join(sub, "index.ts"), "export const v = 1;\n", "utf8");
+    writeFileSync(path.join(sub, ".env.local"), "SECRET=123\n", "utf8");
+
+    const parentRepo = await ensureWorkspaceRepo(parent);
+    expect(parentRepo.mode).toBe("git");
+
+    const subRepo = await ensureWorkspaceRepo(sub);
+    expect(subRepo.mode).toBe("shadow");
+    expect(subRepo.gitDir).toBe(path.join(sub, ".desk", "shadow.git"));
+
+    const snap = await createSnapshot(sub, "th_sub", "s1");
+    expect(snap.mode).toBe("shadow");
+    // Parent repo must have zero refs/desk/* leaked into it
+    const parentRefs = execFileSync("git", ["for-each-ref", "refs/desk/"], {
+      cwd: parent,
+      encoding: "utf8",
+    });
+    expect(parentRefs.trim()).toBe("");
+
+    // .env.local must not be present in the snapshot tree
+    const treeFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", snap.treeSha], {
+      cwd: sub,
+      env: { ...process.env, GIT_DIR: subRepo.gitDir },
+      encoding: "utf8",
+    })
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean);
+    expect(treeFiles).toContain("index.ts");
+    expect(treeFiles).not.toContain(".env.local");
+  });
 });

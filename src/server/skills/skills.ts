@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 
 export type SkillLayer = "repo" | "global" | "builtin";
 
@@ -21,19 +22,24 @@ export interface SkillScanOptions {
   readonly builtinSkillsDir?: string | null;
 }
 
-function parseFrontmatter(raw: string): { name?: string; description?: string } {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
+export function parseSkillFrontmatter(raw: string): { name?: string; description?: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
   if (!match?.[1]) return {};
-  const result: { name?: string; description?: string } = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line);
-    if (!kv) continue;
-    const key = kv[1]?.toLowerCase();
-    const val = kv[2]?.trim().replace(/^["']|["']$/g, "");
-    if (key === "name" && val) result.name = val;
-    if (key === "description" && val) result.description = val;
+  try {
+    const parsed = parseYaml(match[1]) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const rec = parsed as Record<string, unknown>;
+    const result: { name?: string; description?: string } = {};
+    if (typeof rec.name === "string" && rec.name.trim()) {
+      result.name = rec.name.trim();
+    }
+    if (typeof rec.description === "string" && rec.description.trim()) {
+      result.description = rec.description.trim();
+    }
+    return result;
+  } catch {
+    return {};
   }
-  return result;
 }
 
 function scanLayerDir(dir: string | null | undefined, layer: SkillLayer): SkillMeta[] {
@@ -56,7 +62,7 @@ function scanLayerDir(dir: string | null | undefined, layer: SkillLayer): SkillM
     if (!existsSync(skillMdPath)) continue;
     try {
       const raw = readFileSync(skillMdPath, "utf8");
-      const fm = parseFrontmatter(raw);
+      const fm = parseSkillFrontmatter(raw);
       results.push({
         name: fm.name ?? entry,
         description: fm.description ?? "",

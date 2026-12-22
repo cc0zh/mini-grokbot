@@ -129,7 +129,19 @@ describe("M5.1 backend security & deep-water hardening", () => {
     const symType = process.platform === "win32" ? "junction" : "dir";
     symlinkSync(outside, path.join(ws, "link-out"), symType);
     symlinkSync(path.join(ws, ".git"), path.join(ws, "link-git"), symType);
-    symlinkSync(path.join(ws, "RULES.md"), path.join(ws, "link-rules.md"), "file");
+    let rulesLinkPath = "link-rules.md";
+    try {
+      symlinkSync(path.join(ws, "RULES.md"), path.join(ws, "link-rules.md"), "file");
+    } catch (err) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+        mkdirSync(path.join(ws, "rules-dir"), { recursive: true });
+        writeFileSync(path.join(ws, "rules-dir", "RULES.md"), "owner rule", "utf8");
+        symlinkSync(path.join(ws, "rules-dir"), path.join(ws, "link-rules-dir"), "junction");
+        rulesLinkPath = "link-rules-dir/RULES.md";
+      } else {
+        throw err;
+      }
+    }
 
     const db = openKernelDb(":memory:");
     try {
@@ -163,7 +175,7 @@ describe("M5.1 backend security & deep-water hardening", () => {
 
       // Points to RULES.md via symlink
       const rulesWrite = await executeToolCall(ctx, "write_project_file", {
-        path: "link-rules.md",
+        path: rulesLinkPath,
         content: "override",
       });
       expect(rulesWrite.isError).toBe(true);

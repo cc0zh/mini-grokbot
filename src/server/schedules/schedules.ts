@@ -1,16 +1,64 @@
 import { randomUUID } from "node:crypto";
-import type { RunPolicy, Schedule, ScheduleKind, SseEvent } from "../shared/protocol.js";
+import type { RunPolicy, Schedule, ScheduleKind, SseEvent } from "../../shared/protocol.js";
+import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
+import type { KernelDb } from "../db.js";
+import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
+import { computeWorkspaceTreeSha256, readGitRefRevision } from "../workspace.js";
 import { nextCronTimeMs } from "./cron.js";
-import type { KernelDb } from "./db.js";
-import { type Clock, systemClock, type UnrefTimer } from "./infra/timers.js";
-import type { SessionEngine } from "./session.js";
-import { computeWorkspaceTreeSha256 } from "./workspace.js";
+
+export interface ScheduleProbeContext {
+  readonly workspacePath: string;
+  readonly schedule: Schedule;
+  readonly config: Readonly<Record<string, unknown>>;
+}
+
+export type ScheduleProbeFn = (ctx: ScheduleProbeContext) => Promise<string>;
+
+export const DEFAULT_SCHEDULE_PROBE = "workspace_tree";
+
+const builtinScheduleProbes: Readonly<Record<string, ScheduleProbeFn>> = {
+  [DEFAULT_SCHEDULE_PROBE]: async ({ workspacePath }) =>
+    await computeWorkspaceTreeSha256(workspacePath),
+  git_ref: async ({ workspacePath, config }) =>
+    await readGitRefRevision(workspacePath, String(config.ref ?? "HEAD")),
+};
+
+const customScheduleProbes = new Map<string, ScheduleProbeFn>();
+
+/**
+ * Registers a declarative schedule change probe (configured via pure-data `probeType` + `probeConfig`).
+ */
+export function registerScheduleProbe(type: string, fn: ScheduleProbeFn): void {
+  const key = type.trim();
+  if (!key) throw new Error("Schedule probe type must be non-empty.");
+  customScheduleProbes.set(key, fn);
+}
+
+export function unregisterScheduleProbe(type: string): boolean {
+  return customScheduleProbes.delete(type.trim());
+}
+
+export function getScheduleProbe(type: string): ScheduleProbeFn | undefined {
+  const key = type.trim();
+  return customScheduleProbes.get(key) ?? builtinScheduleProbes[key];
+}
+
+export function listScheduleProbes(): string[] {
+  return [
+    ...new Set([...Object.keys(builtinScheduleProbes), ...customScheduleProbes.keys()]),
+  ].sort();
+}
+
+export interface ScheduleTurnExecutor {
+  runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
+}
 
 export interface ScheduleRunnerOptions {
   readonly db: KernelDb;
-  readonly engine: SessionEngine;
+  readonly engine: ScheduleTurnExecutor;
   readonly clock?: Clock;
   readonly tickIntervalMs?: number;
+  readonly probes?: Readonly<Record<string, ScheduleProbeFn>>;
   readonly onEvent?: (event: SseEvent) => void;
 }
 
@@ -23,9 +71,12 @@ export interface CreateScheduleInput {
   readonly kind: ScheduleKind;
   readonly intervalMs?: number | null;
   readonly cronExpr?: string | null;
+  readonly timeZone?: string | null;
   readonly nextRunAt?: number;
   readonly enabled?: boolean;
   readonly onlyOnWorkspaceChange?: boolean;
+  readonly probeType?: string | null;
+  readonly probeConfig?: Record<string, unknown> | null;
 }
 
 export interface ScheduleTickResult {
@@ -64,10 +115,11 @@ export class ScheduleManager {
     const intervalMs =
       input.kind === "interval" ? Math.max(1_000, input.intervalMs ?? 60_000) : null;
     const cronExpr = input.kind === "cron" ? String(input.cronExpr ?? "").trim() : null;
+    const timeZone = input.timeZone?.trim() || null;
     let nextRunAt: number;
     if (input.kind === "cron") {
       if (!cronExpr) throw new Error("cronExpr is required for cron schedules");
-      nextRunAt = input.nextRunAt ?? nextCronTimeMs(cronExpr, now);
+      nextRunAt = input.nextRunAt ?? nextCronTimeMs(cronExpr, now, timeZone ?? undefined);
     } else if (input.kind === "interval") {
       nextRunAt = input.nextRunAt ?? now + (intervalMs ?? 60_000);
     } else {
@@ -83,9 +135,12 @@ export class ScheduleManager {
       kind: input.kind,
       intervalMs,
       cronExpr,
+      timeZone,
       nextRunAt,
       enabled: input.enabled ?? true,
       onlyOnWorkspaceChange: input.onlyOnWorkspaceChange ?? false,
+      ...(input.probeType ? { probeType: input.probeType.trim() } : {}),
+      ...(input.probeConfig ? { probeConfig: input.probeConfig } : {}),
       lastWorkspaceDigest: null,
       lastRunAt: null,
       createdAt: now,
@@ -102,15 +157,20 @@ export class ScheduleManager {
     const nextKind = patch.kind ?? current.kind;
     const nextCronExpr =
       nextKind === "cron" ? (patch.cronExpr ?? current.cronExpr ?? "").trim() : null;
+    const nextTimeZone =
+      patch.timeZone !== undefined ? patch.timeZone?.trim() || null : (current.timeZone ?? null);
     const nextIntervalMs =
       nextKind === "interval"
         ? Math.max(1_000, patch.intervalMs ?? current.intervalMs ?? 60_000)
         : null;
     let nextRunAt = patch.nextRunAt ?? current.nextRunAt;
     if (patch.nextRunAt === undefined) {
-      if (nextKind === "cron" && (patch.cronExpr !== undefined || patch.kind === "cron")) {
+      if (
+        nextKind === "cron" &&
+        (patch.cronExpr !== undefined || patch.timeZone !== undefined || patch.kind === "cron")
+      ) {
         if (!nextCronExpr) throw new Error("cronExpr is required for cron schedules");
-        nextRunAt = nextCronTimeMs(nextCronExpr, now);
+        nextRunAt = nextCronTimeMs(nextCronExpr, now, nextTimeZone ?? undefined);
       } else if (
         nextKind === "interval" &&
         (patch.intervalMs !== undefined || patch.kind === "interval")
@@ -123,6 +183,7 @@ export class ScheduleManager {
       ...patch,
       kind: nextKind,
       cronExpr: nextCronExpr,
+      timeZone: nextTimeZone,
       intervalMs: nextIntervalMs,
       nextRunAt,
       id: current.id,
@@ -143,7 +204,7 @@ export class ScheduleManager {
       return refNowMs + schedule.intervalMs;
     }
     if (schedule.kind === "cron" && schedule.cronExpr) {
-      return nextCronTimeMs(schedule.cronExpr, refNowMs);
+      return nextCronTimeMs(schedule.cronExpr, refNowMs, schedule.timeZone ?? undefined);
     }
     return schedule.nextRunAt;
   }
@@ -155,7 +216,16 @@ export class ScheduleManager {
     const topic = this.opts.db.getTopic(schedule.topicId);
     if (!topic) return { scheduleId: id, triggered: false, skippedReason: "topic_missing" };
 
-    const digest = await computeWorkspaceTreeSha256(topic.workspacePath);
+    const probeType = schedule.probeType?.trim() || DEFAULT_SCHEDULE_PROBE;
+    const probeFn = this.opts.probes?.[probeType] ?? getScheduleProbe(probeType);
+    if (!probeFn) {
+      throw new Error(`Unknown schedule probe type: ${probeType}`);
+    }
+    const digest = await probeFn({
+      workspacePath: topic.workspacePath,
+      schedule,
+      config: schedule.probeConfig ?? {},
+    });
     const shouldDedupe = options?.dedupeByDigest ?? schedule.onlyOnWorkspaceChange === true;
     const now = this.clock.nowMs();
 

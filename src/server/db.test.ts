@@ -192,4 +192,142 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
       db.close();
     }
   });
+
+  it("persists first-class decisions as single source of truth via runs.decision_id FK (no decision_json column)", () => {
+    const db = openKernelDb(":memory:");
+    try {
+      // Schema invariant: runs has decision_id FK and zero duplicate decision_json column
+      const runCols = db.raw.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      expect(runCols.map((c) => c.name)).toContain("decision_id");
+      expect(runCols.map((c) => c.name)).not.toContain("decision_json");
+      const now = 1_700_000_000_000;
+      const topic = db.upsertTopic({
+        id: "t-dec",
+        title: "Decisions Topic",
+        workspacePath: "/tmp/ws-dec",
+        defaultPolicy: { readOnly: true, maxTurns: 6 },
+        createdAt: now,
+        updatedAt: now,
+      });
+      expect(db.getTopic(topic.id)?.defaultPolicy).toEqual({ readOnly: true, maxTurns: 6 });
+
+      db.upsertThread({
+        id: "th-dec",
+        topicId: topic.id,
+        title: "Decision Thread",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // Run-bound decision synced via insertRun / updateRun
+      db.insertRun({
+        id: "run-dec-1",
+        threadId: "th-dec",
+        status: "waiting_decision",
+        policy: {},
+        decision: {
+          id: "dec-run-1",
+          title: "Approve action?",
+          blocks: [{ kind: "markdown", text: "Confirm?" }],
+          options: [{ id: "approve", label: "Approve", tone: "primary" }],
+          status: "pending",
+          meta: { kind: "ask_user" },
+        },
+        usage: null,
+        error: null,
+        startedAt: now,
+        finishedAt: null,
+      });
+
+      const fromDecisions = db.getDecision("dec-run-1");
+      expect(fromDecisions).toMatchObject({
+        id: "dec-run-1",
+        runId: "run-dec-1",
+        threadId: "th-dec",
+        topicId: topic.id,
+        owner: { kind: "run", id: "run-dec-1" },
+        status: "pending",
+      });
+
+      // Standalone decision with expiration
+      db.upsertDecision({
+        id: "dec-wf-expiring",
+        runId: null,
+        threadId: null,
+        topicId: topic.id,
+        owner: { kind: "workflow", id: "wf-1" },
+        title: "Workflow Gate",
+        blocks: [{ kind: "markdown", text: "Ship release?" }],
+        options: [{ id: "ship", label: "Ship" }],
+        status: "pending",
+        expiresAt: now + 1000,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      expect(db.listPendingDecisions(now + 500).map((d) => d.id)).toEqual(
+        expect.arrayContaining(["dec-run-1", "dec-wf-expiring"]),
+      );
+      expect(db.listDecisions({ ownerKind: "workflow", ownerId: "wf-1" })).toHaveLength(1);
+
+      // Past expiresAt -> auto-expired
+      const pendingAfter = db.listPendingDecisions(now + 1500);
+      expect(pendingAfter.map((d) => d.id)).toEqual(["dec-run-1"]);
+      expect(db.getDecision("dec-wf-expiring")?.status).toBe("expired");
+
+      // Updating decision via upsertDecision projects live onto getRun().decision via decision_id FK
+      expect(fromDecisions).not.toBeNull();
+      if (fromDecisions) {
+        db.upsertDecision({
+          ...fromDecisions,
+          status: "resolved",
+          resolution: { optionId: "approve", answeredBy: "secretary", resolvedAt: now + 2000 },
+          updatedAt: now + 2000,
+        });
+      }
+      expect(db.getRun("run-dec-1")?.decisionId).toBe("dec-run-1");
+      expect(db.getRun("run-dec-1")?.decision?.status).toBe("resolved");
+      expect(db.getRun("run-dec-1")?.decision?.resolution?.answeredBy).toBe("secretary");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("supports pluggable module schemas via applyModuleSchema while rejecting unknown tables", () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "modular.sqlite");
+    const db1 = openKernelDb(dbPath);
+    try {
+      db1.applyModuleSchema(
+        `CREATE TABLE IF NOT EXISTS custom_plugin_items (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL
+        ) STRICT;`,
+        ["custom_plugin_items"],
+      );
+      db1.raw
+        .prepare("INSERT INTO custom_plugin_items (id, label) VALUES (?, ?)")
+        .run("item-1", "hello");
+    } finally {
+      db1.close();
+    }
+
+    // Reopen succeeds because table was registered
+    const db2 = openKernelDb(dbPath);
+    try {
+      const row = db2.raw
+        .prepare("SELECT label FROM custom_plugin_items WHERE id = ?")
+        .get("item-1") as { label: string };
+      expect(row.label).toBe("hello");
+    } finally {
+      db2.close();
+    }
+
+    // Unknown unregistered table in v200 DB still rejected
+    const roguePath = path.join(dir, "rogue.sqlite");
+    const rogue = openKernelDb(roguePath);
+    rogue.raw.exec("CREATE TABLE rogue_unknown_tbl (id TEXT PRIMARY KEY) STRICT;");
+    rogue.close();
+    expect(() => openKernelDb(roguePath)).toThrow(IncompatibleDatabaseError);
+  });
 });

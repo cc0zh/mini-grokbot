@@ -89,6 +89,7 @@ export const webSearchTool: ToolDefinition = {
     description:
       "Search the web via configured Exa API (EXA_API_KEY) or custom WEB_SEARCH_ENDPOINT through the SSRF-guarded network boundary.",
     mutates: false,
+    requiresNetwork: true,
     parameters: {
       type: "object",
       properties: {
@@ -181,6 +182,7 @@ export const webFetchTool: ToolDefinition = {
     name: "web_fetch",
     description: "Fetch an external HTTP/HTTPS URL through the SSRF-guarded network boundary.",
     mutates: false,
+    requiresNetwork: true,
     parameters: {
       type: "object",
       properties: { url: { type: "string" } },

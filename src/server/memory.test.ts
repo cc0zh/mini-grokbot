@@ -9,7 +9,7 @@ import {
   readMemorySnapshot,
   writeMemoryFileForAgent,
   writeRulesFileHumanOnly,
-} from "./memory.js";
+} from "./memory/memory.js";
 
 const tempDirs: string[] = [];
 

@@ -156,15 +156,18 @@ function renderMessagePart(
       </details>
     );
   }
-  return (
-    <AttachmentImage
-      key={`img-${idx}`}
-      topicId={topicId}
-      token={token}
-      attachment={part.attachment}
-      onPreview={onPreview}
-    />
-  );
+  if (part.type === "image") {
+    return (
+      <AttachmentImage
+        key={`img-${idx}`}
+        topicId={topicId}
+        token={token}
+        attachment={part.attachment}
+        onPreview={onPreview}
+      />
+    );
+  }
+  return null;
 }
 
 function MessageContent({

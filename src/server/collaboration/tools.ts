@@ -1,11 +1,12 @@
-import { isCompareCandidatesMeta, resolveCompareDecision } from "../delegation.js";
-import type { ToolDefinition } from "./types.js";
+import type { ToolDefinition } from "../tools/types.js";
+import { isCompareCandidatesMeta, resolveCompareDecision } from "./delegation.js";
 
 export const delegateTaskTool: ToolDefinition = {
   declaration: {
     name: "delegate_task",
     description:
       "Run a delegated subtask on a child thread (optionally inside an isolated git worktree) with inherited/tightened policy.",
+    isDelegation: true,
     parameters: {
       type: "object",
       properties: {
@@ -60,6 +61,7 @@ export const compareCandidatesTool: ToolDefinition = {
     description:
       "Run 2 to 4 isolated git worktree candidates concurrently, optionally verify each, and pause with a universal DecisionCard.",
     mutates: true,
+    isDelegation: true,
     parameters: {
       type: "object",
       properties: {
@@ -152,4 +154,94 @@ export const compareCandidatesTool: ToolDefinition = {
   },
 };
 
-export const delegationTools: readonly ToolDefinition[] = [delegateTaskTool, compareCandidatesTool];
+export const deriveCandidateTool: ToolDefinition = {
+  declaration: {
+    name: "derive_candidate",
+    description:
+      "Fork a new child thread from a candidate snapshot ref (or candidate thread) to continue iterating on it.",
+    isDelegation: true,
+    parameters: {
+      type: "object",
+      properties: {
+        snapshotRef: {
+          type: "string",
+          description: "Git snapshot ref or commit SHA of the candidate.",
+        },
+        candidateThreadId: {
+          type: "string",
+          description: "Optional candidate thread ID whose headRef/baseRef should be forked.",
+        },
+        title: { type: "string" },
+        prompt: {
+          type: "string",
+          description: "Optional follow-up instruction to execute on the derived thread.",
+        },
+        readOnly: { type: "boolean" },
+        timeoutMs: { type: "number" },
+        isolatedWorktree: { type: "boolean" },
+      },
+    },
+  },
+  policyGate(policy, args) {
+    if (policy.readOnly === true && args.readOnly !== true) {
+      return {
+        allowed: false,
+        code: "read_only_policy",
+        reason:
+          'Tool "derive_candidate" must explicitly specify readOnly: true when RunPolicy.readOnly is true.',
+      };
+    }
+    return null;
+  },
+  async execute(args, ctx, { fail }) {
+    if ((ctx.delegationDepth ?? 0) >= 2) {
+      return fail(
+        "Maximum delegation depth (2) reached; do not spawn nested derived candidates.",
+        "delegation_depth_exceeded",
+      );
+    }
+    if (!ctx.onDeriveCandidate) {
+      return fail("derive_candidate is not wired in this runtime context.", "tool_unavailable");
+    }
+    let snapshotRef = typeof args.snapshotRef === "string" ? args.snapshotRef.trim() : "";
+    let defaultTitle = "Derived Candidate";
+    if (
+      !snapshotRef &&
+      typeof args.candidateThreadId === "string" &&
+      args.candidateThreadId.trim()
+    ) {
+      const candThread = ctx.db.getThread(args.candidateThreadId.trim());
+      if (!candThread) {
+        return fail(`Candidate thread not found: ${args.candidateThreadId}`, "invalid_args");
+      }
+      snapshotRef = (candThread.headRef ?? candThread.baseRef ?? "").trim();
+      defaultTitle = `Derived: ${candThread.title}`;
+    }
+    if (!snapshotRef) {
+      return fail(
+        "derive_candidate requires a non-empty snapshotRef or a candidateThreadId with a snapshot ref.",
+        "invalid_args",
+      );
+    }
+    const title = (typeof args.title === "string" ? args.title.trim() : "") || defaultTitle;
+    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : undefined;
+    return await ctx.onDeriveCandidate({
+      snapshotRef,
+      title,
+      ...(prompt ? { prompt } : {}),
+      ...(typeof args.readOnly === "boolean" ? { readOnly: args.readOnly } : {}),
+      ...(typeof args.timeoutMs === "number" ? { timeoutMs: args.timeoutMs } : {}),
+      ...(typeof args.isolatedWorktree === "boolean"
+        ? { isolatedWorktree: args.isolatedWorktree }
+        : {}),
+    });
+  },
+};
+
+export const collaborationTools: readonly ToolDefinition[] = [
+  delegateTaskTool,
+  compareCandidatesTool,
+  deriveCandidateTool,
+];
+
+export const delegationTools: readonly ToolDefinition[] = collaborationTools;
