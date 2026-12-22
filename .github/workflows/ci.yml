@@ -29,8 +29,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run verify:ci
-      - run: pnpm run test:formal
-      - run: pnpm run test:e2e:server
 
   ci-windows:
     name: ci-windows
@@ -46,8 +44,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run verify:ci
-      - run: pnpm run test:formal
-      - run: pnpm run test:e2e:server
 
   desk-e2e:
     name: desk-e2e

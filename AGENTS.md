@@ -23,7 +23,7 @@ pnpm test               # Full standard Vitest suite (includes small-bound proto
 pnpm run test:formal    # Full-bound core protocol verification (FORMAL_FULL=1)
 pnpm run test:e2e:server # Thin server-only E2E with local OpenAI fixture (no Chromium)
 pnpm run build          # tsc -b tsconfig.build.json --force && vite build
-pnpm run verify:ci      # check && test && build
+pnpm run verify:ci      # Unified CI gate: check, test, test:formal, build, and test:e2e:server
 pnpm run verify:e2e     # Real headless Chromium E2E against built app
 ```
 

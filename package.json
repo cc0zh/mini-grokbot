@@ -10,7 +10,7 @@
   },
   "scripts": {
     "check": "pnpm run lint && pnpm run typecheck",
-    "verify:ci": "pnpm run check && pnpm test && pnpm run build",
+    "verify:ci": "pnpm run check && pnpm test && pnpm run test:formal && pnpm run build && pnpm run test:e2e:server",
     "lint": "biome check --diagnostic-level=error --max-diagnostics=100 .",
     "typecheck": "tsc -b tsconfig.typecheck.json",
     "build:server": "tsc -b tsconfig.build.json --force",

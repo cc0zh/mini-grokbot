@@ -594,4 +594,59 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(sideRes.model).toBe("ac16/side-model");
     expect(sideRes.text).toBe("ac16 ok");
   });
+
+  it("AC-17: CI workflows only reference valid package.json scripts and stay aligned with verify:ci", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    const scripts = new Set(Object.keys(pkg.scripts ?? {}));
+    const pnpmBuiltins = new Set([
+      "install",
+      "i",
+      "exec",
+      "dlx",
+      "add",
+      "remove",
+      "rm",
+      "update",
+      "up",
+      "audit",
+      "outdated",
+      "store",
+      "config",
+      "env",
+      "setup",
+      "publish",
+      "pack",
+      "why",
+      "list",
+      "ls",
+    ]);
+
+    const workflowsDir = path.join(repoRoot, ".github", "workflows");
+    const workflowFiles = readdirSync(workflowsDir).filter((f) => /\.ya?ml$/i.test(f));
+    expect(workflowFiles.length).toBeGreaterThan(0);
+
+    const missing: string[] = [];
+    for (const file of workflowFiles) {
+      const content = readFileSync(path.join(workflowsDir, file), "utf8");
+      for (const match of content.matchAll(/\bpnpm\s+(?:run\s+)?([a-z0-9][a-z0-9:_-]*)/gi)) {
+        const name = match[1];
+        if (!name || pnpmBuiltins.has(name)) continue;
+        if (!scripts.has(name)) {
+          missing.push(`${file}: pnpm ${name}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+
+    // Single source of truth: verify:ci must cover check, test, formal, build, and server E2E.
+    const verifyCi = pkg.scripts?.["verify:ci"] ?? "";
+    expect(verifyCi).toContain("pnpm run check");
+    expect(verifyCi).toContain("pnpm test");
+    expect(verifyCi).toContain("pnpm run test:formal");
+    expect(verifyCi).toContain("pnpm run build");
+    expect(verifyCi).toContain("pnpm run test:e2e:server");
+  });
 });
