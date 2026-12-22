@@ -25,6 +25,5 @@
     "src/**/*.spec.tsx",
     "src/**/*fixture*.ts",
     "src/**/*fixture*.tsx"
-  ],
-  "exclude": ["src/web/dom-test-fixture.ts"]
+  ]
 }

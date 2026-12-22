@@ -1,0 +1,229 @@
+import { randomUUID } from "node:crypto";
+import type { RunPolicy, Schedule, ScheduleKind, SseEvent } from "../shared/protocol.js";
+import { nextCronTimeMs } from "./cron.js";
+import type { KernelDb } from "./db.js";
+import { type Clock, systemClock, type UnrefTimer } from "./infra/timers.js";
+import type { SessionEngine } from "./session.js";
+import { computeWorkspaceTreeSha256 } from "./workspace.js";
+
+export interface ScheduleRunnerOptions {
+  readonly db: KernelDb;
+  readonly engine: SessionEngine;
+  readonly clock?: Clock;
+  readonly tickIntervalMs?: number;
+  readonly onEvent?: (event: SseEvent) => void;
+}
+
+export interface CreateScheduleInput {
+  readonly topicId: string;
+  readonly threadId?: string | null;
+  readonly title: string;
+  readonly prompt: string;
+  readonly policy?: RunPolicy;
+  readonly kind: ScheduleKind;
+  readonly intervalMs?: number | null;
+  readonly cronExpr?: string | null;
+  readonly nextRunAt?: number;
+  readonly enabled?: boolean;
+  readonly onlyOnWorkspaceChange?: boolean;
+}
+
+export interface ScheduleTickResult {
+  readonly scheduleId: string;
+  readonly triggered: boolean;
+  readonly skippedReason?: "workspace_unchanged" | "topic_missing" | "disabled";
+  readonly digest?: string;
+}
+
+export class ScheduleManager {
+  private readonly clock: Clock;
+  private timer: UnrefTimer | null = null;
+  private running = false;
+
+  constructor(private readonly opts: ScheduleRunnerOptions) {
+    this.clock = opts.clock ?? systemClock;
+  }
+
+  start(): void {
+    if (this.timer) return;
+    const intervalMs = this.opts.tickIntervalMs ?? 30_000;
+    this.timer = this.clock.interval(() => {
+      void this.tick();
+    }, intervalMs);
+  }
+
+  close(): void {
+    if (this.timer) {
+      this.timer.clear();
+      this.timer = null;
+    }
+  }
+
+  create(input: CreateScheduleInput): Schedule {
+    const now = this.clock.nowMs();
+    const intervalMs =
+      input.kind === "interval" ? Math.max(1_000, input.intervalMs ?? 60_000) : null;
+    const cronExpr = input.kind === "cron" ? String(input.cronExpr ?? "").trim() : null;
+    let nextRunAt: number;
+    if (input.kind === "cron") {
+      if (!cronExpr) throw new Error("cronExpr is required for cron schedules");
+      nextRunAt = input.nextRunAt ?? nextCronTimeMs(cronExpr, now);
+    } else if (input.kind === "interval") {
+      nextRunAt = input.nextRunAt ?? now + (intervalMs ?? 60_000);
+    } else {
+      nextRunAt = input.nextRunAt ?? now;
+    }
+    const schedule: Schedule = {
+      id: `sch_${randomUUID().slice(0, 10)}`,
+      topicId: input.topicId,
+      threadId: input.threadId ?? null,
+      title: input.title,
+      prompt: input.prompt,
+      policy: input.policy ?? {},
+      kind: input.kind,
+      intervalMs,
+      cronExpr,
+      nextRunAt,
+      enabled: input.enabled ?? true,
+      onlyOnWorkspaceChange: input.onlyOnWorkspaceChange ?? false,
+      lastWorkspaceDigest: null,
+      lastRunAt: null,
+      createdAt: now,
+    };
+    this.opts.db.upsertSchedule(schedule);
+    this.opts.onEvent?.({ type: "schedule.upsert", schedule });
+    return schedule;
+  }
+
+  update(id: string, patch: Partial<Omit<Schedule, "id" | "createdAt">>): Schedule | null {
+    const current = this.opts.db.getSchedule(id);
+    if (!current) return null;
+    const now = this.clock.nowMs();
+    const nextKind = patch.kind ?? current.kind;
+    const nextCronExpr =
+      nextKind === "cron" ? (patch.cronExpr ?? current.cronExpr ?? "").trim() : null;
+    const nextIntervalMs =
+      nextKind === "interval"
+        ? Math.max(1_000, patch.intervalMs ?? current.intervalMs ?? 60_000)
+        : null;
+    let nextRunAt = patch.nextRunAt ?? current.nextRunAt;
+    if (patch.nextRunAt === undefined) {
+      if (nextKind === "cron" && (patch.cronExpr !== undefined || patch.kind === "cron")) {
+        if (!nextCronExpr) throw new Error("cronExpr is required for cron schedules");
+        nextRunAt = nextCronTimeMs(nextCronExpr, now);
+      } else if (
+        nextKind === "interval" &&
+        (patch.intervalMs !== undefined || patch.kind === "interval")
+      ) {
+        nextRunAt = now + (nextIntervalMs ?? 60_000);
+      }
+    }
+    const next: Schedule = {
+      ...current,
+      ...patch,
+      kind: nextKind,
+      cronExpr: nextCronExpr,
+      intervalMs: nextIntervalMs,
+      nextRunAt,
+      id: current.id,
+      createdAt: current.createdAt,
+    };
+    this.opts.db.upsertSchedule(next);
+    this.opts.onEvent?.({ type: "schedule.upsert", schedule: next });
+    return next;
+  }
+
+  delete(id: string): void {
+    this.opts.db.deleteSchedule(id);
+    this.opts.onEvent?.({ type: "schedule.deleted", scheduleId: id });
+  }
+
+  private computeNextRunAt(schedule: Schedule, refNowMs: number): number {
+    if (schedule.kind === "interval" && schedule.intervalMs) {
+      return refNowMs + schedule.intervalMs;
+    }
+    if (schedule.kind === "cron" && schedule.cronExpr) {
+      return nextCronTimeMs(schedule.cronExpr, refNowMs);
+    }
+    return schedule.nextRunAt;
+  }
+
+  async runNow(id: string, options?: { dedupeByDigest?: boolean }): Promise<ScheduleTickResult> {
+    const schedule = this.opts.db.getSchedule(id);
+    if (!schedule) return { scheduleId: id, triggered: false, skippedReason: "disabled" };
+
+    const topic = this.opts.db.getTopic(schedule.topicId);
+    if (!topic) return { scheduleId: id, triggered: false, skippedReason: "topic_missing" };
+
+    const digest = await computeWorkspaceTreeSha256(topic.workspacePath);
+    const shouldDedupe = options?.dedupeByDigest ?? schedule.onlyOnWorkspaceChange === true;
+    const now = this.clock.nowMs();
+
+    if (shouldDedupe && schedule.lastWorkspaceDigest && schedule.lastWorkspaceDigest === digest) {
+      const nextSchedule: Schedule = {
+        ...schedule,
+        lastRunAt: now,
+        nextRunAt: this.computeNextRunAt(schedule, now),
+        enabled: schedule.kind === "once" ? false : schedule.enabled,
+      };
+      this.opts.db.upsertSchedule(nextSchedule);
+      this.opts.onEvent?.({ type: "schedule.upsert", schedule: nextSchedule });
+      return {
+        scheduleId: id,
+        triggered: false,
+        skippedReason: "workspace_unchanged",
+        digest,
+      };
+    }
+
+    let threadId = schedule.threadId;
+    if (!threadId || !this.opts.db.getThread(threadId)) {
+      threadId = `th_sch_${schedule.id}`;
+      this.opts.db.upsertThread({
+        id: threadId,
+        topicId: topic.id,
+        title: schedule.title,
+        defaultPolicy: schedule.policy,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const turnRes = await this.opts.engine.runTurn({
+      threadId,
+      workspacePath: topic.workspacePath,
+      inputText: schedule.prompt,
+      policy: schedule.policy,
+    });
+
+    const settledOk = turnRes.run.status !== "failed";
+    const postNow = this.clock.nowMs();
+    const updated: Schedule = {
+      ...schedule,
+      threadId,
+      lastWorkspaceDigest: settledOk ? digest : schedule.lastWorkspaceDigest,
+      lastRunAt: postNow,
+      nextRunAt: this.computeNextRunAt(schedule, postNow),
+      enabled: settledOk && schedule.kind === "once" ? false : schedule.enabled,
+    };
+    this.opts.db.upsertSchedule(updated);
+    this.opts.onEvent?.({ type: "schedule.upsert", schedule: updated });
+
+    return { scheduleId: id, triggered: true, digest };
+  }
+
+  async tick(): Promise<ScheduleTickResult[]> {
+    if (this.running) return [];
+    this.running = true;
+    try {
+      const due = this.opts.db.listDueSchedules(this.clock.nowMs());
+      const results: ScheduleTickResult[] = [];
+      for (const s of due) {
+        results.push(await this.runNow(s.id));
+      }
+      return results;
+    } finally {
+      this.running = false;
+    }
+  }
+}

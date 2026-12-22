@@ -1,0 +1,466 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
+import { createKernelApp, type KernelAppInstance } from "./app.js";
+import { compareCandidates, delegateTask } from "./delegation.js";
+import { createSnapshot, rmSafeSync } from "./workspace.js";
+
+const tempDirs: string[] = [];
+const openApps: KernelAppInstance[] = [];
+
+function makeTempDir(prefix = "fp-app-test-"): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function sseTextResponse(text: string): Response {
+  const payload = [
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+    "data: [DONE]\n\n",
+  ].join("");
+  return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+}
+
+function sseToolCallResponse(id: string, name: string, args: Record<string, unknown>): Response {
+  const payload = [
+    `data: ${JSON.stringify({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id,
+                type: "function",
+                function: { name, arguments: JSON.stringify(args) },
+              },
+            ],
+          },
+        },
+      ],
+    })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+    "data: [DONE]\n\n",
+  ].join("");
+  return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+}
+
+afterEach(async () => {
+  // Explicitly close SQLite WAL handles BEFORE removing temp dirs (Windows EBUSY safety)
+  while (openApps.length > 0) {
+    await openApps.pop()?.close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSafeSync(dir, true);
+  }
+});
+
+describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
+  const TOKEN = "test-secret-token";
+  const auth = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+  it("enforces Bearer auth, Cache-Control: no-store, and rejects NUL/lone-surrogate JSON with 400", async () => {
+    const ws = makeTempDir();
+    const dbPath = path.join(ws, ".desk", "test.sqlite");
+    const inst = createKernelApp({
+      dbPath,
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async () => sseTextResponse("ok"),
+    });
+    openApps.push(inst);
+
+    const unauth = await inst.app.request("/api/state");
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("cache-control")).toBe("no-store");
+
+    const okRes = await inst.app.request("/api/state", { headers: auth });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("cache-control")).toBe("no-store");
+
+    const nulRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: '{"title":"bad\\u0000name"}'.replace("\\u0000", "\0"),
+    });
+    expect(nulRes.status).toBe(400);
+
+    const surrRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: '{"title":"bad\\uD800surr"}',
+    });
+    expect(surrRes.status).toBe(400);
+  });
+
+  it("creates topic, runs turn with checkpoint, rewinds files+context, and edits RULES/MEMORY", async () => {
+    const ws = makeTempDir();
+    writeFileSync(path.join(ws, "README.md"), "# Original\n", "utf8");
+    const inst = createKernelApp({
+      dbPath: ":memory:",
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async () => sseTextResponse("done"),
+    });
+    openApps.push(inst);
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Demo", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { topic, thread } = (await topicRes.json()) as {
+      topic: { id: string };
+      thread: { id: string };
+    };
+
+    // Update RULES.md and MEMORY.md via human endpoints
+    const rulesRes = await inst.app.request(`/api/topics/${topic.id}/rules`, {
+      method: "PUT",
+      headers: auth,
+      body: JSON.stringify({ scope: "workspace", content: "No force push." }),
+    });
+    expect(rulesRes.status).toBe(200);
+    expect(readFileSync(path.join(ws, ".desk", "RULES.md"), "utf8")).toBe("No force push.");
+
+    const msgRes = await inst.app.request(`/api/threads/${thread.id}/messages`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ text: "hello" }),
+    });
+    expect(msgRes.status).toBe(200);
+
+    const listRes = await inst.app.request(`/api/threads/${thread.id}/messages`, { headers: auth });
+    const { messages } = (await listRes.json()) as {
+      messages: Array<{ id: number; checkpointRef: string | null }>;
+    };
+    const cpMsg = messages.find((m) => m.checkpointRef);
+    expect(cpMsg).toBeDefined();
+
+    // Mutate file then rewind
+    writeFileSync(path.join(ws, "README.md"), "# Dirty\n", "utf8");
+    const rewindRes = await inst.app.request(`/api/threads/${thread.id}/rewind`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ messageId: cpMsg?.id, mode: "files_and_context" }),
+    });
+    expect(rewindRes.status).toBe(200);
+    expect(readFileSync(path.join(ws, "README.md"), "utf8")).toBe("# Original\n");
+  });
+
+  it("supports delegate_task policy tightening and compare_candidates universal DecisionCard apply", async () => {
+    const ws = makeTempDir();
+    writeFileSync(path.join(ws, "calc.js"), "export const v = 0;\n", "utf8");
+    await createSnapshot(ws, "parent", "init");
+
+    let callIdx = 0;
+    const inst = createKernelApp({
+      dbPath: ":memory:",
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async (_url, init) => {
+        const body = String(init.body ?? "");
+        // Candidate 1 writes v = 1; Candidate 2 writes v = 2; subsequent tool results return text
+        if (body.includes('"role":"tool"')) {
+          return sseTextResponse("updated");
+        }
+        if (body.includes("CANDIDATE_A")) {
+          return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
+            path: "calc.js",
+            content: "export const v = 1;\n",
+          });
+        }
+        if (body.includes("CANDIDATE_B")) {
+          return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
+            path: "calc.js",
+            content: "export const v = 2;\n",
+          });
+        }
+        return sseToolCallResponse(`c_${callIdx++}`, "write_project_file", {
+          path: "calc.js",
+          content: "export const v = 99;\n",
+        });
+      },
+    });
+    openApps.push(inst);
+
+    const parent = inst.db.getThread("global");
+    expect(parent).toBeTruthy();
+    if (!parent) return;
+
+    // Parent is readOnly -> delegate cannot escalate write
+    const delRes = await delegateTask({
+      db: inst.db,
+      engine: inst.engine,
+      parentThread: parent,
+      workspacePath: ws,
+      title: "Readonly check",
+      prompt: "try write",
+      policy: { readOnly: false },
+    });
+    expect(delRes.changedFiles).toEqual([]);
+    expect(readFileSync(path.join(ws, "calc.js"), "utf8")).toBe("export const v = 0;\n");
+
+    // Non-readOnly parent runs compare_candidates across 2 isolated worktrees
+    const writableParent = inst.db.upsertThread({
+      ...parent,
+      id: "parent-write",
+      defaultPolicy: { readOnly: false },
+    });
+    const cmp = await compareCandidates({
+      db: inst.db,
+      engine: inst.engine,
+      parentThread: writableParent,
+      workspacePath: ws,
+      title: "Pick calc value",
+      candidates: [
+        { id: "cand_a", label: "Candidate A", prompt: "CANDIDATE_A" },
+        { id: "cand_b", label: "Candidate B", prompt: "CANDIDATE_B" },
+      ],
+    });
+    expect(cmp.decisionCard.blocks.some((b) => b.kind === "diff")).toBe(true);
+    expect(cmp.decisionCard.options).toHaveLength(3); // A, B, Discard
+
+    // Park decision on a run and resolve via universal HTTP endpoint
+    const run = inst.db.insertRun({
+      id: "run_cmp_1",
+      threadId: writableParent.id,
+      status: "waiting_decision",
+      policy: {},
+      decision: cmp.decisionCard,
+      usage: null,
+      error: null,
+      startedAt: Date.now(),
+      finishedAt: null,
+    });
+    const resolveRes = await inst.app.request(`/api/runs/${run.id}/decision`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ optionId: "cand_b" }),
+    });
+    expect(resolveRes.status).toBe(200);
+    expect(readFileSync(path.join(ws, "calc.js"), "utf8")).toBe("export const v = 2;\n");
+
+    // Candidate metadata persists git ref (no leaked local worktree path)
+    for (const c of cmp.meta.candidates) {
+      expect(c.ref).toMatch(/^refs\/desk\/candidates\//);
+    }
+  });
+
+  it("persists compare_candidates DecisionCard across full app restart and applies winner", async () => {
+    const tmpRoot = makeTempDir();
+    const ws = path.join(tmpRoot, "ws");
+    const dbPath = path.join(tmpRoot, "desk.sqlite");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(path.join(ws, "calc.js"), "export const v = 0;\n", "utf8");
+    await createSnapshot(ws, "parent", "init");
+
+    let callIdx = 0;
+    const app1 = createKernelApp({
+      dbPath,
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async (_url, init) => {
+        const body = String(init.body ?? "");
+        if (body.includes('"role":"tool"')) return sseTextResponse("done");
+        const val = body.includes("CAND_A") ? 10 : 20;
+        return sseToolCallResponse(`r_${callIdx++}`, "write_project_file", {
+          path: "calc.js",
+          content: `export const v = ${val};\n`,
+        });
+      },
+    });
+    const parent = app1.db.upsertThread({
+      id: "parent-restart",
+      title: "Restart parent",
+      defaultPolicy: { readOnly: false },
+    });
+    const cmp = await compareCandidates({
+      db: app1.db,
+      engine: app1.engine,
+      parentThread: parent,
+      workspacePath: ws,
+      title: "Restart compare",
+      candidates: [
+        { id: "opt_a", label: "A", prompt: "CAND_A" },
+        { id: "opt_b", label: "B", prompt: "CAND_B" },
+      ],
+    });
+    app1.db.insertRun({
+      id: "run_restart_cmp",
+      threadId: parent.id,
+      status: "waiting_decision",
+      policy: {},
+      decision: cmp.decisionCard,
+      usage: null,
+      error: null,
+      startedAt: Date.now(),
+      finishedAt: null,
+    });
+    // Simulate full process restart
+    await app1.close();
+
+    const app2 = createKernelApp({
+      dbPath,
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+    });
+    openApps.push(app2);
+    const res = await app2.app.request("/api/runs/run_restart_cmp/decision", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ optionId: "opt_b" }),
+    });
+    expect(res.status).toBe(200);
+    expect(readFileSync(path.join(ws, "calc.js"), "utf8")).toBe("export const v = 20;\n");
+  });
+
+  it("auto-continues ask_user decision with human selection and original policy", async () => {
+    const ws = makeTempDir();
+    const capturedPolicies: string[] = [];
+    const inst = createKernelApp({
+      dbPath: ":memory:",
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async (_url, init) => {
+        const body = String(init.body ?? "");
+        capturedPolicies.push(body);
+        if (body.includes("opt_continue")) {
+          return sseTextResponse("FOLLOWUP_COMPLETED");
+        }
+        return sseToolCallResponse("ask_1", "ask_user", {
+          title: "Confirm",
+          markdown: "Pick one",
+          options: [{ id: "opt_continue", label: "Continue" }],
+        });
+      },
+    });
+    openApps.push(inst);
+    const th = inst.db.upsertThread({
+      id: "th_ask",
+      title: "Ask thread",
+      defaultPolicy: { readOnly: true },
+    });
+    const first = await inst.engine.runTurn({
+      threadId: th.id,
+      workspacePath: ws,
+      inputText: "start",
+      policy: { readOnly: true },
+    });
+    expect(first.run.status).toBe("waiting_decision");
+
+    const res = await inst.app.request(`/api/runs/${first.run.id}/decision`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ optionId: "opt_continue", text: "go ahead" }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      replyText: string | null;
+      continuedRun: { policy: { readOnly?: boolean } } | null;
+    };
+    expect(json.replyText).toBe("FOLLOWUP_COMPLETED");
+    expect(json.continuedRun?.policy.readOnly).toBe(true);
+  });
+
+  it("recovers orphan running runs on disk SQLite restart and blocks traversal paths", async () => {
+    expect(normalizeWorkspaceRelPath("a/../b.txt").ok).toBe(false);
+
+    const tmpRoot = makeTempDir();
+    const dbPath = path.join(tmpRoot, "orphan.sqlite");
+    const app1 = createKernelApp({
+      dbPath,
+      accessToken: TOKEN,
+      defaultWorkspacePath: tmpRoot,
+      disableScheduleRunner: true,
+    });
+    app1.db.insertRun({
+      id: "run_orphan",
+      threadId: "global",
+      status: "running",
+      policy: {},
+      decision: null,
+      usage: null,
+      error: null,
+      startedAt: Date.now(),
+      finishedAt: null,
+    });
+    await app1.close();
+
+    const app2 = createKernelApp({
+      dbPath,
+      accessToken: TOKEN,
+      defaultWorkspacePath: tmpRoot,
+      disableScheduleRunner: true,
+    });
+    openApps.push(app2);
+    expect(app2.db.getRun("run_orphan")?.status).toBe("failed");
+  });
+
+  it("does not add unignored .env files into .git/objects in a real git repo", async () => {
+    const ws = makeTempDir();
+    execFileSync("git", ["init"], { cwd: ws, stdio: "ignore" });
+    writeFileSync(path.join(ws, "app.ts"), "export const ok = true;\n", "utf8");
+    writeFileSync(path.join(ws, ".env"), "SECRET_KEY=topsecret\n", "utf8");
+
+    const snap = await createSnapshot(ws, "th_env", "env-check");
+    const treeFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", snap.commitSha], {
+      cwd: ws,
+      encoding: "utf8",
+    });
+    expect(treeFiles).toContain("app.ts");
+    expect(treeFiles).not.toContain(".env");
+  });
+
+  it("deduplicates schedules by workspace tree digest", async () => {
+    const ws = makeTempDir();
+    writeFileSync(path.join(ws, "a.txt"), "v1\n", "utf8");
+    const inst = createKernelApp({
+      dbPath: ":memory:",
+      accessToken: TOKEN,
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async () => sseTextResponse("checked"),
+    });
+    openApps.push(inst);
+
+    inst.db.upsertTopic({
+      id: "top_s",
+      title: "Sched Topic",
+      workspacePath: ws,
+    });
+    const sch = inst.schedules.create({
+      topicId: "top_s",
+      title: "Digest check",
+      prompt: "check changes",
+      kind: "interval",
+      intervalMs: 60_000,
+    });
+
+    const first = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
+    expect(first.triggered).toBe(true);
+
+    const second = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
+    expect(second.triggered).toBe(false);
+    expect(second.skippedReason).toBe("workspace_unchanged");
+
+    writeFileSync(path.join(ws, "a.txt"), "v2\n", "utf8");
+    const third = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
+    expect(third.triggered).toBe(true);
+  });
+});

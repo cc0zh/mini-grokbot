@@ -1,26 +1,12 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { setTimeout as nodeSetTimeout } from "node:timers";
 
 export type { ChildProcess };
-
-import { existsSync, realpathSync, statSync } from "node:fs";
-import path from "node:path";
-import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 
 export const TOOL_OUTPUT_MAX_LINES = 2_000;
 export const TOOL_OUTPUT_MAX_BYTES = 51_200;
 export const TOOL_OUTPUT_SPILL_MAX_BYTES = 2 * 1024 * 1024;
 export const TOOL_OUTPUT_SPILL_REL_DIR = ".mgb-tmp/tool-outputs";
-export const DEFAULT_TREE_HASH_EXEC_TOOL_ID = "run_project_script";
-
-export const isFileReadTool = (toolName: string): boolean => toolName === "read_project_file";
-export const isFileWriteTool = (toolName: string): boolean =>
-  toolName === "write_project_file" || toolName === "edit_project_file";
-export const isFileTargetTool = (toolName: string): boolean =>
-  isFileReadTool(toolName) || isFileWriteTool(toolName);
-export const isMultiFileReadTool = (toolName: string): boolean => toolName === "grep_project_files";
-export const isTreeHashExecTool = (toolName: string): boolean =>
-  toolName === DEFAULT_TREE_HASH_EXEC_TOOL_ID;
-export const isScriptExecTool = isTreeHashExecTool;
 
 const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
 const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
@@ -127,14 +113,6 @@ export function parseShellFreeArgv(
   return { ok: true, argv };
 }
 
-function normalizeNodeScriptArg(arg: string): string {
-  if (!arg.startsWith("-") && /\.(?:mjs|cjs|js)$/i.test(arg)) {
-    const norm = normalizeWorkspaceRelPath(arg);
-    if (norm.ok) return norm.relPath;
-  }
-  return arg;
-}
-
 /** Split once, keeping explicit arguments literal and validating the original paths before aliasing. */
 export function resolveExecArgv(
   rawCommand: string,
@@ -201,41 +179,6 @@ export function resolveExecArgv(
   return { ok: true, rawBin, argList };
 }
 
-/** Normalize aliases for blueprint checks, receipt matching and verification classification. */
-export function canonicalizeExecArgv(
-  rawCommand: string,
-  explicitArgs?: readonly string[],
-): { ok: true; argv: string[] } | { ok: false; code: ExecArgvErrorCode; message: string } {
-  const parsed = resolveExecArgv(rawCommand, explicitArgs);
-  if (!parsed.ok) return parsed;
-  const { rawBin, argList } = parsed;
-  if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
-    const norm = normalizeWorkspaceRelPath(rawBin);
-    if (!norm.ok) {
-      return {
-        ok: false,
-        code: norm.code,
-        message: `Blocked script path: ${norm.code}`,
-      };
-    }
-    return { ok: true, argv: ["node", norm.relPath, ...argList] };
-  }
-
-  const baseBinName = extractBaseBinaryName(rawBin);
-  if (baseBinName === "node" || baseBinName === "node.exe") {
-    const normalizedArgs = argList.map((arg, idx) =>
-      idx === 0 ? normalizeNodeScriptArg(arg) : arg,
-    );
-    return { ok: true, argv: ["node", ...normalizedArgs] };
-  }
-
-  const normalizedBin =
-    !rawBin.includes("/") && !rawBin.includes("\\") && /\.cmd$/i.test(rawBin)
-      ? rawBin.slice(0, -4).toLowerCase()
-      : rawBin;
-  return { ok: true, argv: [normalizedBin, ...argList] };
-}
-
 const SENSITIVE_ENV_KEY_RE =
   /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
 const HOST_INSTANCE_ENV_KEY_RE = /^(?:DESK_|OPENAI_)/i;
@@ -294,50 +237,62 @@ export function spawnSafeChild(
     shell: _ignored,
     env,
     extraSafeEnv,
+    detached,
     ...rest
   } = (options ?? {}) as SpawnOptions & {
     readonly extraSafeEnv?: Readonly<Record<string, string>>;
   };
   return spawn(command, args, {
     ...rest,
+    detached: detached ?? process.platform !== "win32",
     env: sanitizeChildEnv(env ?? process.env, extraSafeEnv),
     shell: false,
   });
 }
 
-function isStrictlyInsideDir(parentReal: string, targetReal: string): boolean {
-  const rel = path.relative(parentReal, targetReal);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-export function isPathInsideActivatedSkillScripts(
-  candidateAbs: string,
-  activatedGlobalSkillDirs?: readonly string[],
-): boolean {
-  if (!activatedGlobalSkillDirs?.length || !existsSync(candidateAbs)) return false;
-  let targetReal: string;
-  try {
-    targetReal = realpathSync(candidateAbs);
-  } catch {
-    return false;
-  }
-  for (const rawSkillDir of activatedGlobalSkillDirs) {
-    if (!rawSkillDir || !existsSync(rawSkillDir)) continue;
+/**
+ * Kills an entire child process tree (including detached grandchildren) cross-platform.
+ * Windows: `taskkill /PID <pid> /T /F`. POSIX: signals the negative process group id.
+ */
+export function terminateProcessTree(child: ChildProcess | undefined | null): void {
+  const pid = child?.pid;
+  if (!pid || pid <= 0) return;
+  if (process.platform === "win32") {
     try {
-      const skillRealDir = realpathSync(rawSkillDir);
-      if (!statSync(skillRealDir).isDirectory()) continue;
-      const scriptsAbs = path.join(skillRealDir, "scripts");
-      if (!existsSync(scriptsAbs)) continue;
-      const scriptsReal = realpathSync(scriptsAbs);
-      if (
-        isStrictlyInsideDir(skillRealDir, scriptsReal) &&
-        isStrictlyInsideDir(scriptsReal, targetReal)
-      ) {
-        return true;
-      }
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        shell: false,
+      });
+      killer.unref();
     } catch {
-      // Ignore unreadable or broken skill directories.
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // already exited
     }
   }
-  return false;
+  const timer = nodeSetTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }, 500);
+  timer.unref();
 }

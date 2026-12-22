@@ -3,9 +3,9 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 const REQUIRED_OUTPUTS = [
-  "dist/shared/http.js",
+  "dist/shared/protocol.js",
+  "dist/server/app.js",
   "dist/server/http/server.js",
-  "dist/server/http/service.js",
   "dist/web-ui/index.html",
 ];
 

@@ -1,30 +1,32 @@
-# Mini-Grokbot 开发导航
+# AGENTS.md
 
-架构概览见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)。代码按运行环境分为三个物理区：
+Concise engineering guide for the first-principles `mini-grokbot` kernel (`rebuild/fp-core`).
 
-- `src/shared/`：跨端协议、Schema 和纯工具。
-- `src/server/`：SQLite、工作区、工具、会话、工作流、调度和 HTTP 装配。
-- `src/web/`：浏览器工作台与状态投影。
+## Architecture Overview
 
-生产代码应只依赖适合自身运行环境的代码。Biome 保留这条物理边界、循环依赖检查、浮动 Promise、聚焦测试检查，以及网络、子进程、SQLite 和计时器的安全出口。测试可以选择最贴近行为的夹具和 Vitest 能力，不需要遵守已经废除的目录矩阵或测试仪式。
+- **Cross-tier single contract**: `src/shared/protocol.ts` defines `Topic`, `Thread`, `Run`, `RunPolicy`, `Message`, `DecisionCard`, `Schedule`, and entity-incremental `SseEvent`.
+- **SQLite persistence (`src/server/db.ts`)**: Single module wrapping `node:sqlite` (`WAL`, `foreign_keys = ON`, `user_version = 200`) with **5 `STRICT` tables** (`topics`, `threads`, `runs`, `messages`, `schedules`) plus **1 `messages_fts` FTS5 virtual table**. Zero memory tables.
+- **Git-native workspace (`src/server/workspace.ts`)**: Checkpoints, diffs, rewinds (`files_and_context` / `files_only`), tree-hash digests, and isolated `git worktree` management (uses `junction` symlinks on Windows and POSIX `/` path normalization).
+- **File-based memory (`src/server/memory.ts`)**: `.desk/RULES.md` (human-editable hard rules) and `.desk/MEMORY.md` (agent/human project notes).
+- **Isomorphic session engine (`src/server/session.ts`)**: Runs global orchestrator, topic main threads, and isolated sub-threads identically with byte-frozen prompt prefix, streaming watchdog, retry, and compaction.
+- **Single-point tool policy (`src/server/tools/`)**: Declarative tool modules (`workspace-tools.ts`, `exec-tools.ts`, `memory-skill-tools.ts`, `web-tools.ts`, `delegation-tools.ts`, `interaction-tools.ts`, `registry.ts`; `src/server/tools.ts` is a pure re-export barrel). `evaluateToolPolicyGate` enforces `RunPolicy` (`readOnly`, `allowedTools`, `deniedTools`, `timeoutMs`, `maxTurns`, `orchestrator`), and `resolveToolDecision` handles pluggable decision-card recovery.
+- **Delegation & schedules**: `src/server/delegation.ts` (`delegate_task` and `compare_candidates` yielding universal `DecisionCard`) and `src/server/schedules.ts` (`once` / `interval` tasks with workspace-digest deduplication).
+- **HTTP + SSE (`src/server/app.ts`, `src/server/http/server.ts`)**: Hono REST API with `Bearer ACCESS_TOKEN` auth, `Cache-Control: no-store`, malformed Unicode JSON rejection, entity-incremental `/api/events` SSE stream, static UI serving from `dist/web-ui`, and Windows IPC `"shutdown"` handling.
+- **Lightweight 3-column workbench (`src/web/`)**: 11 files (each ≤ 400 lines), thin entity-incremental SSE store (`store.ts`), single universal `DecisionCardView.tsx`.
 
-## 常用命令
-
-新 worktree 先用 Node.js ≥ 22.19 和 pnpm 10.4.1 执行 `pnpm install --frozen-lockfile`。`test:changed` 末行的 `dry_run` 和 `no_tests` 均不代表测试已执行。
+## Commands
 
 ```bash
-pnpm run check       # Biome + TypeScript
-pnpm test            # 全部源码测试
-pnpm test:changed    # 按改动选择相关测试；--dry 只打印计划
-pnpm run build       # 生产 TypeScript 与 Vite 构建
-pnpm run verify:e2e  # 构建后运行真实 Chromium 主链路
-pnpm run trace       # 重放仓库内的事故样本
-pnpm run verify:ci   # check、test、build 的简洁组合
+pnpm run check          # Biome lint/format + tsc -b tsconfig.typecheck.json
+pnpm test               # Vitest unit & integration tests
+pnpm run build          # tsc -b tsconfig.build.json --force && vite build
+pnpm run verify:ci      # check && test && build
+pnpm run trace          # Replay 8 historical incident traces on the kernel
+pnpm run verify:e2e     # Real headless Chromium E2E against built app
 ```
 
-## 开发提示
+## Guardrails
 
-- 先阅读调用方和现有测试，再选择最小的内部改写；行为不变量比文件布局重要。
-- 外部 HTTP 通过 `src/server/infra/web-fetch-guard.ts` 或注入的模型传输；子进程、SQLite 和服务端计时器分别走 `exec-argv.ts`、`sqlite-executor.ts`/`sql-primitives.ts`、`timers.ts`。
-- HTTP 测试可使用 `src/server/http/turn-service-fixture.ts` 的真实服务夹具。浏览器测试使用 `src/web/dom-test-fixture.ts` 或公开 HTTP 接口。
-- 不要提交 `dist/`、`.mgb-tmp/`、`.desk/`、`.vitest/` 或临时 SQLite 文件。
+- Keep `src/shared/` free of Node/runtime imports and `src/web/` free of Node/server imports (enforced by `biome.json`).
+- Route all SQLite access through `src/server/db.ts`.
+- Always close DB handles and remove temporary worktrees before deleting temp directories (Windows `EBUSY` safety).

@@ -15,21 +15,21 @@
     "virtualClock": true
   },
   "recordedOutcome": {
-    "status": "error",
-    "failureCode": "context_overflow",
-    "stopReason": "error",
+    "status": "done",
+    "failureCode": null,
+    "stopReason": "stop",
     "livenessReason": null,
-    "errorMessage": "400 This model's maximum context length is 128000 tokens. However, your messages resulted in 134210 tokens.",
+    "errorMessage": null,
     "blockedToolAttempts": [],
     "receipt": {
-      "status": "error",
-      "summary": "上下文窗口溢出",
+      "status": "done",
+      "summary": "Recovered after forced context compaction.",
       "changedFiles": [],
-      "blocker": "context_overflow",
+      "blocker": null,
       "needsUserInput": null
     },
     "checkpointId": null,
-    "replyText": null,
+    "replyText": "Recovered after forced context compaction.",
     "changedFiles": [],
     "llmTurnCount": 2,
     "toolCallCount": 1
@@ -126,6 +126,20 @@
       "stopReason": "error",
       "errorMessage": "This model's maximum context length is 128000 tokens. However, your messages resulted in 134210 tokens.",
       "elapsedMs": 15
+    },
+    {
+      "turnIndex": 2,
+      "systemPromptHash": "0613142edf15f6fa85668533cdbb2469d546d10c8677c362202afd786b384d2c",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "textChunks": ["Recovered after forced context compaction."],
+      "toolCalls": [],
+      "stopReason": "stop",
+      "errorMessage": null,
+      "elapsedMs": 10
     }
   ],
   "externalTape": {

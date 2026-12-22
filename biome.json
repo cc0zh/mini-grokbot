@@ -155,7 +155,7 @@
                   },
                   {
                     "group": ["node:sqlite"],
-                    "message": "Use infra/sqlite-executor.ts and sql-primitives.ts for SQLite access."
+                    "message": "Use src/server/db.ts for SQLite access."
                   },
                   {
                     "group": ["node:timers", "timers", "node:timers/promises", "timers/promises"],
@@ -207,11 +207,7 @@
       }
     },
     {
-      "includes": [
-        "src/server/infra/exec-argv.ts",
-        "src/server/infra/sqlite-executor.ts",
-        "src/server/infra/sql-primitives.ts"
-      ],
+      "includes": ["src/server/db.ts", "src/server/infra/exec-argv.ts"],
       "linter": {
         "rules": {
           "style": {
@@ -224,7 +220,8 @@
       "includes": [
         "src/server/infra/timers.ts",
         "src/server/infra/web-fetch-guard.ts",
-        "src/server/session/session-driver.ts"
+        "src/server/session.ts",
+        "src/server/http/server.ts"
       ],
       "linter": {
         "rules": {

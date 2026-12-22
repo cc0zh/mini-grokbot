@@ -18,7 +18,7 @@ export function normalizeWorkspaceRelPath(
   input: string,
 ):
   | { ok: true; relPath: SafeWorkspaceRelPath }
-  | { ok: false; code: "invalid_path" | "desk_meta_forbidden" } {
+  | { ok: false; code: "invalid_path" | "desk_meta_forbidden" | "git_meta_forbidden" } {
   if (typeof input !== "string" || input.includes("\0")) {
     return { ok: false, code: "invalid_path" };
   }
@@ -29,6 +29,9 @@ export function normalizeWorkspaceRelPath(
   const segments = normalized.split("/");
   if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
     return { ok: false, code: "invalid_path" };
+  }
+  if (segments.some((seg) => seg.toLowerCase() === ".git")) {
+    return { ok: false, code: "git_meta_forbidden" };
   }
   if (
     segments[0]?.toLowerCase() === ".desk" ||

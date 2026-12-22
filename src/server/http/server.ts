@@ -1,41 +1,57 @@
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { serve } from "@hono/node-server";
-import { serveStatic } from "@hono/node-server/serve-static";
-import { resolveServerConfig } from "./server-config.js";
-import { createService } from "./service.js";
+import { createKernelApp } from "../app.js";
 
-async function startTransportServer() {
-  const { port, dbPath, accessToken, modelId, modelHost } = await resolveServerConfig(process.env);
-  const service = createService({ dbPath, accessToken });
-  const root = fileURLToPath(new URL("../../web-ui/", import.meta.url));
-  const assets = serveStatic({ root });
-  for (const routePath of ["/", "/assets/*", "/LICENSE", "/NOTICE"]) {
-    service.app.on(["GET", "HEAD"], routePath, assets);
-  }
-
-  const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port }, (info) => {
-    console.log(
-      `Mini-Grokbot ready at http://127.0.0.1:${info.port} mode=live model=${modelId} host=${modelHost}`,
-    );
-  });
-  function stop() {
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
-    process.off("disconnect", stop);
-    process.off("message", onParentMessage);
-    server.close();
-    service.close();
-    if (process.connected) process.disconnect();
-  }
-  function onParentMessage(message: unknown) {
-    if (message === "shutdown") stop();
-  }
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
-  if (process.connected) {
-    process.once("disconnect", stop);
-    process.on("message", onParentMessage);
-  }
+const port = Number.parseInt(process.env.PORT ?? "3000", 10);
+const host = process.env.HOST ?? "127.0.0.1";
+const dbPath = path.resolve(process.env.DB_PATH ?? ".desk/mini-grokbot.sqlite");
+const accessToken = (process.env.ACCESS_TOKEN ?? process.env.DESK_ACCESS_TOKEN ?? "").trim();
+if (!accessToken) {
+  console.error("FATAL: ACCESS_TOKEN environment variable must be set to a non-empty value.");
+  process.exit(1);
 }
+const defaultWorkspacePath = path.resolve(process.env.WORKSPACE_PATH ?? process.cwd());
+const baseUrl = process.env.OPENAI_BASE_URL;
+const apiKey = process.env.OPENAI_API_KEY;
+const model = process.env.OPENAI_MODEL ?? "default";
 
-await startTransportServer();
+const instance = createKernelApp({
+  dbPath,
+  accessToken,
+  defaultWorkspacePath,
+  llmFetch: (input, init) => fetch(input, init),
+  ...(baseUrl ? { baseUrl } : {}),
+  ...(apiKey ? { apiKey } : {}),
+  ...(process.env.OPENAI_MODEL ? { model: process.env.OPENAI_MODEL } : {}),
+  ...(process.env.DESK_DISABLE_SCHEDULE_RUNNER === "1" ? { disableScheduleRunner: true } : {}),
+});
+
+const server = serve(
+  {
+    fetch: instance.app.fetch,
+    port,
+    hostname: host,
+  },
+  (info) => {
+    console.log(
+      `Mini-Grokbot ready at http://${host}:${info.port} mode=live model=${model} host=${host}`,
+    );
+  },
+);
+
+let closing = false;
+const shutdown = () => {
+  if (closing) return;
+  closing = true;
+  void instance.close().finally(() => {
+    server.close(() => {
+      process.exit(0);
+    });
+  });
+};
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+process.on("message", (msg) => {
+  if (msg === "shutdown") shutdown();
+});

@@ -1,12 +1,9 @@
 import { imageSize } from "image-size";
 import {
-  ATTACHMENT_TAG_SOURCE,
   MAX_IMAGE_DIMENSION,
   MAX_IMAGE_PIXELS,
   MAX_IMAGE_RAW_BYTES,
-  MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
-  SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
 
 type ParsedRasterHeader = {
@@ -221,90 +218,6 @@ function inspectRasterImage(
   };
 }
 
-function decodeBase64Payload(raw: string): Uint8Array | null {
-  const body = raw.trim().replace(BASE64_DATA_URI, "").replace(/\s+/g, "");
-  if (!body || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) return null;
-  const bytes = Buffer.from(body, "base64");
-  return bytes.toString("base64") === body ? bytes : null;
-}
-
-function resolveVisionSupport(env: {
-  readonly OPENAI_SUPPORTS_VISION?: string | undefined;
-}): boolean {
-  const explicit = env.OPENAI_SUPPORTS_VISION?.trim().toLowerCase();
-  return explicit === "true" || explicit === "1";
-}
-
-function formatAttachmentTag(sha256: string): string {
-  return `[attachment: ${sha256.trim().toLowerCase()}]`;
-}
-
-function formatOmittedAttachmentNotice(sha256: string): string {
-  return `[Image attachment:${sha256.slice(0, 12)} omitted (vision disabled or missing)]`;
-}
-
-function hasAttachmentTagHint(text: string): boolean {
-  return text.toLowerCase().includes("[attachment:");
-}
-
-function extractAttachmentSha256s(
-  text: string,
-  maxCount = MAX_MESSAGE_ATTACHMENTS,
-): readonly string[] {
-  if (!hasAttachmentTagHint(text)) return [];
-  const re = new RegExp(ATTACHMENT_TAG_SOURCE, "gi");
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const match of text.matchAll(re)) {
-    const sha = (match[1] ?? "").toLowerCase();
-    if (!SHA256_HEX_REGEX.test(sha) || seen.has(sha)) continue;
-    seen.add(sha);
-    out.push(sha);
-    if (out.length >= maxCount) break;
-  }
-  return out;
-}
-
-function filterValidCasAttachments(
-  candidates: readonly string[] | undefined,
-  hasInCas: (sha256: string) => boolean,
-  maxCount = MAX_MESSAGE_ATTACHMENTS,
-): readonly string[] {
-  if (!candidates || candidates.length === 0) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of candidates) {
-    if (typeof raw !== "string") continue;
-    const sha = raw.trim().toLowerCase();
-    if (!SHA256_HEX_REGEX.test(sha) || seen.has(sha) || !hasInCas(sha)) continue;
-    seen.add(sha);
-    out.push(sha);
-    if (out.length >= maxCount) break;
-  }
-  return out;
-}
-
-function composeTextWithAttachments(
-  text: string,
-  verifiedSha256s: readonly string[] | undefined,
-): string {
-  if (!verifiedSha256s || verifiedSha256s.length === 0) return text;
-  const existing = new Set(extractAttachmentSha256s(text, MAX_MESSAGE_ATTACHMENTS));
-  const tagsToAppend: string[] = [];
-  for (const raw of verifiedSha256s) {
-    const sha = raw.trim().toLowerCase();
-    if (!SHA256_HEX_REGEX.test(sha) || existing.has(sha)) continue;
-    // `existing` also tracks tags appended during this pass. Counting it and
-    // `tagsToAppend` together drops the third and fourth distinct images.
-    if (existing.size >= MAX_MESSAGE_ATTACHMENTS) break;
-    existing.add(sha);
-    tagsToAppend.push(formatAttachmentTag(sha));
-  }
-  if (tagsToAppend.length === 0) return text;
-  const trimmed = text.trim();
-  return trimmed.length > 0 ? `${trimmed}\n\n${tagsToAppend.join("\n")}` : tagsToAppend.join("\n");
-}
-
 function mimeToExtension(mimeType: RasterImageMimeType): "png" | "jpg" | "webp" | "gif" {
   if (mimeType === "image/png") return "png";
   if (mimeType === "image/jpeg") return "jpg";
@@ -316,13 +229,5 @@ export const ImagePolicy = Object.freeze({
   parseRasterHeader,
   looksLikeSvgText,
   inspectRasterImage,
-  decodeBase64Payload,
-  resolveVisionSupport,
-  formatAttachmentTag,
-  formatOmittedAttachmentNotice,
-  hasAttachmentTagHint,
-  extractAttachmentSha256s,
-  filterValidCasAttachments,
-  composeTextWithAttachments,
   mimeToExtension,
 });

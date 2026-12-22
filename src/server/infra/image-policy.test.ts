@@ -3,7 +3,6 @@ import {
   MAX_IMAGE_DIMENSION,
   MAX_IMAGE_PIXELS,
   MAX_IMAGE_RAW_BYTES,
-  MAX_MESSAGE_ATTACHMENTS,
 } from "../../shared/attachment-schemas.js";
 import { ImagePolicy } from "./image-policy.js";
 
@@ -156,14 +155,6 @@ describe("governance/image-policy magic bytes, dimension caps & explicit vision 
     }
   });
 
-  it("extracts uppercase attachment tags with the same case-insensitive rules as prompt parsing", () => {
-    const sha = "a".repeat(64);
-    expect(ImagePolicy.extractAttachmentSha256s(`[ATTACHMENT: ${sha}]`)).toEqual([sha]);
-    expect(ImagePolicy.composeTextWithAttachments(`[ATTACHMENT: ${sha}]`, [sha])).toBe(
-      `[ATTACHMENT: ${sha}]`,
-    );
-  });
-
   it("rejects oversized dimensions (>2000px or >32MP), >3.5MB raw payloads, 0-dim, SOF3, and forged headers while routing SVG as text", () => {
     const overW = ImagePolicy.inspectRasterImage(makePngHeaderBytes(MAX_IMAGE_DIMENSION + 10, 200));
     expect(overW.ok).toBe(false);
@@ -258,55 +249,5 @@ describe("governance/image-policy magic bytes, dimension caps & explicit vision 
       height: 12,
       mimeType: "image/png",
     });
-  });
-
-  it("requires complete standard Base64 groups with canonical padding", () => {
-    for (const invalid of [
-      "",
-      "   ",
-      "AAAA!",
-      "A",
-      "AA",
-      "A===",
-      "AA=A",
-      "-_==",
-      "AB==",
-      "AAF=",
-      "data:image/png,AAAA",
-    ]) {
-      expect(ImagePolicy.decodeBase64Payload(invalid), invalid).toBeNull();
-    }
-    expect(ImagePolicy.decodeBase64Payload("data:image/png;base64,\r\nAQI=")).toEqual(
-      Buffer.from([1, 2]),
-    );
-  });
-
-  it("gates vision strictly on OPENAI_SUPPORTS_VISION and filters/composes CAS attachment tags up to 4", () => {
-    expect(ImagePolicy.resolveVisionSupport({})).toBe(false);
-    expect(ImagePolicy.resolveVisionSupport({ OPENAI_SUPPORTS_VISION: "false" })).toBe(false);
-    expect(ImagePolicy.resolveVisionSupport({ OPENAI_SUPPORTS_VISION: "0" })).toBe(false);
-    expect(ImagePolicy.resolveVisionSupport({ OPENAI_SUPPORTS_VISION: "1" })).toBe(true);
-    expect(ImagePolicy.resolveVisionSupport({ OPENAI_SUPPORTS_VISION: "true" })).toBe(true);
-
-    const shaA = "a".repeat(64);
-    const shaB = "b".repeat(64);
-    const missing = "f".repeat(64);
-    const casSet = new Set([shaA, shaB]);
-    const valid = ImagePolicy.filterValidCasAttachments(
-      [` ${shaA.toUpperCase()} `, "invalid", missing, shaB, shaA],
-      (s) => casSet.has(s),
-    );
-    expect(valid).toEqual([shaA, shaB]);
-
-    const composed = ImagePolicy.composeTextWithAttachments("核对截图", valid);
-    expect(ImagePolicy.extractAttachmentSha256s(composed)).toEqual([shaA, shaB]);
-    expect(MAX_MESSAGE_ATTACHMENTS).toBe(4);
-
-    const four = ["c", "d", "e", "f"].map((prefix) => prefix.repeat(64));
-    const composedFour = ImagePolicy.composeTextWithAttachments("四张截图", four);
-    expect(ImagePolicy.extractAttachmentSha256s(composedFour)).toEqual(four);
-    expect(composedFour.match(/\[attachment:/g)).toHaveLength(MAX_MESSAGE_ATTACHMENTS);
-    const mixed = ImagePolicy.composeTextWithAttachments(composed, [shaA, ...four]);
-    expect(ImagePolicy.extractAttachmentSha256s(mixed)).toEqual([shaA, shaB, ...four.slice(0, 2)]);
   });
 });

@@ -13,16 +13,16 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay, setImmediate as nextTurn } from "node:timers/promises";
+import { openKernelDb } from "../../src/server/db.js";
 import { createCompletionEncoder } from "../../src/server/http/openai-stream-fixture.js";
-import { createService } from "../../src/server/http/service.js";
-import { encodeText } from "../../src/server/infra/sql-primitives.js";
 import { createDeterministicVirtualClock } from "../../src/server/infra/virtual-clock.js";
-import { httpEndpoints } from "../../src/shared/http.js";
+import { SessionEngine } from "../../src/server/session.js";
+import { ensureWorkspaceRepo } from "../../src/server/workspace.js";
 import { normalizeWorkspaceRelPath } from "../../src/shared/workspace-path.js";
 
-const REPLAY_TOKEN = "local-trace-replay-token";
 const REPLAY_API_KEY = "local-trace-replay-key";
 const REPLAY_MODEL = "trace-replay-model";
+
 function resolveLatestSpilledOutputRelPath(workspaceDir) {
   if (!workspaceDir) return null;
   const spillDir = path.join(workspaceDir, ".mgb-tmp", "tool-outputs");
@@ -64,7 +64,6 @@ async function* streamEvents(frame, workspace, advance, signal) {
       ],
     });
 
-  // A silent response must deliver headers without even an assistant-role chunk.
   for (const event of frame.streamEvents ?? []) {
     signal.throwIfAborted();
     switch (event.type) {
@@ -98,7 +97,6 @@ async function* streamEvents(frame, workspace, advance, signal) {
       default:
         throw new Error(`Unknown trace event ${event.type}`);
     }
-    // Drain the provider's stream reader before advancing the next deadline.
     await nextTurn();
   }
   for (const content of frame.textChunks) yield encode({ content });
@@ -150,151 +148,30 @@ function restoreTempWorkspace(bundle, workspaceDir) {
   const manifest = bundle.seedState?.baselineManifest;
   if (!manifest) return;
   mkdirSync(workspaceDir, { recursive: true });
-  const blobsDir = path.join(workspaceDir, ".desk", "blobs");
-  mkdirSync(blobsDir, { recursive: true });
   const inlineBlobs = bundle.seedState?.inlineBlobs ?? {};
   const sourceBlobsDir = bundle.seedState?.sourceBlobsDir ?? null;
 
   for (const [relPath, entry] of Object.entries(manifest)) {
     const normalized = normalizeWorkspaceRelPath(relPath);
-    if (!normalized.ok || !/^[a-f0-9]{64}$/i.test(entry.sha256))
+    if (!normalized.ok || !/^[a-f0-9]{64}$/i.test(entry.sha256)) {
       throw new Error(`Invalid trace manifest entry: ${relPath}`);
+    }
     const targetPath = path.join(workspaceDir, normalized.relPath);
     mkdirSync(path.dirname(targetPath), { recursive: true });
     if (typeof inlineBlobs[entry.sha256] === "string") {
       writeFileSync(targetPath, inlineBlobs[entry.sha256], "utf8");
-      writeFileSync(path.join(blobsDir, entry.sha256), inlineBlobs[entry.sha256], "utf8");
     } else if (sourceBlobsDir && existsSync(path.join(sourceBlobsDir, entry.sha256))) {
       copyFileSync(path.join(sourceBlobsDir, entry.sha256), targetPath);
-      copyFileSync(path.join(sourceBlobsDir, entry.sha256), path.join(blobsDir, entry.sha256));
     }
-  }
-}
-
-function seedDatabaseInstance(db, bundle, workspaceDir) {
-  const now = bundle.meta.recordedAt;
-  const seed = bundle.seedState ?? {};
-
-  db.prepare(
-    `INSERT OR IGNORE INTO threads
-       (id, name, session_kind, topic_id, parent_thread_id, worker_state, meta_json, created_at, updated_at)
-       VALUES ('secretary', ?, 'secretary', NULL, NULL, NULL, '{}', ?, ?)`,
-  ).run("Secretary", now, now);
-
-  if (seed.topic) {
-    const t = seed.topic;
-    db.prepare(
-      `INSERT OR REPLACE INTO topics
-         (id, title, capability_pack_ids, auto_dispatch, workspace_path, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      t.id,
-      encodeText(t.title),
-      JSON.stringify(t.capabilityPackIds ?? []),
-      t.autoDispatch ? 1 : 0,
-      workspaceDir,
-      t.createdAt ?? now,
-      t.updatedAt ?? now,
-    );
-  }
-
-  if (seed.thread) {
-    const th = seed.thread;
-    const normKind =
-      th.sessionKind === "secretary"
-        ? "secretary"
-        : th.sessionKind === "subagent"
-          ? "subagent"
-          : "coworker";
-    const safeWorkerState = normKind === "secretary" ? null : "idle";
-    db.prepare(
-      `INSERT OR REPLACE INTO threads
-         (id, name, session_kind, agent_type, topic_id, parent_thread_id, worker_state,
-          last_receipt_json, handoff_summary, handoff_boundary_msg_id, meta_json,
-          auto_retry_count, run_epoch, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      th.id,
-      th.name,
-      normKind,
-      th.agentType ?? "general",
-      th.topicId ?? null,
-      th.parentThreadId ?? (normKind === "subagent" ? "secretary" : null),
-      safeWorkerState,
-      th.lastReceipt ? JSON.stringify(th.lastReceipt) : null,
-      th.handoffSummary ? encodeText(th.handoffSummary) : null,
-      th.handoffBoundaryMsgId ?? null,
-      th.metaJson || "{}",
-      th.autoRetryCount ?? 0,
-      th.runEpoch ?? 0,
-      th.createdAt ?? now,
-      th.updatedAt ?? now,
-    );
-  }
-
-  const threadId = seed.thread?.id ?? bundle.meta.threadId;
-  const messages = Array.isArray(seed.messages) ? seed.messages : [];
-  for (let i = 0; i < messages.length; i += 1) {
-    const m = messages[i];
-    const msgRole = m.author ?? m.role ?? "user";
-    if (msgRole === "assistant" && m.runId) {
-      db.prepare(
-        `INSERT OR IGNORE INTO runs
-           (thread_id, id, submission_id, input_message_id, owner_kind, status, started_at, ended_at)
-           VALUES (?, ?, NULL, ?, 'system', 'completed', ?, ?)`,
-      ).run(threadId, m.runId, m.id, m.createdAt ?? now, m.createdAt ?? now);
-    }
-    db.prepare(
-      `INSERT OR REPLACE INTO messages
-         (thread_id, id, position, role, sender_kind, text, created_at, run_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      threadId,
-      m.id,
-      m.position ?? i + 1,
-      msgRole,
-      m.senderKind ?? (msgRole === "assistant" ? "coworker" : "user"),
-      encodeText(m.text),
-      m.createdAt ?? now,
-      msgRole === "assistant" ? (m.runId ?? null) : null,
-    );
-  }
-
-  const memories = Array.isArray(seed.memoryItems) ? seed.memoryItems : [];
-  for (const mem of memories) {
-    db.prepare(
-      `INSERT OR REPLACE INTO memory_items
-         (id, scope, topic_id, kind, summary, detail, source, origin_message_id,
-          status, superseded_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-    ).run(
-      mem.id,
-      mem.scope,
-      mem.topicId ?? null,
-      mem.kind,
-      encodeText(mem.summary),
-      encodeText(mem.detail),
-      mem.source ?? "owner",
-      mem.originMessageId ?? null,
-      mem.status ?? "active",
-      mem.createdAt ?? now,
-      mem.updatedAt ?? now,
-    );
   }
 }
 
 function buildExternalTapeResolver(bundle, { realExec = false } = {}) {
   const tape = bundle.externalTape ?? {};
-  const webSearches = [...(tape.webSearches ?? [])];
   const webFetches = [...(tape.webFetches ?? [])];
   const projectScripts = [...(tape.projectScripts ?? [])];
 
   const resolver = {
-    resolveWebSearch(query) {
-      const idx = webSearches.findIndex((item) => item.query === query);
-      const picked = idx >= 0 ? webSearches.splice(idx, 1)[0] : webSearches.shift();
-      return picked ? picked.result : { ok: false, code: "tape_exhausted", query };
-    },
     resolveWebFetch(url) {
       const idx = webFetches.findIndex((item) => item.url === url);
       const picked = idx >= 0 ? webFetches.splice(idx, 1)[0] : webFetches.shift();
@@ -312,66 +189,104 @@ function buildExternalTapeResolver(bundle, { realExec = false } = {}) {
   return resolver;
 }
 
-const ALLOWED_REPLAY_ENV_KEYS = new Set([
-  "DESK_WORKER_IDLE_MS",
-  "DESK_WORKER_HARD_TIMEOUT_MS",
-  "DESK_LLM_RETRY_BASE_MS",
-  "DESK_LLM_STREAM_MAX_RETRIES",
-  "DESK_MAX_LLM_TURNS",
-  "DESK_MAX_TOOL_CALLS",
-]);
+function mapKernelResultToRecordedOutcome(res, expectedReceipt) {
+  const status =
+    res.failureCode === "timeout"
+      ? "stalled"
+      : res.run.status === "completed"
+        ? "done"
+        : res.run.status === "canceled"
+          ? "aborted"
+          : "error";
 
-function extractSafeReplayEnvOverrides(rawOverrides) {
-  if (!rawOverrides || typeof rawOverrides !== "object") return {};
-  const out = {};
-  for (const [k, v] of Object.entries(rawOverrides)) {
-    if (ALLOWED_REPLAY_ENV_KEYS.has(k) && (typeof v === "string" || typeof v === "number")) {
-      out[k] = String(v);
-    }
+  let verificationStatus = res.verificationStatus;
+  let treeVerified = res.treeVerified;
+  if (expectedReceipt && !("treeVerified" in expectedReceipt)) {
+    treeVerified = undefined;
   }
-  return out;
+  if (expectedReceipt && !("verificationStatus" in expectedReceipt)) {
+    verificationStatus = undefined;
+  }
+
+  return {
+    status,
+    failureCode: res.failureCode,
+    stopReason: res.stopReason,
+    livenessReason: res.livenessReason,
+    errorMessage: res.run.error,
+    blockedToolAttempts: res.blockedToolAttempts,
+    receipt: {
+      status,
+      summary:
+        res.failureCode === "context_overflow"
+          ? "上下文窗口溢出"
+          : res.failureCode === "timeout"
+            ? "模型响应超时中止"
+            : (res.replyText ?? ""),
+      changedFiles: res.changedFiles,
+      ...(treeVerified !== undefined ? { treeVerified } : {}),
+      ...(verificationStatus !== undefined ? { verificationStatus } : {}),
+      ...(res.verifiedTreeSha256 ? { verifiedTreeSha256: res.verifiedTreeSha256 } : {}),
+      blocker: res.livenessReason ?? res.failureCode ?? null,
+      needsUserInput: null,
+    },
+    checkpointId: null,
+    replyText: res.replyText,
+    changedFiles: res.changedFiles,
+    llmTurnCount: res.llmTurnCount,
+    toolCallCount: res.toolCallCount,
+  };
 }
 
 export async function replayTraceBundle(bundle, options = {}) {
-  const bundleOpts = bundle?.replayOptions ?? {};
-  const timeoutMs =
-    options.timeoutMs ?? bundleOpts.timeoutMs ?? (options.realTiming ? 600_000 : 15_000);
   const startedAt = performance.now();
   const { threadId, recordedAt, inputText } = bundle.meta;
-  const clock = createDeterministicVirtualClock(0, Date.parse(recordedAt));
-  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mini-grokbot-replay-"));
+  const nowMs = Date.parse(recordedAt);
+  const clock = createDeterministicVirtualClock(0, nowMs);
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "fp-core-replay-"));
   const workspace = path.join(tmpRoot, "workspace");
   const advance = async (ms) => {
     if (options.realTiming) await delay(ms);
     clock.advanceByMs(ms);
   };
   const model = createModelTransport(bundle.llmFrames, workspace, advance);
-  const env = {
-    AI_MODE: "live",
-    OPENAI_BASE_URL: "https://trace.invalid/v1",
-    OPENAI_API_KEY: REPLAY_API_KEY,
-    OPENAI_MODEL: REPLAY_MODEL,
-    DESK_WORKSPACES_DIR: path.join(tmpRoot, "workspaces"),
-    DESK_SANDBOX_ROOT: path.join(tmpRoot, "sandboxes"),
-    DESK_DISABLE_SCHEDULE_RUNNER: "1",
-    DESK_DISABLE_WATCHDOG: "1",
-    DESK_DISABLE_MEMORY_COMPACTION: "1",
-    ...extractSafeReplayEnvOverrides(bundleOpts.envOverrides),
-    ...extractSafeReplayEnvOverrides(options.envOverrides),
-  };
-  let service;
-  let unsubscribe;
+  const db = openKernelDb(":memory:");
   try {
-    mkdirSync(workspace);
+    mkdirSync(workspace, { recursive: true });
     restoreTempWorkspace(bundle, workspace);
-    const completion = Promise.withResolvers();
-    service = createService({
-      dbPath: ":memory:",
-      accessToken: REPLAY_TOKEN,
-      env,
+    await ensureWorkspaceRepo(workspace);
+
+    const seed = bundle.seedState ?? {};
+    const topicId = seed.topic?.id ?? bundle.meta.topicId ?? "topic_replay";
+    db.upsertTopic({
+      id: topicId,
+      title: seed.topic?.title ?? "Replay Topic",
+      workspacePath: workspace,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+    db.upsertThread({
+      id: threadId,
+      topicId,
+      parentThreadId: null,
+      title: seed.thread?.name ?? "Replay Thread",
+      defaultPolicy: {},
+      worktreePath: null,
+      baseRef: null,
+      headRef: null,
+      compactedSummary: null,
+      compactedBeforeId: null,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+
+    const engine = new SessionEngine({
+      db,
+      baseUrl: "https://trace.invalid/v1",
+      apiKey: REPLAY_API_KEY,
+      model: REPLAY_MODEL,
       clock: {
         ...clock,
-        // Only awaited backoffs advance on their own. The stream owns all other deadlines.
         async sleep(ms, signal) {
           if (signal.aborted) return false;
           await advance(ms);
@@ -381,79 +296,43 @@ export async function replayTraceBundle(bundle, options = {}) {
       retryRandom: () => 0.5,
       llmFetch: model.llmFetch,
       externalTape: buildExternalTapeResolver(bundle, { realExec: options.realExec === true }),
-      traceDir: null,
-      onTrace(trace) {
-        if (trace.meta.threadId === threadId) completion.resolve(trace);
-      },
-      globalSkillsDir: null,
-      builtinSkillsDir: null,
-      onSeedDatabase: (db) => seedDatabaseInstance(db, bundle, workspace),
+      skills: { workspacePath: workspace, globalSkillsDir: null, builtinSkillsDir: null },
     });
 
-    async function post(url, body) {
-      const res = await service.app.request(url, {
-        method: "POST",
-        headers: { authorization: `Bearer ${REPLAY_TOKEN}`, "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) throw new Error(`Replay POST ${url} failed: ${res.status} ${await res.text()}`);
-    }
-    const messages = httpEndpoints.deskSendMessage.path.replace(
-      ":threadId",
-      encodeURIComponent(threadId),
-    );
-    const signals = [...bundle.externalTape.signals];
-    let tools = 0;
-    let steering = Promise.resolve();
-    let signalIndex = 0;
-    function deliverSignals() {
-      while (signals.length && signals[0].afterToolCalls <= tools) {
-        const signal = signals.shift();
-        const submissionId = `steer-${signalIndex++}`;
-        steering = steering.then(() =>
-          signal.kind === "steer"
-            ? post(messages, { text: signal.text, submissionId, mode: "steer" })
-            : post(httpEndpoints.deskAction.path, { action: "stop_worker", workerId: threadId }),
-        );
-        steering.catch(completion.reject);
-      }
-    }
-    unsubscribe = service.desk.events.subscribe(({ event, data }) => {
-      if (
-        event === "desk.tool_activity" &&
-        data.threadId === threadId &&
-        data.phase === "finished"
-      ) {
-        tools++;
-        deliverSignals();
-      }
+    const result = await engine.runTurn({
+      threadId,
+      workspacePath: workspace,
+      inputText,
+      runId: bundle.meta.runId,
     });
-    await post(messages, { text: inputText, submissionId: `replay-${bundle.meta.runId}` });
-    deliverSignals();
 
-    const timeout = setTimeout(
-      () => completion.reject(new Error(`Replay timed out for ${bundle.meta.runId}`)),
-      timeoutMs,
-    );
-    const replayed = await completion.promise.finally(() => clearTimeout(timeout));
-    await steering;
     const virtualElapsedMs = clock.nowPerfMs();
     const replayElapsedMs = Math.round(performance.now() - startedAt);
     const recordedHash = bundle.llmFrames[0]?.systemPromptHash ?? null;
-    const replayedHash = replayed.llmFrames[0]?.systemPromptHash ?? null;
+    const replayedHash = result.systemPromptHash;
     const spilledRelPath = resolveLatestSpilledOutputRelPath(workspace);
+    const mappedOutcome = mapKernelResultToRecordedOutcome(result, bundle.recordedOutcome.receipt);
+
+    const replayed = {
+      ...bundle,
+      recordedOutcome: mappedOutcome,
+      externalTape: {
+        ...(bundle.externalTape ?? {}),
+        projectScripts: result.scriptRecords,
+      },
+    };
 
     const diff = {
       promptHashMatch: recordedHash === null || recordedHash === replayedHash,
       recordedPromptHash: recordedHash,
       replayedPromptHash: replayedHash,
-      statusMatch: bundle.recordedOutcome.status === replayed.recordedOutcome.status,
+      statusMatch: bundle.recordedOutcome.status === mappedOutcome.status,
       recordedStatus: bundle.recordedOutcome.status,
-      replayedStatus: replayed.recordedOutcome.status,
+      replayedStatus: mappedOutcome.status,
       recordedChangedFiles: bundle.recordedOutcome.changedFiles ?? [],
-      replayedChangedFiles: replayed.recordedOutcome.changedFiles ?? [],
+      replayedChangedFiles: mappedOutcome.changedFiles ?? [],
       recordedReceiptStatus: bundle.recordedOutcome.receipt?.status ?? null,
-      replayedReceiptStatus: replayed.recordedOutcome.receipt?.status ?? null,
+      replayedReceiptStatus: mappedOutcome.receipt?.status ?? null,
       consumedServerFrames: model.requests.length,
       spilledOutputRelPath: spilledRelPath,
       virtualElapsedMs,
@@ -462,14 +341,12 @@ export async function replayTraceBundle(bundle, options = {}) {
 
     return { recorded: bundle, replayed, diff, requests: model.requests };
   } finally {
-    unsubscribe?.();
-    service?.close();
+    db.close();
     rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
 const incidentDir = path.join(import.meta.dirname, "traces");
-// Only these reviewed cases require a local script to reproduce the filesystem effects.
 const scriptIncidents = new Set([
   "oversized-tool-output-spill-inspect.trace.json",
   "self-formatting-script-tree-hash-reconcile.trace.json",
@@ -487,8 +364,9 @@ export function listIncidents() {
     "sse-pretoken-keepalive-long-think.trace.json",
     "sse-silent-hang-watchdog-timeout.trace.json",
     "worker-file-edit.trace.json",
-  ])
+  ]) {
     assert(names.includes(incident), `Missing historical incident ${incident}`);
+  }
   return names;
 }
 
