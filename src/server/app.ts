@@ -9,8 +9,10 @@ import {
   validateStoredAttachments,
 } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
+import { createDecisionService, type DecisionService } from "./core/decisions.js";
 import type { BusinessModule } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
+import { createCoreRuntimeTracker, createTrackedContinueTurn } from "./core/runtime.js";
 import { type KernelDb, openKernelDb } from "./db.js";
 import { createStaticWebUiHandler } from "./http/static-ui.js";
 import { readModelInfo } from "./infra/http-json.js";
@@ -71,45 +73,14 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
   const globalSkillsDir = path.join(globalDataDir, "skills");
   const webUiDir = opts.webUiDir ? path.resolve(opts.webUiDir) : path.resolve("dist/web-ui");
 
-  const listeners = new Set<(event: SseEvent) => void>();
-  const activeThreadAborts = new Map<string, Set<AbortController>>();
-  const inFlightRuns = new Set<Promise<unknown>>();
-
-  const registerThreadAbort = (threadId: string, controller: AbortController) => {
-    const set = activeThreadAborts.get(threadId) ?? new Set<AbortController>();
-    set.add(controller);
-    activeThreadAborts.set(threadId, set);
-  };
-  const unregisterThreadAbort = (threadId: string, controller: AbortController) => {
-    const set = activeThreadAborts.get(threadId);
-    if (!set) return;
-    set.delete(controller);
-    if (set.size === 0) activeThreadAborts.delete(threadId);
-  };
-  const abortThreadRuns = (threadId: string, reason: string): number => {
-    const set = activeThreadAborts.get(threadId);
-    if (!set || set.size === 0) return 0;
-    for (const controller of [...set]) controller.abort(new Error(reason));
-    return set.size;
-  };
-  const trackInFlight = <T>(promise: Promise<T>): Promise<T> => {
-    inFlightRuns.add(promise);
-    void promise.finally(() => inFlightRuns.delete(promise));
-    return promise;
-  };
-  const emit = (event: SseEvent) => {
-    for (const fn of listeners) {
-      try {
-        fn(event);
-      } catch {
-        // ignore broken listener
-      }
-    }
-  };
+  const runtime = createCoreRuntimeTracker();
+  const { emit, trackInFlight } = runtime;
 
   const modelInfo = readModelInfo(opts.model);
   let engine!: SessionEngine;
+  let decisionService!: DecisionService;
   const getEngine = () => engine;
+  const getDecisionService = () => decisionService;
   const schedulesModule = createSchedulesModule({
     db,
     getEngine,
@@ -127,10 +98,9 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     createSecretaryModule({
       db,
       getEngine,
-      resolveDecision: (ctx) => engine.resolveDecision(ctx),
+      getDecisionService,
       defaultWorkspacePath: defaultWs,
       clock,
-      canContinueTurn: Boolean(opts.llmFetch),
       emit,
     }),
     schedulesModule,
@@ -166,6 +136,22 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     onEvent: emit,
   });
 
+  decisionService = createDecisionService({
+    db,
+    clock,
+    defaultWorkspacePath: defaultWs,
+    emit,
+    resolveDecision: (ctx) => engine.resolveDecision(ctx),
+    decisionResolvers: engine.decisionResolvers,
+    executeApprovedTool: (params) => engine.executeApprovedTool(params),
+    continuationHandlers: modules.flatMap(
+      (mod) => mod.createDecisionContinuationHandlers?.() ?? [],
+    ),
+    ...(opts.llmFetch
+      ? { continueTurn: createTrackedContinueTurn((req) => engine.runTurn(req), runtime) }
+      : {}),
+  });
+
   for (const mod of modules) mod.start?.();
 
   const app = new Hono();
@@ -195,15 +181,16 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
       clock,
       defaultWorkspacePath: defaultWs,
       protectedThreadIds: modules.flatMap((mod) => mod.protectedThreadIds ?? []),
-      listeners,
+      listeners: runtime.listeners,
       emit,
       canContinueTurn: Boolean(opts.llmFetch),
-      registerThreadAbort,
-      unregisterThreadAbort,
-      abortThreadRuns,
+      registerThreadAbort: runtime.registerThreadAbort,
+      unregisterThreadAbort: runtime.unregisterThreadAbort,
+      abortThreadRuns: runtime.abortThreadRuns,
       trackInFlight,
       resolveDecision: (ctx) => engine.resolveDecision(ctx),
       decisionResolvers: engine.decisionResolvers,
+      decisionService,
       validateAttachments: ({ workspacePath, rawAttachments }) =>
         validateStoredAttachments({
           workspacePath,
@@ -233,13 +220,9 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     close() {
       closePromise ??= (async () => {
         try {
-          for (const set of activeThreadAborts.values()) {
-            for (const controller of set) controller.abort(new Error("server_shutdown"));
-          }
-          activeThreadAborts.clear();
+          runtime.abortAll("server_shutdown");
           for (const mod of modules) await mod.close?.();
-          if (inFlightRuns.size > 0) await Promise.allSettled([...inFlightRuns]);
-          listeners.clear();
+          await runtime.drain();
           db.close();
         } finally {
           closedController.abort();

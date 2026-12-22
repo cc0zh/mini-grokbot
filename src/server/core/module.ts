@@ -8,6 +8,7 @@ import type {
   TurnLifecycleHook,
   TurnToolObserver,
 } from "./context.js";
+import type { DecisionContinuationHandler } from "./decisions.js";
 import type {
   ApprovalEvaluator,
   DecisionResolver,
@@ -16,7 +17,7 @@ import type {
   KernelToolDefinition,
 } from "./tools.js";
 
-export type { DecisionResolver };
+export type { DecisionContinuationHandler, DecisionResolver };
 
 /**
  * Standard self-registration contract for vertically closed business modules.
@@ -32,6 +33,7 @@ export interface BusinessModule<TContext extends KernelToolContext = any> {
   createTools?(): readonly KernelToolDefinition<TContext>[];
   createToolProviders?(): readonly DynamicToolProvider<TContext>[];
   createDecisionResolvers?(): readonly DecisionResolver[];
+  createDecisionContinuationHandlers?(): readonly DecisionContinuationHandler[];
   createContextContributors?(): readonly ContextContributor[];
   createInputAugmenters?(): readonly TurnInputAugmenter[];
   createToolObservers?(): readonly TurnToolObserver[];

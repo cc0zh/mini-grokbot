@@ -397,6 +397,7 @@ steps:
       trackInFlight: (p) => p,
       resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
       decisionResolvers: wfModule.createDecisionResolvers?.() ?? [],
+      continuationHandlers: wfModule.createDecisionContinuationHandlers?.() ?? [],
     });
     api.route("/api", coreRoutes);
     const wfRoutes = wfModule.createRoutes?.();
@@ -552,6 +553,7 @@ steps:
         trackInFlight: (p) => p,
         resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
         decisionResolvers: wfModule.createDecisionResolvers?.() ?? [],
+        continuationHandlers: wfModule.createDecisionContinuationHandlers?.() ?? [],
       }),
     );
     const wfRoutes = wfModule.createRoutes?.();

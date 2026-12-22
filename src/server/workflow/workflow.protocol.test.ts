@@ -11,9 +11,10 @@ import type {
 } from "../../shared/protocol.js";
 import type { WorkflowRun, WorkflowTemplate } from "../../shared/workflow.js";
 import { createKernelApp } from "../app.js";
+import { createDecisionService } from "../core/decisions.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { type KernelDb, openKernelDb } from "../db.js";
-import { sseText } from "../http/openai-stream-fixture.js";
+import { sseText, sseTools } from "../http/openai-stream-fixture.js";
 import {
   createDeterministicGate,
   exploreBoundedModel,
@@ -438,35 +439,20 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
         if (action.kind === "resolve_gate" && s.runId) {
           const run = s.engine.store.getRun(s.runId);
           if (!run?.decisionId) return s;
-          const decisionRecord = s.db.getDecision(run.decisionId);
-          if (!decisionRecord) return s;
 
           s.nextAgentOk = action.shipOk;
-          const resolver = s.engine.createDecisionResolver();
-          const now = s.clock.nowMs();
-          const outcome = await resolver.resolve({
-            run: null,
-            decisionRecord,
-            decision: {
-              id: decisionRecord.id,
-              title: decisionRecord.title,
-              blocks: decisionRecord.blocks,
-              options: decisionRecord.options,
-              status: decisionRecord.status,
-              ...(decisionRecord.meta ? { meta: decisionRecord.meta } : {}),
-            },
+          const decisionService = createDecisionService({
+            db: s.db,
+            clock: s.clock,
+            resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
+            decisionResolvers: [s.engine.createDecisionResolver()],
+            continuationHandlers: [s.engine.createDecisionContinuationHandler()],
+          });
+          await decisionService.settle({
+            decisionId: run.decisionId,
             optionId: action.optionId,
             text: action.optionId === "reject" ? "needs rework" : "looks good",
-            now,
           });
-          if (outcome.kind === "settled") {
-            s.db.upsertDecision({
-              ...decisionRecord,
-              status: outcome.decisionStatus,
-              resolution: { optionId: action.optionId, resolvedAt: now },
-              updatedAt: now,
-            });
-          }
           return s;
         }
 
@@ -688,68 +674,39 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
 
         const run = s.engine.store.getRun(s.runId);
         if (!run?.decisionId) return s;
-        const dec = s.db.getDecision(run.decisionId);
-        if (!dec) return s;
 
         if (action.kind === "approve") {
           s.agentFailBudget = action.shipOk ? 0 : 1;
         }
         const optionId = action.kind === "approve" ? "approve" : "reject";
-        const now = s.clock.nowMs();
-        const outcome = await s.engine.createDecisionResolver().resolve({
-          run: null,
-          decisionRecord: dec,
-          decision: {
-            id: dec.id,
-            title: dec.title,
-            blocks: dec.blocks,
-            options: dec.options,
-            status: dec.status,
-            ...(dec.meta ? { meta: dec.meta } : {}),
-          },
-          optionId,
-          now,
+        const decisionService = createDecisionService({
+          db: s.db,
+          clock: s.clock,
+          resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
+          decisionResolvers: [s.engine.createDecisionResolver()],
+          continuationHandlers: [s.engine.createDecisionContinuationHandler()],
         });
-        if (outcome.kind === "settled") {
-          s.db.upsertDecision({
-            ...dec,
-            status: outcome.decisionStatus,
-            resolution: { optionId, resolvedAt: now },
-            updatedAt: now,
-          });
-        }
+        await decisionService.settle({
+          decisionId: run.decisionId,
+          optionId,
+        });
         return s;
       },
       async quiesce(s) {
         // If still paused at decision gate when maxSteps ran out, resolve with approve to test terminal convergence
         const run = s.engine.store.getRun(s.runId);
         if (run && run.status === "waiting_decision" && run.decisionId) {
-          const dec = s.db.getDecision(run.decisionId);
-          if (dec) {
-            const now = s.clock.nowMs();
-            const outcome = await s.engine.createDecisionResolver().resolve({
-              run: null,
-              decisionRecord: dec,
-              decision: {
-                id: dec.id,
-                title: dec.title,
-                blocks: dec.blocks,
-                options: dec.options,
-                status: dec.status,
-                ...(dec.meta ? { meta: dec.meta } : {}),
-              },
-              optionId: "approve",
-              now,
-            });
-            if (outcome.kind === "settled") {
-              s.db.upsertDecision({
-                ...dec,
-                status: outcome.decisionStatus,
-                resolution: { optionId: "approve", resolvedAt: now },
-                updatedAt: now,
-              });
-            }
-          }
+          const decisionService = createDecisionService({
+            db: s.db,
+            clock: s.clock,
+            resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
+            decisionResolvers: [s.engine.createDecisionResolver()],
+            continuationHandlers: [s.engine.createDecisionContinuationHandler()],
+          });
+          await decisionService.settle({
+            decisionId: run.decisionId,
+            optionId: "approve",
+          });
         }
         return s;
       },
@@ -1123,5 +1080,259 @@ steps:
     expect(completed?.steps[1]?.status).toBe("passed");
     expect(executedPrompts[1]).toContain("Approved by operator");
     expect(assertWorkflowInvariants(db, completed, template, [])).toBe(true);
+  });
+
+  it("pauses workflow when agent step calls ask_user, survives KernelApp restart, and resumes to completed via /api/decisions/:id/resolve", async () => {
+    const tmp = makeTempDir("mgb-wf-ask-user-restart-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const dbPath = path.join(tmp, "desk.sqlite");
+    const clock = createDeterministicVirtualClock(20_000, Date.UTC(2026, 6, 2, 0, 0, 0));
+    const authHeaders = {
+      Authorization: "Bearer tok-ask-wf",
+      "Content-Type": "application/json",
+    };
+
+    const templateYaml = `
+name: agent-ask-user-wf
+steps:
+  - id: implement
+    title: Implement feature
+    kind: agent
+    prompt: Ask the user which target environment to configure, then implement it.
+  - id: ship
+    title: Ship release
+    kind: agent
+    prompt: Finalize deployment.
+`;
+
+    // App Instance #1: agent step calls ask_user -> workflow pauses in waiting_decision
+    const app1 = createKernelApp({
+      dbPath,
+      accessToken: "tok-ask-wf",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async () =>
+        sseTools([
+          {
+            name: "ask_user",
+            args: {
+              title: "Choose deployment environment",
+              markdown: "Should we target staging or production?",
+              options: [
+                { id: "staging", label: "Staging" },
+                { id: "prod", label: "Production" },
+              ],
+            },
+          },
+        ]),
+    });
+    let app1Closed = false;
+    onTestFinished(async () => {
+      if (!app1Closed) await app1.close();
+    });
+
+    const topicRes = await app1.app.request("/api/topics", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ title: "AskUser WF Topic", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { topic } = (await topicRes.json()) as { topic: { id: string } };
+
+    const startRes = await app1.app.request("/api/workflows/runs", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ topicId: topic.id, yaml: templateYaml }),
+    });
+    expect(startRes.status).toBe(201);
+    const { run: pausedRun } = (await startRes.json()) as { run: WorkflowRun };
+    expect(pausedRun.status).toBe("waiting_decision");
+    expect(pausedRun.currentStepId).toBe("implement");
+    expect(pausedRun.decisionId).toBeTruthy();
+    expect(pausedRun.steps[0]?.status).toBe("waiting_decision");
+    expect(pausedRun.steps[0]?.decisionId).toBe(pausedRun.decisionId);
+    expect(pausedRun.steps[1]?.status).toBe("pending");
+
+    // Simulate full KernelApp restart
+    await app1.close();
+    app1Closed = true;
+    clock.advanceByMs(3_000);
+
+    const postRestartPrompts: string[] = [];
+    let postRestartCalls = 0;
+    const app2 = createKernelApp({
+      dbPath,
+      accessToken: "tok-ask-wf",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async (_url, init) => {
+        postRestartCalls += 1;
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          messages: Array<{ role: string; content: string }>;
+        };
+        const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
+        postRestartPrompts.push(lastUser?.content ?? "");
+        if (postRestartCalls === 1) {
+          return sseText("Configured staging environment.");
+        }
+        return sseText("Deployed to staging.");
+      },
+    });
+    onTestFinished(async () => {
+      await app2.close();
+    });
+
+    // Pending decision and paused workflow survive restart
+    const inboxRes = await app2.app.request("/api/inbox", { headers: authHeaders });
+    expect(inboxRes.status).toBe(200);
+    const { decisions } = (await inboxRes.json()) as { decisions: DecisionRecord[] };
+    expect(decisions.map((d) => d.id)).toContain(pausedRun.decisionId);
+
+    // Resolve the run-bound ask_user decision via universal HTTP endpoint
+    const resolveRes = await app2.app.request(`/api/decisions/${pausedRun.decisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "staging", text: "Start with staging first" }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolveBody = (await resolveRes.json()) as {
+      ok: boolean;
+      decision: DecisionRecord;
+      applyResult: { workflowRunId: string; status: string; workflowRun: WorkflowRun } | null;
+    };
+    expect(resolveBody.ok).toBe(true);
+    expect(resolveBody.decision.status).toBe("resolved");
+    expect(resolveBody.applyResult?.workflowRunId).toBe(pausedRun.id);
+    expect(resolveBody.applyResult?.status).toBe("completed");
+    expect(postRestartCalls).toBe(2);
+    expect(postRestartPrompts[0]).toContain("Staging");
+    expect(postRestartPrompts[0]).toContain("Start with staging first");
+
+    // Verify persisted WorkflowRun converged cleanly to completed
+    const afterRes = await app2.app.request(`/api/workflows/runs/${pausedRun.id}`, {
+      headers: authHeaders,
+    });
+    expect(afterRes.status).toBe(200);
+    const { run: finalRun } = (await afterRes.json()) as { run: WorkflowRun };
+    expect(finalRun.status).toBe("completed");
+    expect(finalRun.decisionId).toBeNull();
+    expect(finalRun.finishedAt).not.toBeNull();
+    expect(finalRun.steps.map((s) => s.status)).toEqual(["passed", "passed"]);
+
+    // Duplicate resolution rejected with 409 & inbox empty
+    const dupRes = await app2.app.request(`/api/decisions/${pausedRun.decisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "staging" }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    const inboxAfterRes = await app2.app.request("/api/inbox", { headers: authHeaders });
+    const inboxAfter = (await inboxAfterRes.json()) as { decisions: DecisionRecord[] };
+    expect(inboxAfter.decisions).toEqual([]);
+  });
+
+  it("commits workflow_gate decision as resolved in SQLite BEFORE advanceRun starts executing post-gate step", async () => {
+    const tmp = makeTempDir("mgb-wf-gate-commit-order-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const dbPath = path.join(tmp, "commit-order.sqlite");
+    const clock = createDeterministicVirtualClock(30_000, Date.UTC(2026, 6, 3, 0, 0, 0));
+    const authHeaders = {
+      Authorization: "Bearer tok-order",
+      "Content-Type": "application/json",
+    };
+
+    let gateDecisionId: string | null = null;
+    let wfRunId: string | null = null;
+    const observedAtPostGateStart: {
+      decision: DecisionRecord | null;
+      runStatus: string | null;
+      runDecisionId: string | null;
+    } = {
+      decision: null,
+      runStatus: null,
+      runDecisionId: null,
+    };
+
+    const app = createKernelApp({
+      dbPath,
+      accessToken: "tok-order",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      clock,
+      llmFetch: async () => {
+        if (gateDecisionId) {
+          observedAtPostGateStart.decision = app.db.getDecision(gateDecisionId);
+        }
+        if (wfRunId) {
+          const row = app.db.raw
+            .prepare("SELECT status, decision_id FROM workflow_runs WHERE id = ?")
+            .get(wfRunId) as { status: string; decision_id: string | null } | undefined;
+          if (row) {
+            observedAtPostGateStart.runStatus = row.status;
+            observedAtPostGateStart.runDecisionId = row.decision_id;
+          }
+        }
+        return sseText("post-gate step completed");
+      },
+    });
+    onTestFinished(async () => {
+      await app.close();
+    });
+
+    const topicRes = await app.app.request("/api/topics", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ title: "Commit Order Topic", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { topic } = (await topicRes.json()) as { topic: { id: string } };
+
+    const templateYaml = `
+name: gate-commit-order
+steps:
+  - id: approve_gate
+    title: Human Gate
+    kind: decision
+  - id: post_gate
+    title: Post Gate Step
+    kind: agent
+    prompt: Execute after approval
+`;
+
+    const startRes = await app.app.request("/api/workflows/runs", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ topicId: topic.id, yaml: templateYaml }),
+    });
+    expect(startRes.status).toBe(201);
+    const { run: paused } = (await startRes.json()) as { run: WorkflowRun };
+    expect(paused.status).toBe("waiting_decision");
+    expect(paused.decisionId).toBeTruthy();
+    gateDecisionId = paused.decisionId;
+    wfRunId = paused.id;
+
+    const resolveRes = await app.app.request(`/api/decisions/${gateDecisionId}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ optionId: "approve", text: "Approved!" }),
+    });
+    expect(resolveRes.status).toBe(200);
+
+    // At the exact moment post_gate began executing, SQLite already had the decision committed as resolved
+    expect(observedAtPostGateStart.decision?.status).toBe("resolved");
+    expect(observedAtPostGateStart.decision?.resolution?.optionId).toBe("approve");
+    expect(observedAtPostGateStart.runStatus).toBe("running");
+    expect(observedAtPostGateStart.runDecisionId).toBeNull();
+
+    const finalRes = await app.app.request(`/api/workflows/runs/${paused.id}`, {
+      headers: authHeaders,
+    });
+    const { run: finalRun } = (await finalRes.json()) as { run: WorkflowRun };
+    expect(finalRun.status).toBe("completed");
   });
 });

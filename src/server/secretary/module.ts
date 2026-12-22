@@ -1,4 +1,5 @@
 import type { SseEvent } from "../../shared/protocol.js";
+import type { DecisionService } from "../core/decisions.js";
 import type { BusinessModule } from "../core/module.js";
 import type { DecisionResolveContext, DecisionResolveOutcome } from "../core/tools.js";
 import type { KernelDb } from "../db.js";
@@ -11,7 +12,10 @@ export const GLOBAL_THREAD_ID = "global";
 export interface SecretaryModuleDeps {
   readonly db: KernelDb;
   readonly getEngine: () => SecretaryEngineAdapter;
-  readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
+  readonly decisionService?: DecisionService;
+  readonly getDecisionService?: () => DecisionService;
+  readonly settleDecision?: DecisionService["settle"];
+  readonly resolveDecision?: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
   readonly defaultWorkspacePath: string;
   readonly clock?: Clock;
   readonly canContinueTurn?: boolean;

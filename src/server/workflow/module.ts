@@ -38,6 +38,7 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     ...(deps.getEngine ? { getExecutor: deps.getEngine } : {}),
     ...(deps.clock ? { clock: deps.clock } : {}),
     ...(deps.emit ? { onEvent: deps.emit } : {}),
+    ...(deps.trackInFlight ? { trackInFlight: deps.trackInFlight } : {}),
     ...(deps.verifyRunner ? { verifyRunner: deps.verifyRunner } : {}),
   });
 
@@ -50,6 +51,9 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     },
     createDecisionResolvers() {
       return [workflowEngine.createDecisionResolver()];
+    },
+    createDecisionContinuationHandlers() {
+      return [workflowEngine.createDecisionContinuationHandler()];
     },
     createRoutes() {
       return createWorkflowRoutes({

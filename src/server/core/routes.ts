@@ -1,15 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type {
-  DecisionCard,
-  DecisionRecord,
   MessageAttachmentRef,
   ModelOverride,
   RewindMode,
-  Run,
   RunPolicy,
   SseEvent,
   Thread,
@@ -22,7 +19,7 @@ import {
   readValidatedJson,
   runPolicySchema,
 } from "../infra/http-json.js";
-import { type Clock, createKeyedAsyncMutex } from "../infra/timers.js";
+import type { Clock } from "../infra/timers.js";
 import {
   createIsolatedWorktree,
   createSnapshot,
@@ -33,8 +30,15 @@ import {
   rewindWorkspace,
   withTempSnapshotRef,
 } from "../workspace.js";
+import {
+  createDecisionService,
+  type DecisionContinuationHandler,
+  type DecisionService,
+  type SettleDecisionResult,
+} from "./decisions.js";
 import type { DecisionResolver } from "./module.js";
 import { intersectRunPolicy } from "./policy.js";
+import { createTrackedContinueTurn } from "./runtime.js";
 import type {
   CoreRunTurnRequest,
   CoreRunTurnResult,
@@ -153,6 +157,8 @@ export interface CoreRoutesDeps {
   readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
   readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
   readonly decisionResolvers?: readonly DecisionResolver[];
+  readonly continuationHandlers?: readonly DecisionContinuationHandler[];
+  readonly decisionService?: DecisionService;
   readonly validateAttachments?: (params: {
     workspacePath: string;
     rawAttachments: readonly unknown[];
@@ -173,7 +179,6 @@ export interface CoreRoutesDeps {
  */
 export function createCoreRoutes(deps: CoreRoutesDeps) {
   const routes = new Hono();
-  const decisionMutex = createKeyedAsyncMutex();
   const protectedThreads = new Set(deps.protectedThreadIds ?? DEFAULT_PROTECTED_THREAD_IDS);
 
   const resolveThreadWorkspacePath = (thread: Thread): string => {
@@ -181,180 +186,47 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     return thread.worktreePath ?? topic?.workspacePath ?? deps.defaultWorkspacePath;
   };
 
-  const dispatchDecisionResolver = async (
-    ctx: DecisionResolveContext,
-  ): Promise<DecisionResolveOutcome> => {
-    for (const resolver of deps.decisionResolvers ?? []) {
-      if (resolver.canResolve(ctx.decision.meta)) {
-        return await resolver.resolve(ctx);
-      }
-    }
-    return await deps.resolveDecision(ctx);
-  };
-
-  const settleDecisionAndMaybeContinue = async (params: {
-    decisionRecord: DecisionRecord;
-    run: Run | null;
-    optionId?: string;
-    text?: string;
-    answeredBy?: string;
-  }): Promise<
-    | {
-        ok: false;
-        status: 409;
-        body: { error: string; conflicts?: string[] };
-      }
-    | {
-        ok: true;
-        body: {
-          ok: true;
-          decision: DecisionRecord;
-          run: Run | null;
-          applyResult: Record<string, unknown> | null;
-          continuedRun: Run | null;
-          replyText: string | null;
-        };
-      }
-  > => {
-    const now = deps.clock.nowMs();
-    const { decisionRecord, run, optionId, text, answeredBy } = params;
-
-    if (
-      decisionRecord.status === "pending" &&
-      decisionRecord.expiresAt !== null &&
-      decisionRecord.expiresAt <= now
-    ) {
-      const expired = deps.db.upsertDecision({
-        ...decisionRecord,
-        status: "expired",
-        updatedAt: now,
-      });
-      deps.emit({ type: "decision.upsert", decision: expired });
-      return { ok: false, status: 409, body: { error: "decision_expired" } };
-    }
-
-    if (decisionRecord.status !== "pending") {
-      return { ok: false, status: 409, body: { error: "decision_already_resolved" } };
-    }
-    if (run && run.status !== "waiting_decision") {
-      return { ok: false, status: 409, body: { error: "decision_already_resolved" } };
-    }
-
-    const card: DecisionCard = run?.decision ?? {
-      id: decisionRecord.id,
-      title: decisionRecord.title,
-      blocks: decisionRecord.blocks,
-      options: decisionRecord.options,
-      ...(decisionRecord.allowFreeText !== undefined
-        ? { allowFreeText: decisionRecord.allowFreeText }
+  const executeApprovedToolFn = deps.engine.executeApprovedTool;
+  const decisionService: DecisionService =
+    deps.decisionService ??
+    createDecisionService({
+      db: deps.db,
+      clock: deps.clock,
+      defaultWorkspacePath: deps.defaultWorkspacePath,
+      emit: deps.emit,
+      resolveDecision: deps.resolveDecision,
+      ...(deps.decisionResolvers ? { decisionResolvers: deps.decisionResolvers } : {}),
+      ...(deps.continuationHandlers ? { continuationHandlers: deps.continuationHandlers } : {}),
+      ...(executeApprovedToolFn
+        ? {
+            executeApprovedTool: (params) => executeApprovedToolFn.call(deps.engine, params),
+          }
         : {}),
-      status: decisionRecord.status,
-      ...(decisionRecord.resolution ? { resolution: decisionRecord.resolution } : {}),
-      ...(decisionRecord.meta ? { meta: decisionRecord.meta } : {}),
-    };
-
-    const thread =
-      run?.threadId !== undefined
-        ? deps.db.getThread(run.threadId)
-        : decisionRecord.threadId
-          ? deps.db.getThread(decisionRecord.threadId)
-          : null;
-    const executeApprovedToolFn = deps.engine.executeApprovedTool;
-    const executeApprovedTool =
-      run && thread && executeApprovedToolFn
-        ? (toolParams: { toolName: string; args: Record<string, unknown> }) =>
-            executeApprovedToolFn.call(deps.engine, {
-              threadId: run.threadId,
-              runId: run.id,
-              workspacePath: resolveThreadWorkspacePath(thread),
-              policy: run.policy,
-              toolName: toolParams.toolName,
-              args: toolParams.args,
-            })
-        : undefined;
-
-    const outcome = await dispatchDecisionResolver({
-      run,
-      decisionRecord,
-      decision: card,
-      ...(optionId !== undefined ? { optionId } : {}),
-      ...(text !== undefined ? { text } : {}),
-      ...(answeredBy !== undefined ? { answeredBy } : {}),
-      now,
-      ...(executeApprovedTool ? { executeApprovedTool } : {}),
+      ...(deps.canContinueTurn
+        ? {
+            continueTurn: createTrackedContinueTurn((req) => deps.engine.runTurn(req), deps),
+          }
+        : {}),
     });
 
-    if (outcome.kind === "conflict") {
-      return {
-        ok: false,
-        status: outcome.status,
-        body: { error: outcome.error, conflicts: outcome.conflicts },
-      };
+  const formatSettleResponse = (c: Context, res: SettleDecisionResult) => {
+    if (!res.ok) {
+      return c.json(
+        { error: res.error, ...(res.conflicts !== undefined ? { conflicts: res.conflicts } : {}) },
+        res.status,
+      );
     }
-
-    const resolution = {
-      ...(optionId ? { optionId } : {}),
-      ...(text ? { text } : {}),
-      ...(answeredBy ? { answeredBy } : {}),
-      resolvedAt: now,
-    };
-
-    const updatedDecision = deps.db.upsertDecision({
-      ...decisionRecord,
-      status: outcome.decisionStatus,
-      resolution,
-      updatedAt: now,
-    });
-    deps.emit({ type: "decision.upsert", decision: updatedDecision });
-
-    let updatedRun: Run | null = null;
-    if (run) {
-      updatedRun = deps.db.updateRun(run.id, {
-        status: "completed",
-        decisionId: updatedDecision.id,
-        finishedAt: now,
-      });
-      if (updatedRun) deps.emit({ type: "run.upsert", run: updatedRun });
-    }
-
-    let continuedRun: Run | null = null;
-    let continuedReplyText: string | null = null;
-    if (outcome.kind === "continue_turn" && run && deps.canContinueTurn) {
-      const targetThread = deps.db.getThread(run.threadId);
-      if (targetThread) {
-        const workspacePath = resolveThreadWorkspacePath(targetThread);
-        const abortController = new AbortController();
-        deps.registerThreadAbort(run.threadId, abortController);
-        try {
-          const contRes = await deps.trackInFlight(
-            deps.engine.runTurn({
-              threadId: run.threadId,
-              workspacePath,
-              inputText: outcome.inputText,
-              policy: run.policy,
-              signal: abortController.signal,
-              takeCheckpoint: true,
-            }),
-          );
-          continuedRun = contRes.run;
-          continuedReplyText = contRes.replyText;
-        } finally {
-          deps.unregisterThreadAbort(run.threadId, abortController);
-        }
-      }
-    }
-
-    return {
+    const applyResult = res.continuationResult
+      ? { ...(res.applyResult ?? {}), ...res.continuationResult }
+      : res.applyResult;
+    return c.json({
       ok: true,
-      body: {
-        ok: true,
-        decision: updatedDecision,
-        run: updatedRun,
-        applyResult: outcome.applyResult ?? null,
-        continuedRun,
-        replyText: continuedReplyText,
-      },
-    };
+      decision: res.decision,
+      run: res.run,
+      applyResult,
+      continuedRun: res.continuedRun,
+      replyText: res.replyText,
+    });
   };
 
   routes.get("/state", (c) => {
@@ -838,24 +710,13 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     const parsed = await readValidatedJson(c.req.raw, resolveDecisionSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
 
-    const initial = deps.db.getDecision(decisionId);
-    if (!initial) return c.json({ error: "Pending decision not found" }, 404);
-    const lockKey = initial.runId ?? initial.id;
-
-    return decisionMutex.withLock(lockKey, async () => {
-      const record = deps.db.getDecision(decisionId);
-      if (!record) return c.json({ error: "Pending decision not found" }, 404);
-      const run = record.runId ? deps.db.getRun(record.runId) : null;
-      const res = await settleDecisionAndMaybeContinue({
-        decisionRecord: record,
-        run,
-        ...(parsed.data.optionId !== undefined ? { optionId: parsed.data.optionId } : {}),
-        ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
-        ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
-      });
-      if (!res.ok) return c.json(res.body, res.status);
-      return c.json(res.body);
+    const res = await decisionService.settle({
+      decisionId,
+      ...(parsed.data.optionId !== undefined ? { optionId: parsed.data.optionId } : {}),
+      ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
+      ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
     });
+    return formatSettleResponse(c, res);
   });
 
   // Universal DecisionCard resolution (by run ID — backwards-compatible endpoint)
@@ -864,32 +725,13 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     const parsed = await readValidatedJson(c.req.raw, resolveDecisionSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
 
-    return decisionMutex.withLock(runId, async () => {
-      const run = deps.db.getRun(runId);
-      if (!run?.decision) return c.json({ error: "Pending decision not found" }, 404);
-      const existingRecord = deps.db.getDecision(run.decision.id);
-      const thread = deps.db.getThread(run.threadId);
-      const decisionRecord: DecisionRecord = existingRecord ?? {
-        ...run.decision,
-        runId: run.id,
-        threadId: run.threadId,
-        topicId: thread?.topicId ?? null,
-        owner: { kind: "run", id: run.id },
-        expiresAt:
-          typeof run.decision.meta?.expiresAt === "number" ? run.decision.meta.expiresAt : null,
-        createdAt: run.startedAt,
-        updatedAt: run.finishedAt ?? run.startedAt,
-      };
-      const res = await settleDecisionAndMaybeContinue({
-        decisionRecord,
-        run,
-        ...(parsed.data.optionId !== undefined ? { optionId: parsed.data.optionId } : {}),
-        ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
-        ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
-      });
-      if (!res.ok) return c.json(res.body, res.status);
-      return c.json(res.body);
+    const res = await decisionService.settleByRunId({
+      runId,
+      ...(parsed.data.optionId !== undefined ? { optionId: parsed.data.optionId } : {}),
+      ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
+      ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
     });
+    return formatSettleResponse(c, res);
   });
 
   // Workspace inspector (uses single authoritative workspace traversal & path guard)

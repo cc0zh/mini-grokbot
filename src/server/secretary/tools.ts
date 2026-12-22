@@ -1,12 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type {
-  DecisionCard,
-  DecisionResolution,
-  Run,
-  RunPolicy,
-  SseEvent,
-  Thread,
-} from "../../shared/protocol.js";
+import type { RunPolicy, SseEvent, Thread } from "../../shared/protocol.js";
+import { createDecisionService, type DecisionService } from "../core/decisions.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import type {
@@ -35,26 +29,64 @@ export interface SecretaryEngineAdapter {
 export interface SecretaryToolsDeps {
   readonly db: KernelDb;
   readonly getEngine: () => SecretaryEngineAdapter;
-  readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
+  readonly decisionService?: DecisionService;
+  readonly getDecisionService?: () => DecisionService;
+  readonly settleDecision?: DecisionService["settle"];
+  readonly resolveDecision?: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
   readonly defaultWorkspacePath: string;
   readonly clock?: Clock;
   readonly canContinueTurn?: boolean;
   readonly emit?: (event: SseEvent) => void;
 }
 
-function resolveThreadWorkspacePath(
-  db: KernelDb,
-  thread: Thread,
-  defaultWorkspacePath: string,
-): string {
-  const topic = thread.topicId ? db.getTopic(thread.topicId) : null;
-  return thread.worktreePath ?? topic?.workspacePath ?? defaultWorkspacePath;
-}
-
 export function createSecretaryTools<TContext extends KernelToolContext = KernelToolContext>(
   deps: SecretaryToolsDeps,
 ): readonly KernelToolDefinition<TContext>[] {
   const clock = deps.clock ?? systemClock;
+  let fallbackDecisionService: DecisionService | null = null;
+
+  const getSettleDecision = (): DecisionService["settle"] => {
+    if (deps.settleDecision) return deps.settleDecision;
+    if (deps.decisionService) return deps.decisionService.settle;
+    if (deps.getDecisionService) return deps.getDecisionService().settle;
+    fallbackDecisionService ??= createDecisionService({
+      db: deps.db,
+      clock,
+      defaultWorkspacePath: deps.defaultWorkspacePath,
+      ...(deps.emit ? { emit: deps.emit } : {}),
+      resolveDecision: (ctx) => {
+        if (!deps.resolveDecision) {
+          throw new Error(
+            "SecretaryTools requires decisionService, getDecisionService, settleDecision, or resolveDecision",
+          );
+        }
+        return deps.resolveDecision(ctx);
+      },
+      executeApprovedTool: async (params) => {
+        const engine = deps.getEngine();
+        if (!engine.executeApprovedTool) {
+          return { content: "executeApprovedTool is not supported", isError: true };
+        }
+        return await engine.executeApprovedTool(params);
+      },
+      ...(deps.canContinueTurn !== false
+        ? {
+            continueTurn: async ({ run, workspacePath, inputText, signal }) => {
+              const contRes = await deps.getEngine().runTurn({
+                threadId: run.threadId,
+                workspacePath,
+                inputText,
+                policy: run.policy,
+                ...(signal ? { signal } : {}),
+                takeCheckpoint: true,
+              });
+              return { run: contRes.run, replyText: contRes.replyText };
+            },
+          }
+        : {}),
+    });
+    return fallbackDecisionService.settle;
+  };
 
   const listProjectsTool: KernelToolDefinition<TContext> = {
     declaration: {
@@ -324,7 +356,6 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         return fail("answer_decision_on_behalf requires optionId or text.", "invalid_args");
       }
 
-      const now = clock.nowMs();
       const record = ctx.db.getDecision(decisionId);
       if (!record) {
         return fail(`Decision not found: ${decisionId}`, "decision_not_found");
@@ -335,143 +366,49 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
           "self_answer_forbidden",
         );
       }
-      if (record.status === "pending" && record.expiresAt !== null && record.expiresAt <= now) {
-        const expired = ctx.db.upsertDecision({
-          ...record,
-          status: "expired",
-          updatedAt: now,
-        });
-        deps.emit?.({ type: "decision.upsert", decision: expired });
-        return fail(`Decision ${decisionId} has expired.`, "decision_expired");
-      }
-      if (record.status !== "pending") {
-        return fail(
-          `Decision ${decisionId} is already ${record.status}.`,
-          "decision_already_resolved",
-        );
-      }
 
-      const run: Run | null = record.runId ? ctx.db.getRun(record.runId) : null;
-      if (run && run.status !== "waiting_decision") {
-        return fail(
-          `Run ${run.id} is no longer waiting for a decision.`,
-          "decision_already_resolved",
-        );
-      }
-
-      const targetThreadId = run?.threadId ?? record.threadId;
-      const targetThread = targetThreadId ? ctx.db.getThread(targetThreadId) : null;
-      const engine = deps.getEngine();
-      const executeApprovedToolFn = engine.executeApprovedTool;
-      const executeApprovedTool =
-        run && targetThread && executeApprovedToolFn
-          ? (toolParams: { toolName: string; args: Record<string, unknown> }) =>
-              executeApprovedToolFn.call(engine, {
-                threadId: run.threadId,
-                runId: run.id,
-                workspacePath: resolveThreadWorkspacePath(
-                  ctx.db,
-                  targetThread,
-                  deps.defaultWorkspacePath,
-                ),
-                policy: run.policy,
-                toolName: toolParams.toolName,
-                args: toolParams.args,
-                signal: ctx.signal,
-              })
-          : undefined;
-
-      const card: DecisionCard = run?.decision ?? {
-        id: record.id,
-        title: record.title,
-        blocks: record.blocks,
-        options: record.options,
-        ...(record.allowFreeText !== undefined ? { allowFreeText: record.allowFreeText } : {}),
-        status: record.status,
-        ...(record.resolution ? { resolution: record.resolution } : {}),
-        ...(record.meta ? { meta: record.meta } : {}),
-      };
-
-      const outcome = await deps.resolveDecision({
-        run,
-        decisionRecord: record,
-        decision: card,
+      const settled = await getSettleDecision()({
+        decisionId,
         ...(optionId !== undefined ? { optionId } : {}),
         ...(text !== undefined ? { text } : {}),
         answeredBy: "secretary",
-        now,
-        ...(executeApprovedTool ? { executeApprovedTool } : {}),
+        signal: ctx.signal,
       });
 
-      if (outcome.kind === "conflict") {
-        return fail(
-          `Decision resolution conflict (${outcome.error}): ${outcome.conflicts.join("; ")}`,
-          outcome.error,
-        );
+      if (!settled.ok) {
+        if (settled.error === "decision_not_found") {
+          return fail(`Decision not found: ${decisionId}`, "decision_not_found");
+        }
+        if (settled.error === "decision_expired") {
+          return fail(`Decision ${decisionId} has expired.`, "decision_expired");
+        }
+        if (settled.error === "decision_already_resolved") {
+          return fail(
+            `Decision ${decisionId} is already resolved or no longer pending.`,
+            "decision_already_resolved",
+          );
+        }
+        const detail =
+          settled.conflicts && settled.conflicts.length > 0
+            ? `: ${settled.conflicts.join("; ")}`
+            : "";
+        return fail(`Decision resolution conflict (${settled.error})${detail}`, settled.error);
       }
 
-      const resolution: DecisionResolution = {
-        ...(optionId ? { optionId } : {}),
-        ...(text ? { text } : {}),
-        answeredBy: "secretary",
-        resolvedAt: now,
-      };
-      const updatedMeta: Record<string, unknown> = {
-        ...(record.meta ?? {}),
-        answeredBy: "secretary",
-      };
-      const updatedDecision = ctx.db.upsertDecision({
-        ...record,
-        status: outcome.decisionStatus,
-        resolution,
-        meta: updatedMeta,
-        updatedAt: now,
-      });
-      deps.emit?.({ type: "decision.upsert", decision: updatedDecision });
-
-      if (run) {
-        const updatedRun = ctx.db.updateRun(run.id, {
-          status: "completed",
-          decisionId: updatedDecision.id,
-          finishedAt: now,
-        });
-        if (updatedRun) deps.emit?.({ type: "run.upsert", run: updatedRun });
-      }
-
-      let continuedRunId: string | null = null;
-      let continuedReplyText: string | null = null;
-      if (
-        outcome.kind === "continue_turn" &&
-        run &&
-        targetThread &&
-        deps.canContinueTurn !== false
-      ) {
-        const contRes = await engine.runTurn({
-          threadId: run.threadId,
-          workspacePath: resolveThreadWorkspacePath(
-            ctx.db,
-            targetThread,
-            deps.defaultWorkspacePath,
-          ),
-          inputText: outcome.inputText,
-          policy: run.policy,
-          signal: ctx.signal,
-          takeCheckpoint: true,
-        });
-        continuedRunId = contRes.run.id;
-        continuedReplyText = contRes.replyText;
-      }
+      const applyResult = settled.continuationResult
+        ? { ...(settled.applyResult ?? {}), ...settled.continuationResult }
+        : settled.applyResult;
 
       return {
         content: JSON.stringify({
           ok: true,
-          decisionId: updatedDecision.id,
-          status: updatedDecision.status,
+          decisionId: settled.decision.id,
+          status: settled.decision.status,
           answeredBy: "secretary",
-          resolution,
-          applyResult: outcome.applyResult ?? null,
-          continuedRunId,
-          replyText: continuedReplyText,
+          resolution: settled.decision.resolution ?? null,
+          applyResult,
+          continuedRunId: settled.continuedRun?.id ?? null,
+          replyText: settled.replyText,
         }),
         isError: false,
       };

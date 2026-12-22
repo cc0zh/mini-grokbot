@@ -6,7 +6,9 @@ import { describe, expect, it } from "vitest";
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
 import { compareCandidates, delegateTask } from "./collaboration/delegation.js";
+import { createDeterministicGate, flushMicrotasks } from "./infra/sim-harness.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
+import { GLOBAL_THREAD_ID } from "./secretary/module.js";
 import { createSnapshot, rmSafeSync } from "./workspace.js";
 
 function makeTempDir(prefix = "fp-app-test-"): string {
@@ -478,5 +480,114 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     writeFileSync(path.join(ws, "a.txt"), "v2\n", "utf8");
     const third = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
     expect(third.triggered).toBe(true);
+  });
+
+  it("serializes concurrent HTTP /api/decisions/:id/resolve and Secretary answer_decision_on_behalf so strictly 1 wins and approved tool runs once", async () => {
+    const ws = makeTempDir("fp-race-dec-");
+    let turnNum = 0;
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async (_url, init) => {
+          turnNum += 1;
+          const body = String(init.body ?? "");
+          if (turnNum === 1) {
+            return sseToolCallResponse("call_write_1", "write_project_file", {
+              path: "approved-once.txt",
+              content: "executed once\n",
+            });
+          }
+          expect(body).toContain("Approved tool");
+          return sseTextResponse("Tool execution confirmed.");
+        },
+      }),
+    );
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        title: "Race Topic",
+        workspacePath: ws,
+        defaultPolicy: { requireApprovalFor: ["write_project_file"] },
+      }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { thread } = (await topicRes.json()) as { thread: { id: string } };
+
+    // Pause thread on tool_approval decision
+    const firstTurn = await inst.engine.runTurn({
+      threadId: thread.id,
+      workspacePath: ws,
+      inputText: "Write approved-once.txt",
+      policy: { requireApprovalFor: ["write_project_file"] },
+    });
+    expect(firstTurn.run.status).toBe("waiting_decision");
+    const decisionId = firstTurn.decisionCard?.id;
+    expect(decisionId).toBeTruthy();
+
+    // Hold the first entrant inside executeApprovedTool so both HTTP and Secretary truly overlap
+    const toolEntered = createDeterministicGate<void>();
+    const releaseTool = createDeterministicGate<void>();
+    let approvedToolExecCount = 0;
+    const origExec = inst.engine.executeApprovedTool.bind(inst.engine);
+    inst.engine.executeApprovedTool = async (params) => {
+      approvedToolExecCount += 1;
+      toolEntered.resolve();
+      await releaseTool.promise;
+      return await origExec(params);
+    };
+
+    const httpPromise = inst.app.request(`/api/decisions/${decisionId}/resolve`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ optionId: "approve", answeredBy: "user" }),
+    });
+
+    const secPromise = inst.engine.toolRegistry.execute(
+      {
+        db: inst.db,
+        threadId: GLOBAL_THREAD_ID,
+        runId: "run_sec_race",
+        workspacePath: ws,
+        policy: { orchestrator: true, readOnly: true },
+        signal: new AbortController().signal,
+      },
+      "answer_decision_on_behalf",
+      {
+        decisionId: decisionId!,
+        optionId: "approve",
+        text: "Secretary approving concurrently",
+      },
+    );
+
+    await toolEntered.promise;
+    await flushMicrotasks(8);
+    // While first settlement holds the shared DecisionService lock, approved tool ran only once
+    expect(approvedToolExecCount).toBe(1);
+
+    releaseTool.resolve();
+    const [httpRes, secRes] = await Promise.all([httpPromise, secPromise]);
+
+    const httpWon = httpRes.status === 200;
+    const secWon = !secRes.isError;
+    expect(Number(httpWon) + Number(secWon)).toBe(1);
+
+    if (httpWon) {
+      expect(secRes.isError).toBe(true);
+      expect(secRes.blockedCode).toBe("decision_already_resolved");
+    } else {
+      expect(httpRes.status).toBe(409);
+      const httpErr = (await httpRes.json()) as { error: string };
+      expect(httpErr.error).toBe("decision_already_resolved");
+    }
+
+    expect(approvedToolExecCount).toBe(1);
+    expect(readFileSync(path.join(ws, "approved-once.txt"), "utf8")).toBe("executed once\n");
+    expect(inst.db.getDecision(decisionId!)?.status).toBe("resolved");
+    expect(inst.db.listPendingDecisions()).toEqual([]);
   });
 });
