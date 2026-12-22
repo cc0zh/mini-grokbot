@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS threads (
   parent_thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   default_policy_json TEXT NOT NULL DEFAULT '{}',
+  model TEXT,
   worktree_path TEXT,
   base_ref TEXT,
   head_ref TEXT,
@@ -189,12 +190,14 @@ function rowToTopic(row: Record<string, unknown>): Topic {
 }
 
 function rowToThread(row: Record<string, unknown>): Thread {
+  const model = row.model === null || row.model === undefined ? null : String(row.model);
   return {
     id: String(row.id),
     topicId: row.topic_id === null ? null : String(row.topic_id),
     parentThreadId: row.parent_thread_id === null ? null : String(row.parent_thread_id),
     title: String(row.title),
     defaultPolicy: parseJson<RunPolicy>(row.default_policy_json as string, {}),
+    model,
     worktreePath: row.worktree_path === null ? null : String(row.worktree_path),
     baseRef: row.base_ref === null ? null : String(row.base_ref),
     headRef: row.head_ref === null ? null : String(row.head_ref),
@@ -530,6 +533,9 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     if (!threadCols.some((col) => col.name === "todos_json")) {
       raw.exec("ALTER TABLE threads ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]';");
     }
+    if (!threadCols.some((col) => col.name === "model")) {
+      raw.exec("ALTER TABLE threads ADD COLUMN model TEXT;");
+    }
     const runCols = raw.prepare("PRAGMA table_info(runs)").all() as { name: string }[];
     if (!runCols.some((col) => col.name === "decision_id")) {
       raw.exec(
@@ -756,6 +762,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         parentThreadId: thread.parentThreadId ?? null,
         title: thread.title,
         defaultPolicy: thread.defaultPolicy ?? {},
+        model: thread.model ?? null,
         worktreePath: thread.worktreePath ?? null,
         baseRef: thread.baseRef ?? null,
         headRef: thread.headRef ?? null,
@@ -768,15 +775,16 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       raw
         .prepare(
           `INSERT INTO threads (
-             id, topic_id, parent_thread_id, title, default_policy_json,
+             id, topic_id, parent_thread_id, title, default_policy_json, model,
              worktree_path, base_ref, head_ref, compacted_summary, compacted_before_id,
              todos_json, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              topic_id = excluded.topic_id,
              parent_thread_id = excluded.parent_thread_id,
              title = excluded.title,
              default_policy_json = excluded.default_policy_json,
+             model = excluded.model,
              worktree_path = excluded.worktree_path,
              base_ref = excluded.base_ref,
              head_ref = excluded.head_ref,
@@ -791,6 +799,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
           normalized.parentThreadId,
           normalized.title,
           JSON.stringify(normalized.defaultPolicy),
+          normalized.model ?? null,
           normalized.worktreePath,
           normalized.baseRef,
           normalized.headRef,

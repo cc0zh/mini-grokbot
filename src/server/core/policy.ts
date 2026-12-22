@@ -1,4 +1,4 @@
-import type { RunPolicy } from "../../shared/protocol.js";
+import type { DecisionBlock, DecisionOption, RunPolicy } from "../../shared/protocol.js";
 import { intersectWritableGlobs, matchesWritableGlobs } from "../../shared/workspace-path.js";
 
 export interface PolicyToolDeclaration {
@@ -22,6 +22,35 @@ export type PolicyGateHook = (
 ) => GateCheckResult | null;
 
 export type WritePathExtractor = (args: Record<string, unknown>) => string[];
+
+/**
+ * Parameter-aware approval verdict returned by an `ApprovalEvaluator`.
+ * Returning `null` defers to subsequent evaluators or the default policy check.
+ */
+export type ApprovalVerdict =
+  | { action: "allow" }
+  | { action: "deny"; code?: string; reason: string }
+  | {
+      action: "ask";
+      title?: string;
+      blocks?: DecisionBlock[];
+      options?: DecisionOption[];
+      allowFreeText?: boolean;
+      meta?: Record<string, unknown>;
+    }
+  | null;
+
+/**
+ * Pluggable parameter-aware approval evaluator run after the static policy gate.
+ */
+export interface ApprovalEvaluator<TContext = unknown> {
+  evaluate(ctx: {
+    tool: PolicyToolDeclaration;
+    args: Record<string, unknown>;
+    policy: RunPolicy;
+    toolCtx: TContext;
+  }): Promise<ApprovalVerdict> | ApprovalVerdict;
+}
 
 /**
  * Single authoritative monotonic policy intersection algorithm across the entire system.

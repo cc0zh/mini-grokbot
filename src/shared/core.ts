@@ -18,6 +18,13 @@ export interface RunPolicy {
   requireApprovalFor?: string[];
 }
 
+export interface ModelOverride {
+  model?: string;
+  maxTokens?: number;
+  contextWindow?: number;
+  reasoningEffort?: string;
+}
+
 export interface Topic {
   id: string;
   title: string;
@@ -41,6 +48,7 @@ export interface Thread {
   parentThreadId: string | null;
   title: string;
   defaultPolicy: RunPolicy;
+  model?: string | null;
   worktreePath: string | null;
   baseRef: string | null;
   headRef: string | null;

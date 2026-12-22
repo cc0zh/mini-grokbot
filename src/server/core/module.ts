@@ -1,7 +1,20 @@
 import type { Hono } from "hono";
 import type { KernelDb } from "../db.js";
-import type { ContextContributor, TurnInputAugmenter, TurnToolObserver } from "./context.js";
-import type { DecisionResolver, KernelToolContext, KernelToolDefinition } from "./tools.js";
+import type {
+  CompactionStrategy,
+  ContextContributor,
+  EphemeralReminderProvider,
+  TurnInputAugmenter,
+  TurnLifecycleHook,
+  TurnToolObserver,
+} from "./context.js";
+import type {
+  ApprovalEvaluator,
+  DecisionResolver,
+  DynamicToolProvider,
+  KernelToolContext,
+  KernelToolDefinition,
+} from "./tools.js";
 
 export type { DecisionResolver };
 
@@ -17,10 +30,15 @@ export interface BusinessModule<TContext extends KernelToolContext = any> {
   initDb?(db: KernelDb): void;
   start?(): void;
   createTools?(): readonly KernelToolDefinition<TContext>[];
+  createToolProviders?(): readonly DynamicToolProvider<TContext>[];
   createDecisionResolvers?(): readonly DecisionResolver[];
   createContextContributors?(): readonly ContextContributor[];
   createInputAugmenters?(): readonly TurnInputAugmenter[];
   createToolObservers?(): readonly TurnToolObserver[];
+  createLifecycleHooks?(): readonly TurnLifecycleHook[];
+  createApprovalEvaluators?(): readonly ApprovalEvaluator<TContext>[];
+  createReminderProviders?(): readonly EphemeralReminderProvider[];
+  createCompactionStrategy?(): CompactionStrategy | null;
   createRoutes?(): Hono;
   getExtraState?(): Record<string, unknown>;
   close?(): Promise<void> | void;

@@ -6,18 +6,24 @@ import type {
   Message,
   MessageAttachmentRef,
   MessagePart,
+  ModelOverride,
   Run,
   RunPolicy,
   RunUsage,
   SseEvent,
+  Thread,
 } from "../../shared/protocol.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
 import { createSnapshot } from "../workspace.js";
 import type {
+  CompactionContext,
+  CompactionStrategy,
   ContextContributor,
+  EphemeralReminderProvider,
   ToolContextEnhancer,
   TurnInputAugmenter,
+  TurnLifecycleHook,
   TurnToolObserver,
 } from "./context.js";
 import { intersectRunPolicy } from "./policy.js";
@@ -70,6 +76,9 @@ export interface CoreSessionConfig<TContext extends KernelToolContext = KernelTo
   readonly contextContributors?: readonly ContextContributor[];
   readonly inputAugmenters?: readonly TurnInputAugmenter[];
   readonly toolObservers?: readonly TurnToolObserver[];
+  readonly lifecycleHooks?: readonly TurnLifecycleHook[];
+  readonly reminderProviders?: readonly EphemeralReminderProvider[];
+  readonly compactionStrategy?: CompactionStrategy;
   readonly enhanceToolContext?: ToolContextEnhancer<TContext>;
   readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
   readonly onEvent?: (event: SseEvent) => void;
@@ -82,11 +91,29 @@ export interface CoreRunTurnRequest {
   readonly attachments?: MessageAttachmentRef[];
   readonly runId?: string;
   readonly policy?: RunPolicy;
+  readonly modelOverride?: ModelOverride;
   readonly signal?: AbortSignal;
   readonly takeCheckpoint?: boolean;
   readonly delegationDepth?: number;
   readonly observers?: readonly TurnToolObserver[];
+  readonly lifecycleHooks?: readonly TurnLifecycleHook[];
   readonly enhanceToolContext?: ToolContextEnhancer<KernelToolContext>;
+}
+
+export interface SideQueryRequest {
+  readonly prompt: string;
+  readonly systemPrompt?: string;
+  readonly threadId?: string;
+  readonly upToMessageId?: number;
+  readonly modelOverride?: ModelOverride;
+  readonly signal?: AbortSignal;
+}
+
+export interface SideQueryResult {
+  readonly text: string;
+  readonly usage: RunUsage;
+  readonly finishReason: string;
+  readonly model: string;
 }
 
 export interface CoreRunTurnResult {
@@ -367,7 +394,7 @@ function dbMessagesToOpenAi(
 
 /**
  * Business-agnostic execution kernel for Thread + Run + Message + Decision + Policy + Workspace.
- * Knows nothing about concrete business modules (memory, skills, schedules, delegation, workflow).
+ * Knows nothing about concrete business modules.
  */
 export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolContext> {
   private readonly clock: Clock;
@@ -376,6 +403,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
   private readonly frozenPrefixes = new Map<string, FrozenThreadPrefix>();
   private readonly activeRuns = new Map<string, string>();
   private readonly latestRunIdByThread = new Map<string, string>();
+  private readonly lastUsageByThread = new Map<string, RunUsage | null>();
   private readonly injectedQueues = new Map<string, string[]>();
   private readonly toolRegistry: ToolRegistry<TContext>;
   private readonly baseSystemPrompt: string;
@@ -498,10 +526,133 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     return { prefix: created, changedNotices: [] };
   }
 
+  private resolveModelParams(
+    threadModel?: string | null,
+    override?: ModelOverride,
+  ): {
+    readonly model: string;
+    readonly maxTokens: number;
+    readonly contextWindow: number | undefined;
+    readonly reasoningEffort: string | undefined;
+  } {
+    const overrideModel = override?.model?.trim();
+    const persistedModel = typeof threadModel === "string" ? threadModel.trim() : "";
+    const model = overrideModel || persistedModel || this.cfg.model;
+    return {
+      model,
+      maxTokens: override?.maxTokens ?? this.cfg.maxTokens ?? 16_384,
+      contextWindow: override?.contextWindow ?? this.cfg.contextWindow,
+      reasoningEffort: override?.reasoningEffort ?? this.cfg.reasoningEffort,
+    };
+  }
+
+  private getLastUsageForThread(threadId: string): RunUsage | null {
+    if (this.lastUsageByThread.has(threadId)) {
+      return this.lastUsageByThread.get(threadId) ?? null;
+    }
+    const runs = this.cfg.db.listRunsForThread(threadId);
+    for (let i = runs.length - 1; i >= 0; i -= 1) {
+      const usage = runs[i]?.usage;
+      if (usage) return usage;
+    }
+    return null;
+  }
+
+  /**
+   * Executes a lock-free, read-only side query against the configured LLM endpoint.
+   * Never acquires `threadMutex`, never creates a `Run`, never mutates thread state,
+   * and never persists messages to SQLite.
+   */
+  async invokeLlmSideQuery(req: SideQueryRequest): Promise<SideQueryResult> {
+    let thread: Thread | null = null;
+    if (req.threadId !== undefined) {
+      thread = this.cfg.db.getThread(req.threadId);
+      if (!thread) {
+        throw new Error(`Thread not found: ${req.threadId}`);
+      }
+    }
+
+    const resolved = this.resolveModelParams(thread?.model, req.modelOverride);
+    const wireMessages: OpenAiMessage[] = [];
+    if (req.systemPrompt !== undefined && req.systemPrompt.length > 0) {
+      wireMessages.push({ role: "system", content: req.systemPrompt });
+    }
+
+    if (thread && req.threadId !== undefined) {
+      const useCompactedWindow =
+        thread.compactedBeforeId !== null &&
+        (req.upToMessageId === undefined || req.upToMessageId >= thread.compactedBeforeId);
+      if (useCompactedWindow && thread.compactedSummary) {
+        wireMessages.push({
+          role: "system",
+          content: `Earlier conversation summary:\n${thread.compactedSummary}`,
+        });
+      }
+      let snapshotMessages = this.cfg.db.listActiveMessages(
+        req.threadId,
+        useCompactedWindow ? { afterId: thread.compactedBeforeId ?? 0 } : undefined,
+      );
+      if (req.upToMessageId !== undefined) {
+        const maxId = req.upToMessageId;
+        snapshotMessages = snapshotMessages.filter((m) => m.id <= maxId);
+      }
+      const topic = thread.topicId ? this.cfg.db.getTopic(thread.topicId) : null;
+      const workspacePath = thread.worktreePath ?? topic?.workspacePath;
+      wireMessages.push(
+        ...dbMessagesToOpenAi(snapshotMessages, workspacePath, this.cfg.loadAttachmentDataUrl),
+      );
+    }
+
+    wireMessages.push({ role: "user", content: req.prompt });
+
+    const signal = req.signal ?? new AbortController().signal;
+    const maxRetries = this.cfg.maxRetries ?? DEFAULT_MAX_RETRIES;
+    const retryBaseMs = this.cfg.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
+
+    let streamResult: StreamTurnOutcome | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      streamResult = await this.streamSingleLlmTurn({
+        messages: wireMessages,
+        tools: [],
+        signal,
+        model: resolved.model,
+        maxTokens: resolved.maxTokens,
+        ...(resolved.reasoningEffort ? { reasoningEffort: resolved.reasoningEffort } : {}),
+      });
+      if (streamResult.ok) break;
+      if (streamResult.code !== "transient" || attempt === maxRetries) {
+        break;
+      }
+      const rng = this.cfg.retryRandom ?? Math.random;
+      const jitter = 0.85 + rng() * 0.3;
+      const backoffMs = Math.max(1, Math.round(retryBaseMs * 2.5 ** attempt * jitter));
+      const slept = await this.clock.sleep(backoffMs, signal);
+      if (!slept) {
+        streamResult = { ok: false, code: "aborted", message: "aborted" };
+        break;
+      }
+    }
+
+    if (!streamResult || !streamResult.ok) {
+      throw new Error(streamResult?.message ?? "Unknown LLM error during side query");
+    }
+
+    const { cleanText } = extractThinkingAndText(streamResult.rawText);
+    return {
+      text: cleanText,
+      usage: streamResult.usage,
+      finishReason: streamResult.finishReason,
+      model: resolved.model,
+    };
+  }
+
   private async streamSingleLlmTurn(params: {
     messages: OpenAiMessage[];
     tools: OpenAiToolSchema[];
     signal: AbortSignal;
+    model?: string;
+    maxTokens?: number;
+    reasoningEffort?: string;
     onDelta?: (text: string) => void;
   }): Promise<StreamTurnOutcome> {
     const fetchFn = this.cfg.llmFetch;
@@ -532,6 +683,9 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
 
     try {
       const endpoint = `${this.cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+      const effectiveModel = params.model ?? this.cfg.model;
+      const effectiveMaxTokens = params.maxTokens ?? this.cfg.maxTokens ?? 16_384;
+      const effectiveReasoningEffort = params.reasoningEffort ?? this.cfg.reasoningEffort;
       resetWatchdog();
       const response = await fetchFn(endpoint, {
         method: "POST",
@@ -540,10 +694,10 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           authorization: `Bearer ${this.cfg.apiKey}`,
         },
         body: JSON.stringify({
-          model: this.cfg.model,
+          model: effectiveModel,
           stream: true,
-          max_tokens: this.cfg.maxTokens ?? 16_384,
-          ...(this.cfg.reasoningEffort ? { reasoning_effort: this.cfg.reasoningEffort } : {}),
+          max_tokens: effectiveMaxTokens,
+          ...(effectiveReasoningEffort ? { reasoning_effort: effectiveReasoningEffort } : {}),
           messages: params.messages,
           ...(params.tools.length > 0 ? { tools: params.tools } : {}),
         }),
@@ -671,7 +825,16 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     }
   }
 
-  private async maybeCompactThread(threadId: string, opts?: { force?: boolean }): Promise<boolean> {
+  private async maybeCompactThread(
+    threadId: string,
+    opts: {
+      readonly workspacePath: string;
+      readonly model: string;
+      readonly contextWindow?: number;
+      readonly signal?: AbortSignal;
+      readonly force?: boolean;
+    },
+  ): Promise<boolean> {
     const threshold = this.cfg.compactCharThreshold ?? DEFAULT_COMPACT_CHAR_THRESHOLD;
     const thread = this.cfg.db.getThread(threadId);
     if (!thread) return false;
@@ -680,16 +843,49 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     });
     if (active.length === 0) return false;
     const totalChars = active.reduce((sum, m) => sum + JSON.stringify(m.content).length, 0);
-    const force = opts?.force === true;
-    if (!force && (totalChars <= threshold || active.length <= DEFAULT_KEEP_RECENT_MESSAGES)) {
-      return false;
+    const lastUsage = this.getLastUsageForThread(threadId);
+    const contextWindow = opts.contextWindow ?? this.cfg.contextWindow ?? 0;
+    const force = opts.force === true;
+    const strategy = this.cfg.compactionStrategy;
+
+    const compactionCtx: CompactionContext = {
+      threadId,
+      workspacePath: opts.workspacePath,
+      model: opts.model,
+      contextWindow,
+      messages: active,
+      existingSummary: thread.compactedSummary,
+      lastUsage,
+      estimatedChars: totalChars,
+    };
+
+    if (!force) {
+      if (strategy) {
+        if (!strategy.shouldCompact(compactionCtx)) {
+          return false;
+        }
+      } else {
+        const exceededChars =
+          totalChars > threshold && active.length > DEFAULT_KEEP_RECENT_MESSAGES;
+        const exceededTokens =
+          contextWindow > 0 &&
+          lastUsage !== null &&
+          lastUsage.inputTokens > contextWindow * 0.85 &&
+          active.length > 1;
+        if (!exceededChars && !exceededTokens) {
+          return false;
+        }
+      }
     }
 
-    const keepRecent = force ? Math.min(2, active.length - 1) : DEFAULT_KEEP_RECENT_MESSAGES;
+    const configuredKeepRecent = strategy?.keepRecentMessages ?? DEFAULT_KEEP_RECENT_MESSAGES;
+    const keepRecent = force
+      ? Math.min(2, active.length - 1)
+      : Math.min(Math.max(0, configuredKeepRecent), Math.max(0, active.length - 1));
     const rawCutoff = active.length - keepRecent;
     let cutoffIdx = findSafeCompactionCutoff(active, rawCutoff);
 
-    if (force && cutoffIdx <= 0) {
+    if ((force || strategy) && cutoffIdx <= 0) {
       cutoffIdx = active.length > 1 ? active.length - 1 : 1;
     }
     if (cutoffIdx <= 0) return false;
@@ -698,36 +894,60 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     const lastOlder = older[older.length - 1];
     if (!lastOlder) return false;
 
-    const digestLines = older.map((m) => {
-      const chunks: string[] = [];
-      if (m.content.text) {
-        chunks.push(m.content.text.replace(/\s+/g, " ").slice(0, 140));
-      }
-      for (const p of m.content.parts ?? []) {
-        if (p.type === "tool_result") {
-          const preview = p.content.replace(/\s+/g, " ").slice(0, 160);
-          chunks.push(`tool_result(${p.name}${p.isError ? ":ERR" : ""}): ${preview}`);
-        } else if (p.type === "tool_call") {
-          chunks.push(`tool_call(${p.call.name})`);
-        } else if (p.type === "image") {
-          chunks.push(`[image:${p.attachment.name}]`);
-        } else if (p.type === "decision_ref") {
-          chunks.push(`[decision:${p.decisionId}:${p.status}] ${p.title}`);
-        } else if (p.type === "artifact_ref") {
-          chunks.push(`[artifact:${p.kind}] ${p.label} (${p.ref})`);
+    let nextSummary: string | null = null;
+    if (strategy?.buildPrompt && this.cfg.llmFetch) {
+      const prompt = strategy.buildPrompt({ ...compactionCtx, messagesToCompact: older });
+      try {
+        const sideResult = await this.invokeLlmSideQuery({
+          prompt,
+          modelOverride: {
+            model: opts.model,
+            ...strategy.modelOverride,
+          },
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        const summarized = sideResult.text.trim();
+        if (summarized.length > 0) {
+          nextSummary = summarized;
         }
+      } catch {
+        // Fall back to deterministic digest compaction if summary LLM call fails.
       }
-      return `- [${m.role}#${m.id}] ${chunks.join(" | ")}`;
-    });
-    const nextSummary = [
-      thread.compactedSummary ?? "",
-      `Compacted messages up to #${lastOlder.id}:`,
-      ...digestLines,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    }
+
+    if (nextSummary === null) {
+      const digestLines = older.map((m) => {
+        const chunks: string[] = [];
+        if (m.content.text) {
+          chunks.push(m.content.text.replace(/\s+/g, " ").slice(0, 140));
+        }
+        for (const p of m.content.parts ?? []) {
+          if (p.type === "tool_result") {
+            const preview = p.content.replace(/\s+/g, " ").slice(0, 160);
+            chunks.push(`tool_result(${p.name}${p.isError ? ":ERR" : ""}): ${preview}`);
+          } else if (p.type === "tool_call") {
+            chunks.push(`tool_call(${p.call.name})`);
+          } else if (p.type === "image") {
+            chunks.push(`[image:${p.attachment.name}]`);
+          } else if (p.type === "decision_ref") {
+            chunks.push(`[decision:${p.decisionId}:${p.status}] ${p.title}`);
+          } else if (p.type === "artifact_ref") {
+            chunks.push(`[artifact:${p.kind}] ${p.label} (${p.ref})`);
+          }
+        }
+        return `- [${m.role}#${m.id}] ${chunks.join(" | ")}`;
+      });
+      nextSummary = [
+        thread.compactedSummary ?? "",
+        `Compacted messages up to #${lastOlder.id}:`,
+        ...digestLines,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
 
     this.cfg.db.updateThreadCompaction(threadId, nextSummary, lastOlder.id, this.clock.nowMs());
+    this.lastUsageByThread.set(threadId, null);
     return true;
   }
 
@@ -743,9 +963,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         ? intersectRunPolicy(topic.defaultPolicy, thread.defaultPolicy)
         : thread.defaultPolicy;
       const effectivePolicy: RunPolicy = intersectRunPolicy(threadCeiling, req.policy);
-      // Filter model-visible tool declarations by the thread's stable ceiling
-      // (keeps Prompt Cache prefix stable across temporary per-turn policy restrictions).
-      const modelTools = this.toolRegistry.getOpenAiToolSchemas(threadCeiling);
+      const effectiveModel = this.resolveModelParams(thread.model, req.modelOverride);
 
       const runId = req.runId ?? `run_${randomUUID().slice(0, 12)}`;
       const currentDepth = req.delegationDepth ?? 0;
@@ -834,6 +1052,71 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         ...(this.cfg.toolObservers ?? []),
         ...(req.observers ?? []),
       ];
+      const lifecycleHooks: readonly TurnLifecycleHook[] = [
+        ...(this.cfg.lifecycleHooks ?? []),
+        ...(req.lifecycleHooks ?? []),
+      ];
+      const pendingHookReminders: string[] = [];
+      const pushReminders = (items?: readonly string[]): void => {
+        if (!items) return;
+        for (const item of items) {
+          const trimmed = item.trim();
+          if (trimmed) pendingHookReminders.push(trimmed);
+        }
+      };
+      let finalStopReason: CoreRunTurnResult["stopReason"] = "error";
+      let finalReply: string | null = null;
+      const cumulativeUsage: RunUsage = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      };
+      let hasUsage = false;
+
+      const finishWith = (
+        status: Run["status"],
+        opts: {
+          replyText: string | null;
+          failureCode: CoreRunTurnResult["failureCode"];
+          stopReason: CoreRunTurnResult["stopReason"];
+          livenessReason?: string | null;
+          error?: string | null;
+        },
+      ): CoreRunTurnResult => {
+        finalStopReason = opts.stopReason;
+        if (!isStaleWriteback()) {
+          const updated = this.cfg.db.updateRun(runId, {
+            status,
+            decision: decisionCard,
+            usage: hasUsage ? cumulativeUsage : null,
+            error: opts.error ?? null,
+            finishedAt: this.clock.nowMs(),
+            expectedStatuses: ["running", "waiting_decision"],
+          });
+          if (updated) {
+            run = updated;
+            this.cfg.onEvent?.({ type: "run.upsert", run });
+          }
+        } else {
+          const latest = this.cfg.db.getRun(runId);
+          if (latest) run = latest;
+        }
+
+        return {
+          run,
+          replyText: opts.replyText,
+          failureCode: opts.failureCode,
+          stopReason: opts.stopReason,
+          livenessReason: opts.livenessReason ?? null,
+          systemPromptHash: prefix.systemPromptHash,
+          changedFiles: [...changedFilesSet],
+          blockedToolAttempts,
+          llmTurnCount,
+          toolCallCount,
+          decisionCard,
+        };
+      };
 
       try {
         let checkpointRef: string | null = null;
@@ -898,57 +1181,6 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         });
         this.cfg.onEvent?.({ type: "message.upsert", message: userMsg });
 
-        const cumulativeUsage: RunUsage = {
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-        };
-        let hasUsage = false;
-
-        const finishWith = (
-          status: Run["status"],
-          opts: {
-            replyText: string | null;
-            failureCode: CoreRunTurnResult["failureCode"];
-            stopReason: CoreRunTurnResult["stopReason"];
-            livenessReason?: string | null;
-            error?: string | null;
-          },
-        ): CoreRunTurnResult => {
-          if (!isStaleWriteback()) {
-            const updated = this.cfg.db.updateRun(runId, {
-              status,
-              decision: decisionCard,
-              usage: hasUsage ? cumulativeUsage : null,
-              error: opts.error ?? null,
-              finishedAt: this.clock.nowMs(),
-              expectedStatuses: ["running", "waiting_decision"],
-            });
-            if (updated) {
-              run = updated;
-              this.cfg.onEvent?.({ type: "run.upsert", run });
-            }
-          } else {
-            const latest = this.cfg.db.getRun(runId);
-            if (latest) run = latest;
-          }
-
-          return {
-            run,
-            replyText: opts.replyText,
-            failureCode: opts.failureCode,
-            stopReason: opts.stopReason,
-            livenessReason: opts.livenessReason ?? null,
-            systemPromptHash: prefix.systemPromptHash,
-            changedFiles: [...changedFilesSet],
-            blockedToolAttempts,
-            llmTurnCount,
-            toolCallCount,
-            decisionCard,
-          };
-        };
-
         const drainInjectedMessages = (): number => {
           if (isStaleWriteback()) return 0;
           const queued = this.injectedQueues.get(req.threadId);
@@ -967,9 +1199,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           return items.length;
         };
 
-        let finalReply: string | null = null;
-
-        const buildWireMessages = (): OpenAiMessage[] => {
+        const buildWireMessages = (ephemeralReminders: readonly string[]): OpenAiMessage[] => {
           const currentThread = this.cfg.db.getThread(req.threadId);
           const activeMessages = this.cfg.db.listActiveMessages(req.threadId, {
             afterId: currentThread?.compactedBeforeId ?? 0,
@@ -988,13 +1218,78 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               this.cfg.loadAttachmentDataUrl,
             ),
           );
+          if (ephemeralReminders.length > 0) {
+            const reminderText = ephemeralReminders
+              .map((r) => `<system-reminder>\n${r}\n</system-reminder>`)
+              .join("\n");
+            msgs.push({ role: "user", content: reminderText });
+          }
           return msgs;
         };
 
         for (let turn = 0; turn < maxTurns; turn += 1) {
           drainInjectedMessages();
-          await this.maybeCompactThread(req.threadId);
-          let wireMessages = buildWireMessages();
+
+          for (const hook of lifecycleHooks) {
+            if (!hook.beforeLlmStep) continue;
+            const stepOutcome = await hook.beforeLlmStep({
+              threadId: req.threadId,
+              runId,
+              workspacePath: req.workspacePath,
+              policy: effectivePolicy,
+              stepIndex: turn,
+              model: effectiveModel.model,
+            });
+            if (stepOutcome) {
+              pushReminders(stepOutcome.injectReminders);
+              if (stepOutcome.abortReason) {
+                return finishWith("canceled", {
+                  replyText: finalReply,
+                  failureCode: "aborted",
+                  stopReason: "aborted",
+                  error: stepOutcome.abortReason,
+                });
+              }
+            }
+          }
+
+          await this.maybeCompactThread(req.threadId, {
+            workspacePath: req.workspacePath,
+            model: effectiveModel.model,
+            ...(effectiveModel.contextWindow !== undefined
+              ? { contextWindow: effectiveModel.contextWindow }
+              : {}),
+            signal,
+          });
+
+          const stepReminders: string[] = [];
+          for (const provider of this.cfg.reminderProviders ?? []) {
+            const collected = await provider.collectReminders({
+              threadId: req.threadId,
+              runId,
+              workspacePath: req.workspacePath,
+              policy: effectivePolicy,
+              stepIndex: turn,
+            });
+            for (const item of collected) {
+              const trimmed = item.trim();
+              if (trimmed) stepReminders.push(trimmed);
+            }
+          }
+          if (pendingHookReminders.length > 0) {
+            stepReminders.push(...pendingHookReminders.splice(0, pendingHookReminders.length));
+          }
+
+          // Re-resolve tool declarations on each LLM step so dynamic providers
+          // can disclose tools mid-run while keeping threadCeiling cache stability
+          // and deterministic alphabetical ordering.
+          const modelTools = this.toolRegistry.getOpenAiToolSchemas(threadCeiling, {
+            threadId: req.threadId,
+            workspacePath: req.workspacePath,
+            policy: effectivePolicy,
+          });
+
+          let wireMessages = buildWireMessages(stepReminders);
 
           llmTurnCount += 1;
           let streamResult: StreamTurnOutcome | null = null;
@@ -1012,6 +1307,11 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               messages: wireMessages,
               tools: modelTools,
               signal,
+              model: effectiveModel.model,
+              maxTokens: effectiveModel.maxTokens,
+              ...(effectiveModel.reasoningEffort
+                ? { reasoningEffort: effectiveModel.reasoningEffort }
+                : {}),
               onDelta: (delta) =>
                 this.cfg.onEvent?.({
                   type: "run.delta",
@@ -1024,14 +1324,22 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
 
             if (streamResult.code === "context_overflow" && !overflowRetried) {
               overflowRetried = true;
-              const compacted = await this.maybeCompactThread(req.threadId, { force: true });
+              const compacted = await this.maybeCompactThread(req.threadId, {
+                workspacePath: req.workspacePath,
+                model: effectiveModel.model,
+                ...(effectiveModel.contextWindow !== undefined
+                  ? { contextWindow: effectiveModel.contextWindow }
+                  : {}),
+                signal,
+                force: true,
+              });
               if (compacted) {
                 this.cfg.onEvent?.({
                   type: "run.delta.reset",
                   runId,
                   threadId: req.threadId,
                 });
-                wireMessages = buildWireMessages();
+                wireMessages = buildWireMessages(stepReminders);
                 attempt -= 1;
                 continue;
               }
@@ -1101,6 +1409,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
             streamResult.usage.cacheWriteTokens > 0
           ) {
             hasUsage = true;
+            this.lastUsageByThread.set(req.threadId, { ...streamResult.usage });
             cumulativeUsage.inputTokens += streamResult.usage.inputTokens;
             cumulativeUsage.outputTokens += streamResult.usage.outputTokens;
             cumulativeUsage.cacheReadTokens += streamResult.usage.cacheReadTokens;
@@ -1186,74 +1495,124 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               toolName: call.name,
             });
 
-            const beforeTokens: unknown[] = [];
-            for (const obs of observers) {
-              beforeTokens.push(
-                obs.beforeTool
-                  ? await obs.beforeTool({
-                      toolName: call.name,
-                      args: call.arguments,
-                      workspacePath: req.workspacePath,
-                      runId,
-                    })
-                  : undefined,
-              );
+            let effectiveArgs: Record<string, unknown> = call.arguments;
+            let blockedByHook: { reason: string; code: string } | null = null;
+            for (const hook of lifecycleHooks) {
+              if (!hook.beforeTool) continue;
+              const decision = await hook.beforeTool({
+                threadId: req.threadId,
+                runId,
+                toolName: call.name,
+                args: effectiveArgs,
+                workspacePath: req.workspacePath,
+                policy: effectivePolicy,
+              });
+              if (!decision) continue;
+              pushReminders(decision.injectReminders);
+              if (decision.action === "rewrite") {
+                effectiveArgs = decision.args;
+              } else if (decision.action === "block") {
+                blockedByHook = {
+                  reason: decision.reason,
+                  code: decision.code ?? "hook_blocked",
+                };
+                break;
+              }
             }
 
-            const currentDepth = req.delegationDepth ?? 0;
-            const baseCtx: KernelToolContext = {
-              db: this.cfg.db,
-              threadId: req.threadId,
-              runId,
-              workspacePath: req.workspacePath,
-              policy: effectivePolicy,
-              signal,
-              onThreadUpdated: (updatedThread) => {
-                this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
-              },
-              onFileChanged: (rel) => {
-                changedFilesSet.add(rel);
-              },
-              onDecisionRequested: (card) => {
-                decisionCard = card;
-              },
-              onBlockedAttempt: (toolName, code) => {
-                blockedToolAttempts.push({ toolName, code });
-              },
-            };
-            const meta = {
-              threadId: req.threadId,
-              runId,
-              workspacePath: req.workspacePath,
-              policy: effectivePolicy,
-              delegationDepth: currentDepth,
-              signal,
-            };
-            let toolCtx: TContext = this.cfg.enhanceToolContext
-              ? this.cfg.enhanceToolContext(baseCtx, meta)
-              : (baseCtx as TContext);
-            if (req.enhanceToolContext) {
-              toolCtx = req.enhanceToolContext(toolCtx, meta) as TContext;
-            }
+            let res: ToolCallResult;
+            if (blockedByHook) {
+              blockedToolAttempts.push({ toolName: call.name, code: blockedByHook.code });
+              res = {
+                content: `BLOCKED (${blockedByHook.code}): ${blockedByHook.reason}`,
+                isError: true,
+                blockedCode: blockedByHook.code,
+              };
+            } else {
+              const beforeTokens: unknown[] = [];
+              for (const obs of observers) {
+                beforeTokens.push(
+                  obs.beforeTool
+                    ? await obs.beforeTool({
+                        toolName: call.name,
+                        args: effectiveArgs,
+                        workspacePath: req.workspacePath,
+                        runId,
+                      })
+                    : undefined,
+                );
+              }
 
-            const res = await this.toolRegistry.execute(
-              toolCtx,
-              call.name,
-              call.arguments,
-              breaker,
-            );
+              const currentDepth = req.delegationDepth ?? 0;
+              const baseCtx: KernelToolContext = {
+                db: this.cfg.db,
+                threadId: req.threadId,
+                runId,
+                workspacePath: req.workspacePath,
+                policy: effectivePolicy,
+                signal,
+                onThreadUpdated: (updatedThread) => {
+                  this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
+                },
+                onFileChanged: (rel) => {
+                  changedFilesSet.add(rel);
+                },
+                onDecisionRequested: (card) => {
+                  decisionCard = card;
+                },
+                onBlockedAttempt: (toolName, code) => {
+                  blockedToolAttempts.push({ toolName, code });
+                },
+              };
+              const meta = {
+                threadId: req.threadId,
+                runId,
+                workspacePath: req.workspacePath,
+                policy: effectivePolicy,
+                delegationDepth: currentDepth,
+                signal,
+              };
+              let toolCtx: TContext = this.cfg.enhanceToolContext
+                ? this.cfg.enhanceToolContext(baseCtx, meta)
+                : (baseCtx as TContext);
+              if (req.enhanceToolContext) {
+                toolCtx = req.enhanceToolContext(toolCtx, meta) as TContext;
+              }
 
-            for (let i = 0; i < observers.length; i += 1) {
-              const obs = observers[i];
-              if (obs?.afterTool) {
-                await obs.afterTool({
+              res = await this.toolRegistry.execute(toolCtx, call.name, effectiveArgs, breaker);
+
+              for (const hook of lifecycleHooks) {
+                if (!hook.afterTool) continue;
+                const afterOutcome = await hook.afterTool({
+                  threadId: req.threadId,
+                  runId,
                   toolName: call.name,
-                  args: call.arguments,
+                  args: effectiveArgs,
                   result: res,
                   workspacePath: req.workspacePath,
-                  runId,
-                  beforeToken: beforeTokens[i],
+                  policy: effectivePolicy,
                 });
+                if (afterOutcome) {
+                  pushReminders(afterOutcome.injectReminders);
+                  if (afterOutcome.result) {
+                    res = afterOutcome.result;
+                    decisionCard = res.decisionCard ?? null;
+                  }
+                }
+              }
+
+              for (let i = 0; i < observers.length; i += 1) {
+                const obs = observers[i];
+                if (obs?.afterTool) {
+                  await obs.afterTool({
+                    toolName: call.name,
+                    args: effectiveArgs,
+                    result: res,
+                    workspacePath: req.workspacePath,
+                    runId,
+                    beforeToken: beforeTokens[i],
+                  });
+                }
               }
             }
 
@@ -1358,6 +1717,22 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         }
         cleanup();
         releaseSlot?.();
+        for (const hook of lifecycleHooks) {
+          if (!hook.afterTurn) continue;
+          try {
+            await hook.afterTurn({
+              threadId: req.threadId,
+              runId,
+              workspacePath: req.workspacePath,
+              policy: effectivePolicy,
+              stopReason: finalStopReason,
+              llmTurnCount,
+              toolCallCount,
+            });
+          } catch {
+            // Best-effort cleanup hook: never corrupt run completion or leave locks dirty.
+          }
+        }
       }
     });
   }

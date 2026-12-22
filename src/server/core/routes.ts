@@ -7,6 +7,7 @@ import type {
   DecisionCard,
   DecisionRecord,
   MessageAttachmentRef,
+  ModelOverride,
   RewindMode,
   Run,
   RunPolicy,
@@ -15,7 +16,12 @@ import type {
   Topic,
 } from "../../shared/protocol.js";
 import type { KernelDb } from "../db.js";
-import { readValidatedJson, runPolicySchema } from "../infra/http-json.js";
+import {
+  modelOverrideSchema,
+  optionalModelSchema,
+  readValidatedJson,
+  runPolicySchema,
+} from "../infra/http-json.js";
 import { type Clock, createKeyedAsyncMutex } from "../infra/timers.js";
 import {
   createIsolatedWorktree,
@@ -29,7 +35,12 @@ import {
 } from "../workspace.js";
 import type { DecisionResolver } from "./module.js";
 import { intersectRunPolicy } from "./policy.js";
-import type { CoreRunTurnRequest, CoreRunTurnResult } from "./session.js";
+import type {
+  CoreRunTurnRequest,
+  CoreRunTurnResult,
+  SideQueryRequest,
+  SideQueryResult,
+} from "./session.js";
 import type { DecisionResolveContext, DecisionResolveOutcome, ToolCallResult } from "./tools.js";
 
 const DEFAULT_PROTECTED_THREAD_IDS = ["global"] as const;
@@ -46,8 +57,9 @@ const patchTopicSchema = z.object({
   defaultPolicy: runPolicySchema.optional(),
 });
 
-const renameSchema = z.object({
-  title: z.string().optional().default(""),
+const patchThreadSchema = z.object({
+  title: z.string().optional(),
+  model: optionalModelSchema,
 });
 
 const createThreadSchema = z.object({
@@ -55,12 +67,23 @@ const createThreadSchema = z.object({
   parentThreadId: z.string().nullable().optional(),
   title: z.string().optional(),
   defaultPolicy: runPolicySchema.optional(),
+  model: optionalModelSchema,
 });
 
 const sendMessageSchema = z.object({
   text: z.string().optional().default(""),
   attachments: z.array(z.unknown()).optional().default([]),
   policy: runPolicySchema.optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  modelOverride: modelOverrideSchema.optional(),
+});
+
+const sideQuerySchema = z.object({
+  prompt: z.string().optional().default(""),
+  systemPrompt: z.string().optional(),
+  upToMessageId: z.coerce.number().int().positive().optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  modelOverride: modelOverrideSchema.optional(),
 });
 
 const injectMessageSchema = z.object({
@@ -72,7 +95,20 @@ const forkThreadSchema = z.object({
   title: z.string().optional(),
   isolated: z.boolean().optional().default(false),
   defaultPolicy: runPolicySchema.optional(),
+  model: optionalModelSchema,
 });
+
+function resolveRequestModelOverride(
+  model?: string,
+  modelOverride?: ModelOverride,
+): ModelOverride | undefined {
+  if (!model && !modelOverride) return undefined;
+  const merged: ModelOverride = {
+    ...(model ? { model } : {}),
+    ...(modelOverride ?? {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
 
 const rewindSchema = z.object({
   messageId: z.coerce.number().finite(),
@@ -90,6 +126,7 @@ export interface CoreRouteEngine {
   runWithThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T>;
   resetThreadPrefix(threadId: string): void;
   injectMessage?(threadId: string, text: string): boolean;
+  invokeLlmSideQuery?(req: SideQueryRequest): Promise<SideQueryResult>;
   executeApprovedTool?(params: {
     readonly threadId: string;
     readonly runId: string;
@@ -417,6 +454,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
       parentThreadId: null,
       title: `${title} — Main`,
       defaultPolicy: {},
+      model: null,
       worktreePath: null,
       baseRef: null,
       headRef: null,
@@ -484,6 +522,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
       parentThreadId: parsed.data.parentThreadId ?? null,
       title: (parsed.data.title ?? "").trim() || "New Thread",
       defaultPolicy: parsed.data.defaultPolicy ?? {},
+      model: parsed.data.model ?? null,
       worktreePath: null,
       baseRef: null,
       headRef: null,
@@ -501,11 +540,24 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     const id = c.req.param("id");
     const existing = deps.db.getThread(id);
     if (!existing) return c.json({ error: "Thread not found" }, 404);
-    const parsed = await readValidatedJson(c.req.raw, renameSchema);
+    const parsed = await readValidatedJson(c.req.raw, patchThreadSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    const title = parsed.data.title.trim();
-    if (!title) return c.json({ error: "Title cannot be empty" }, 400);
-    const updated: Thread = { ...existing, title, updatedAt: deps.clock.nowMs() };
+    let nextTitle = existing.title;
+    if (parsed.data.title !== undefined) {
+      const trimmed = parsed.data.title.trim();
+      if (!trimmed) return c.json({ error: "Title cannot be empty" }, 400);
+      nextTitle = trimmed;
+    } else if (parsed.data.model === undefined) {
+      return c.json({ error: "Title cannot be empty" }, 400);
+    }
+    const nextModel =
+      parsed.data.model !== undefined ? parsed.data.model : (existing.model ?? null);
+    const updated: Thread = {
+      ...existing,
+      title: nextTitle,
+      model: nextModel,
+      updatedAt: deps.clock.nowMs(),
+    };
     deps.db.upsertThread(updated);
     deps.emit({ type: "thread.upsert", thread: updated });
     return c.json({ thread: updated });
@@ -559,6 +611,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
       validatedAttachments = checked.attachments;
     }
 
+    const modelOverride = resolveRequestModelOverride(parsed.data.model, parsed.data.modelOverride);
     const abortController = new AbortController();
     const runId = `run_${randomUUID().slice(0, 12)}`;
     deps.registerThreadAbort(threadId, abortController);
@@ -573,6 +626,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
           signal: abortController.signal,
           ...(validatedAttachments.length > 0 ? { attachments: validatedAttachments } : {}),
           ...(parsed.data.policy ? { policy: parsed.data.policy } : {}),
+          ...(modelOverride ? { modelOverride } : {}),
         }),
       );
       return c.json({
@@ -583,6 +637,36 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     } finally {
       deps.unregisterThreadAbort(threadId, abortController);
     }
+  });
+
+  routes.post("/threads/:id/side-query", async (c) => {
+    const threadId = c.req.param("id");
+    const thread = deps.db.getThread(threadId);
+    if (!thread) return c.json({ error: "Thread not found" }, 404);
+    const parsed = await readValidatedJson(c.req.raw, sideQuerySchema);
+    if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
+    const prompt = parsed.data.prompt.trim();
+    if (!prompt) return c.json({ error: "prompt required" }, 400);
+    const invokeSideQuery = deps.engine.invokeLlmSideQuery;
+    if (!invokeSideQuery) {
+      return c.json({ error: "side_query_not_supported" }, 501);
+    }
+    const modelOverride = resolveRequestModelOverride(parsed.data.model, parsed.data.modelOverride);
+    const result = await deps.trackInFlight(
+      invokeSideQuery.call(deps.engine, {
+        threadId,
+        prompt,
+        ...(parsed.data.systemPrompt !== undefined
+          ? { systemPrompt: parsed.data.systemPrompt }
+          : {}),
+        ...(parsed.data.upToMessageId !== undefined
+          ? { upToMessageId: parsed.data.upToMessageId }
+          : {}),
+        ...(modelOverride ? { modelOverride } : {}),
+        signal: c.req.raw.signal,
+      }),
+    );
+    return c.json(result, 200);
   });
 
   routes.post("/threads/:id/inject", async (c) => {
@@ -660,12 +744,15 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
 
     const now = deps.clock.nowMs();
     const forkedPolicy = intersectRunPolicy(sourceThread.defaultPolicy, parsed.data.defaultPolicy);
+    const forkedModel =
+      parsed.data.model !== undefined ? parsed.data.model : (sourceThread.model ?? null);
     const forkedThread: Thread = {
       id: `th_${randomUUID().slice(0, 8)}`,
       topicId: sourceThread.topicId,
       parentThreadId: sourceThread.id,
       title: parsed.data.title?.trim() || `${sourceThread.title} (Fork)`,
       defaultPolicy: forkedPolicy,
+      model: forkedModel,
       worktreePath,
       baseRef,
       headRef: baseRef,

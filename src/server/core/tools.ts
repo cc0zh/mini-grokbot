@@ -8,6 +8,8 @@ import type {
 } from "../../shared/protocol.js";
 import type { KernelDb } from "../db.js";
 import {
+  type ApprovalEvaluator,
+  type ApprovalVerdict,
   evaluateToolPolicyGate,
   filterToolDeclarationsForPolicy,
   type PolicyGateHook,
@@ -15,6 +17,8 @@ import {
   toolRequiresApproval,
   type WritePathExtractor,
 } from "./policy.js";
+
+export type { ApprovalEvaluator, ApprovalVerdict };
 
 export interface ToolDeclaration extends PolicyToolDeclaration {
   readonly description: string;
@@ -135,10 +139,34 @@ export function formatDecisionAnswerText(
   return answerParts.join("\n") || "Proceed.";
 }
 
+export interface ToolResolutionScope {
+  readonly threadId?: string;
+  readonly workspacePath?: string;
+  readonly policy?: RunPolicy;
+}
+
+/**
+ * Supplies runtime-resolved tool definitions for a given resolution scope.
+ * Static definitions registered directly on the registry always take precedence
+ * over dynamically provided definitions with the same tool name.
+ */
+export interface DynamicToolProvider<TContext extends KernelToolContext = KernelToolContext> {
+  readonly id: string;
+  listTools(scope: ToolResolutionScope): readonly KernelToolDefinition<TContext>[];
+}
+
+export interface ToolRegistryOptions<TContext extends KernelToolContext = KernelToolContext> {
+  readonly toolProviders?: readonly DynamicToolProvider<TContext>[];
+  readonly approvalEvaluators?: readonly ApprovalEvaluator<TContext>[];
+}
+
 export interface ToolRegistry<TContext extends KernelToolContext = KernelToolContext> {
-  getSortedDeclarations(policy?: RunPolicy): readonly ToolDeclaration[];
-  getOpenAiToolSchemas(policy?: RunPolicy): OpenAiToolSchema[];
-  get(toolName: string): KernelToolDefinition<TContext> | undefined;
+  getSortedDeclarations(
+    policy?: RunPolicy,
+    scope?: ToolResolutionScope,
+  ): readonly ToolDeclaration[];
+  getOpenAiToolSchemas(policy?: RunPolicy, scope?: ToolResolutionScope): OpenAiToolSchema[];
+  get(toolName: string, scope?: ToolResolutionScope): KernelToolDefinition<TContext> | undefined;
   execute(
     ctx: TContext,
     toolName: string,
@@ -146,25 +174,87 @@ export interface ToolRegistry<TContext extends KernelToolContext = KernelToolCon
     breaker?: ErrorCircuitBreaker,
   ): Promise<ToolCallResult>;
   resolveDecision(ctx: DecisionResolveContext): Promise<DecisionResolveOutcome>;
+  addToolProvider?(provider: DynamicToolProvider<TContext>): void;
 }
 
+/**
+ * Creates a tool registry combining static definitions, optional dynamic tool providers,
+ * decision resolvers, and parameter-aware approval evaluators.
+ *
+ * Precedence on tool name collisions is static-first: static definitions always win over
+ * provider definitions, and earlier providers take precedence over later providers.
+ */
 export function createToolRegistry<TContext extends KernelToolContext = KernelToolContext>(
   definitions: readonly KernelToolDefinition<TContext>[],
   decisionResolvers: readonly DecisionResolver[] = [],
+  options?: ToolRegistryOptions<TContext>,
 ): ToolRegistry<TContext> {
   const byName = new Map<string, KernelToolDefinition<TContext>>(
     definitions.map((def) => [def.declaration.name, def]),
   );
+  const toolProviders: DynamicToolProvider<TContext>[] = [...(options?.toolProviders ?? [])];
+  const approvalEvaluators: readonly ApprovalEvaluator<TContext>[] = [
+    ...(options?.approvalEvaluators ?? []),
+  ];
 
-  const getSortedDeclarations = (policy?: RunPolicy): readonly ToolDeclaration[] => {
-    const all = definitions.map((d) => d.declaration).sort((a, b) => a.name.localeCompare(b.name));
+  const resolveScope = (policy?: RunPolicy, scope?: ToolResolutionScope): ToolResolutionScope => {
+    if (scope) {
+      return policy !== undefined && scope.policy === undefined ? { ...scope, policy } : scope;
+    }
+    return policy !== undefined ? { policy } : {};
+  };
+
+  const resolveAllDefinitions = (
+    policy?: RunPolicy,
+    scope?: ToolResolutionScope,
+  ): readonly KernelToolDefinition<TContext>[] => {
+    if (toolProviders.length === 0) {
+      return definitions;
+    }
+    const merged = new Map<string, KernelToolDefinition<TContext>>(byName);
+    const effectiveScope = resolveScope(policy, scope);
+    for (const provider of toolProviders) {
+      for (const def of provider.listTools(effectiveScope)) {
+        if (!merged.has(def.declaration.name)) {
+          merged.set(def.declaration.name, def);
+        }
+      }
+    }
+    return [...merged.values()];
+  };
+
+  const get = (
+    toolName: string,
+    scope?: ToolResolutionScope,
+  ): KernelToolDefinition<TContext> | undefined => {
+    const staticDef = byName.get(toolName);
+    if (staticDef) return staticDef;
+    if (toolProviders.length === 0) return undefined;
+    const effectiveScope = scope ?? {};
+    for (const provider of toolProviders) {
+      for (const def of provider.listTools(effectiveScope)) {
+        if (def.declaration.name === toolName) {
+          return def;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const getSortedDeclarations = (
+    policy?: RunPolicy,
+    scope?: ToolResolutionScope,
+  ): readonly ToolDeclaration[] => {
+    const all = resolveAllDefinitions(policy, scope)
+      .map((d) => d.declaration)
+      .sort((a, b) => a.name.localeCompare(b.name));
     return policy ? filterToolDeclarationsForPolicy(all, policy) : all;
   };
 
   return {
     getSortedDeclarations,
-    getOpenAiToolSchemas(policy?: RunPolicy): OpenAiToolSchema[] {
-      return getSortedDeclarations(policy).map((t) => ({
+    getOpenAiToolSchemas(policy?: RunPolicy, scope?: ToolResolutionScope): OpenAiToolSchema[] {
+      return getSortedDeclarations(policy, scope).map((t) => ({
         type: "function",
         function: {
           name: t.name,
@@ -173,11 +263,16 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
         },
       }));
     },
-    get(toolName: string) {
-      return byName.get(toolName);
+    get,
+    addToolProvider(provider: DynamicToolProvider<TContext>): void {
+      toolProviders.push(provider);
     },
     async execute(ctx, toolName, args, breaker) {
-      const def = byName.get(toolName);
+      const def = get(toolName, {
+        threadId: ctx.threadId,
+        workspacePath: ctx.workspacePath,
+        policy: ctx.policy,
+      });
       if (!def) {
         return { content: `Unknown tool: ${toolName}`, isError: true, blockedCode: "unknown_tool" };
       }
@@ -198,39 +293,71 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
         };
       }
 
-      if (!ctx.bypassApproval && toolRequiresApproval(def.declaration, ctx.policy)) {
-        const card: DecisionCard = {
-          id: `dec_approve_${randomUUID().slice(0, 8)}`,
-          title: `Approve tool execution: ${toolName}`,
-          blocks: [
-            {
-              kind: "markdown",
-              text: `Tool \`${toolName}\` requires human approval before execution.\n\n\`\`\`json\n${JSON.stringify(args, null, 2)}\n\`\`\``,
-            },
-          ],
-          options: [
-            { id: "approve", label: "Approve", tone: "primary" },
-            { id: "reject", label: "Reject", tone: "danger" },
-          ],
-          allowFreeText: true,
-          status: "pending",
-          meta: {
-            kind: "tool_approval",
-            toolName,
+      if (!ctx.bypassApproval) {
+        let verdict: ApprovalVerdict = null;
+        for (const evaluator of approvalEvaluators) {
+          const candidate = await evaluator.evaluate({
+            tool: def.declaration,
             args,
-          },
-        };
-        ctx.onDecisionRequested?.(card);
-        return {
-          content: JSON.stringify({
-            waitingDecision: true,
-            decisionId: card.id,
-            requiresApproval: true,
-            toolName,
-          }),
-          isError: false,
-          decisionCard: card,
-        };
+            policy: ctx.policy,
+            toolCtx: ctx,
+          });
+          if (candidate !== null) {
+            verdict = candidate;
+            break;
+          }
+        }
+
+        if (verdict?.action === "deny") {
+          const code = verdict.code ?? "approval_denied";
+          ctx.onBlockedAttempt?.(toolName, code);
+          return {
+            content: `BLOCKED (${code}): ${verdict.reason}`,
+            isError: true,
+            blockedCode: code,
+          };
+        }
+
+        const shouldAsk =
+          verdict?.action === "ask" ||
+          (verdict === null && toolRequiresApproval(def.declaration, ctx.policy));
+
+        if (shouldAsk) {
+          const askVerdict = verdict?.action === "ask" ? verdict : undefined;
+          const card: DecisionCard = {
+            id: `dec_approve_${randomUUID().slice(0, 8)}`,
+            title: askVerdict?.title ?? `Approve tool execution: ${toolName}`,
+            blocks: askVerdict?.blocks ?? [
+              {
+                kind: "markdown",
+                text: `Tool \`${toolName}\` requires human approval before execution.\n\n\`\`\`json\n${JSON.stringify(args, null, 2)}\n\`\`\``,
+              },
+            ],
+            options: askVerdict?.options ?? [
+              { id: "approve", label: "Approve", tone: "primary" },
+              { id: "reject", label: "Reject", tone: "danger" },
+            ],
+            allowFreeText: askVerdict?.allowFreeText ?? true,
+            status: "pending",
+            meta: {
+              ...askVerdict?.meta,
+              kind: "tool_approval",
+              toolName,
+              args,
+            },
+          };
+          ctx.onDecisionRequested?.(card);
+          return {
+            content: JSON.stringify({
+              waitingDecision: true,
+              decisionId: card.id,
+              requiresApproval: true,
+              toolName,
+            }),
+            isError: false,
+            decisionCard: card,
+          };
+        }
       }
 
       const fail = (content: string, blockedCode?: string): ToolCallResult => {
@@ -292,7 +419,11 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
       }
       if (ctx.run !== null) {
         const runBoundCtx: RunBoundDecisionResolveContext = { ...ctx, run: ctx.run };
-        for (const def of definitions) {
+        const allDefs = resolveAllDefinitions(ctx.run.policy, {
+          threadId: ctx.run.threadId,
+          policy: ctx.run.policy,
+        });
+        for (const def of allDefs) {
           if (
             def.canResolveDecision &&
             def.resolveDecision &&

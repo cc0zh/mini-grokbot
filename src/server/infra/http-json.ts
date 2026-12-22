@@ -1,9 +1,27 @@
 import { z } from "zod";
-import type { RunPolicy } from "../../shared/protocol.js";
+import type { ModelOverride, RunPolicy } from "../../shared/protocol.js";
 
 // Matches NUL byte or any lone UTF-16 surrogate
 const MALFORMED_UNICODE_RE =
   /\0|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+export const optionalModelSchema = z.string().trim().min(1).max(200).nullable().optional();
+
+export const modelOverrideSchema: z.ZodType<ModelOverride> = z
+  .object({
+    model: z.string().trim().min(1).max(200).optional(),
+    maxTokens: z.number().int().positive().optional(),
+    contextWindow: z.number().int().positive().optional(),
+    reasoningEffort: z.string().trim().min(1).max(64).optional(),
+  })
+  .transform((raw) => {
+    const out: ModelOverride = {};
+    if (raw.model !== undefined) out.model = raw.model;
+    if (raw.maxTokens !== undefined) out.maxTokens = raw.maxTokens;
+    if (raw.contextWindow !== undefined) out.contextWindow = raw.contextWindow;
+    if (raw.reasoningEffort !== undefined) out.reasoningEffort = raw.reasoningEffort;
+    return out;
+  });
 
 export const runPolicySchema: z.ZodType<RunPolicy> = z
   .object({

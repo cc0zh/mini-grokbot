@@ -16,6 +16,7 @@ export type {
   MessageContent,
   MessagePart,
   MessageRole,
+  ModelOverride,
   RewindMode,
   Run,
   RunPolicy,

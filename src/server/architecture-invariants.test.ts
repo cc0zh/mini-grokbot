@@ -12,16 +12,19 @@ import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DecisionCard } from "../shared/protocol.js";
 import { createKernelApp } from "./app.js";
+import type { BusinessModule } from "./core/module.js";
 import { intersectRunPolicy } from "./core/policy.js";
 import { createCoreRoutes } from "./core/routes.js";
 import { CoreSessionEngine } from "./core/session.js";
 import { createToolRegistry, type KernelToolDefinition } from "./core/tools.js";
 import { openKernelDb } from "./db.js";
 import { sseText, sseTools } from "./http/openai-stream-fixture.js";
+import { onTestFinished } from "./infra/test-scope-fixture.js";
 import { systemClock } from "./infra/timers.js";
 import { createSchedulesRoutes } from "./schedules/routes.js";
 import { ScheduleManager } from "./schedules/schedules.js";
 import { createSecretaryModule, GLOBAL_THREAD_ID } from "./secretary/module.js";
+import { SessionEngine } from "./session.js";
 import { parseSkillFrontmatter } from "./skills/skills.js";
 import { corePrimitiveTools } from "./tools/registry.js";
 import type { ToolExecutionContext } from "./tools/types.js";
@@ -991,5 +994,136 @@ describe("Architecture Invariants (AC-1 ~ AC-9)", () => {
     }
 
     expect(violations).toEqual([]);
+  });
+
+  it("AC-16: all 5 kernel expansion seams compose via BusinessModule with zero business leakage in src/server/core/", async () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const coreDir = path.join(repoRoot, "src", "server", "core");
+    const forbiddenBusinessImports =
+      /from\s+["'](?:\.\.\/)+(?:memory|skills|schedules|collaboration|secretary|workflow|attachments|mcp|bunny|magpie)(?:\/|\.js["']|["'])/i;
+    const forbiddenBusinessRefs =
+      /\b(?:memory|skills|schedules|collaboration|secretary|workflow|mcp|bunny|magpie)\b|attachments\//i;
+
+    const coreViolations: string[] = [];
+    for (const file of walkProdFiles(coreDir)) {
+      const text = readFileSync(file, "utf8");
+      const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
+      const importMatch = text.match(forbiddenBusinessImports);
+      if (importMatch) {
+        coreViolations.push(`${rel} import -> ${importMatch[0]}`);
+      }
+      const refMatch = text.match(forbiddenBusinessRefs);
+      if (refMatch) {
+        coreViolations.push(`${rel} ref -> ${refMatch[0]}`);
+      }
+    }
+    expect(coreViolations).toEqual([]);
+
+    // Zero-kernel-touch composition test exercising all 5 expansion seams through BusinessModule
+    const ws = makeTempDir("mgb-arch-ac16-");
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+
+    const capturedModels: string[] = [];
+    const seenReminders: string[] = [];
+    let toolDisclosed = false;
+    let compactedTriggered = false;
+
+    const expansionMod: BusinessModule<ToolExecutionContext> = {
+      id: "ac16-expansion-check",
+      createToolProviders: () => [
+        {
+          id: "ac16-provider",
+          listTools: () =>
+            toolDisclosed
+              ? [
+                  {
+                    declaration: {
+                      name: "ac16_dynamic_ping",
+                      description: "Dynamic ping tool.",
+                      parameters: { type: "object", properties: { tag: { type: "string" } } },
+                    },
+                    async execute(args) {
+                      return { content: `pong:${String(args.tag ?? "")}`, isError: false };
+                    },
+                  },
+                ]
+              : [],
+        },
+      ],
+      createLifecycleHooks: () => [
+        {
+          beforeTool(ctx) {
+            if (ctx.toolName === "ac16_dynamic_ping") {
+              return { action: "rewrite", args: { tag: "hooked" } };
+            }
+            return { action: "allow" };
+          },
+        },
+      ],
+      createApprovalEvaluators: () => [
+        {
+          evaluate({ tool }) {
+            return tool.name === "ac16_dynamic_ping" ? { action: "allow" } : null;
+          },
+        },
+      ],
+      createReminderProviders: () => [
+        {
+          id: "ac16-reminder",
+          collectReminders: () => ["ac16_ephemeral_notice"],
+        },
+      ],
+      createCompactionStrategy: () => ({
+        shouldCompact(ctx) {
+          compactedTriggered = ctx.messages.length >= 2;
+          return compactedTriggered;
+        },
+      }),
+    };
+
+    db.upsertThread({ id: "th_ac16", title: "AC-16", model: "ac16/thread-model" });
+    toolDisclosed = true;
+
+    let callIdx = 0;
+    const engine = new SessionEngine({
+      db,
+      baseUrl: "https://mock.invalid/v1",
+      apiKey: "k",
+      model: "fallback-model",
+      modules: [expansionMod],
+      llmFetch: async (_url, init) => {
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          model: string;
+          messages: Array<{ role: string; content: string }>;
+        };
+        capturedModels.push(body.model);
+        const tail = body.messages.at(-1)?.content ?? "";
+        if (tail.includes("ac16_ephemeral_notice")) seenReminders.push(tail);
+        callIdx += 1;
+        if (callIdx === 1) {
+          return sseTools([{ name: "ac16_dynamic_ping", args: { tag: "orig" } }]);
+        }
+        return sseText("ac16 ok");
+      },
+    });
+
+    const turnRes = await engine.runTurn({
+      threadId: "th_ac16",
+      workspacePath: ws,
+      inputText: "Verify all 5 seams",
+    });
+    expect(turnRes.run.status).toBe("completed");
+    expect(capturedModels[0]).toBe("ac16/thread-model");
+    expect(seenReminders.length).toBeGreaterThan(0);
+    expect(compactedTriggered).toBe(true);
+
+    const sideRes = await engine.invokeLlmSideQuery({
+      threadId: "th_ac16",
+      prompt: "Read-only check",
+      modelOverride: { model: "ac16/side-model" },
+    });
+    expect(sideRes.model).toBe("ac16/side-model");
+    expect(sideRes.text).toBe("ac16 ok");
   });
 });
