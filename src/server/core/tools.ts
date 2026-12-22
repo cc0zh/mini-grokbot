@@ -373,7 +373,18 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
         };
       };
 
-      return await def.execute(args, ctx, { fail });
+      try {
+        return await def.execute(args, ctx, { fail });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (ctx.signal.aborted) {
+          return {
+            content: `Tool "${toolName}" aborted: ${message}`,
+            isError: true,
+          };
+        }
+        return fail(`Tool "${toolName}" execution error: ${message}`);
+      }
     },
     async resolveDecision(ctx) {
       for (const resolver of decisionResolvers) {

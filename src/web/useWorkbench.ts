@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Run } from "../shared/protocol.js";
 import { createApiClient, type MemoryResponse, type SkillEntry } from "./api.js";
-import { INITIAL_STATE, reduceSseEvent, type WorkbenchState } from "./store.js";
+import {
+  INITIAL_STATE,
+  reconcileBootstrapState,
+  reconcileThreadMessages,
+  reduceSseEvent,
+  type WorkbenchState,
+} from "./store.js";
 
 export function useWorkbench(token: string, fetchImpl?: typeof fetch) {
   const [authError, setAuthError] = useState<string | null>(null);
@@ -10,31 +15,46 @@ export function useWorkbench(token: string, fetchImpl?: typeof fetch) {
   const [files, setFiles] = useState<string[]>([]);
   const [memory, setMemory] = useState<MemoryResponse | null>(null);
   const messagesReqGenRef = useRef(0);
+  const activeThreadIdRef = useRef(state.activeThreadId);
+  activeThreadIdRef.current = state.activeThreadId;
 
   const api = useMemo(() => (token ? createApiClient(token, fetchImpl) : null), [token, fetchImpl]);
 
-  const loadBootstrap = useCallback(async () => {
-    if (!api) return;
-    try {
-      const data = await api.getState();
-      setAuthError(null);
-      const runsById: Record<string, Run> = {};
-      for (const r of data.activeRuns) runsById[r.id] = r;
-      setState((prev) => ({
-        ...prev,
-        topics: data.topics,
-        threads: data.threads,
-        schedules: data.schedules,
-        modelInfo: data.modelInfo ?? prev.modelInfo,
-        runsById: { ...prev.runsById, ...runsById },
-        activeThreadId: data.threads.some((t) => t.id === prev.activeThreadId)
-          ? prev.activeThreadId
-          : (data.threads[0]?.id ?? "global"),
-      }));
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : String(err));
-    }
-  }, [api]);
+  const loadThreadMessages = useCallback(
+    async (targetThreadId: string) => {
+      if (!api || !targetThreadId) return;
+      const reqGen = ++messagesReqGenRef.current;
+      try {
+        const { messages, runs } = await api.getMessages(targetThreadId);
+        if (messagesReqGenRef.current !== reqGen) return;
+        setState((prev) => reconcileThreadMessages(prev, targetThreadId, messages, runs));
+      } catch {
+        // Ignore transient message load errors; SSE/next switch will recover.
+      }
+    },
+    [api],
+  );
+
+  const loadBootstrap = useCallback(
+    async (opts?: { refetchMessages?: boolean }) => {
+      if (!api) return;
+      try {
+        const data = await api.getState();
+        setAuthError(null);
+        const currentActiveId = activeThreadIdRef.current;
+        const resolvedActiveId = data.threads.some((t) => t.id === currentActiveId)
+          ? currentActiveId
+          : (data.threads[0]?.id ?? "global");
+        setState((prev) => reconcileBootstrapState(prev, data));
+        if (opts?.refetchMessages && resolvedActiveId) {
+          void loadThreadMessages(resolvedActiveId);
+        }
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [api, loadThreadMessages],
+  );
 
   useEffect(() => {
     if (!api) return;
@@ -44,7 +64,7 @@ export function useWorkbench(token: string, fetchImpl?: typeof fetch) {
         setState((prev) => reduceSseEvent(prev, event));
       },
       () => {
-        void loadBootstrap();
+        void loadBootstrap({ refetchMessages: true });
       },
     );
   }, [api, loadBootstrap]);
@@ -54,26 +74,8 @@ export function useWorkbench(token: string, fetchImpl?: typeof fetch) {
 
   useEffect(() => {
     if (!api || !state.activeThreadId) return;
-    const reqGen = ++messagesReqGenRef.current;
-    const targetThreadId = state.activeThreadId;
-    void api
-      .getMessages(targetThreadId)
-      .then(({ messages, runs }) => {
-        if (messagesReqGenRef.current !== reqGen) return;
-        setState((prev) => {
-          const nextRuns = { ...prev.runsById };
-          for (const r of runs) nextRuns[r.id] = r;
-          return {
-            ...prev,
-            runsById: nextRuns,
-            messagesByThread: { ...prev.messagesByThread, [targetThreadId]: messages },
-          };
-        });
-      })
-      .catch(() => {
-        // Ignore transient message load errors; SSE/next switch will recover.
-      });
-  }, [api, state.activeThreadId]);
+    void loadThreadMessages(state.activeThreadId);
+  }, [api, state.activeThreadId, loadThreadMessages]);
 
   const refreshTopicPanel = useCallback(async () => {
     if (!api) return;

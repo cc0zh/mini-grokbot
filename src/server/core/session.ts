@@ -1710,6 +1710,31 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           stopReason: "error",
           error: `Exceeded maxTurns (${maxTurns})`,
         });
+      } catch (err) {
+        if (signal.aborted) {
+          if (didTimeout()) {
+            return finishWith("failed", {
+              replyText: finalReply,
+              failureCode: "timeout",
+              stopReason: "aborted",
+              livenessReason: "policy_timeout",
+              error: "policy_timeout",
+            });
+          }
+          return finishWith("canceled", {
+            replyText: finalReply,
+            failureCode: "aborted",
+            stopReason: "aborted",
+            error: "aborted",
+          });
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        return finishWith("failed", {
+          replyText: finalReply,
+          failureCode: "error",
+          stopReason: "error",
+          error: message,
+        });
       } finally {
         if (this.activeRuns.get(req.threadId) === runId) {
           this.activeRuns.delete(req.threadId);
