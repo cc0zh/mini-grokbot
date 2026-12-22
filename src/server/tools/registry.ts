@@ -67,7 +67,13 @@ export async function executeToolCall(
     return { content: `Unknown tool: ${toolName}`, isError: true, blockedCode: "unknown_tool" };
   }
 
-  const gate = evaluateToolPolicyGate(def.declaration, ctx.policy, args, def.policyGate);
+  const gate = evaluateToolPolicyGate(
+    def.declaration,
+    ctx.policy,
+    args,
+    def.policyGate,
+    def.extractWritePaths,
+  );
   if (!gate.allowed) {
     ctx.onBlockedAttempt?.(toolName, gate.code ?? "blocked");
     return {

@@ -7,6 +7,7 @@ import type {
   SseEvent,
   Thread,
 } from "../shared/protocol.js";
+import { intersectWritableGlobs } from "../shared/workspace-path.js";
 import type { KernelDb } from "./db.js";
 import { spawnSafeChild, terminateProcessTree } from "./infra/exec-argv.js";
 import { systemClock } from "./infra/timers.js";
@@ -92,6 +93,7 @@ export interface CompareCandidatesResult {
  * - readOnly: OR (once true, always true)
  * - allowedTools: strict intersection (empty array stays [], never widens to undefined)
  * - deniedTools: union
+ * - writableGlobs: monotonic intersection (disjoint patterns prune to [])
  * - maxTurns / timeoutMs: Math.min
  * - orchestrator: always false (no grandchild unbounded delegation)
  */
@@ -121,11 +123,14 @@ export function mergeChildPolicy(parent: RunPolicy, requested?: RunPolicy): RunP
     deniedTools = [...new Set([...(parent.deniedTools ?? []), ...(requested?.deniedTools ?? [])])];
   }
 
+  const writableGlobs = intersectWritableGlobs(parent.writableGlobs, requested?.writableGlobs);
+
   return {
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(maxTurns !== undefined ? { maxTurns } : {}),
     ...(allowedTools !== undefined ? { allowedTools } : {}),
     ...(deniedTools !== undefined ? { deniedTools } : {}),
+    ...(writableGlobs !== undefined ? { writableGlobs } : {}),
     readOnly,
     orchestrator: false,
   };

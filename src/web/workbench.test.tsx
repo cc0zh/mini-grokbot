@@ -277,6 +277,7 @@ describe("Stage 2 web workbench regressions", () => {
           headRef: null,
           compactedSummary: null,
           compactedBeforeId: null,
+          todos: [],
           createdAt: 1,
           updatedAt: 1,
         }}
@@ -462,6 +463,7 @@ describe("Stage 2 web workbench regressions", () => {
               headRef: null,
               compactedSummary: null,
               compactedBeforeId: null,
+              todos: [],
               createdAt: 1,
               updatedAt: 1,
             },
@@ -476,6 +478,7 @@ describe("Stage 2 web workbench regressions", () => {
               headRef: null,
               compactedSummary: null,
               compactedBeforeId: null,
+              todos: [],
               createdAt: 2,
               updatedAt: 2,
             },
@@ -643,5 +646,60 @@ describe("Stage 2 web workbench regressions", () => {
     } finally {
       (globalThis as Record<string, unknown>).EventSource = origES;
     }
+  });
+
+  it("renders compact todo_write progress bar in Timeline when thread has todos", () => {
+    const view = mount(
+      <Timeline
+        topicId="t1"
+        token="tok"
+        thread={{
+          id: "th-todo",
+          topicId: "t1",
+          parentThreadId: null,
+          title: "Todo Thread",
+          defaultPolicy: {},
+          worktreePath: null,
+          baseRef: null,
+          headRef: null,
+          compactedSummary: null,
+          compactedBeforeId: null,
+          todos: [
+            { id: "t1", text: "Read code", status: "done" },
+            { id: "t2", text: "Patch bug", status: "in_progress" },
+            { id: "t3", text: "Run tests", status: "pending" },
+          ],
+          createdAt: 1,
+          updatedAt: 1,
+        }}
+        messages={[]}
+        runs={[]}
+        streamingTextByRun={{}}
+        activeToolsByRun={{}}
+        onReset={async () => {}}
+        onRewind={async () => {}}
+        onRetry={async () => {}}
+        onResolveDecision={async () => {}}
+      />,
+    );
+
+    const bar = view.container.querySelector('[data-testid="todo-progress-bar"]');
+    expect(bar).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="todo-progress-count"]')?.textContent).toBe(
+      "已完成 1/3",
+    );
+    expect(view.container.querySelector('[data-testid="todo-progress-active"]')?.textContent).toBe(
+      "进行中：Patch bug",
+    );
+    expect(
+      view.container.querySelector('[data-testid="todo-item-t1"]')?.getAttribute("data-status"),
+    ).toBe("done");
+    expect(
+      view.container.querySelector('[data-testid="todo-item-t2"]')?.getAttribute("data-status"),
+    ).toBe("in_progress");
+    expect(
+      view.container.querySelector('[data-testid="todo-item-t3"]')?.getAttribute("data-status"),
+    ).toBe("pending");
+    view.unmount();
   });
 });

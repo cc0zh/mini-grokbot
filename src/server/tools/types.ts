@@ -1,6 +1,32 @@
-import type { DecisionCard, Run, RunPolicy } from "../../shared/protocol.js";
+import type { DecisionCard, Run, RunPolicy, Thread } from "../../shared/protocol.js";
+import { matchesWritableGlobs } from "../../shared/workspace-path.js";
 import type { KernelDb } from "../db.js";
+import type { WebFetchDnsLookup, WebFetchFn } from "../infra/web-fetch-guard.js";
 import type { SkillScanOptions } from "../skills.js";
+
+export interface WebSearchResultItem {
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+}
+
+export type WebSearchImpl = (
+  query: string,
+  numResults: number,
+  signal: AbortSignal,
+) => Promise<
+  | {
+      readonly ok: true;
+      readonly results: readonly WebSearchResultItem[];
+      readonly source?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly error: string;
+      readonly fallbackHint?: string;
+    }
+>;
 
 export interface ToolDeclaration {
   readonly name: string;
@@ -41,6 +67,9 @@ export interface ToolExecutionContext {
   readonly signal: AbortSignal;
   readonly skills?: SkillScanOptions;
   readonly externalTape?: ExternalTapeResolver;
+  readonly webSearch?: WebSearchImpl;
+  readonly webFetchImpl?: WebFetchFn;
+  readonly webLookupImpl?: WebFetchDnsLookup;
   readonly delegationDepth?: number;
   readonly onDelegateTask?: (args: {
     title: string;
@@ -58,6 +87,7 @@ export interface ToolExecutionContext {
   readonly onFileChanged?: (relPath: string) => void;
   readonly onScriptExecuted?: (record: ScriptExecutionRecord) => void;
   readonly onDecisionRequested?: (card: DecisionCard) => void;
+  readonly onThreadUpdated?: (thread: Thread) => void;
   readonly onBlockedAttempt?: (toolName: string, code: string) => void;
 }
 
@@ -107,6 +137,8 @@ export interface ToolHelpers {
 
 export interface ToolDefinition {
   readonly declaration: ToolDeclaration;
+  /** Optional write-path extractor for tools that mutate workspace files, enforced against `RunPolicy.writableGlobs`. */
+  readonly extractWritePaths?: (args: Record<string, unknown>) => string[];
   /** Optional policy hook for dynamic argument-dependent policy enforcement. */
   readonly policyGate?: (
     policy: RunPolicy,
@@ -136,7 +168,7 @@ export class ErrorCircuitBreaker {
 }
 
 /**
- * Single-point enforcement of `RunPolicy` (`readOnly`, `allowedTools`, `deniedTools`, `orchestrator`).
+ * Single-point enforcement of `RunPolicy` (`readOnly`, `allowedTools`, `deniedTools`, `writableGlobs`, `orchestrator`).
  * `Session` never branches on policy fields directly — everything funnels through here.
  */
 export function evaluateToolPolicyGate(
@@ -144,6 +176,7 @@ export function evaluateToolPolicyGate(
   policy: RunPolicy,
   args?: Record<string, unknown>,
   policyGate?: ToolDefinition["policyGate"],
+  extractWritePaths?: ToolDefinition["extractWritePaths"],
 ): GateCheckResult {
   if (policy.deniedTools?.includes(tool.name)) {
     return {
@@ -172,6 +205,18 @@ export function evaluateToolPolicyGate(
       code: "orchestrator_only",
       reason: `Tool "${tool.name}" requires RunPolicy.orchestrator.`,
     };
+  }
+  if (policy.writableGlobs !== undefined && extractWritePaths && args) {
+    const writePaths = extractWritePaths(args);
+    for (const targetPath of writePaths) {
+      if (!matchesWritableGlobs(targetPath, policy.writableGlobs)) {
+        return {
+          allowed: false,
+          code: "write_scope_forbidden",
+          reason: `Write path "${targetPath}" is forbidden by RunPolicy.writableGlobs.`,
+        };
+      }
+    }
   }
   if (policyGate && args) {
     const custom = policyGate(policy, args);

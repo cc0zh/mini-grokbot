@@ -13,6 +13,7 @@ import type {
 } from "../shared/protocol.js";
 import type { KernelDb } from "./db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "./infra/timers.js";
+import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
 import { formatMemoryBlock, readMemorySnapshot } from "./memory.js";
 import { activateSkill, type SkillScanOptions } from "./skills.js";
 import {
@@ -21,6 +22,7 @@ import {
   executeToolCall,
   getOpenAiToolSchemas,
   type ScriptExecutionRecord,
+  type WebSearchImpl,
 } from "./tools.js";
 import { computeWorkspaceTreeSha256, createSnapshot } from "./workspace.js";
 
@@ -55,6 +57,9 @@ export interface SessionConfig {
   readonly retryBaseMs?: number;
   readonly compactCharThreshold?: number;
   readonly externalTape?: ExternalTapeResolver;
+  readonly webSearch?: WebSearchImpl;
+  readonly webFetchImpl?: WebFetchFn;
+  readonly webLookupImpl?: WebFetchDnsLookup;
   readonly onDelegateTask?: (input: {
     parentThreadId: string;
     parentPolicy: RunPolicy;
@@ -1002,6 +1007,12 @@ export class SessionEngine {
                 skills: this.cfg.skills ?? { workspacePath: req.workspacePath },
                 delegationDepth: currentDepth,
                 ...(this.cfg.externalTape ? { externalTape: this.cfg.externalTape } : {}),
+                ...(this.cfg.webSearch ? { webSearch: this.cfg.webSearch } : {}),
+                ...(this.cfg.webFetchImpl ? { webFetchImpl: this.cfg.webFetchImpl } : {}),
+                ...(this.cfg.webLookupImpl ? { webLookupImpl: this.cfg.webLookupImpl } : {}),
+                onThreadUpdated: (updatedThread) => {
+                  this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
+                },
                 ...(this.cfg.onDelegateTask
                   ? {
                       onDelegateTask: (input) =>

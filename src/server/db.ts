@@ -13,6 +13,7 @@ import type {
   Schedule,
   ScheduleKind,
   Thread,
+  TodoItem,
   Topic,
 } from "../shared/protocol.js";
 
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS threads (
   head_ref TEXT,
   compacted_summary TEXT,
   compacted_before_id INTEGER,
+  todos_json TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
@@ -156,6 +158,7 @@ function rowToThread(row: Record<string, unknown>): Thread {
     headRef: row.head_ref === null ? null : String(row.head_ref),
     compactedSummary: row.compacted_summary === null ? null : String(row.compacted_summary),
     compactedBeforeId: row.compacted_before_id === null ? null : Number(row.compacted_before_id),
+    todos: parseJson<TodoItem[]>(row.todos_json as string | null, []),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -296,6 +299,7 @@ export interface KernelDb {
     refs: { worktreePath?: string | null; baseRef?: string | null; headRef?: string | null },
     updatedAt: number,
   ): void;
+  updateThreadTodos(threadId: string, todos: TodoItem[], updatedAt: number): Thread | null;
   deleteThread(id: string): void;
 
   // Runs
@@ -375,6 +379,10 @@ export function openKernelDb(dbPath: string): KernelDb {
     if (!scheduleCols.some((col) => col.name === "cron_expr")) {
       raw.exec("ALTER TABLE schedules ADD COLUMN cron_expr TEXT;");
     }
+    const threadCols = raw.prepare("PRAGMA table_info(threads)").all() as { name: string }[];
+    if (!threadCols.some((col) => col.name === "todos_json")) {
+      raw.exec("ALTER TABLE threads ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]';");
+    }
     raw.exec(`PRAGMA user_version = ${KERNEL_SCHEMA_VERSION};`);
   } catch (err) {
     try {
@@ -453,6 +461,7 @@ export function openKernelDb(dbPath: string): KernelDb {
         headRef: thread.headRef ?? null,
         compactedSummary: thread.compactedSummary ?? null,
         compactedBeforeId: thread.compactedBeforeId ?? null,
+        todos: thread.todos ?? [],
         createdAt: thread.createdAt ?? now,
         updatedAt: thread.updatedAt ?? thread.createdAt ?? now,
       };
@@ -461,8 +470,8 @@ export function openKernelDb(dbPath: string): KernelDb {
           `INSERT INTO threads (
              id, topic_id, parent_thread_id, title, default_policy_json,
              worktree_path, base_ref, head_ref, compacted_summary, compacted_before_id,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             todos_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              topic_id = excluded.topic_id,
              parent_thread_id = excluded.parent_thread_id,
@@ -473,6 +482,7 @@ export function openKernelDb(dbPath: string): KernelDb {
              head_ref = excluded.head_ref,
              compacted_summary = excluded.compacted_summary,
              compacted_before_id = excluded.compacted_before_id,
+             todos_json = excluded.todos_json,
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -486,6 +496,7 @@ export function openKernelDb(dbPath: string): KernelDb {
           normalized.headRef,
           normalized.compactedSummary,
           normalized.compactedBeforeId,
+          JSON.stringify(normalized.todos),
           normalized.createdAt,
           normalized.updatedAt,
         );
@@ -547,6 +558,13 @@ export function openKernelDb(dbPath: string): KernelDb {
           updatedAt,
           threadId,
         );
+    },
+    updateThreadTodos(threadId, todos, updatedAt) {
+      const res = raw
+        .prepare("UPDATE threads SET todos_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(todos), updatedAt, threadId);
+      if (Number(res.changes) === 0) return null;
+      return db.getThread(threadId);
     },
     deleteThread(id) {
       raw.prepare("DELETE FROM threads WHERE id = ?").run(id);

@@ -15,11 +15,12 @@ import { type KernelDb, openKernelDb } from "./db.js";
 import { compareCandidates, delegateTask } from "./delegation.js";
 import { ImagePolicy } from "./infra/image-policy.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "./infra/timers.js";
+import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
 import { readMemorySnapshot, writeMemoryFileForAgent, writeRulesFileHumanOnly } from "./memory.js";
 import { ScheduleManager } from "./schedules.js";
 import { SessionEngine } from "./session.js";
 import { listSkills } from "./skills.js";
-import { resolveToolDecision } from "./tools.js";
+import { resolveToolDecision, type WebSearchImpl } from "./tools.js";
 import {
   diffRefs,
   ensureWorkspaceRepo,
@@ -60,6 +61,9 @@ export interface CreateKernelAppOptions {
   readonly model?: string;
   readonly clock?: Clock;
   readonly llmFetch?: (input: string, init: RequestInit) => Promise<Response>;
+  readonly webSearch?: WebSearchImpl;
+  readonly webFetchImpl?: WebFetchFn;
+  readonly webLookupImpl?: WebFetchDnsLookup;
   readonly disableScheduleRunner?: boolean;
 }
 
@@ -267,6 +271,9 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     },
     clock,
     ...(opts.llmFetch ? { llmFetch: opts.llmFetch } : {}),
+    ...(opts.webSearch ? { webSearch: opts.webSearch } : {}),
+    ...(opts.webFetchImpl ? { webFetchImpl: opts.webFetchImpl } : {}),
+    ...(opts.webLookupImpl ? { webLookupImpl: opts.webLookupImpl } : {}),
     onDelegateTask: async (input) => {
       const parentThread = db.getThread(input.parentThreadId);
       if (!parentThread) {
@@ -460,6 +467,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
       headRef: null,
       compactedSummary: null,
       compactedBeforeId: null,
+      todos: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -511,6 +519,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
       headRef: null,
       compactedSummary: null,
       compactedBeforeId: null,
+      todos: [],
       createdAt: now,
       updatedAt: now,
     };

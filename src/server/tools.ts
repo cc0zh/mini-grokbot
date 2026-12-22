@@ -18,4 +18,6 @@ export {
   type ToolDefinition,
   type ToolExecutionContext,
   type ToolHelpers,
+  type WebSearchImpl,
+  type WebSearchResultItem,
 } from "./tools/types.js";

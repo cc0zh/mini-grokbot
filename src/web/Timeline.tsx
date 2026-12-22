@@ -322,6 +322,71 @@ export function Timeline({
         </div>
       </div>
 
+      {thread && thread.todos.length > 0 ? (
+        <div
+          data-testid="todo-progress-bar"
+          style={{
+            padding: "6px 14px",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            fontSize: 12,
+          }}
+        >
+          {(() => {
+            const total = thread.todos.length;
+            const doneCount = thread.todos.filter((t) => t.status === "done").length;
+            const activeItem = thread.todos.find((t) => t.status === "in_progress");
+            return (
+              <>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span className="badge" data-testid="todo-progress-count">
+                    已完成 {doneCount}/{total}
+                  </span>
+                  {activeItem ? (
+                    <span
+                      style={{ color: "var(--accent)", fontWeight: 500 }}
+                      data-testid="todo-progress-active"
+                    >
+                      进行中：{activeItem.text}
+                    </span>
+                  ) : null}
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {thread.todos.map((item) => {
+                    const mark =
+                      item.status === "done" ? "✓" : item.status === "in_progress" ? "▸" : "○";
+                    return (
+                      <span
+                        key={item.id}
+                        data-testid={`todo-item-${item.id}`}
+                        data-status={item.status}
+                        style={{
+                          padding: "1px 6px",
+                          borderRadius: 4,
+                          border: "1px solid var(--border)",
+                          color:
+                            item.status === "done"
+                              ? "var(--muted)"
+                              : item.status === "in_progress"
+                                ? "var(--accent)"
+                                : "var(--text)",
+                          textDecoration: item.status === "done" ? "line-through" : "none",
+                        }}
+                      >
+                        {mark} {item.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      ) : null}
+
       <div className="scroll" ref={scrollRef} onScroll={handleScroll} data-testid="timeline">
         {messages.length === 0 && !streamingText && decisionRuns.length === 0 ? (
           <div style={{ color: "var(--muted)", padding: 20 }}>暂无消息，在下方输入指令开始。</div>

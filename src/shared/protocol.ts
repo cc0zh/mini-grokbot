@@ -11,11 +11,20 @@ export interface Topic {
   updatedAt: number;
 }
 
+export type TodoStatus = "pending" | "in_progress" | "done";
+
+export interface TodoItem {
+  id: string;
+  text: string;
+  status: TodoStatus;
+}
+
 export interface RunPolicy {
   readOnly?: boolean;
   timeoutMs?: number;
   allowedTools?: string[];
   deniedTools?: string[];
+  writableGlobs?: string[];
   maxTurns?: number;
   orchestrator?: boolean;
 }
@@ -31,6 +40,7 @@ export interface Thread {
   headRef: string | null;
   compactedSummary: string | null;
   compactedBeforeId: number | null;
+  todos: TodoItem[];
   createdAt: number;
   updatedAt: number;
 }
