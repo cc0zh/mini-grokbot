@@ -1,0 +1,6 @@
+{
+  "id": "skills",
+  "db": ["getTopic"],
+  "ports": [],
+  "tables": []
+}

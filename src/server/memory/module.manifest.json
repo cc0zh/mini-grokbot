@@ -1,0 +1,6 @@
+{
+  "id": "memory",
+  "db": ["getTopic"],
+  "ports": [],
+  "tables": []
+}

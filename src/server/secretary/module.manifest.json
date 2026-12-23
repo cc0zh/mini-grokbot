@@ -1,0 +1,15 @@
+{
+  "id": "secretary",
+  "db": [
+    "getActiveRunForThread",
+    "getDecision",
+    "getThread",
+    "getTopic",
+    "listPendingDecisions",
+    "listThreads",
+    "listTopics",
+    "upsertThread"
+  ],
+  "ports": ["dispatch", "settleDecision"],
+  "tables": []
+}

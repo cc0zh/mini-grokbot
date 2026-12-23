@@ -1,0 +1,328 @@
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+
+const server = "src/server/";
+const platform = new Set(["core", "infra", "tools", "http"]);
+const hosts = new Set([
+  "app.ts",
+  "module-storage.ts",
+  "tools.ts",
+  "workspace.ts",
+  "db.ts",
+  "session.ts",
+]);
+const suffix = "/module.manifest.json";
+const forbidden = new Set([
+  "createDecisionService",
+  "createCoreRuntimeTracker",
+  "createExecutionRuntime",
+  "createKernelRuntime",
+  "JobRunner",
+  "createExecutionJobStore",
+  "createCoreRoutes",
+  "executeApprovedTool",
+  "DatabaseSync",
+  "createKeyedAsyncMutex",
+  "createTrackedContinueTurn",
+  "createJobRunner",
+  "runTurn",
+  "CoreSessionEngine",
+  "SessionEngine",
+  "openKernelDb",
+]);
+const writers = new Set([
+  "insertRun",
+  "updateRun",
+  "upsertDecision",
+  "transitionDecisionStatus",
+  "expireDecisions",
+  "applyModuleSchema",
+]);
+const ports = new Set([
+  "executeTurn",
+  "childExecutor",
+  "dispatch",
+  "settleDecision",
+  "captureProcess",
+  "createJobHandlers",
+  "turns",
+]);
+export const isSource = (file) =>
+  /\.[cm]?[jt]sx?$/.test(file) &&
+  !/(?:\.(?:test|spec)\.|(?:^|[-/])fixture\.|vitest-setup\.ts$|\.d\.ts$)/.test(file);
+const relative = (root, f) => path.relative(root, f).replaceAll("\\", "/");
+const group = (f) => f.slice(server.length).split("/")[0];
+const unique = (a) => [...new Set(a)].sort();
+
+// Tarjan, on production files, including type-only and lazy edges. Collapse
+// only for display. A directory-level back edge alone does not prove a cycle.
+export function cycles(graph) {
+  let index = 0;
+  const low = new Map(),
+    seen = new Map(),
+    stack = [],
+    active = new Set(),
+    result = [];
+  function visit(v) {
+    low.set(v, index);
+    seen.set(v, index++);
+    stack.push(v);
+    active.add(v);
+    for (const w of graph.get(v) ?? []) {
+      if (!seen.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v), low.get(w)));
+      } else if (active.has(w)) low.set(v, Math.min(low.get(v), seen.get(w)));
+    }
+    if (low.get(v) !== seen.get(v)) return;
+    const component = [];
+    let w;
+    do {
+      w = stack.pop();
+      active.delete(w);
+      component.push(w);
+    } while (w !== v);
+    if (component.length > 1 || graph.get(v)?.has(v)) result.push(component.sort());
+  }
+  for (const v of graph.keys()) if (!seen.has(v)) visit(v);
+  return result;
+}
+
+export function scan(root = process.cwd()) {
+  const dir = path.join(root, server);
+  const files = fs
+    .readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile())
+    .map((f) => relative(root, path.join(f.parentPath, f.name)))
+    .sort();
+  const code = files.filter(isSource);
+  const violations = [],
+    signals = [],
+    modules = new Map(),
+    owners = new Map(),
+    edges = [],
+    graph = new Map();
+  const config = ts.readConfigFile(path.join(root, "tsconfig.json"), ts.sys.readFile).config ?? {};
+  const options = ts.convertCompilerOptionsFromJson(config.compilerOptions ?? {}, root).options;
+  const cache = ts.createModuleResolutionCache(root, (s) => s, options);
+  const report = (rule, file, message, line = 1) => violations.push({ rule, file, line, message });
+  const kernelDb = path.join(dir, "db.ts");
+  if (fs.existsSync(kernelDb)) {
+    const ast = ts.createSourceFile(
+      kernelDb,
+      fs.readFileSync(kernelDb, "utf8"),
+      ts.ScriptTarget.Latest,
+    );
+    for (const stmt of ast.statements)
+      if (ts.isVariableStatement(stmt))
+        for (const decl of stmt.declarationList.declarations) {
+          if (decl.name.getText(ast) !== "EXPECTED_TABLES") continue;
+          for (const match of decl.initializer.getText(ast).matchAll(/["'](\w+)["']/g))
+            owners.set(match[1], "kernel");
+        }
+  }
+  const candidates = unique(files.filter((f) => isSource(f) || f.endsWith(suffix)).map(group));
+  for (const id of candidates) {
+    if (platform.has(id) || hosts.has(id)) continue;
+    if (id.includes(".")) {
+      report("ownership", server + id, "Unclassified server file");
+      continue;
+    }
+    const file = server + id + suffix;
+    if (!files.includes(file)) {
+      report("manifest", file, "Missing module declaration");
+      continue;
+    }
+    let m;
+    try {
+      m = JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
+    } catch {
+      report("manifest", file, "Invalid JSON");
+      continue;
+    }
+    if (
+      !/^[a-z][a-z0-9_-]*$/.test(id) ||
+      m?.id !== id ||
+      !["db", "ports", "tables"].every(
+        (k) =>
+          Array.isArray(m[k]) &&
+          m[k].every((x) => typeof x === "string" && /^[a-zA-Z][\w]*$/.test(x)) &&
+          unique(m[k]).length === m[k].length,
+      )
+    ) {
+      report("manifest", file, "Invalid identity, duplicate or malformed list");
+      continue;
+    }
+    if (!files.includes(server + id + "/module.ts")) report("manifest", file, "Missing module.ts");
+    for (const member of m.db)
+      if (writers.has(member) || ["raw", "close"].includes(member))
+        report("authority", file, "Cannot grant " + member);
+    for (const table of m.tables) {
+      const key = table.toLowerCase();
+      if (owners.has(key)) report("table", file, `${key} belongs to ${owners.get(key)}`);
+      else owners.set(key, id);
+    }
+    for (const p of m.ports) if (!ports.has(p)) report("manifest", file, `Unknown port ${p}`);
+    modules.set(id, {
+      id,
+      db: m.db,
+      ports: m.ports,
+      tables: m.tables,
+      uses: new Set(),
+      imports: new Set(),
+      nodes: new Set(),
+      files: 0,
+    });
+  }
+  for (const file of code) {
+    const name = group(file),
+      mod = modules.get(name),
+      store = file === server + name + "/store.ts" && mod?.tables.length > 0;
+    const abs = path.join(root, file),
+      ast = ts.createSourceFile(abs, fs.readFileSync(abs, "utf8"), ts.ScriptTarget.Latest, true);
+    const bad = (rule, node, message) =>
+      report(rule, file, message, ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1);
+    if (mod) mod.files++;
+    graph.set(file, new Set());
+    function use(key, kind, node) {
+      if (!mod[kind].includes(key)) bad("authority", node, `Undeclared ${kind}.${key}`);
+      mod.uses.add(`${kind}.${key}`);
+    }
+    function link(spec, node, typeOnly) {
+      if (spec === undefined) return;
+      if (!ts.isStringLiteralLike(spec)) {
+        if (mod || name === "core" || name === "tools")
+          bad("dynamic", node, "Computed module specifier cannot be checked");
+        return;
+      }
+      const target = spec.text;
+      if (
+        target === "node:fs" ||
+        target === "node:fs/promises" ||
+        target === "fs" ||
+        target === "fs/promises"
+      )
+        mod?.nodes.add(target);
+      if (mod && /^(?:node:)?(?:sqlite|child_process)$/.test(target)) bad("host", node, target);
+      const resolved = ts.resolveModuleName(target, abs, options, ts.sys, cache).resolvedModule;
+      if (!resolved) {
+        if (target.startsWith(".")) bad("resolve", node, target);
+        return;
+      }
+      const dest = relative(root, resolved.resolvedFileName);
+      if (!dest.startsWith(server)) return;
+      const other = group(dest);
+      if (!isSource(dest)) {
+        bad("fixture", node, dest);
+        return;
+      }
+      graph.get(file).add(dest);
+      edges.push({ from: file, to: dest, typeOnly });
+      if (other === name) return;
+      if (mod && !typeOnly && !store && dest.endsWith("/db.ts"))
+        bad("host", node, "Database import must be type-only");
+      if (mod) mod.imports.add(dest.slice(server.length));
+      if (modules.has(other) && (mod || ["core", "infra", "tools", "db.ts"].includes(name)))
+        bad("boundary", node, `${name} → ${dest}`);
+      if (mod && ["app.ts", "module-storage.ts", "session.ts"].includes(other))
+        bad("host", node, dest);
+      if (
+        mod &&
+        !typeOnly &&
+        ["core/runtime.ts", "core/session.ts", "core/jobs.ts", "core/routes.ts"].includes(
+          dest.slice(server.length),
+        )
+      )
+        bad("host", node, dest);
+    }
+    function visit(n) {
+      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n))
+        link(n.moduleSpecifier, n, Boolean(n.isTypeOnly || n.importClause?.isTypeOnly));
+      if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference))
+        link(n.moduleReference.expression, n, false);
+      if (ts.isImportTypeNode(n) && ts.isLiteralTypeNode(n.argument))
+        link(n.argument.literal, n, true);
+      if (
+        ts.isCallExpression(n) &&
+        (n.expression.kind === ts.SyntaxKind.ImportKeyword ||
+          n.expression.getText(ast) === "require")
+      )
+        link(n.arguments[0], n, false);
+      if (mod) {
+        const access = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
+        const key = ts.isIdentifier(n)
+          ? n.text
+          : ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression)
+            ? n.argumentExpression.text
+            : null;
+        // Only these pre-existing adapter operations have an explicit audit exception.
+        const permittedWriter =
+          store &&
+          (key === "applyModuleSchema" ||
+            (name === "workflow" && ["upsertDecision", "expireDecisions"].includes(key)));
+        if (key && (forbidden.has(key) || (writers.has(key) && !permittedWriter)))
+          bad("syscall", n, key);
+        if (
+          store &&
+          access &&
+          ts.isPropertyAccessExpression(n) &&
+          [
+            "upsertDecision",
+            "expireDecisions",
+            "updateRun",
+            "transitionDecisionStatus",
+            "insertRun",
+          ].includes(n.name.text)
+        )
+          signals.push(
+            `${file}:${ast.getLineAndCharacterOfPosition(n.getStart(ast)).line + 1} 存储适配器调用 ${n.name.text}`,
+          );
+        // A local variable named 'turns' is not evidence of a grant.
+        if (
+          key &&
+          ports.has(key) &&
+          (ts.isImportSpecifier(n.parent) ||
+            ts.isMethodDeclaration(n.parent) ||
+            ts.isPropertyAccessExpression(n.parent) ||
+            ts.isPropertySignature(n.parent))
+        )
+          use(key, "ports", n);
+        if (access && !store && /(?:^|\.)db$/.test(n.expression.getText(ast))) {
+          const method = ts.isPropertyAccessExpression(n) ? n.name.text : key;
+          if (method === "raw") bad("syscall", n, "raw database");
+          if (method) use(method, "db", n);
+          else bad("authority", n, "Computed database capability");
+        }
+        if (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n)) {
+          const sql = ts.isTemplateExpression(n) ? n.head.text : n.text;
+          for (const m of sql.matchAll(
+            /\b(?:create\s+table(?:\s+if\s+not\s+exists)?|alter\s+table|drop\s+table(?:\s+if\s+exists)?|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|delete\s+from|update(?=\s+\S+\s+set\b))\s+['"`[]?(\w+)/gi,
+          )) {
+            const table = m[1].toLowerCase();
+            if (!store || owners.get(table) !== name) bad("write", n, `${name} → ${table}`);
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    }
+    visit(ast);
+  }
+  const runtime = new Map(code.map((file) => [file, new Set()]));
+  for (const edge of edges) if (!edge.typeOnly) runtime.get(edge.from).add(edge.to);
+  const hard = cycles(runtime);
+  for (const component of hard) report("cycle", component[0], component.join(", "));
+  for (const component of cycles(graph))
+    if (!hard.some((c) => c.every((f) => component.includes(f))))
+      signals.push("含类型依赖的环 (type-only edge) · " + component.join(", "));
+  const rows = [...modules.values()].map((m) => {
+    const unused = ["db", "ports"]
+      .flatMap((k) => m[k].map((p) => `${k}.${p}`))
+      .filter((p) => !m.uses.has(p));
+    if (unused.length) signals.push(`${m.id}: no direct reference to ${unused.join(", ")}`);
+    if (m.nodes.size)
+      signals.push(`${m.id} 直接引用 ${unique(m.nodes).join(", ")}，检查路径是否由宿主限定`);
+    return { ...m, uses: unique(m.uses), imports: unique(m.imports), nodes: unique(m.nodes) };
+  });
+  return { files: code.length, modules: rows, edges, violations, signals };
+}

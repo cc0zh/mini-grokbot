@@ -1,0 +1,18 @@
+{
+  "id": "workflow",
+  "db": [
+    "afterCommit",
+    "cancelDecision",
+    "getDecision",
+    "getThread",
+    "getTopic",
+    "recoverStandalone",
+    "requestGate",
+    "store",
+    "trace",
+    "transaction",
+    "upsertThread"
+  ],
+  "ports": ["captureProcess", "createJobHandlers", "executeTurn"],
+  "tables": ["workflow_runs", "workflows"]
+}

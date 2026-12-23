@@ -1,0 +1,6 @@
+{
+  "id": "attachments",
+  "db": ["getTopic"],
+  "ports": [],
+  "tables": []
+}

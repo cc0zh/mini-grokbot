@@ -1,0 +1,395 @@
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { expect, it } from "vitest";
+import { createKernelApp, type ModuleRegistration } from "./app.js";
+import { createAttachmentsModule } from "./attachments/module.js";
+import { createCollaborationModule } from "./collaboration/module.js";
+import { grant } from "./core/capabilities.js";
+import { bindDispatch } from "./core/dispatch.js";
+import { type DurableTurns, durableTurns } from "./core/durable-turns.js";
+import { type BusinessModule, collectJobHandlers } from "./core/module.js";
+import { createKernelRuntime, type KernelRuntime } from "./core/runtime.js";
+import { IncompatibleDatabaseError } from "./db.js";
+import { sseText, sseToolCall } from "./http/openai-stream-fixture.js";
+import { onTestFinished } from "./infra/test-scope-fixture.js";
+import { createMemoryModule } from "./memory/module.js";
+import { openAppDb } from "./module-storage.js";
+import { createSchedulesModule } from "./schedules/module.js";
+import { SCHEDULE_TABLES, scheduleData } from "./schedules/store.js";
+import { createSecretaryModule } from "./secretary/module.js";
+import { SessionEngine } from "./session.js";
+import { createSkillsModule } from "./skills/module.js";
+import { createWorkflowModule } from "./workflow/module.js";
+import { WORKFLOW_TABLES, workflowData } from "./workflow/store.js";
+import { rmSafeSync } from "./workspace.js";
+
+function workspace() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "fitness-"));
+  onTestFinished(() => rmSafeSync(dir, true));
+  return dir;
+}
+const declarations = readdirSync(import.meta.dirname).flatMap((id) => {
+  const file = path.join(import.meta.dirname, id, "module.manifest.json");
+  return existsSync(file)
+    ? [JSON.parse(readFileSync(file, "utf8")) as { id: string; tables: string[] }]
+    : [];
+});
+
+// Exercise real module factories with a one-at-a-time omission in the session
+// registry. HTTP routing and attachment loader wiring are separate in app.ts.
+it.each(declarations)(
+  "ordinary session works with $id absent from the registry",
+  async ({ id }) => {
+    const ws = workspace();
+    const file = path.join(ws, "data.sqlite");
+    const host = {
+      dbPath: file,
+      accessToken: "test",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async () => sseText("ok"),
+    };
+    const original = createKernelApp(host);
+    let scheduleId: string;
+    try {
+      original.db.upsertTopic({ id: "p", title: "p", workspacePath: ws });
+      original.db.upsertThread({ id: "t", topicId: "p", title: "t" });
+      scheduleId = original.schedules.create({
+        kind: "once",
+        topicId: "p",
+        prompt: "later",
+        title: "retained",
+        enabled: false,
+      }).id;
+    } finally {
+      await original.close();
+    }
+    const db = openAppDb(file, {});
+    let runtime: KernelRuntime | undefined;
+    const getJobs = () => {
+      if (!runtime) throw Error("Unexpected early lookup");
+      return runtime.jobs;
+    };
+    const lookup = grant(db, "getTopic");
+    const emit = () => {};
+    const getEngine = () => runtime!.execute;
+    const factories: Record<string, () => BusinessModule> = {
+      memory: () => createMemoryModule({ db: lookup, globalDataDir: ws, defaultWorkspacePath: ws }),
+      skills: () =>
+        createSkillsModule({
+          db: lookup,
+          defaultWorkspacePath: ws,
+          builtinSkillsDir: ws,
+          globalSkillsDir: ws,
+        }),
+      attachments: () => createAttachmentsModule({ db: lookup }),
+      workflow: () =>
+        createWorkflowModule({
+          db: workflowData(db),
+          defaultWorkspacePath: ws,
+          getEngine,
+          emit,
+          trackInFlight: (p) => p,
+        }),
+      secretary: () =>
+        createSecretaryModule({
+          db: grant(
+            db,
+            "getTopic",
+            "upsertThread",
+            "getThread",
+            "listTopics",
+            "listThreads",
+            "getActiveRunForThread",
+            "listPendingDecisions",
+            "getDecision",
+          ),
+          dispatch: bindDispatch(getJobs),
+          settleDecision: (q) => runtime!.decisionService.settle(q),
+          emit,
+        }),
+      collaboration: () =>
+        createCollaborationModule({
+          db: {
+            ...grant(db, "clock", "getThread", "upsertThread", "updateThreadRefs"),
+            trace: { record: db.trace.record },
+          },
+          getEngine,
+          emit,
+        }),
+      schedules: () =>
+        createSchedulesModule({
+          db: scheduleData(db),
+          turns: durableTurns("schedules", getJobs),
+          emit,
+          trackInFlight: (p) => p,
+          autoStart: false,
+        }),
+    };
+    const modules: BusinessModule[] = [];
+    try {
+      expect(Object.keys(factories).sort()).toEqual(declarations.map((m) => m.id).sort());
+      for (const [name, create] of Object.entries(factories)) {
+        if (name === id) continue;
+        const mod = create();
+        modules.push(mod);
+        expect(mod.id).toBe(name);
+        mod.initDb?.();
+      }
+      const engine = new SessionEngine({
+        db,
+        modules,
+        baseUrl: "https://model.invalid",
+        apiKey: "test",
+        model: "fixture",
+        llmFetch: host.llmFetch,
+      });
+      runtime = createKernelRuntime({
+        db,
+        engine,
+        defaultWorkspacePath: ws,
+        canContinueTurn: true,
+        commandHandlers: collectJobHandlers(modules),
+        continuationHandlers: modules.flatMap(
+          (m) => m.createDecisionContinuationHandlers?.() ?? [],
+        ),
+      });
+      runtime.recover();
+      for (const mod of modules) mod.start?.();
+      expect(
+        (await runtime.execute({ threadId: "t", workspacePath: ws, inputText: "hello" })).replyText,
+      ).toBe("ok");
+    } finally {
+      for (const mod of modules.reverse()) await mod.close?.();
+      await runtime?.close();
+      db.close();
+    }
+    const restored = createKernelApp(host);
+    try {
+      expect(restored.schedules.get(scheduleId)?.title).toBe("retained");
+    } finally {
+      await restored.close();
+    }
+  },
+);
+
+it("bound storage capabilities match their declared surface at runtime", () => {
+  const db = openAppDb(":memory:", {});
+  onTestFinished(() => db.close());
+  for (const [id, port] of [
+    ["schedules", scheduleData(db)],
+    ["workflow", workflowData(db)],
+  ] as const) {
+    const declaration = JSON.parse(
+      readFileSync(path.join(import.meta.dirname, id, "module.manifest.json"), "utf8"),
+    ) as { db: string[] };
+    expect(Object.keys(port).sort(), id).toEqual([...declaration.db].sort());
+    expect(port).not.toHaveProperty("raw");
+    expect(port).not.toHaveProperty("close");
+  }
+});
+
+it("storage declarations agree with the trusted adapters and schedule writes stay local", () => {
+  const schema = Object.fromEntries(
+    declarations.filter((d) => d.tables.length).map((d) => [d.id, [...d.tables].sort()]),
+  );
+  expect(schema).toEqual({ schedules: SCHEDULE_TABLES, workflow: [...WORKFLOW_TABLES].sort() });
+  const db = openAppDb(":memory:", {});
+  onTestFinished(() => db.close());
+  const store = scheduleData(db);
+  workflowData(db).store.init();
+  db.upsertTopic({ id: "p", title: "p", workspacePath: workspace() });
+  db.raw.exec("CREATE TEMP TABLE writes_log (target TEXT)");
+  for (const table of [
+    "topics",
+    "threads",
+    "messages",
+    "decisions",
+    "runs",
+    "workflow_runs",
+    "execution_jobs",
+    "execution_events",
+    "schedules",
+  ]) {
+    for (const action of ["INSERT", "UPDATE", "DELETE"])
+      db.raw.exec(
+        `CREATE TEMP TRIGGER observe_${table}_${action} AFTER ${action} ON ${table} BEGIN INSERT INTO writes_log VALUES ('${table}'); END`,
+      );
+  }
+  const manager = createSchedulesModule({
+    db: store,
+    emit: () => {},
+    trackInFlight: (p) => p,
+    turns: durableTurns("schedules", () => {
+      throw Error("Unexpected execution");
+    }),
+    autoStart: false,
+  }).manager;
+  try {
+    const s = manager.create({ kind: "once", title: "x", prompt: "x", topicId: "p" });
+    manager.update(s.id, { enabled: false });
+    store.deleteSchedule(s.id);
+    expect(db.raw.prepare("SELECT DISTINCT target FROM writes_log").all()).toEqual([
+      { target: "schedules" },
+    ]);
+  } finally {
+    manager.close();
+  }
+});
+
+it.each([
+  ["write_project_file", { path: "forbidden.txt", content: "no" }, "read_only_policy"],
+  ["web_search", { query: "test" }, "network_denied_by_policy"],
+  ["delegate_task", { title: "escape", prompt: "go" }, "delegation_denied_by_policy"],
+] as const)(
+  "a scoped producer cannot widen its authority to invoke %s",
+  async (tool, args, expected) => {
+    const ws = workspace();
+    let turns!: DurableTurns,
+      calls = 0,
+      network = 0;
+    const extension: ModuleRegistration = {
+      id: "limited",
+      tables: [],
+      threadId: "only",
+      policy: { readOnly: true, network: false, allowDelegation: false },
+      bind(_db, port) {
+        turns = port;
+        return { id: "limited" };
+      },
+    };
+    const app = createKernelApp({
+      dbPath: ":memory:",
+      defaultWorkspacePath: ws,
+      accessToken: "test",
+      disableScheduleRunner: true,
+      extensions: [extension],
+      llmFetch: async () => (++calls === 1 ? sseToolCall(tool, args) : sseText("ok")),
+      webSearch: async () => {
+        network++;
+        return { ok: true, results: [] };
+      },
+    });
+    onTestFinished(() => app.close());
+    app.db.upsertTopic({ id: "p", title: "P", workspacePath: ws });
+    app.db.upsertThread({ id: "only", topicId: "p", title: "Only" });
+    const id = turns.submit(
+      "escape",
+      {
+        threadId: "only",
+        inputText: "try",
+        policy: { readOnly: false, network: true, allowDelegation: true, orchestrator: true },
+      },
+      {},
+    );
+    expect(id).toBeTruthy();
+    await turns.wait(id!);
+    expect(app.db.trace.listEvents().map((e) => e.errorCode)).toContain(expected);
+    expect(network).toBe(0);
+    expect(existsSync(path.join(ws, "forbidden.txt"))).toBe(false);
+    expect(app.db.listThreads({ topicId: "p" })).toHaveLength(1);
+  },
+);
+
+it("a removed extension must retain a schema declaration to reopen its data", async () => {
+  const ws = workspace();
+  const host = {
+    dbPath: path.join(ws, "db.sqlite"),
+    defaultWorkspacePath: ws,
+    accessToken: "test",
+    disableScheduleRunner: true,
+  };
+  const meta = {
+    id: "archprobe",
+    tables: ["probe_records"],
+    threadId: "only",
+    policy: { readOnly: true },
+  };
+  const first = createKernelApp({
+    ...host,
+    extensions: [
+      {
+        ...meta,
+        bind(db) {
+          db.applyModuleSchema(
+            "CREATE TABLE probe_records (id TEXT PRIMARY KEY) STRICT",
+            meta.tables,
+          );
+          db.raw.exec("INSERT INTO probe_records VALUES ('preserved')");
+          return { id: meta.id };
+        },
+      },
+    ],
+  });
+  await first.close();
+  expect(() => createKernelApp(host)).toThrow(IncompatibleDatabaseError);
+  const retained = createKernelApp({
+    ...host,
+    extensions: [{ ...meta, bind: () => ({ id: meta.id }) }],
+  });
+  try {
+    expect(retained.db.raw.prepare("SELECT id FROM probe_records").get()?.id).toBe("preserved");
+  } finally {
+    await retained.close();
+  }
+});
+// Characterize actual recovery rather than assuming module removal revokes
+// previously granted authority. Require explicit review if this policy changes.
+it("after removal, queued module commands fail but already committed generic turns still run", async () => {
+  const dir = workspace();
+  let calls = 0;
+  let turns!: DurableTurns;
+  const host = {
+    dbPath: path.join(dir, "queue.sqlite"),
+    defaultWorkspacePath: dir,
+    accessToken: "test",
+    disableScheduleRunner: true,
+    llmFetch: async () => {
+      calls++;
+      return sseText("replayed");
+    },
+  };
+  const first = createKernelApp({
+    ...host,
+    extensions: [
+      {
+        id: "optional",
+        tables: [],
+        policy: { readOnly: true },
+        threadId: "t",
+        bind(_db, port) {
+          turns = port;
+          return {
+            id: "optional",
+            createJobHandlers: () => ({ "optional.run": () => ({ status: "completed" }) }),
+          };
+        },
+      },
+    ],
+  });
+  const snapshot = path.join(dir, "committed.sqlite");
+  let task: string, command: string;
+  try {
+    first.db.upsertTopic({ id: "p", title: "p", workspacePath: dir });
+    first.db.upsertThread({ id: "t", topicId: "p", title: "t" });
+    command = first.jobs.submit({ kind: "optional.run", deferSchedule: true }).job.id;
+    task = turns.submit("once", { threadId: "t", inputText: "read only" }, {})!;
+    first.db.raw.prepare("VACUUM INTO ?").run(snapshot);
+  } finally {
+    await first.close();
+  }
+  calls = 0;
+  const second = createKernelApp({ ...host, dbPath: snapshot });
+  try {
+    await second.jobs.waitForIdle();
+    expect(second.jobs.inspect(command)).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining("No handler"),
+    });
+    expect(second.jobs.inspect(task)?.status).toBe("completed");
+    expect(calls).toBe(1);
+  } finally {
+    await second.close();
+  }
+});

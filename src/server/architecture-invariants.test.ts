@@ -33,6 +33,14 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+function verticalModulesAt(dir: string) {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter(
+      (f) =>
+        f.isDirectory() && readdirSync(path.join(dir, f.name)).includes("module.manifest.json"),
+    )
+    .map((f) => f.name);
+}
 function walkProdFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
@@ -377,15 +385,7 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     );
   });
   it("vertical modules cannot construct a runtime, open storage or settle execution records", () => {
-    const modules = [
-      "secretary",
-      "collaboration",
-      "workflow",
-      "schedules",
-      "memory",
-      "skills",
-      "attachments",
-    ];
+    const modules = verticalModulesAt(import.meta.dirname);
     for (const mod of modules) {
       for (const file of walkProdFiles(path.join(import.meta.dirname, mod))) {
         const ast = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
@@ -499,15 +499,7 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
 
   it("AC-15: vertical business modules have zero cross-module imports and tools/ has zero business imports", () => {
     const repoRoot = path.resolve(import.meta.dirname, "..", "..");
-    const verticalModules = [
-      "secretary",
-      "collaboration",
-      "workflow",
-      "schedules",
-      "memory",
-      "skills",
-      "attachments",
-    ] as const;
+    const verticalModules = verticalModulesAt(import.meta.dirname);
 
     const violations: string[] = [];
     for (const mod of verticalModules) {

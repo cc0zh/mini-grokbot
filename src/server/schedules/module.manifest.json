@@ -1,0 +1,19 @@
+{
+  "id": "schedules",
+  "db": [
+    "activeOccurrence",
+    "afterCommit",
+    "bindOccurrence",
+    "deleteSchedule",
+    "getSchedule",
+    "getThread",
+    "getTopic",
+    "listDueSchedules",
+    "listSchedules",
+    "transaction",
+    "upsertSchedule",
+    "upsertThread"
+  ],
+  "ports": ["turns"],
+  "tables": ["schedules"]
+}

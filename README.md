@@ -32,6 +32,17 @@ The application opens SQLite via `openAppDb`. A bare `openKernelDb` has no busin
 
 For a new trusted integration, register an adapter in `createKernelApp({ extensions })`. The adapter declares its tables, assigned thread and policy ceiling. It binds the module's repository using the host connection. Pass only that repository and the scoped turn capabilities into the business module. See `src/server/review-fixture.ts` and `src/server/review.protocol.test.ts` for a running example. See `src/server/execution.protocol.test.ts` for rollback, cancellation and restart scenarios.
 
+## Architecture fitness
+
+Run `pnpm arch:check` for static boundaries and `pnpm arch:contracts` for the runtime and analyzer tests. `pnpm arch:report --base HEAD^` runs both, compares against the merge base and writes `.mgb-tmp/architecture/architecture.md` and `architecture.json`. Without `--base` the comparison includes all staged, unstaged and untracked files relative to HEAD. `--static-only` skips runtime evidence. `pnpm arch:diff --base origin/main` shows just the static audit and change footprint. `pnpm arch:history --limit 100` adds first-parent history. Use `node scripts/architecture/cli.mjs history --json` for clean JSON on stdout.
+
+- Each vertical directory in `src/server` needs a `module.ts`, a `module.manifest.json` and a factory in the registry omission test. Declare `id`, allowed `db` members, execution `ports` and owned or retained `tables`. Declarations grant no privileges. Changes are visible in the PR summary. The trusted host still binds each object.
+- Hard checks cover undeclared modules, direct module crossings (including type imports), runtime file cycles, forbidden kernel operations, direct undeclared database calls, table conflicts and recognized literal SQL writes. Indirect references and dynamically built SQL need runtime checks. The architecture suite exercises real SQLite, mocked model responses, attempted privilege escalation, a sampled write audit and restart behavior. No LLM account is needed.
+- History counts production changes in the current server layout. It excludes the migration that introduced at least five module entry points together and earlier commits. Commits spanning five or more verticals are listed separately. Kernel counts include `core/` and `db.ts`. Inspect commit IDs before interpreting coupling. These numbers include refactors and are neither independent requests nor estimates of AI effort.
+- Workflow's two existing decision operations in the trusted store are explicit audit exceptions. New stores cannot claim kernel writers in their manifests. Retain schema declarations when disabling an extension. Drain or cancel its work first, as a committed generic turn can outlive its producer.
+
+PRs targeting any branch run the architecture report in CI. The job summary contains the Markdown findings and the `architecture-fitness` artifact includes the file graph, commit samples and test statuses. CI gates on static violations and failed or missing contracts. Coupling and access trends are review signals only.
+
 ## Verification
 
 ```bash
