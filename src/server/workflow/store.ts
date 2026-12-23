@@ -6,12 +6,16 @@ import type {
   WorkflowTemplate,
 } from "../../shared/workflow.js";
 import { grant } from "../core/capabilities.js";
-import { cancelPendingDecision } from "../core/decisions.js";
+import {
+  cancelPendingDecision,
+  expirePendingDecisions,
+  openPendingDecision,
+} from "../core/decisions.js";
 import type { KernelDb } from "../db.js";
 
 import type { Advance } from "./transitions.js";
 export const WORKFLOW_RUNS_TABLE = "workflow_runs";
-export const WORKFLOW_TABLES = ["workflows", WORKFLOW_RUNS_TABLE] as const;
+export const WORKFLOW_TABLES = [WORKFLOW_RUNS_TABLE] as const;
 
 const WORKFLOW_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -209,21 +213,16 @@ export function workflowData(
     trace: { record: db.trace.record },
     store: createWorkflowStore(db),
     requestGate(input: Parameters<KernelDb["upsertDecision"]>[0]) {
-      if (
-        input.owner.kind !== "workflow" ||
-        input.status !== "pending" ||
-        input.runId !== null ||
-        db.getDecision(input.id)
-      )
+      if (input.owner.kind !== "workflow" || input.status !== "pending" || input.runId !== null)
         throw Error("Invalid new gate");
-      return db.upsertDecision(input);
+      return openPendingDecision(db, input);
     },
     cancelDecision(id: string, reason: string, now: number) {
       if (cancel) cancel(id, reason);
       else cancelPendingDecision(db, id, reason, now, emit);
     },
     recoverStandalone(now: number) {
-      if (!cancel) db.expireDecisions(now);
+      if (!cancel) expirePendingDecisions(db, now);
     },
   };
 }

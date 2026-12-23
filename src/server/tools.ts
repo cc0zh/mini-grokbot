@@ -1,29 +1,20 @@
 import type { RunPolicy } from "../shared/protocol.js";
-import { collaborationTools } from "./collaboration/tools.js";
-import { memoryTools } from "./memory/tools.js";
-import { skillTools } from "./skills/tools.js";
-import { corePrimitiveTools } from "./tools/registry.js";
-import {
-  createToolRegistry,
-  type DecisionResolveContext,
-  type DecisionResolveOutcome,
-  type ErrorCircuitBreaker,
-  type OpenAiToolSchema,
-  type ToolCallResult,
-  type ToolDeclaration,
-  type ToolDefinition,
-  type ToolExecutionContext,
-  type ToolRegistry,
+import { corePrimitiveTools, coreToolRegistry } from "./tools/registry.js";
+import type {
+  DecisionResolveContext,
+  DecisionResolveOutcome,
+  ErrorCircuitBreaker,
+  OpenAiToolSchema,
+  ToolCallResult,
+  ToolDeclaration,
+  ToolDefinition,
+  ToolExecutionContext,
+  ToolRegistry,
 } from "./tools/types.js";
 
 export { corePrimitiveTools };
 
-export const defaultToolRegistry: ToolRegistry<ToolExecutionContext> = createToolRegistry([
-  ...corePrimitiveTools,
-  ...memoryTools,
-  ...skillTools,
-  ...collaborationTools,
-]);
+export const defaultToolRegistry: ToolRegistry<ToolExecutionContext> = coreToolRegistry;
 
 export function getSortedToolDeclarations(policy?: RunPolicy): readonly ToolDeclaration[] {
   return defaultToolRegistry.getSortedDeclarations(policy);

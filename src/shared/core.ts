@@ -3,7 +3,7 @@
  * Zero Node/runtime imports.
  */
 
-import type { DecisionCard } from "./decisions.js";
+import type { DecisionCard, DecisionRecord } from "./decisions.js";
 
 export interface RunPolicy {
   readOnly?: boolean;
@@ -172,3 +172,25 @@ export interface Message {
 }
 
 export type RewindMode = "files_and_context" | "files_only";
+
+export type CoreSseEvent =
+  | { type: "topic.upsert"; topic: Topic }
+  | { type: "topic.deleted"; topicId: string }
+  | { type: "thread.upsert"; thread: Thread }
+  | { type: "thread.deleted"; threadId: string }
+  | { type: "run.upsert"; run: Run }
+  | { type: "run.delta"; runId: string; threadId: string; text: string }
+  | { type: "run.delta.reset"; runId: string; threadId: string }
+  | {
+      type: "run.tool";
+      runId: string;
+      threadId: string;
+      phase: "started" | "finished";
+      toolCallId: string;
+      toolName: string;
+      isError?: boolean;
+      summary?: string;
+    }
+  | { type: "message.upsert"; message: Message }
+  | { type: "messages.rewound"; threadId: string; fromMessageId: number; rewoundAt: number }
+  | { type: "decision.upsert"; decision: DecisionRecord };

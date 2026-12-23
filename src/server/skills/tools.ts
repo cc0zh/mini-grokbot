@@ -1,24 +1,35 @@
 import type { ToolDefinition } from "../tools/types.js";
-import { activateSkill } from "./skills.js";
+import { activateSkill, type SkillScanOptions } from "./skills.js";
 
-export const activateSkillTool: ToolDefinition = {
-  declaration: {
-    name: "activate_skill",
-    description: "Load a SKILL.md instruction package by name (repo > global > builtin).",
-    parameters: {
-      type: "object",
-      properties: { name: { type: "string" } },
-      required: ["name"],
+export type SkillToolsDeps = Pick<SkillScanOptions, "globalSkillsDir" | "builtinSkillsDir">;
+
+export function createSkillTools(deps?: SkillToolsDeps): readonly ToolDefinition[] {
+  const activate: ToolDefinition = {
+    declaration: {
+      name: "activate_skill",
+      description: "Load a SKILL.md instruction package by name (repo > global > builtin).",
+      parameters: {
+        type: "object",
+        properties: { name: { type: "string" } },
+        required: ["name"],
+      },
     },
-  },
-  async execute(args, ctx, { fail }) {
-    const skillName = String(args.name ?? "");
-    const loaded = activateSkill(skillName, ctx.skills ?? { workspacePath: ctx.workspacePath });
-    if (!loaded) {
-      return fail(`Skill not found: ${skillName}`);
-    }
-    return { content: loaded.content, isError: false };
-  },
-};
+    async execute(args, ctx, { fail }) {
+      const skillName = String(args.name ?? "");
+      const loaded = activateSkill(skillName, {
+        workspacePath: ctx.workspacePath,
+        globalSkillsDir: deps?.globalSkillsDir ?? null,
+        builtinSkillsDir: deps?.builtinSkillsDir ?? null,
+      });
+      if (!loaded) {
+        return fail(`Skill not found: ${skillName}`);
+      }
+      return { content: loaded.content, isError: false };
+    },
+  };
+  return [activate];
+}
 
-export const skillTools: readonly ToolDefinition[] = [activateSkillTool];
+const defaultSkillTools = createSkillTools();
+export const activateSkillTool: ToolDefinition = defaultSkillTools[0]!;
+export const skillTools: readonly ToolDefinition[] = defaultSkillTools;

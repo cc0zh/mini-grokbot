@@ -6,11 +6,11 @@
  * this barrel re-exports all of them for 100% backwards compatibility.
  */
 
-import type { Message, Run, Thread, Topic } from "./core.js";
-import type { DecisionRecord } from "./decisions.js";
-import type { Schedule } from "./schedule.js";
+import type { CoreSseEvent } from "./core.js";
+import type { ScheduleSseEvent } from "./schedule.js";
 
 export type {
+  CoreSseEvent,
   ExecutionEvidence,
   ExecutionFailureCode,
   ExecutionOutcome,
@@ -48,7 +48,7 @@ export type {
   TerminalExecutionJobStatus,
 } from "./jobs.js";
 export { isTerminalExecutionJobStatus } from "./jobs.js";
-export type { Schedule, ScheduleKind } from "./schedule.js";
+export type { Schedule, ScheduleKind, ScheduleSseEvent } from "./schedule.js";
 export type {
   ExecutionEvent,
   ExecutionEventType,
@@ -65,26 +65,4 @@ export type {
   WorkflowTemplate,
 } from "./workflow.js";
 
-export type SseEvent =
-  | { type: "topic.upsert"; topic: Topic }
-  | { type: "topic.deleted"; topicId: string }
-  | { type: "thread.upsert"; thread: Thread }
-  | { type: "thread.deleted"; threadId: string }
-  | { type: "run.upsert"; run: Run }
-  | { type: "run.delta"; runId: string; threadId: string; text: string }
-  | { type: "run.delta.reset"; runId: string; threadId: string }
-  | {
-      type: "run.tool";
-      runId: string;
-      threadId: string;
-      phase: "started" | "finished";
-      toolCallId: string;
-      toolName: string;
-      isError?: boolean;
-      summary?: string;
-    }
-  | { type: "message.upsert"; message: Message }
-  | { type: "messages.rewound"; threadId: string; fromMessageId: number; rewoundAt: number }
-  | { type: "decision.upsert"; decision: DecisionRecord }
-  | { type: "schedule.upsert"; schedule: Schedule }
-  | { type: "schedule.deleted"; scheduleId: string };
+export type SseEvent = CoreSseEvent | ScheduleSseEvent;

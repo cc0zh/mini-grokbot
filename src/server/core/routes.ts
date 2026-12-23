@@ -4,15 +4,15 @@ import path from "node:path";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type {
-  ExecutionJobStatus,
+  CoreSseEvent,
   MessageAttachmentRef,
   ModelOverride,
   RewindMode,
   RunPolicy,
-  SseEvent,
   Thread,
   Topic,
-} from "../../shared/protocol.js";
+} from "../../shared/core.js";
+import type { ExecutionJobStatus } from "../../shared/jobs.js";
 import type { KernelDb } from "../db.js";
 import {
   modelOverrideSchema,
@@ -45,7 +45,6 @@ import type {
 } from "./session.js";
 import type { ToolCallResult } from "./tools.js";
 
-const DEFAULT_PROTECTED_THREAD_IDS = ["global"] as const;
 const MAX_PREVIEW_BYTES = 256 * 1024;
 
 const createTopicSchema = z.object({
@@ -140,14 +139,14 @@ export interface CoreRouteEngine {
   }): Promise<ToolCallResult>;
 }
 
-export interface CoreRoutesDeps {
+export interface CoreRoutesDeps<TExtraEvent extends { readonly type: string } = never> {
   readonly db: KernelDb;
   readonly engine: CoreRouteEngine;
   readonly clock: Clock;
   readonly defaultWorkspacePath: string;
   readonly protectedThreadIds?: readonly string[];
-  readonly listeners: Set<(event: SseEvent) => void>;
-  readonly emit: (event: SseEvent) => void;
+  readonly listeners: Set<(event: CoreSseEvent | TExtraEvent) => void>;
+  readonly emit: (event: CoreSseEvent) => void;
 
   readonly registerThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly unregisterThreadAbort: (threadId: string, controller: AbortController) => void;
@@ -173,9 +172,11 @@ export interface CoreRoutesDeps {
  * Business-agnostic core kernel HTTP routes (state, SSE events, inbox, topics, threads,
  * fork, messages, in-flight inject, rewind, universal decision resolution, and workspace inspector).
  */
-export function createCoreRoutes(deps: CoreRoutesDeps) {
+export function createCoreRoutes<TExtraEvent extends { readonly type: string } = never>(
+  deps: CoreRoutesDeps<TExtraEvent>,
+) {
   const routes = new Hono();
-  const protectedThreads = new Set(deps.protectedThreadIds ?? DEFAULT_PROTECTED_THREAD_IDS);
+  const protectedThreads = new Set(deps.protectedThreadIds ?? []);
 
   const resolveThreadWorkspacePath = (thread: Thread): string => {
     const topic = thread.topicId ? deps.db.getTopic(thread.topicId) : null;
@@ -231,7 +232,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     let cleanup: (() => void) | undefined;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        const send = (evt: SseEvent) => {
+        const send = (evt: CoreSseEvent | TExtraEvent) => {
           try {
             controller.enqueue(
               encoder.encode(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`),

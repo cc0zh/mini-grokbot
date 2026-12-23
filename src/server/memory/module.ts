@@ -2,9 +2,13 @@ import type { BusinessModule } from "../core/module.js";
 import type { KernelDb } from "../db.js";
 import type { ToolExecutionContext } from "../tools/types.js";
 import { createMemoryContextContributor } from "./context.js";
-import { readMemorySnapshot } from "./memory.js";
+import {
+  createMemoryRulesApprovalEvaluator,
+  createMemoryRulesLifecycleHook,
+  readMemorySnapshot,
+} from "./memory.js";
 import { createMemoryRoutes } from "./routes.js";
-import { memoryTools } from "./tools.js";
+import { createMemoryTools } from "./tools.js";
 
 export interface MemoryModuleDeps {
   readonly db: Pick<KernelDb, "getTopic">;
@@ -13,10 +17,17 @@ export interface MemoryModuleDeps {
 }
 
 export function createMemoryModule(deps: MemoryModuleDeps): BusinessModule<ToolExecutionContext> {
+  const tools = createMemoryTools({ globalDataDir: deps.globalDataDir });
   return {
     id: "memory",
     createTools() {
-      return memoryTools;
+      return tools;
+    },
+    createApprovalEvaluators() {
+      return [createMemoryRulesApprovalEvaluator()];
+    },
+    createLifecycleHooks() {
+      return [createMemoryRulesLifecycleHook()];
     },
     createContextContributors() {
       return [createMemoryContextContributor(deps.globalDataDir)];

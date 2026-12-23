@@ -4,8 +4,8 @@ import { createKernelRuntime } from "./core/runtime.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
 
 /** Use the same durable settlement path as the composed application. */
-export function testRoutes(
-  deps: Omit<CoreRoutesDeps, "decisionService"> &
+export function testRoutes<TExtraEvent extends { readonly type: string } = never>(
+  deps: Omit<CoreRoutesDeps<TExtraEvent>, "decisionService"> &
     Pick<DecisionServiceDeps, "resolveDecision" | "decisionResolvers" | "continuationHandlers"> & {
       canContinueTurn: boolean;
     },

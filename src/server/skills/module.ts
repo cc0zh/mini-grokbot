@@ -3,7 +3,7 @@ import type { KernelDb } from "../db.js";
 import type { ToolExecutionContext } from "../tools/types.js";
 import { createSkillInputAugmenter } from "./context.js";
 import { createSkillsRoutes } from "./routes.js";
-import { skillTools } from "./tools.js";
+import { createSkillTools } from "./tools.js";
 
 export interface SkillsModuleDeps {
   readonly db: Pick<KernelDb, "getTopic">;
@@ -13,10 +13,14 @@ export interface SkillsModuleDeps {
 }
 
 export function createSkillsModule(deps: SkillsModuleDeps): BusinessModule<ToolExecutionContext> {
+  const tools = createSkillTools({
+    globalSkillsDir: deps.globalSkillsDir,
+    builtinSkillsDir: deps.builtinSkillsDir,
+  });
   return {
     id: "skills",
     createTools() {
-      return skillTools;
+      return tools;
     },
     createInputAugmenters() {
       return [

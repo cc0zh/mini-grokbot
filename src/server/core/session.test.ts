@@ -10,6 +10,7 @@ import { createCompletionEncoder, sseText, sseTools } from "../http/openai-strea
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { systemClock } from "../infra/timers.js";
 import { writeRulesFileHumanOnly } from "../memory/memory.js";
+import { createMemoryModule } from "../memory/module.js";
 import { testRoutes as createCoreRoutes } from "../routes-fixture.js";
 import { findSafeCompactionCutoff, SessionEngine } from "../session.js";
 import { destroyIsolatedWorktree, ensureWorkspaceRepo, rmSafeSync } from "../workspace.js";
@@ -64,6 +65,7 @@ describe("CoreSessionEngine & SessionEngine (prefix freeze, compaction, retry, a
       baseUrl: "https://mock.invalid/v1",
       apiKey: "k",
       model: "m",
+      modules: [createMemoryModule({ db, defaultWorkspacePath: ws, globalDataDir: ws })],
       llmFetch: async (_url, init) => {
         capturedRequests.push(JSON.parse(String(init.body)));
         return sseText("ok");

@@ -1,12 +1,5 @@
-import type { DecisionCard } from "../../shared/protocol.js";
 import type { KernelToolContext, KernelToolDefinition } from "../core/tools.js";
 import type { WebFetchDnsLookup, WebFetchFn } from "../infra/web-fetch-guard.js";
-
-export interface SkillContextOptions {
-  readonly workspacePath?: string | null;
-  readonly globalSkillsDir?: string | null;
-  readonly builtinSkillsDir?: string | null;
-}
 
 export {
   evaluateToolPolicyGate,
@@ -54,33 +47,10 @@ export type WebSearchImpl = (
 >;
 
 export interface ToolExecutionContext extends KernelToolContext {
-  readonly globalDataDir?: string | null;
-  readonly skills?: SkillContextOptions;
   readonly webSearch?: WebSearchImpl;
   readonly webFetchImpl?: WebFetchFn;
   readonly webLookupImpl?: WebFetchDnsLookup;
   readonly delegationDepth?: number;
-  readonly onDelegateTask?: (args: {
-    title: string;
-    prompt: string;
-    readOnly?: boolean;
-    timeoutMs?: number;
-    isolatedWorktree?: boolean;
-  }) => Promise<{ content: string; isError: boolean }>;
-  readonly onCompareCandidates?: (args: {
-    title: string;
-    candidates: Array<{ id: string; label: string; prompt: string }>;
-    verifyCommand?: string[];
-    timeoutMs?: number;
-  }) => Promise<{ content: string; isError: boolean; decisionCard?: DecisionCard }>;
-  readonly onDeriveCandidate?: (args: {
-    snapshotRef: string;
-    title: string;
-    prompt?: string;
-    readOnly?: boolean;
-    timeoutMs?: number;
-    isolatedWorktree?: boolean;
-  }) => Promise<{ content: string; isError: boolean }>;
 }
 
 export type ToolDefinition = KernelToolDefinition<ToolExecutionContext>;

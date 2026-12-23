@@ -256,11 +256,7 @@ export function scan(root = process.cwd()) {
           : ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression)
             ? n.argumentExpression.text
             : null;
-        // Only these pre-existing adapter operations have an explicit audit exception.
-        const permittedWriter =
-          store &&
-          (key === "applyModuleSchema" ||
-            (name === "workflow" && ["upsertDecision", "expireDecisions"].includes(key)));
+        const permittedWriter = store && key === "applyModuleSchema";
         if (key && (forbidden.has(key) || (writers.has(key) && !permittedWriter)))
           bad("syscall", n, key);
         if (

@@ -1,11 +1,12 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
+import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
-import { executeToolCall } from "../tools.js";
+import { corePrimitiveTools } from "../tools.js";
 import { rmSafeSync } from "../workspace.js";
 import {
   formatMemoryBlock,
@@ -15,7 +16,9 @@ import {
   writeMemoryFileForAgent,
   writeRulesFileHumanOnly,
 } from "./memory.js";
+import { createMemoryModule } from "./module.js";
 import { createMemoryRoutes } from "./routes.js";
+import { createMemoryTools } from "./tools.js";
 
 function makeTempDir(prefix = "fp-mem-test-"): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -80,38 +83,38 @@ describe("file-based memory (zero SQL tables)", () => {
     const db = openKernelDb(":memory:");
     onTestFinished(() => db.close());
 
+    const registry = createToolRegistry(createMemoryTools({ globalDataDir: globalDir }));
     const ctx = {
       db,
       threadId: "t1",
       runId: "r1",
       workspacePath: ws,
-      globalDataDir: globalDir,
       policy: {},
       signal: new AbortController().signal,
     };
 
-    const writeWs = await executeToolCall(ctx, "memory_write", {
+    const writeWs = await registry.execute(ctx, "memory_write", {
       scope: "workspace",
       mode: "replace",
       content: "Workspace note v1",
     });
     expect(writeWs.isError).toBe(false);
 
-    const appendGlobal = await executeToolCall(ctx, "memory_write", {
+    const appendGlobal = await registry.execute(ctx, "memory_write", {
       scope: "global",
       mode: "append",
       content: "Global preference A",
     });
     expect(appendGlobal.isError).toBe(false);
 
-    const rulesBlock = await executeToolCall(ctx, "memory_write", {
+    const rulesBlock = await registry.execute(ctx, "memory_write", {
       file: "RULES.md",
       content: "hack",
     });
     expect(rulesBlock.isError).toBe(true);
     expect(rulesBlock.blockedCode).toBe("rules_write_forbidden");
 
-    const readRes = await executeToolCall(ctx, "memory_read", {});
+    const readRes = await registry.execute(ctx, "memory_read", {});
     expect(readRes.isError).toBe(false);
     const snap = JSON.parse(readRes.content) as {
       workspaceMemory: string;
@@ -160,5 +163,62 @@ describe("file-based memory (zero SQL tables)", () => {
     expect(body.workspaceRules).toBe("Always verify builds.");
     expect(body.globalMemory).toBe("User prefers TypeScript strict mode.");
     expect(body.fingerprint.length).toBeGreaterThan(0);
+  });
+
+  it("owns RULES.md write-ban guard across direct and symlinked file tool writes", async () => {
+    const ws = makeTempDir("fp-mem-guard-ws-");
+    const globalDir = makeTempDir("fp-mem-guard-global-");
+    writeFileSync(path.join(ws, "RULES.md"), "owner rule", "utf8");
+    let rulesLinkPath = "link-rules.md";
+    try {
+      symlinkSync(path.join(ws, "RULES.md"), path.join(ws, "link-rules.md"), "file");
+    } catch (err) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+        mkdirSync(path.join(ws, "rules-dir"), { recursive: true });
+        writeFileSync(path.join(ws, "rules-dir", "RULES.md"), "owner rule", "utf8");
+        symlinkSync(path.join(ws, "rules-dir"), path.join(ws, "link-rules-dir"), "junction");
+        rulesLinkPath = "link-rules-dir/RULES.md";
+      } else {
+        throw err;
+      }
+    }
+
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+    const mod = createMemoryModule({ db, defaultWorkspacePath: ws, globalDataDir: globalDir });
+    const registry = createToolRegistry(
+      [...corePrimitiveTools, ...(mod.createTools?.() ?? [])],
+      [],
+      {
+        approvalEvaluators: mod.createApprovalEvaluators?.() ?? [],
+      },
+    );
+    const ctx = {
+      db,
+      threadId: "t1",
+      runId: "r1",
+      workspacePath: ws,
+      policy: {},
+      signal: new AbortController().signal,
+    };
+
+    const directBlocked = await registry.execute(ctx, "write_project_file", {
+      path: "RULES.md",
+      content: "override",
+    });
+    expect(directBlocked.isError).toBe(true);
+    expect(directBlocked.blockedCode).toBe("rules_write_forbidden");
+
+    const linkBlocked = await registry.execute(ctx, "write_project_file", {
+      path: rulesLinkPath,
+      content: "override",
+    });
+    expect(linkBlocked.isError).toBe(true);
+    expect(linkBlocked.blockedCode).toBe("rules_write_forbidden");
+
+    const readAllowed = await registry.execute(ctx, "read_project_file", { path: "RULES.md" });
+    expect(readAllowed.isError).toBe(false);
+    expect(readAllowed.content).toBe("owner rule");
+    expect(readFileSync(path.join(ws, "RULES.md"), "utf8")).toBe("owner rule");
   });
 });

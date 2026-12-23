@@ -14,5 +14,5 @@
     "upsertThread"
   ],
   "ports": ["captureProcess", "createJobHandlers", "executeTurn"],
-  "tables": ["workflow_runs", "workflows"]
+  "tables": ["workflow_runs"]
 }

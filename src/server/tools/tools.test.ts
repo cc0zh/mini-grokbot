@@ -133,22 +133,11 @@ describe("tools module (registry, readOnly exploration, web tools, todo_write, c
     });
     expect(todoRes.isError).toBe(false);
 
-    // Mutating tools & non-readOnly delegate_task all blocked
+    // Mutating primitive tools blocked in readOnly mode
     for (const [toolName, args] of [
       ["write_project_file", { path: "x.txt", content: "1" }],
       ["edit_project_file", { path: "src/app.ts", oldText: "hello", newText: "hi" }],
       ["run_project_script", { command: "echo", args: ["hi"] }],
-      [
-        "compare_candidates",
-        {
-          title: "cmp",
-          candidates: [
-            { id: "a", label: "A", prompt: "a" },
-            { id: "b", label: "B", prompt: "b" },
-          ],
-        },
-      ],
-      ["delegate_task", { title: "child", prompt: "do work", readOnly: false }],
     ] as const) {
       const res = await executeToolCall(ctx, toolName, args as unknown as Record<string, unknown>);
       expect(res.isError).toBe(true);

@@ -12,6 +12,7 @@ import { type ExecutionTarget, executeTurn } from "../core/execution.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import { createSpanId, createTraceId } from "../core/trace.js";
 import type { KernelDb } from "../db.js";
+import { resolveExecArgv } from "../infra/exec-argv.js";
 import { captureProcess } from "../infra/process.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import {
@@ -129,10 +130,18 @@ async function runVerifyCommand(
   timeoutMs: number = DEFAULT_VERIFY_TIMEOUT_MS,
   clock: Clock = systemClock,
 ): Promise<{ ok: boolean; exitCode: number; summary: string }> {
+  const parsed = resolveExecArgv(command, args);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      exitCode: -1,
+      summary: `Verification command blocked (${parsed.code}): ${parsed.message}`,
+    };
+  }
   const { ok, exitCode, stdout, stderr, timedOut } = await captureProcess({
     cwd,
-    command,
-    args,
+    command: parsed.rawBin,
+    args: parsed.argList,
     signal,
     timeoutMs,
     clock,

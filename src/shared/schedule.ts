@@ -27,3 +27,7 @@ export interface Schedule {
   lastRunAt: number | null;
   createdAt: number;
 }
+
+export type ScheduleSseEvent =
+  | { type: "schedule.upsert"; schedule: Schedule }
+  | { type: "schedule.deleted"; scheduleId: string };

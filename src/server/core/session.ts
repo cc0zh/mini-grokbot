@@ -1,9 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createParser } from "eventsource-parser";
 import type {
-  DecisionCard,
-  DecisionRecord,
-  ExecutionEventType,
+  CoreSseEvent,
   ExecutionEvidence,
   ExecutionFailureCode,
   ExecutionOutcome,
@@ -14,9 +12,10 @@ import type {
   Run,
   RunPolicy,
   RunUsage,
-  SseEvent,
   Thread,
-} from "../../shared/protocol.js";
+} from "../../shared/core.js";
+import type { DecisionCard, DecisionRecord } from "../../shared/decisions.js";
+import type { ExecutionEventType } from "../../shared/trace.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
 import { createSnapshot } from "../workspace.js";
@@ -88,7 +87,7 @@ export interface CoreSessionConfig<TContext extends KernelToolContext = KernelTo
   readonly enhanceToolContext?: ToolContextEnhancer<TContext>;
   readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
   readonly trace?: ExecutionTraceRecorder;
-  readonly onEvent?: (event: SseEvent) => void;
+  readonly onEvent?: (event: CoreSseEvent) => void;
 }
 
 export interface CoreRunTurnRequest {

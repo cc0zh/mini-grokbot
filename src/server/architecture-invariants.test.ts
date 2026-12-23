@@ -377,6 +377,19 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
       /executeTurn|ExecutionTarget|ScheduleTurnExecutor/,
     );
     expect(readServer("core/routes.ts")).not.toContain("createDecisionService");
+    expect(readServer("core/routes.ts")).not.toMatch(/DEFAULT_PROTECTED_THREAD_IDS|["']global["']/);
+    expect(readServer("workspace.ts")).not.toMatch(
+      /RULES\.md|rules_write_forbidden|isRulesBasename/,
+    );
+    expect(readServer("tools/types.ts")).not.toMatch(
+      /globalDataDir|SkillContextOptions|onDelegateTask|onCompareCandidates|onDeriveCandidate/,
+    );
+    expect(readServer("tools.ts")).not.toMatch(
+      /memory\/|skills\/|collaboration\/|schedules\/|workflow\/|secretary\/|attachments\//,
+    );
+    expect(readServer("workflow/store.ts")).not.toMatch(
+      /\bdb\.(?:upsertDecision|expireDecisions)\b/,
+    );
     expect(readServer("workflow/engine.ts")).not.toMatch(
       /new AbortController|runMutex|resumeFromAgentDecision/,
     );

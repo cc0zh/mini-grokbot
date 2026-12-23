@@ -30,7 +30,7 @@ import { scheduleData } from "./schedules/store.js";
 import { createSecretaryModule } from "./secretary/module.js";
 import { SessionEngine } from "./session.js";
 import { createSkillsModule } from "./skills/module.js";
-import type { WebSearchImpl } from "./tools.js";
+import type { WebSearchImpl } from "./tools/types.js";
 import { createWorkflowModule } from "./workflow/module.js";
 import { workflowData } from "./workflow/store.js";
 
@@ -122,7 +122,7 @@ function composeApp(
   const globalSkillsDir = path.join(globalDataDir, "skills");
   const webUiDir = opts.webUiDir ? path.resolve(opts.webUiDir) : path.resolve("dist/web-ui");
 
-  const runtime = createCoreRuntimeTracker();
+  const runtime = createCoreRuntimeTracker<SseEvent>();
   const { emit, trackInFlight } = runtime;
 
   const modelInfo = readModelInfo(opts.model);
@@ -212,8 +212,6 @@ function composeApp(
     maxTokens: modelInfo.maxTokens,
     contextWindow: modelInfo.contextWindow,
     ...(modelInfo.reasoningEffort ? { reasoningEffort: modelInfo.reasoningEffort } : {}),
-    globalDataDir,
-    skills: { workspacePath: defaultWs, globalSkillsDir, builtinSkillsDir },
     modules,
     loadAttachmentDataUrl,
     clock,

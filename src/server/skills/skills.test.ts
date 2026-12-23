@@ -3,13 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
+import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
-import { executeToolCall } from "../tools.js";
 import { rmSafeSync } from "../workspace.js";
 import { createSkillInputAugmenter } from "./context.js";
 import { createSkillsRoutes } from "./routes.js";
 import { activateSkill, listSkills, parseSkillFrontmatter } from "./skills.js";
+import { createSkillTools } from "./tools.js";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -113,21 +114,21 @@ describe("skills vertical module (precedence, YAML frontmatter, tool, routes, sl
     const db = openKernelDb(":memory:");
     onTestFinished(() => db.close());
 
+    const registry = createToolRegistry(createSkillTools({ globalSkillsDir: globalDir }));
     const ctx = {
       db,
       threadId: "th_sk",
       runId: "r_sk",
       workspacePath: ws,
-      skills: { workspacePath: ws, globalSkillsDir: globalDir },
       policy: {},
       signal: new AbortController().signal,
     };
 
-    const okRes = await executeToolCall(ctx, "activate_skill", { name: "deploy-check" });
+    const okRes = await registry.execute(ctx, "activate_skill", { name: "deploy-check" });
     expect(okRes.isError).toBe(false);
     expect(okRes.content).toContain("Run smoke tests first.");
 
-    const missingRes = await executeToolCall(ctx, "activate_skill", { name: "unknown-skill" });
+    const missingRes = await registry.execute(ctx, "activate_skill", { name: "unknown-skill" });
     expect(missingRes.isError).toBe(true);
     expect(missingRes.content).toContain("Skill not found");
 

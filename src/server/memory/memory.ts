@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { TurnLifecycleHook } from "../core/context.js";
+import type { ApprovalEvaluator } from "../core/tools.js";
+import type { ToolExecutionContext } from "../tools/types.js";
+import { resolveWorkspacePathChecked } from "../workspace.js";
 
 const MEMORY_BLOCK_MAX_BYTES = 16 * 1024;
 const TRUNCATION_NOTICE = "\n\n... [memory block truncated to 16 KiB limit]";
@@ -87,6 +91,80 @@ export function isRulesFilePath(candidatePath: string): boolean {
   const normalized = candidatePath.replaceAll("\\", "/").trim();
   const base = path.posix.basename(normalized).toLowerCase();
   return base === "rules.md";
+}
+
+function extractCandidateWritePaths(args: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  if (typeof args.path === "string" && args.path.trim()) paths.push(args.path);
+  if (typeof args.file === "string" && args.file.trim()) paths.push(args.file);
+  return paths;
+}
+
+/**
+ * Checks raw and symlink-resolved workspace targets against the `RULES.md` write ban.
+ */
+export function findForbiddenRulesWritePath(
+  workspacePath: string,
+  candidatePaths: readonly string[],
+): string | null {
+  for (const rawPath of candidatePaths) {
+    if (!rawPath) continue;
+    if (isRulesFilePath(rawPath)) return rawPath;
+    const checked = resolveWorkspacePathChecked(workspacePath, rawPath, { forWrite: true });
+    if (checked.ok && (isRulesFilePath(checked.relPath) || isRulesFilePath(checked.absPath))) {
+      return rawPath;
+    }
+  }
+  return null;
+}
+
+const RULES_GUARDED_WRITE_TOOLS = new Set([
+  "write_project_file",
+  "edit_project_file",
+  "memory_write",
+]);
+
+/**
+ * Memory-owned tool approval evaluator blocking mutating tools from overwriting `RULES.md`
+ * (including via workspace symlinks).
+ */
+export function createMemoryRulesApprovalEvaluator(): ApprovalEvaluator<ToolExecutionContext> {
+  return {
+    evaluate({ tool, args, toolCtx }) {
+      if (!tool.mutates) return null;
+      const forbidden = findForbiddenRulesWritePath(
+        toolCtx.workspacePath,
+        extractCandidateWritePaths(args),
+      );
+      if (!forbidden) return null;
+      return {
+        action: "deny",
+        code: "rules_write_forbidden",
+        reason: `Agents are forbidden from modifying RULES.md (${forbidden}). Only human API endpoints may update owner rules.`,
+      };
+    },
+  };
+}
+
+/**
+ * Memory-owned lifecycle hook enforcing the `RULES.md` write ban even when approval is bypassed.
+ */
+export function createMemoryRulesLifecycleHook(): TurnLifecycleHook {
+  return {
+    beforeTool({ toolName, args, workspacePath }) {
+      if (!RULES_GUARDED_WRITE_TOOLS.has(toolName)) return;
+      const forbidden = findForbiddenRulesWritePath(
+        workspacePath,
+        extractCandidateWritePaths(args),
+      );
+      if (!forbidden) return;
+      return {
+        action: "block",
+        code: "rules_write_forbidden",
+        reason: `Agents are forbidden from modifying RULES.md (${forbidden}). Only human API endpoints may update owner rules.`,
+      };
+    },
+  };
 }
 
 export function readMemorySnapshot(workspacePath: string, globalDataDir?: string): MemorySnapshot {

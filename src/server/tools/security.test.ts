@@ -12,9 +12,11 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
+import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
-import { executeToolCall } from "../tools.js";
+import { createMemoryModule } from "../memory/module.js";
+import { corePrimitiveTools, executeToolCall } from "../tools.js";
 import { resolveSafeWorkspacePath, rmSafeSync } from "../workspace.js";
 
 function makeTempDir(prefix = "fp-sec-"): string {
@@ -225,8 +227,14 @@ describe("tools security boundaries (path containment, symlinks, writableGlobs, 
     expect(gitWrite.isError).toBe(true);
     expect(gitWrite.blockedCode).toBe("git_meta_forbidden");
 
-    // Points to RULES.md via symlink
-    const rulesWrite = await executeToolCall(ctx, "write_project_file", {
+    // Points to RULES.md via symlink (guarded by memory module)
+    const memoryMod = createMemoryModule({ db, defaultWorkspacePath: ws, globalDataDir: ws });
+    const guardedRegistry = createToolRegistry(
+      [...corePrimitiveTools, ...(memoryMod.createTools?.() ?? [])],
+      [],
+      { approvalEvaluators: memoryMod.createApprovalEvaluators?.() ?? [] },
+    );
+    const rulesWrite = await guardedRegistry.execute(ctx, "write_project_file", {
       path: rulesLinkPath,
       content: "override",
     });
@@ -266,14 +274,27 @@ describe("tools security boundaries (path containment, symlinks, writableGlobs, 
       signal: new AbortController().signal,
     };
 
-    const rulesBlock = await executeToolCall(ctx, "write_project_file", {
+    const memoryMod = createMemoryModule({ db, defaultWorkspacePath: ws, globalDataDir: ws });
+    const guardedRegistry = createToolRegistry(
+      [...corePrimitiveTools, ...(memoryMod.createTools?.() ?? [])],
+      [],
+      { approvalEvaluators: memoryMod.createApprovalEvaluators?.() ?? [] },
+    );
+    const rulesBlock = await guardedRegistry.execute(ctx, "write_project_file", {
       path: ".desk/RULES.md",
       content: "hack",
     });
     expect(rulesBlock.isError).toBe(true);
     expect(rulesBlock.blockedCode).toBe("rules_write_forbidden");
 
-    const memRulesBlock = await executeToolCall(ctx, "memory_write", {
+    const rawDeskBlock = await executeToolCall(ctx, "write_project_file", {
+      path: ".desk/RULES.md",
+      content: "hack",
+    });
+    expect(rawDeskBlock.isError).toBe(true);
+    expect(rawDeskBlock.blockedCode).toBe("desk_meta_forbidden");
+
+    const memRulesBlock = await guardedRegistry.execute(ctx, "memory_write", {
       file: "RULES.md",
       content: "hack",
     });

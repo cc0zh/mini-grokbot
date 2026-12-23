@@ -87,11 +87,6 @@ function resolveRealPathWithExistingAncestor(absCandidate: string): string {
   return missingSegments.length > 0 ? path.join(realBase, ...missingSegments) : realBase;
 }
 
-function isRulesBasename(candidatePath: string): boolean {
-  const normalized = candidatePath.replaceAll("\\", "/").trim();
-  return path.posix.basename(normalized).toLowerCase() === "rules.md";
-}
-
 export interface ResolveWorkspacePathOptions {
   readonly allowRoot?: boolean;
   readonly forWrite?: boolean;
@@ -105,7 +100,7 @@ export type ResolveWorkspacePathResult =
 
 /**
  * Single authoritative workspace path guard across HTTP routes, workspace tools, and exec tools.
- * Enforces traversal, `.git`/`.desk`/`.mgb-tmp`, `RULES.md` write ban, ancestor symlink escape,
+ * Enforces traversal, `.git`/`.desk`/`.mgb-tmp`, ancestor symlink escape,
  * and dual requested-path + realpath `RunPolicy.writableGlobs` checks.
  */
 export function resolveWorkspacePathChecked(
@@ -120,13 +115,6 @@ export function resolveWorkspacePathChecked(
   if (opts?.allowRoot && (trimmed === "" || trimmed === "." || trimmed === "./")) {
     return { ok: true, absPath: rootReal, relPath: "." };
   }
-  if (opts?.forWrite && isRulesBasename(relPath)) {
-    return {
-      ok: false,
-      code: "rules_write_forbidden",
-      reason: `Invalid workspace path "${relPath}": rules_write_forbidden (agents cannot modify RULES.md).`,
-    };
-  }
   const norm = normalizeWorkspaceRelPath(trimmed);
   if (!norm.ok) {
     return {
@@ -136,13 +124,6 @@ export function resolveWorkspacePathChecked(
     };
   }
   const cleanRel = norm.relPath;
-  if (opts?.forWrite && isRulesBasename(cleanRel)) {
-    return {
-      ok: false,
-      code: "rules_write_forbidden",
-      reason: `Invalid workspace path "${cleanRel}": rules_write_forbidden (agents cannot modify RULES.md).`,
-    };
-  }
   if (opts?.forWrite && opts.writableGlobs !== undefined) {
     if (!matchesWritableGlobs(cleanRel, opts.writableGlobs)) {
       return {
@@ -195,13 +176,6 @@ export function resolveWorkspacePathChecked(
         ok: false,
         code: "desk_meta_forbidden",
         reason: `Invalid workspace path "${relPath}": desk_meta_forbidden`,
-      };
-    }
-    if (opts?.forWrite && isRulesBasename(realRelPosix)) {
-      return {
-        ok: false,
-        code: "rules_write_forbidden",
-        reason: `Invalid workspace path "${relPath}": rules_write_forbidden`,
       };
     }
     if (opts?.forWrite && opts.writableGlobs !== undefined) {

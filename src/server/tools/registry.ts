@@ -1,6 +1,6 @@
+import { conversationTools } from "./conversation-tools.js";
 import { execTools } from "./exec-tools.js";
 import { interactionTools } from "./interaction-tools.js";
-import { conversationTools } from "./memory-skill-tools.js";
 import {
   createToolRegistry,
   type ToolDefinition,

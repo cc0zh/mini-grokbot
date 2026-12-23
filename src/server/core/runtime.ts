@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type {
-  ExecutionJob,
-  ExecutionJobEvent,
+  CoreSseEvent,
   MessageAttachmentRef,
   ModelOverride,
   RunPolicy,
-  SseEvent,
   Thread,
-} from "../../shared/protocol.js";
+} from "../../shared/core.js";
+import type { ExecutionJob, ExecutionJobEvent } from "../../shared/jobs.js";
 import type { KernelDb, OrphanRecoveryReport } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import {
@@ -34,9 +33,9 @@ import type {
   ToolCallResult,
 } from "./tools.js";
 
-export interface CoreRuntimeTracker {
-  readonly listeners: Set<(event: SseEvent) => void>;
-  readonly emit: (event: SseEvent) => void;
+export interface CoreRuntimeTracker<TExtraEvent extends { readonly type: string } = never> {
+  readonly listeners: Set<(event: CoreSseEvent | TExtraEvent) => void>;
+  readonly emit: (event: CoreSseEvent | TExtraEvent) => void;
   readonly registerThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly unregisterThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly abortThreadRuns: (threadId: string, reason: string) => number;
@@ -49,8 +48,10 @@ export interface CoreRuntimeTracker {
  * Manages SSE listener fan-out, per-thread abort controllers, and in-flight task draining
  * for the minimal execution kernel.
  */
-export function createCoreRuntimeTracker(): CoreRuntimeTracker {
-  const listeners = new Set<(event: SseEvent) => void>();
+export function createCoreRuntimeTracker<
+  TExtraEvent extends { readonly type: string } = never,
+>(): CoreRuntimeTracker<TExtraEvent> {
+  const listeners = new Set<(event: CoreSseEvent | TExtraEvent) => void>();
   const activeThreadAborts = new Map<string, Set<AbortController>>();
   const inFlightRuns = new Set<Promise<unknown>>();
 
@@ -81,7 +82,7 @@ export function createCoreRuntimeTracker(): CoreRuntimeTracker {
     return promise;
   };
 
-  const emit = (event: SseEvent) => {
+  const emit = (event: CoreSseEvent | TExtraEvent) => {
     for (const fn of listeners) {
       try {
         fn(event);
@@ -122,12 +123,12 @@ export interface KernelRuntimeEngine {
   executeApprovedTool?(params: ExecuteApprovedToolParams): Promise<ToolCallResult>;
 }
 
-export interface CreateKernelRuntimeDeps {
+export interface CreateKernelRuntimeDeps<TExtraEvent extends { readonly type: string } = never> {
   readonly db: KernelDb;
   readonly clock?: Clock;
   readonly defaultWorkspacePath: string;
   readonly engine: KernelRuntimeEngine;
-  readonly tracker?: CoreRuntimeTracker;
+  readonly tracker?: CoreRuntimeTracker<TExtraEvent>;
   readonly canContinueTurn: boolean;
   readonly continuationHandlers?: readonly DecisionContinuationHandler[];
   readonly onDecisionEvent?: (evt: DecisionLifecycleEvent) => void;
@@ -140,7 +141,8 @@ export interface KernelRuntimeRecoveryReport {
   readonly jobRecovery: JobRecoveryReport;
 }
 
-export interface KernelRuntime extends CoreRuntimeTracker {
+export interface KernelRuntime<TExtraEvent extends { readonly type: string } = never>
+  extends CoreRuntimeTracker<TExtraEvent> {
   readonly execute: (request: CoreRunTurnRequest) => Promise<CoreRunTurnResult>;
   readonly cancelDecision: (id: string, reason: string) => void;
   readonly jobs: JobRunner;
@@ -217,9 +219,11 @@ function mapTurnResultToJobResult(
  * `"decision_continue"` handlers, atomic `DecisionService` continuation enqueue, startup
  * crash recovery, and clean shutdown draining.
  */
-export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntime {
+export function createKernelRuntime<TExtraEvent extends { readonly type: string } = never>(
+  deps: CreateKernelRuntimeDeps<TExtraEvent>,
+): KernelRuntime<TExtraEvent> {
   const clock = deps.clock ?? systemClock;
-  const tracker = deps.tracker ?? createCoreRuntimeTracker();
+  const tracker = deps.tracker ?? createCoreRuntimeTracker<TExtraEvent>();
   const { db, engine, defaultWorkspacePath } = deps;
 
   const resolveThreadWorkspacePath = (thread: Thread): string => {

@@ -1,12 +1,5 @@
-import type {
-  DecisionCard,
-  DecisionRecord,
-  DecisionResolution,
-  Run,
-  RunPolicy,
-  SseEvent,
-  Thread,
-} from "../../shared/protocol.js";
+import type { CoreSseEvent, Run, RunPolicy, Thread } from "../../shared/core.js";
+import type { DecisionCard, DecisionRecord, DecisionResolution } from "../../shared/decisions.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
 import type {
@@ -91,7 +84,7 @@ export interface DecisionServiceDeps {
   readonly clock?: Clock;
   readonly trace?: ExecutionTraceRecorder;
   readonly defaultWorkspacePath?: string;
-  readonly emit?: (event: SseEvent) => void;
+  readonly emit?: (event: CoreSseEvent) => void;
   readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
   readonly decisionResolvers?: readonly DecisionResolver[];
 
@@ -149,12 +142,43 @@ export interface DecisionService {
   settleByRunId(req: SettleDecisionByRunRequest): Promise<SettleDecisionResult>;
 }
 
+export type OpenPendingDecisionInput = Omit<
+  Parameters<KernelDb["upsertDecision"]>[0],
+  "runId" | "status"
+>;
+
+export function openPendingDecision(
+  db: KernelDb,
+  input: OpenPendingDecisionInput,
+  emit?: (event: CoreSseEvent) => void,
+): DecisionRecord {
+  if (!input.id.trim() || !input.owner.kind.trim() || !input.owner.id.trim()) {
+    throw Error("Invalid pending decision identity");
+  }
+  return db.transaction(() => {
+    if (db.getDecision(input.id)) {
+      throw Error(`Decision already exists: ${input.id}`);
+    }
+    const decision = db.upsertDecision({
+      ...input,
+      runId: null,
+      status: "pending",
+    });
+    if (emit) db.afterCommit(() => emit({ type: "decision.upsert", decision }));
+    return decision;
+  });
+}
+
+export function expirePendingDecisions(db: KernelDb, now: number): number {
+  return db.expireDecisions(now);
+}
+
 export function cancelPendingDecision(
   db: KernelDb,
   id: string,
   reason: string,
   now: number,
-  emit?: (event: SseEvent) => void,
+  emit?: (event: CoreSseEvent) => void,
 ) {
   return db.transaction(() => {
     const decision = db.transitionDecisionStatus({

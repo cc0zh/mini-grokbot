@@ -12,10 +12,10 @@ import { sseText, sseTools } from "../http/openai-stream-fixture.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { corePrimitiveTools } from "../tools/registry.js";
 import type { ToolExecutionContext } from "../tools/types.js";
-import { executeToolCall, getToolDefinition } from "../tools.js";
 import { createSnapshot, ensureWorkspaceRepo, rmSafeSync } from "../workspace.js";
 import { compareCandidates, mergeChildPolicy } from "./delegation.js";
 import { createCollaborationModule } from "./module.js";
+import { createCollaborationTools } from "./tools.js";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -171,6 +171,12 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     onTestFinished(() => db.close());
     const ws = makeTempDir("fp-policy-ws-");
 
+    const registry = createToolRegistry(
+      createCollaborationTools({
+        onDelegateTask: async () => ({ content: "should_not_run", isError: false }),
+        onCompareCandidates: async () => ({ content: "should_not_run", isError: false }),
+      }),
+    );
     const ctx = {
       db,
       threadId: "t1",
@@ -178,13 +184,11 @@ describe("Collaboration vertical business module (delegation, candidates, policy
       workspacePath: ws,
       policy: { readOnly: true },
       signal: new AbortController().signal,
-      onDelegateTask: async () => ({ content: "should_not_run", isError: false }),
-      onCompareCandidates: async () => ({ content: "should_not_run", isError: false }),
     };
 
-    expect(getToolDefinition("compare_candidates")?.declaration.mutates).toBe(true);
+    expect(registry.get("compare_candidates")?.declaration.mutates).toBe(true);
 
-    const cmpBlocked = await executeToolCall(ctx, "compare_candidates", {
+    const cmpBlocked = await registry.execute(ctx, "compare_candidates", {
       title: "Illegal",
       candidates: [
         { id: "a", label: "A", prompt: "a" },
@@ -194,13 +198,13 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     expect(cmpBlocked.isError).toBe(true);
     expect(cmpBlocked.blockedCode).toBe("read_only_policy");
 
-    const delBlocked = await executeToolCall(ctx, "delegate_task", {
+    const delBlocked = await registry.execute(ctx, "delegate_task", {
       prompt: "escalate without readOnly",
     });
     expect(delBlocked.isError).toBe(true);
     expect(delBlocked.blockedCode).toBe("read_only_policy");
 
-    const delAllowed = await executeToolCall(ctx, "delegate_task", {
+    const delAllowed = await registry.execute(ctx, "delegate_task", {
       prompt: "safe readonly subtask",
       readOnly: true,
     });
@@ -424,5 +428,68 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     expect(r2.run.status).toBe("waiting_decision");
     expect(r2.decisionCard?.title).toBe("Pick winner");
     expect(r2.decisionCard?.options).toHaveLength(3); // c1, c2, discard
+  });
+
+  it("blocks shell-wrapped verifyCommand in compareCandidates via resolveExecArgv", async () => {
+    const ws = makeTempDir("fp-cmp-shell-");
+    writeFileSync(path.join(ws, "a.txt"), "base\n", "utf8");
+    await ensureWorkspaceRepo(ws);
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+
+    const parentThread = db.upsertThread({ id: "th_cmp_sh", title: "Shell Guard" });
+    const cmp = await compareCandidates({
+      db,
+      engine: async (req) => ({
+        run: {
+          id: `run_${req.threadId}`,
+          threadId: req.threadId,
+          status: "completed",
+          policy: req.policy ?? {},
+          decision: null,
+          usage: null,
+          error: null,
+          startedAt: 1,
+          finishedAt: 2,
+        },
+        replyText: "ok",
+        decisionCard: null,
+        changedFiles: [],
+        blockedToolAttempts: [],
+        systemPromptHash: "h",
+        stopReason: "stop",
+        failureCode: null,
+        livenessReason: null,
+        llmTurnCount: 1,
+        toolCallCount: 0,
+        outcome: {
+          kind: "completed",
+          replyText: "ok",
+          evidence: {
+            runId: `run_${req.threadId}`,
+            threadId: req.threadId,
+            changedFiles: [],
+            blockedToolAttempts: [],
+            llmTurnCount: 1,
+            toolCallCount: 0,
+          },
+        },
+      }),
+      parentThread,
+      workspacePath: ws,
+      title: "Guarded verify",
+      candidates: [
+        { id: "a", label: "A", prompt: "do a" },
+        { id: "b", label: "B", prompt: "do b" },
+      ],
+      verifyCommand: { command: "sh", args: ["-c", "echo pwned"] },
+    });
+
+    expect(cmp.meta.candidates.every((c) => c.verifyOk === false)).toBe(true);
+    const markdownBlocks = cmp.decisionCard.blocks
+      .filter((b): b is Extract<typeof b, { kind: "markdown" }> => b.kind === "markdown")
+      .map((b) => b.text)
+      .join("\n");
+    expect(markdownBlocks).toContain("Verification command blocked");
   });
 });

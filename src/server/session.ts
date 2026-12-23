@@ -1,4 +1,4 @@
-import type { DecisionCard, RunPolicy } from "../shared/protocol.js";
+import type { RunPolicy } from "../shared/protocol.js";
 import { loadAttachmentDataUrl } from "./attachments/attachments.js";
 import type {
   CompactionStrategy,
@@ -26,9 +26,6 @@ import {
   type ToolRegistry,
 } from "./core/tools.js";
 import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
-import { createMemoryContextContributor } from "./memory/context.js";
-import { createSkillInputAugmenter } from "./skills/context.js";
-import type { SkillScanOptions } from "./skills/skills.js";
 import type { ToolDefinition, ToolExecutionContext, WebSearchImpl } from "./tools/types.js";
 import { corePrimitiveTools, defaultToolRegistry } from "./tools.js";
 
@@ -46,56 +43,9 @@ export interface SessionConfig
   > {
   readonly modules?: readonly BusinessModule<ToolExecutionContext>[];
   readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
-  readonly globalDataDir?: string | null;
-  readonly skills?: SkillScanOptions;
   readonly webSearch?: WebSearchImpl;
   readonly webFetchImpl?: WebFetchFn;
   readonly webLookupImpl?: WebFetchDnsLookup;
-  readonly onDelegateTask?: (input: {
-    parentThreadId: string;
-    parentPolicy: RunPolicy;
-    workspacePath: string;
-    delegationDepth: number;
-    title: string;
-    prompt: string;
-    readOnly?: boolean;
-    timeoutMs?: number;
-    isolatedWorktree?: boolean;
-    signal: AbortSignal;
-    traceId?: string;
-    parentSpanId?: string;
-    parentRunId?: string;
-  }) => Promise<{ content: string; isError: boolean }>;
-  readonly onCompareCandidates?: (input: {
-    parentThreadId: string;
-    parentPolicy: RunPolicy;
-    workspacePath: string;
-    delegationDepth: number;
-    title: string;
-    candidates: Array<{ id: string; label: string; prompt: string }>;
-    verifyCommand?: string[];
-    timeoutMs?: number;
-    signal: AbortSignal;
-    traceId?: string;
-    parentSpanId?: string;
-    parentRunId?: string;
-  }) => Promise<{ content: string; isError: boolean; decisionCard?: DecisionCard }>;
-  readonly onDeriveCandidate?: (input: {
-    parentThreadId: string;
-    parentPolicy: RunPolicy;
-    workspacePath: string;
-    delegationDepth: number;
-    snapshotRef: string;
-    title: string;
-    prompt?: string;
-    readOnly?: boolean;
-    timeoutMs?: number;
-    isolatedWorktree?: boolean;
-    signal: AbortSignal;
-    traceId?: string;
-    parentSpanId?: string;
-    parentRunId?: string;
-  }) => Promise<{ content: string; isError: boolean }>;
 }
 
 export type RunTurnRequest = Omit<CoreRunTurnRequest, "observers" | "enhanceToolContext">;
@@ -174,8 +124,6 @@ export class SessionEngine {
       this.core = new CoreSessionEngine<ToolExecutionContext>({
         ...cfg,
         toolRegistry: this.toolRegistry,
-        contextContributors: [createMemoryContextContributor(cfg.globalDataDir)],
-        inputAugmenters: [createSkillInputAugmenter(cfg.skills)],
         loadAttachmentDataUrl: cfg.loadAttachmentDataUrl ?? loadAttachmentDataUrl,
         enhanceToolContext: (base, meta) => this.buildToolContext(base, meta),
       });
@@ -196,61 +144,12 @@ export class SessionEngine {
     },
   ): ToolExecutionContext {
     const { cfg } = this;
-    const traceMeta = {
-      ...(meta.traceId ? { traceId: meta.traceId } : {}),
-      ...(meta.spanId ? { parentSpanId: meta.spanId } : {}),
-      parentRunId: meta.runId,
-    };
     return {
       ...base,
-      globalDataDir: cfg.globalDataDir ?? null,
-      skills: cfg.skills ?? { workspacePath: meta.workspacePath },
       delegationDepth: meta.delegationDepth,
       ...(cfg.webSearch ? { webSearch: cfg.webSearch } : {}),
       ...(cfg.webFetchImpl ? { webFetchImpl: cfg.webFetchImpl } : {}),
       ...(cfg.webLookupImpl ? { webLookupImpl: cfg.webLookupImpl } : {}),
-      ...(cfg.onDelegateTask
-        ? {
-            onDelegateTask: (input) =>
-              cfg.onDelegateTask!({
-                ...input,
-                ...traceMeta,
-                parentThreadId: meta.threadId,
-                parentPolicy: meta.policy,
-                workspacePath: meta.workspacePath,
-                delegationDepth: meta.delegationDepth + 1,
-                signal: meta.signal,
-              }),
-          }
-        : {}),
-      ...(cfg.onCompareCandidates
-        ? {
-            onCompareCandidates: (input) =>
-              cfg.onCompareCandidates!({
-                ...input,
-                ...traceMeta,
-                parentThreadId: meta.threadId,
-                parentPolicy: meta.policy,
-                workspacePath: meta.workspacePath,
-                delegationDepth: meta.delegationDepth + 1,
-                signal: meta.signal,
-              }),
-          }
-        : {}),
-      ...(cfg.onDeriveCandidate
-        ? {
-            onDeriveCandidate: (input) =>
-              cfg.onDeriveCandidate!({
-                ...input,
-                ...traceMeta,
-                parentThreadId: meta.threadId,
-                parentPolicy: meta.policy,
-                workspacePath: meta.workspacePath,
-                delegationDepth: meta.delegationDepth + 1,
-                signal: meta.signal,
-              }),
-          }
-        : {}),
     };
   }
 
