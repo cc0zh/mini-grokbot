@@ -57,11 +57,6 @@ export interface DecisionResolveContext {
   readonly text?: string;
   readonly answeredBy?: string;
   readonly now: number;
-  readonly deferApproval?: boolean;
-  readonly executeApprovedTool?: (params: {
-    toolName: string;
-    args: Record<string, unknown>;
-  }) => Promise<ToolCallResult>;
 }
 
 export interface RunBoundDecisionResolveContext extends DecisionResolveContext {
@@ -399,11 +394,7 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
       }
       if (ctx.decision.meta?.kind === "tool_approval") {
         const toolName = String(ctx.decision.meta.toolName ?? "");
-        const rawArgs = ctx.decision.meta.args;
-        const args =
-          rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
-            ? (rawArgs as Record<string, unknown>)
-            : {};
+
         if (ctx.optionId !== "approve") {
           return {
             kind: "settled",
@@ -411,34 +402,12 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
             applyResult: { approved: false, toolName },
           };
         }
-        if (ctx.deferApproval) {
-          return {
-            kind: "continue_turn",
-            decisionStatus: "resolved",
-            approvedTool: true,
-            inputText: ctx.text?.trim() ?? "",
-            applyResult: { approved: true, toolName },
-          };
-        }
-        if (ctx.executeApprovedTool) {
-          const toolResult = await ctx.executeApprovedTool({ toolName, args });
-          const note = ctx.text?.trim() ? `\nUser note: ${ctx.text.trim()}` : "";
-          return {
-            kind: "continue_turn",
-            decisionStatus: "resolved",
-            inputText: `Approved tool "${toolName}" executed.\nResult:\n${toolResult.content}${note}`,
-            applyResult: {
-              approved: true,
-              toolName,
-              isError: toolResult.isError,
-              content: toolResult.content,
-            },
-          };
-        }
+
         return {
           kind: "continue_turn",
           decisionStatus: "resolved",
-          inputText: formatDecisionAnswerText(ctx.decision, ctx.optionId, ctx.text),
+          approvedTool: true,
+          inputText: ctx.text?.trim() ?? "",
           applyResult: { approved: true, toolName },
         };
       }

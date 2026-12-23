@@ -24,7 +24,9 @@ import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { rmSafeSync } from "../workspace.js";
 import { nextCronTimeMs } from "./cron.js";
 import { createSchedulesModule } from "./module.js";
-import { ScheduleManager, type ScheduleTickResult } from "./schedules.js";
+import { scheduleFixture, testManager } from "./schedule-fixture.js";
+import type { ScheduleTickResult } from "./schedules.js";
+import { scheduleData } from "./store.js";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -837,7 +839,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
             onceSucceededCount: 0,
           };
 
-          const manager = new ScheduleManager({
+          const manager = testManager({
             db,
             clock,
             tickIntervalMs: 30_000,
@@ -861,7 +863,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
           });
 
           const mod = createSchedulesModule({
-            db,
+            db: scheduleData(db),
             schedules: manager,
             clock,
             autoStart: true,
@@ -923,7 +925,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
             return s;
           }
 
-          const preCron = s.db.getSchedule(s.cronId);
+          const preCron = s.mod.manager.get(s.cronId);
           // Step in 30_000ms sub-slices when advancing by large deltas so interval ticks run deterministically
           // and async tick() completions flush between ticks
           let remaining = action.deltaMs;
@@ -933,7 +935,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
             await flushMicrotasks(24);
             remaining -= stepMs;
           }
-          const postCron = s.db.getSchedule(s.cronId);
+          const postCron = s.mod.manager.get(s.cronId);
           if (
             preCron &&
             postCron &&
@@ -974,7 +976,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
               if (s.onceSucceededCount > 1) {
                 return `once schedule succeeded ${s.onceSucceededCount} times`;
               }
-              const row = s.db.getSchedule(s.onceId);
+              const row = s.mod.manager.get(s.onceId);
               if (s.onceSucceededCount === 1 && row?.enabled !== false) {
                 return "once schedule stayed enabled after successful execution";
               }
@@ -1061,7 +1063,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
         return upsertWaiter.promise;
       };
 
-      const mgr = new ScheduleManager({
+      const mgr = testManager({
         db,
         clock,
         tickIntervalMs: 10_000,
@@ -1156,7 +1158,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
       await failSettled;
       await flushMicrotasks(8);
       expect(totalExecs).toBe(2);
-      expect(db.getSchedule(sch.id)?.lastWorkspaceDigest).toBe(firstDigest);
+      expect(mgr.get(sch.id)?.lastWorkspaceDigest).toBe(firstDigest);
 
       // Next interval tick MUST retry because lastWorkspaceDigest was NOT overwritten by failed turn
       const retrySettled = armUpsertWaiter();
@@ -1164,7 +1166,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
       await retrySettled;
       await flushMicrotasks(8);
       expect(totalExecs).toBe(3);
-      const secondDigest = db.getSchedule(sch.id)?.lastWorkspaceDigest;
+      const secondDigest = mgr.get(sch.id)?.lastWorkspaceDigest;
       expect(secondDigest).toMatch(/^[0-9a-f]{64}$/);
       expect(secondDigest).not.toBe(firstDigest);
 
@@ -1197,7 +1199,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
       db.upsertTopic({ id: "t_out", title: "Outcome Topic", workspacePath: ws });
 
       let nextStatus: Run["status"] = "waiting_decision";
-      const mgr = new ScheduleManager({
+      const { manager: mgr, jobs } = scheduleFixture({
         db,
         clock,
         engine: {
@@ -1229,27 +1231,33 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
       nextStatus = "waiting_decision";
       const watchWait = await mgr.runNow(watchSch.id);
       expect(watchWait.triggered).toBe(true);
-      expect(db.getSchedule(watchSch.id)?.lastWorkspaceDigest).toBeNull();
+      expect(mgr.get(watchSch.id)?.lastWorkspaceDigest).toBeNull();
 
       const onceWait = await mgr.runNow(onceSch.id);
       expect(onceWait.triggered).toBe(true);
-      expect(db.getSchedule(onceSch.id)?.enabled).toBe(true);
+      expect(mgr.get(onceSch.id)?.enabled).toBe(true);
 
+      expect((await mgr.runNow(onceSch.id)).skippedReason).toBe("in_flight");
+      for (const id of [watchSch.id, onceSch.id]) {
+        const active = mgr.activeOccurrence(id);
+        if (!active) throw Error("Expected a waiting job");
+        jobs.cancel(active);
+      }
       // 2. canceled -> must NOT advance digest, must NOT disable once schedule
       nextStatus = "canceled";
       const watchCancel = await mgr.runNow(watchSch.id);
       expect(watchCancel.triggered).toBe(true);
-      expect(db.getSchedule(watchSch.id)?.lastWorkspaceDigest).toBeNull();
+      expect(mgr.get(watchSch.id)?.lastWorkspaceDigest).toBeNull();
 
       const onceCancel = await mgr.runNow(onceSch.id);
       expect(onceCancel.triggered).toBe(true);
-      expect(db.getSchedule(onceSch.id)?.enabled).toBe(true);
+      expect(mgr.get(onceSch.id)?.enabled).toBe(true);
 
       // 3. completed -> advances digest and disables once schedule
       nextStatus = "completed";
       const watchDone = await mgr.runNow(watchSch.id);
       expect(watchDone.triggered).toBe(true);
-      expect(db.getSchedule(watchSch.id)?.lastWorkspaceDigest).toBe(watchDone.digest);
+      expect(mgr.get(watchSch.id)?.lastWorkspaceDigest).toBe(watchDone.digest);
 
       const watchDedupe = await mgr.runNow(watchSch.id);
       expect(watchDedupe.triggered).toBe(false);
@@ -1257,7 +1265,7 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
 
       const onceDone = await mgr.runNow(onceSch.id);
       expect(onceDone.triggered).toBe(true);
-      expect(db.getSchedule(onceSch.id)?.enabled).toBe(false);
+      expect(mgr.get(onceSch.id)?.enabled).toBe(false);
     });
   });
 });

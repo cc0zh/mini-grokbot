@@ -160,143 +160,242 @@ export function isCompareCandidatesMeta(value: unknown): value is CompareCandida
   );
 }
 
-/**
- * Executes a single delegated task on a child thread (optionally inside an isolated git worktree).
- */
-export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTaskResult> {
-  const clock = input.clock ?? input.db.clock ?? systemClock;
-  const threadId = `th_${randomUUID().slice(0, 10)}`;
-  const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
-  const childPolicy = mergeChildPolicy(effectiveParent, input.policy);
+type ChildOwner = DelegateTaskInput | CompareCandidatesInput | DeriveCandidateInput;
 
-  let baseRef: string | null = null;
-  let worktreePath: string | null = null;
-  if (input.isolated) {
-    const snap = await createSnapshot(
-      input.workspacePath,
-      input.parentThread.id,
-      `base-${threadId}`,
-      undefined,
-      clock,
-    );
-    baseRef = snap.commitSha;
-    worktreePath = await createIsolatedWorktree(input.workspacePath, baseRef);
-  }
-
-  const childThread = input.db.upsertThread({
-    id: threadId,
+function createChild(
+  input: ChildOwner,
+  id: string,
+  title: string,
+  policy: RunPolicy,
+  baseRef: string | null,
+  worktreePath: string | null,
+) {
+  const now = input.clock?.nowMs() ?? input.db.clock.nowMs();
+  const child = input.db.upsertThread({
+    id,
+    title,
     topicId: input.parentThread.topicId,
     parentThreadId: input.parentThread.id,
-    title: input.title,
-    defaultPolicy: childPolicy,
-    worktreePath,
+    defaultPolicy: policy,
     baseRef,
+    worktreePath,
+    ...("snapshotRef" in input ? { headRef: input.snapshotRef } : {}),
+    createdAt: now,
+    updatedAt: now,
   });
-  input.onEvent?.({ type: "thread.upsert", thread: childThread });
+  input.onEvent?.({ type: "thread.upsert", thread: child });
+  return child;
+}
 
-  const traceId = input.traceId ?? createTraceId();
+interface CandidateTarget {
+  optionId: string;
+  label: string;
+  decisionId: string;
+  traceId: string;
+  spanId: string;
+  verify?: CompareCandidatesInput["verifyCommand"];
+}
+// A temporary checkout belongs to this call, including setup and notifications.
+// A successfully published candidate ref belongs to the decision instead.
+async function runChild(
+  input: ChildOwner,
+  engine: DelegationTurnExecutor,
+  threadId: string,
+  policy: RunPolicy,
+  prompt: string,
+  baseRef: string | null,
+  isolated: boolean,
+  candidate?: CandidateTarget,
+) {
+  const clock = input.clock ?? input.db.clock;
+  const kind = candidate
+    ? "compare_candidates"
+    : "snapshotRef" in input
+      ? "derive_candidate"
+      : "delegate_task";
+  const traceId = candidate?.traceId ?? input.traceId ?? createTraceId();
+  const spanId = candidate?.spanId ?? createSpanId();
   const parentSpanId = input.parentSpanId ?? null;
-  const delegationSpanId = createSpanId();
-  const delegationStartedAt = clock.nowMs();
-  input.db.trace.record({
-    traceId,
-    spanId: delegationSpanId,
-    parentSpanId,
-    threadId: childThread.id,
-    runId: input.parentRunId ?? null,
-    eventType: "delegation.created",
-    status: "running",
-    summary: {
-      kind: "delegate_task",
-      parentThreadId: input.parentThread.id,
-      childThreadId: childThread.id,
-      isolated: Boolean(input.isolated),
-    },
-    createdAt: delegationStartedAt,
-  });
-
+  const summary = {
+    kind,
+    parentThreadId: input.parentThread.id,
+    childThreadId: threadId,
+    isolated,
+  };
+  const path =
+    isolated && baseRef ? await createIsolatedWorktree(input.workspacePath, baseRef) : null;
   try {
-    const execWorkspace = worktreePath ?? input.workspacePath;
-    const res = await executeTurn(input.engine, {
+    const title = candidate ? `${input.title} — ${candidate.label}` : input.title;
+    const child = createChild(
+      input,
       threadId,
-      workspacePath: execWorkspace,
-      inputText: input.prompt,
-      policy: childPolicy,
-      traceId,
-      parentSpanId: delegationSpanId,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
-
-    const decisionId = res.outcome.kind === "waiting_decision" ? res.outcome.decisionId : null;
-    const delegationFinishedAt = clock.nowMs();
-    input.db.trace.record({
-      traceId,
-      spanId: delegationSpanId,
-      parentSpanId,
-      threadId: childThread.id,
-      runId: res.run.id,
-      ...(decisionId ? { decisionId } : {}),
-      eventType: "delegation.completed",
-      status: res.outcome.kind,
-      durationMs: Math.max(0, delegationFinishedAt - delegationStartedAt),
-      ...(res.failureCode ? { errorCode: res.failureCode } : {}),
-      summary: {
-        kind: "delegate_task",
-        parentThreadId: input.parentThread.id,
-        childThreadId: childThread.id,
-        outcome: res.outcome.kind,
-      },
-      createdAt: delegationFinishedAt,
-    });
-
-    if (worktreePath && baseRef) {
-      const wtSnap = await snapshotIsolatedWorktree(
-        input.workspacePath,
-        worktreePath,
+      title,
+      policy,
+      baseRef,
+      kind === "delegate_task" ? path : null,
+    );
+    const started = clock.nowMs();
+    if (!candidate)
+      input.db.trace.record({
+        traceId,
+        spanId,
+        parentSpanId,
         threadId,
-        undefined,
-        undefined,
+        runId: input.parentRunId ?? null,
+        eventType: "delegation.created",
+        status: "running",
+        summary,
+        createdAt: started,
+      });
+    const workspacePath = path ?? input.workspacePath;
+    let turn: Awaited<ReturnType<typeof executeTurn>> | undefined;
+    let verify: { ok: boolean; summary: string } | undefined;
+    let failure: string | undefined;
+    try {
+      turn = await executeTurn(engine, {
+        threadId,
+        workspacePath,
+        inputText: prompt,
+        policy,
+        traceId,
+        parentSpanId: spanId,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      if (candidate?.verify && turn.outcome.kind === "completed" && !input.signal?.aborted) {
+        verify = await runVerifyCommand(
+          workspacePath,
+          candidate.verify.command,
+          candidate.verify.args ?? [],
+          input.signal,
+          policy.timeoutMs,
+          clock,
+        );
+      }
+    } catch (err) {
+      if (!candidate) throw err;
+      failure = `(failed: ${err instanceof Error ? err.message : String(err)})`;
+    }
+    const decisionId = turn?.outcome.kind === "waiting_decision" ? turn.outcome.decisionId : null;
+    if (!candidate && turn) {
+      const now = clock.nowMs();
+      input.db.trace.record({
+        traceId,
+        spanId,
+        parentSpanId,
+        threadId,
+        runId: turn.run.id,
+        decisionId,
+        eventType: "delegation.completed",
+        status: turn.outcome.kind,
+        durationMs: Math.max(0, now - started),
+        ...(turn.failureCode ? { errorCode: turn.failureCode } : {}),
+        summary: { ...summary, outcome: turn.outcome.kind },
+        createdAt: now,
+      });
+    }
+    const ref = candidate
+      ? `${candidateRefPrefix(candidate.decisionId)}/${candidate.optionId}`
+      : undefined;
+    let snapshotRef = baseRef;
+    const files = turn?.changedFiles ?? [];
+    let changes = {
+      changedFiles: files,
+      diff: "",
+      stats: { files: files.length, insertions: 0, deletions: 0 },
+    };
+    if (path && baseRef) {
+      const snapshot = await snapshotIsolatedWorktree(
+        input.workspacePath,
+        path,
+        threadId,
+        candidate ? `${candidate.decisionId}-${candidate.optionId}` : undefined,
+        ref,
         clock,
       );
-      const diffRes = await diffRefs(input.workspacePath, baseRef, wtSnap.commitSha);
-      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, clock.nowMs());
-      const outcomeWithSnapshot: ExecutionOutcome = {
-        ...res.outcome,
-        evidence: {
-          ...res.outcome.evidence,
-          changedFiles: diffRes.changedFiles,
-          snapshotRef: wtSnap.commitSha,
-        },
-      };
-      return {
-        thread: input.db.getThread(threadId) ?? childThread,
-        replyText: res.outcome.replyText,
-        status: res.outcome.kind,
-        decisionId,
-        outcome: outcomeWithSnapshot,
-        changedFiles: diffRes.changedFiles,
-        diff: diffRes.diff,
-        stats: diffRes.stats,
-        snapshotRef: wtSnap.commitSha,
-      };
+      snapshotRef = snapshot.commitSha;
+      changes = await diffRefs(input.workspacePath, baseRef, snapshotRef);
+      input.db.updateThreadRefs(threadId, { headRef: snapshotRef }, clock.nowMs());
     }
-
+    const outcome = turn?.outcome;
     return {
-      thread: childThread,
-      replyText: res.outcome.replyText,
-      status: res.outcome.kind,
+      thread: input.db.getThread(threadId) ?? child,
       decisionId,
-      outcome: res.outcome,
-      changedFiles: res.changedFiles,
-      diff: "",
-      stats: { files: res.changedFiles.length, insertions: 0, deletions: 0 },
-      snapshotRef: null,
+      snapshotRef,
+      ...changes,
+      outcome:
+        outcome && snapshotRef
+          ? {
+              ...outcome,
+              evidence: { ...outcome.evidence, changedFiles: changes.changedFiles, snapshotRef },
+            }
+          : outcome,
+      replyText: failure ?? turn?.replyText ?? null,
+      timedOut: turn?.failureCode === "timeout",
+      verifyOk: verify?.ok ?? null,
+      verifySummary: verify?.summary ?? "",
+      ref,
     };
   } finally {
-    if (worktreePath) {
-      destroyIsolatedWorktree(worktreePath);
-    }
+    if (path) destroyIsolatedWorktree(path);
   }
+}
+
+async function executeSingle(
+  input: DelegateTaskInput | DeriveCandidateInput,
+  engine: DelegationTurnExecutor,
+  threadId: string,
+  policy: RunPolicy,
+  prompt: string,
+  baseRef: string | null,
+  isolated: boolean,
+): Promise<DelegateTaskResult> {
+  const { thread, decisionId, snapshotRef, changedFiles, diff, stats, outcome } = await runChild(
+    input,
+    engine,
+    threadId,
+    policy,
+    prompt,
+    baseRef,
+    isolated,
+  );
+  if (!outcome) throw Error("Missing delegated outcome");
+  return {
+    thread,
+    decisionId,
+    snapshotRef,
+    changedFiles,
+    diff,
+    stats,
+    outcome,
+    status: outcome.kind,
+    replyText: outcome.replyText,
+  };
+}
+
+export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTaskResult> {
+  const threadId = `th_${randomUUID().slice(0, 10)}`;
+  const childPolicy = mergeChildPolicy(
+    input.parentPolicy ?? input.parentThread.defaultPolicy,
+    input.policy,
+  );
+  const base = input.isolated
+    ? await createSnapshot(
+        input.workspacePath,
+        input.parentThread.id,
+        `base-${threadId}`,
+        undefined,
+        input.clock ?? input.db.clock,
+      )
+    : null;
+  return executeSingle(
+    input,
+    input.engine,
+    threadId,
+    childPolicy,
+    input.prompt,
+    base?.commitSha ?? null,
+    Boolean(input.isolated),
+  );
 }
 
 /**
@@ -312,7 +411,7 @@ export async function compareCandidates(
     throw new Error("compare_candidates requires between 2 and 4 candidates.");
   }
 
-  const clock = input.clock ?? input.db.clock ?? systemClock;
+  const clock = input.clock ?? input.db.clock;
   const decisionId = `dec_cmp_${randomUUID().slice(0, 8)}`;
   const baseSnap = await createSnapshot(
     input.workspacePath,
@@ -345,185 +444,144 @@ export async function compareCandidates(
     createdAt: compareStartedAt,
   });
 
-  const results = await Promise.all(
-    input.candidates.map(async (spec, idx) => {
-      const optionId = spec.id ?? `cand_${idx + 1}`;
-      const threadId = `th_cmp_${randomUUID().slice(0, 8)}`;
-      const candPolicy =
-        spec.timeoutMs !== undefined
-          ? mergeChildPolicy(baseChildPolicy, { timeoutMs: spec.timeoutMs })
-          : baseChildPolicy;
-      const candidateRef = `${candidateRefPrefix(decisionId)}/${optionId}`;
-      const worktreePath = await createIsolatedWorktree(input.workspacePath, baseRef);
-
-      const childThread = input.db.upsertThread({
-        id: threadId,
-        topicId: input.parentThread.topicId,
-        parentThreadId: input.parentThread.id,
-        title: `${input.title} — ${spec.label}`,
-        defaultPolicy: candPolicy,
-        baseRef,
-      });
-      input.onEvent?.({ type: "thread.upsert", thread: childThread });
-
-      let timedOut = false;
-      let replyText = "(no reply)";
-      let verifyOk: boolean | null = null;
-      let verifySummary = "";
-      let snapshotRef = baseRef;
-      let diff = "";
-      let stats = { files: 0, insertions: 0, deletions: 0 };
-      let changedFiles: string[] = [];
-
-      try {
-        const turn = await executeTurn(input.engine, {
-          threadId,
-          workspacePath: worktreePath,
-          inputText: spec.prompt,
-          policy: candPolicy,
+  try {
+    // Wait for siblings before removing the prefix; a late writer could recreate a ref.
+    const settled = await Promise.allSettled(
+      input.candidates.map(async (spec, idx) => {
+        const optionId = spec.id ?? `cand_${idx + 1}`;
+        const threadId = `th_cmp_${randomUUID().slice(0, 8)}`;
+        const candPolicy =
+          spec.timeoutMs !== undefined
+            ? mergeChildPolicy(baseChildPolicy, { timeoutMs: spec.timeoutMs })
+            : baseChildPolicy;
+        const {
+          snapshotRef,
+          replyText,
+          timedOut,
+          verifyOk,
+          verifySummary,
+          diff,
+          stats,
+          changedFiles,
+          ref,
+        } = await runChild(input, input.engine, threadId, candPolicy, spec.prompt, baseRef, true, {
+          decisionId,
+          optionId,
+          label: spec.label,
           traceId,
-          parentSpanId: delegationSpanId,
-          ...(input.signal ? { signal: input.signal } : {}),
+          spanId: delegationSpanId,
+          verify: input.verifyCommand,
         });
-        timedOut = turn.failureCode === "timeout";
-        replyText = turn.replyText ?? (timedOut ? "(timed out)" : "(no reply)");
-
-        if (!timedOut && input.verifyCommand) {
-          const v = await runVerifyCommand(
-            worktreePath,
-            input.verifyCommand.command,
-            input.verifyCommand.args ?? [],
-            input.signal,
-            candPolicy.timeoutMs,
-            clock,
-          );
-          verifyOk = v.ok;
-          verifySummary = v.summary;
-        }
-      } catch (err) {
-        replyText = `(failed: ${err instanceof Error ? err.message : String(err)})`;
-      } finally {
-        try {
-          const wtSnap = await snapshotIsolatedWorktree(
-            input.workspacePath,
-            worktreePath,
-            threadId,
-            `${decisionId}-${optionId}`,
-            candidateRef,
-            clock,
-          );
-          snapshotRef = wtSnap.commitSha;
-          const diffRes = await diffRefs(input.workspacePath, baseRef, snapshotRef);
-          diff = diffRes.diff;
-          stats = diffRes.stats;
-          changedFiles = diffRes.changedFiles;
-          input.db.updateThreadRefs(threadId, { headRef: snapshotRef }, clock.nowMs());
-        } finally {
-          destroyIsolatedWorktree(worktreePath);
-        }
-      }
-
-      return {
-        optionId,
-        label: spec.label,
-        threadId,
-        ref: candidateRef,
-        snapshotRef,
-        replyText,
-        diff,
-        stats,
-        changedFiles,
-        verifyOk,
-        verifySummary,
-        timedOut,
-      };
-    }),
-  );
-
-  const blocks: DecisionBlock[] = [];
-  const options: DecisionOption[] = [];
-
-  for (const r of results) {
-    const statusTag = r.timedOut ? " (TIMEOUT)" : "";
-    const verifyLine =
-      r.verifyOk === null
-        ? ""
-        : `\n**Verification:** ${r.verifyOk ? "PASS" : "FAIL"}${r.verifySummary ? `\n\`\`\`\n${r.verifySummary}\n\`\`\`` : ""}`;
-    blocks.push({
-      kind: "markdown",
-      text: `### ${r.label}${statusTag}\n${r.replyText}\n\nChanged files: ${r.changedFiles.length ? r.changedFiles.join(", ") : "(none)"}${verifyLine}`,
+        if (!snapshotRef || !ref) throw Error("Missing candidate snapshot");
+        return {
+          optionId,
+          label: spec.label,
+          threadId,
+          ref,
+          snapshotRef,
+          replyText: replyText ?? (timedOut ? "(timed out)" : "(no reply)"),
+          diff,
+          stats,
+          changedFiles,
+          verifyOk,
+          verifySummary,
+          timedOut,
+        };
+      }),
+    );
+    const results = settled.map((r) => {
+      if (r.status === "rejected") throw r.reason;
+      return r.value;
     });
-    if (r.diff) {
+
+    const blocks: DecisionBlock[] = [];
+    const options: DecisionOption[] = [];
+
+    for (const r of results) {
+      const statusTag = r.timedOut ? " (TIMEOUT)" : "";
+      const verifyLine =
+        r.verifyOk === null
+          ? ""
+          : `\n**Verification:** ${r.verifyOk ? "PASS" : "FAIL"}${r.verifySummary ? `\n\`\`\`\n${r.verifySummary}\n\`\`\`` : ""}`;
       blocks.push({
-        kind: "diff",
-        label: `${r.label} diff`,
-        diff: r.diff,
-        stats: r.stats,
+        kind: "markdown",
+        text: `### ${r.label}${statusTag}\n${r.replyText}\n\nChanged files: ${r.changedFiles.length ? r.changedFiles.join(", ") : "(none)"}${verifyLine}`,
+      });
+      if (r.diff) {
+        blocks.push({
+          kind: "diff",
+          label: `${r.label} diff`,
+          diff: r.diff,
+          stats: r.stats,
+        });
+      }
+      options.push({
+        id: r.optionId,
+        label: `Apply ${r.label}`,
+        description: `${r.stats.files} file(s), +${r.stats.insertions}/-${r.stats.deletions}${statusTag}`,
+        tone: r.verifyOk === true ? "primary" : "default",
       });
     }
     options.push({
-      id: r.optionId,
-      label: `Apply ${r.label}`,
-      description: `${r.stats.files} file(s), +${r.stats.insertions}/-${r.stats.deletions}${statusTag}`,
-      tone: r.verifyOk === true ? "primary" : "default",
+      id: "discard_all",
+      label: "Discard all candidates",
+      tone: "danger",
     });
-  }
-  options.push({
-    id: "discard_all",
-    label: "Discard all candidates",
-    tone: "danger",
-  });
 
-  const meta: CompareCandidatesMetadata = {
-    kind: "compare_candidates",
-    workspacePath: input.workspacePath,
-    baseRef,
-    candidates: results.map((r) => ({
-      optionId: r.optionId,
-      label: r.label,
-      threadId: r.threadId,
-      ref: r.ref,
-      snapshotRef: r.snapshotRef,
-      changedFiles: r.changedFiles,
-      verifyOk: r.verifyOk,
-      timedOut: r.timedOut,
-    })),
-  };
-
-  const decisionCard: DecisionCard = {
-    id: decisionId,
-    title: input.title,
-    blocks,
-    options,
-    allowFreeText: true,
-    status: "pending",
-    meta: {
-      ...(meta as unknown as Record<string, unknown>),
-      traceId,
-      parentSpanId: delegationSpanId,
-    },
-  };
-
-  const compareFinishedAt = clock.nowMs();
-  input.db.trace.record({
-    traceId,
-    spanId: delegationSpanId,
-    parentSpanId,
-    threadId: input.parentThread.id,
-    runId: input.parentRunId ?? null,
-    decisionId,
-    eventType: "delegation.completed",
-    status: "completed",
-    durationMs: Math.max(0, compareFinishedAt - compareStartedAt),
-    summary: {
+    const meta: CompareCandidatesMetadata = {
       kind: "compare_candidates",
-      parentThreadId: input.parentThread.id,
-      candidateCount: results.length,
-    },
-    createdAt: compareFinishedAt,
-  });
+      workspacePath: input.workspacePath,
+      baseRef,
+      candidates: results.map((r) => ({
+        optionId: r.optionId,
+        label: r.label,
+        threadId: r.threadId,
+        ref: r.ref,
+        snapshotRef: r.snapshotRef,
+        changedFiles: r.changedFiles,
+        verifyOk: r.verifyOk,
+        timedOut: r.timedOut,
+      })),
+    };
 
-  return { decisionCard, meta };
+    const decisionCard: DecisionCard = {
+      id: decisionId,
+      title: input.title,
+      blocks,
+      options,
+      allowFreeText: true,
+      status: "pending",
+      meta: {
+        ...(meta as unknown as Record<string, unknown>),
+        traceId,
+        parentSpanId: delegationSpanId,
+      },
+    };
+
+    const compareFinishedAt = clock.nowMs();
+    input.db.trace.record({
+      traceId,
+      spanId: delegationSpanId,
+      parentSpanId,
+      threadId: input.parentThread.id,
+      runId: input.parentRunId ?? null,
+      decisionId,
+      eventType: "delegation.completed",
+      status: "completed",
+      durationMs: Math.max(0, compareFinishedAt - compareStartedAt),
+      summary: {
+        kind: "compare_candidates",
+        parentThreadId: input.parentThread.id,
+        candidateCount: results.length,
+      },
+      createdAt: compareFinishedAt,
+    });
+
+    return { decisionCard, meta };
+  } catch (err) {
+    await deleteGitRefsByPrefix(input.workspacePath, candidateRefPrefix(decisionId));
+    throw err;
+  }
 }
 
 /**
@@ -609,27 +667,19 @@ export interface DeriveCandidateResult {
  * can continue iterating on a candidate without mutating the parent workspace.
  */
 export async function deriveCandidate(input: DeriveCandidateInput): Promise<DeriveCandidateResult> {
-  const clock = input.clock ?? input.db.clock ?? systemClock;
   const threadId = `th_drv_${randomUUID().slice(0, 8)}`;
   const effectiveParent = input.parentPolicy ?? input.parentThread.defaultPolicy;
   const childPolicy = mergeChildPolicy(effectiveParent, input.policy);
-  const now = clock.nowMs();
-
-  const childThread = input.db.upsertThread({
-    id: threadId,
-    topicId: input.parentThread.topicId,
-    parentThreadId: input.parentThread.id,
-    title: input.title,
-    defaultPolicy: childPolicy,
-    baseRef: input.snapshotRef,
-    headRef: input.snapshotRef,
-    createdAt: now,
-    updatedAt: now,
-  });
-  input.onEvent?.({ type: "thread.upsert", thread: childThread });
-
   const trimmedPrompt = input.prompt?.trim();
   if (!trimmedPrompt || !input.engine) {
+    const childThread = createChild(
+      input,
+      threadId,
+      input.title,
+      childPolicy,
+      input.snapshotRef,
+      null,
+    );
     return {
       thread: childThread,
       baseRef: input.snapshotRef,
@@ -644,122 +694,20 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
     };
   }
 
-  const worktreePath =
-    input.isolated !== false
-      ? await createIsolatedWorktree(input.workspacePath, input.snapshotRef)
-      : null;
-
-  const traceId = input.traceId ?? createTraceId();
-  const parentSpanId = input.parentSpanId ?? null;
-  const delegationSpanId = createSpanId();
-  const deriveStartedAt = clock.nowMs();
-  input.db.trace.record({
-    traceId,
-    spanId: delegationSpanId,
-    parentSpanId,
-    threadId: childThread.id,
-    runId: input.parentRunId ?? null,
-    eventType: "delegation.created",
-    status: "running",
-    summary: {
-      kind: "derive_candidate",
-      parentThreadId: input.parentThread.id,
-      childThreadId: childThread.id,
-    },
-    createdAt: deriveStartedAt,
-  });
-
-  try {
-    const execWorkspace = worktreePath ?? input.workspacePath;
-    const res = await executeTurn(input.engine, {
-      threadId,
-      workspacePath: execWorkspace,
-      inputText: trimmedPrompt,
-      policy: childPolicy,
-      traceId,
-      parentSpanId: delegationSpanId,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
-
-    const decisionId = res.outcome.kind === "waiting_decision" ? res.outcome.decisionId : null;
-    const deriveFinishedAt = clock.nowMs();
-    input.db.trace.record({
-      traceId,
-      spanId: delegationSpanId,
-      parentSpanId,
-      threadId: childThread.id,
-      runId: res.run.id,
-      ...(decisionId ? { decisionId } : {}),
-      eventType: "delegation.completed",
-      status: res.outcome.kind,
-      durationMs: Math.max(0, deriveFinishedAt - deriveStartedAt),
-      ...(res.failureCode ? { errorCode: res.failureCode } : {}),
-      summary: {
-        kind: "derive_candidate",
-        parentThreadId: input.parentThread.id,
-        childThreadId: childThread.id,
-        outcome: res.outcome.kind,
-      },
-      createdAt: deriveFinishedAt,
-    });
-
-    if (worktreePath) {
-      const wtSnap = await snapshotIsolatedWorktree(
-        input.workspacePath,
-        worktreePath,
-        threadId,
-        undefined,
-        undefined,
-        clock,
-      );
-      const diffRes = await diffRefs(input.workspacePath, input.snapshotRef, wtSnap.commitSha);
-      input.db.updateThreadRefs(threadId, { headRef: wtSnap.commitSha }, clock.nowMs());
-      const outcomeWithSnapshot: ExecutionOutcome = {
-        ...res.outcome,
-        evidence: {
-          ...res.outcome.evidence,
-          changedFiles: diffRes.changedFiles,
-          snapshotRef: wtSnap.commitSha,
-        },
-      };
-      return {
-        thread: input.db.getThread(threadId) ?? childThread,
-        baseRef: input.snapshotRef,
-        snapshotRef: wtSnap.commitSha,
-        replyText: res.outcome.replyText,
-        status: res.outcome.kind,
-        decisionId,
-        outcome: outcomeWithSnapshot,
-        changedFiles: diffRes.changedFiles,
-        diff: diffRes.diff,
-        stats: diffRes.stats,
-      };
-    }
-
-    const outcomeWithBase: ExecutionOutcome = {
-      ...res.outcome,
-      evidence: {
-        ...res.outcome.evidence,
-        snapshotRef: input.snapshotRef,
-      },
-    };
-    return {
-      thread: input.db.getThread(threadId) ?? childThread,
-      baseRef: input.snapshotRef,
-      snapshotRef: input.snapshotRef,
-      replyText: res.outcome.replyText,
-      status: res.outcome.kind,
-      decisionId,
-      outcome: outcomeWithBase,
-      changedFiles: res.changedFiles,
-      diff: "",
-      stats: { files: res.changedFiles.length, insertions: 0, deletions: 0 },
-    };
-  } finally {
-    if (worktreePath) {
-      destroyIsolatedWorktree(worktreePath);
-    }
-  }
+  const result = await executeSingle(
+    input,
+    input.engine,
+    threadId,
+    childPolicy,
+    trimmedPrompt,
+    input.snapshotRef,
+    input.isolated !== false,
+  );
+  return {
+    ...result,
+    baseRef: input.snapshotRef,
+    snapshotRef: result.snapshotRef ?? input.snapshotRef,
+  };
 }
 
 /**

@@ -31,24 +31,19 @@ import {
   rewindWorkspace,
   withTempSnapshotRef,
 } from "../workspace.js";
-import {
-  createDecisionService,
-  type DecisionContinuationHandler,
-  type DecisionService,
-  type SettleDecisionResult,
-} from "./decisions.js";
+import type { DecisionService, SettleDecisionResult } from "./decisions.js";
 import { executeTrackedTurn } from "./execution.js";
 import type { ExecutionJobListFilter, JobRunner } from "./jobs.js";
-import type { DecisionResolver } from "./module.js";
+
 import { intersectRunPolicy } from "./policy.js";
-import { createTrackedContinueTurn } from "./runtime.js";
+
 import type {
   CoreRunTurnRequest,
   CoreRunTurnResult,
   SideQueryRequest,
   SideQueryResult,
 } from "./session.js";
-import type { DecisionResolveContext, DecisionResolveOutcome, ToolCallResult } from "./tools.js";
+import type { ToolCallResult } from "./tools.js";
 
 const DEFAULT_PROTECTED_THREAD_IDS = ["global"] as const;
 const MAX_PREVIEW_BYTES = 256 * 1024;
@@ -153,15 +148,12 @@ export interface CoreRoutesDeps {
   readonly protectedThreadIds?: readonly string[];
   readonly listeners: Set<(event: SseEvent) => void>;
   readonly emit: (event: SseEvent) => void;
-  readonly canContinueTurn: boolean;
+
   readonly registerThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly unregisterThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly abortThreadRuns: (threadId: string, reason: string) => number;
   readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
-  readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
-  readonly decisionResolvers?: readonly DecisionResolver[];
-  readonly continuationHandlers?: readonly DecisionContinuationHandler[];
-  readonly decisionService?: DecisionService;
+  readonly decisionService: DecisionService;
   readonly jobs?: JobRunner;
   readonly validateAttachments?: (params: {
     workspacePath: string;
@@ -190,28 +182,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     return thread.worktreePath ?? topic?.workspacePath ?? deps.defaultWorkspacePath;
   };
 
-  const executeApprovedToolFn = deps.engine.executeApprovedTool;
-  const decisionService: DecisionService =
-    deps.decisionService ??
-    createDecisionService({
-      db: deps.db,
-      clock: deps.clock,
-      defaultWorkspacePath: deps.defaultWorkspacePath,
-      emit: deps.emit,
-      resolveDecision: deps.resolveDecision,
-      ...(deps.decisionResolvers ? { decisionResolvers: deps.decisionResolvers } : {}),
-      ...(deps.continuationHandlers ? { continuationHandlers: deps.continuationHandlers } : {}),
-      ...(executeApprovedToolFn
-        ? {
-            executeApprovedTool: (params) => executeApprovedToolFn.call(deps.engine, params),
-          }
-        : {}),
-      ...(deps.canContinueTurn
-        ? {
-            continueTurn: createTrackedContinueTurn((req) => deps.engine.runTurn(req), deps),
-          }
-        : {}),
-    });
+  const { decisionService } = deps;
 
   const formatSettleResponse = (c: Context, res: SettleDecisionResult) => {
     if (!res.ok) {
@@ -756,6 +727,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
   ]);
   routes.get("/jobs", (c) => {
     if (!deps.jobs) return c.json({ jobs: [] });
+    const executionId = c.req.query("executionId")?.trim();
     const rawStatus = c.req.query("status")?.trim();
     const traceId = c.req.query("traceId")?.trim();
     const kind = c.req.query("kind")?.trim();
@@ -786,6 +758,7 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     }
 
     const filter: ExecutionJobListFilter = {
+      ...(executionId ? { executionId } : {}),
       ...(statusFilter !== undefined ? { status: statusFilter } : {}),
       ...(traceId ? { traceId } : {}),
       ...(kind ? { kind } : {}),

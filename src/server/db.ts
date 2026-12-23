@@ -20,12 +20,7 @@ import type {
   TodoItem,
   Topic,
 } from "../shared/protocol.js";
-import {
-  bindModuleStorage,
-  initModuleStorage,
-  type ModuleStorage,
-  moduleTables,
-} from "./module-storage.js";
+
 export type ModuleSql = Pick<DatabaseSync, "exec" | "prepare">;
 
 import { EXECUTION_JOBS_SCHEMA_SQL } from "./core/jobs.js";
@@ -159,13 +154,6 @@ const EXPECTED_TABLES = new Set([
   "execution_events",
   "execution_jobs",
 ]);
-
-const REGISTERED_MODULE_TABLES = new Set<string>(moduleTables);
-
-export function registerModuleTable(tableName: string): void {
-  const trimmed = tableName.trim();
-  if (trimmed) REGISTERED_MODULE_TABLES.add(trimmed);
-}
 
 function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -337,7 +325,7 @@ function assertCompatibleExistingDb(
   if (version === KERNEL_SCHEMA_VERSION) {
     const allowed = new Set([
       ...EXPECTED_TABLES,
-      ...REGISTERED_MODULE_TABLES,
+
       ...(extraModuleTables ?? []),
     ]);
     const unexpected = tables.filter((t) => !allowed.has(t));
@@ -363,7 +351,7 @@ export interface OrphanRecoveryReport {
   readonly reconciledWaitingRuns: number;
 }
 
-export interface KernelDb extends ModuleStorage {
+export interface KernelDb {
   readonly raw: DatabaseSync;
   readonly dbPath: string;
   readonly clock: Clock;
@@ -371,7 +359,7 @@ export interface KernelDb extends ModuleStorage {
   close(): void;
   transaction<T>(fn: () => T): T;
   afterCommit(effect: () => void): void;
-  registerModuleTable(tableName: string): void;
+
   applyModuleSchema(sql: string, tableNames?: readonly string[]): void;
 
   // Topics
@@ -468,6 +456,9 @@ export interface KernelDb extends ModuleStorage {
 }
 
 export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): KernelDb {
+  for (const table of opts?.moduleTables ?? []) {
+    if (EXPECTED_TABLES.has(table.toLowerCase())) throw Error("Reserved kernel table: " + table);
+  }
   const clock = opts?.clock ?? systemClock;
   if (dbPath !== ":memory:") {
     mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -498,7 +489,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     if (!topicCols.some((col) => col.name === "default_policy_json")) {
       raw.exec("ALTER TABLE topics ADD COLUMN default_policy_json TEXT NOT NULL DEFAULT '{}';");
     }
-    initModuleStorage(raw);
+
     const threadCols = raw.prepare("PRAGMA table_info(threads)").all() as { name: string }[];
     if (!threadCols.some((col) => col.name === "todos_json")) {
       raw.exec("ALTER TABLE threads ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]';");
@@ -720,16 +711,14 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         }
       }
     },
-    registerModuleTable(tableName) {
-      registerModuleTable(tableName);
-    },
-    applyModuleSchema(sql, tableNames) {
-      if (tableNames) {
-        for (const name of tableNames) {
-          registerModuleTable(name);
+    applyModuleSchema(sql, tableNames = []) {
+      db.transaction(() => {
+        raw.exec(sql);
+        for (const table of tableNames) {
+          if (!raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
+            throw Error("Missing declared table: " + table);
         }
-      }
-      raw.exec(sql);
+      });
     },
 
     upsertTopic(topic) {
@@ -1287,8 +1276,6 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         .all(safeMatch, limit) as Record<string, unknown>[];
       return rows.map(rowToMessage);
     },
-
-    ...bindModuleStorage(raw),
 
     listSchemaObjects() {
       const rows = raw

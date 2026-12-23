@@ -9,6 +9,7 @@ import { grant } from "../core/capabilities.js";
 import { cancelPendingDecision } from "../core/decisions.js";
 import type { KernelDb } from "../db.js";
 
+import type { Advance } from "./transitions.js";
 export const WORKFLOW_RUNS_TABLE = "workflow_runs";
 export const WORKFLOW_TABLES = ["workflows", WORKFLOW_RUNS_TABLE] as const;
 
@@ -72,6 +73,8 @@ function rowToWorkflowRun(row: Record<string, unknown>): WorkflowRun {
 export function initWorkflowDb(db: KernelDb): void {
   db.applyModuleSchema(WORKFLOW_SCHEMA_SQL, [WORKFLOW_RUNS_TABLE]);
   const cols = db.raw.prepare("PRAGMA table_info(workflow_runs)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "advance_json"))
+    db.raw.exec("ALTER TABLE workflow_runs ADD COLUMN advance_json TEXT");
   if (!cols.some((c) => c.name === "trace_id")) {
     db.raw.exec("ALTER TABLE workflow_runs ADD COLUMN trace_id TEXT;");
   }
@@ -79,7 +82,8 @@ export function initWorkflowDb(db: KernelDb): void {
 
 export interface WorkflowStore {
   init(): void;
-  upsertRun(run: WorkflowRun): WorkflowRun;
+  upsertRun(run: WorkflowRun, next?: Advance): WorkflowRun;
+  pendingAdvance(id: string): Advance | null;
   getRun(id: string): WorkflowRun | null;
   listRuns(filter?: { topicId?: string; status?: WorkflowRunStatus }): WorkflowRun[];
   deleteRun(id: string): void;
@@ -93,7 +97,7 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
   let initialized = false;
   const ensureInit = () => {
     if (initialized) return;
-    initWorkflowDb(db);
+    db.transaction(() => initWorkflowDb(db));
     initialized = true;
   };
 
@@ -102,15 +106,22 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
       ensureInit();
     },
 
-    upsertRun(run: WorkflowRun): WorkflowRun {
+    pendingAdvance(id) {
+      ensureInit();
+      const value = db.raw
+        .prepare("SELECT advance_json FROM workflow_runs WHERE id=?")
+        .get(id)?.advance_json;
+      return typeof value === "string" ? parseJson<Advance | null>(value, null) : null;
+    },
+    upsertRun(run: WorkflowRun, next?: Advance): WorkflowRun {
       ensureInit();
       db.raw
         .prepare(
           `INSERT INTO workflow_runs (
              id, topic_id, thread_id, trace_id, template_name, template_json,
              status, current_step_id, decision_id, steps_json, error,
-             created_at, updated_at, finished_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             created_at, updated_at, finished_at,advance_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              topic_id = excluded.topic_id,
              thread_id = excluded.thread_id,
@@ -123,7 +134,7 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
              steps_json = excluded.steps_json,
              error = excluded.error,
              updated_at = excluded.updated_at,
-             finished_at = excluded.finished_at`,
+             advance_json=excluded.advance_json, finished_at = excluded.finished_at`,
         )
         .run(
           run.id,
@@ -140,6 +151,7 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
           run.createdAt,
           run.updatedAt,
           run.finishedAt,
+          next ? JSON.stringify(next) : null,
         );
       return run;
     },
@@ -216,6 +228,3 @@ export function workflowData(
   };
 }
 export type WorkflowData = ReturnType<typeof workflowData>;
-export function bindWorkflowData(db: KernelDb | WorkflowData, emit?: (event: SseEvent) => void) {
-  return "requestGate" in db ? db : workflowData(db, undefined, emit);
-}

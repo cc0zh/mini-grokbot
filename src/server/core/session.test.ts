@@ -10,10 +10,10 @@ import { createCompletionEncoder, sseText, sseTools } from "../http/openai-strea
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { systemClock } from "../infra/timers.js";
 import { writeRulesFileHumanOnly } from "../memory/memory.js";
+import { testRoutes as createCoreRoutes } from "../routes-fixture.js";
 import { findSafeCompactionCutoff, SessionEngine } from "../session.js";
 import { destroyIsolatedWorktree, ensureWorkspaceRepo, rmSafeSync } from "../workspace.js";
 import type { DecisionResolver } from "./module.js";
-import { createCoreRoutes } from "./routes.js";
 import { CoreSessionEngine, DEFAULT_BASE_SYSTEM_PROMPT } from "./session.js";
 import { createToolRegistry, type KernelToolDefinition } from "./tools.js";
 

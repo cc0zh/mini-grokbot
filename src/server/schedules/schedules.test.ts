@@ -10,7 +10,9 @@ import { SessionEngine } from "../session.js";
 import { rmSafeSync } from "../workspace.js";
 import { nextCronTimeMs, parseCronExpression } from "./cron.js";
 import { createSchedulesRoutes } from "./routes.js";
-import { registerScheduleProbe, ScheduleManager, unregisterScheduleProbe } from "./schedules.js";
+import { testManager } from "./schedule-fixture.js";
+import { registerScheduleProbe, unregisterScheduleProbe } from "./schedules.js";
+import { scheduleData } from "./store.js";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -150,7 +152,7 @@ describe("schedules vertical module & 5-field cron parser", () => {
       apiKey: "k",
       model: "m",
     });
-    const mgr = new ScheduleManager({ db, engine });
+    const mgr = testManager({ db, engine });
     db.upsertTopic({ id: "t1", title: "T", workspacePath: ws, createdAt: 1, updatedAt: 1 });
     const onceAt = Date.now() + 3_600_000;
     const onceSch = mgr.create({
@@ -181,7 +183,7 @@ describe("schedules vertical module & 5-field cron parser", () => {
 
     db.upsertTopic({ id: "t_probe", title: "Probe Topic", workspacePath: ws });
     const runs: string[] = [];
-    const mgr = new ScheduleManager({
+    const mgr = testManager({
       db,
       engine: {
         async runTurn(req) {
@@ -237,7 +239,7 @@ describe("schedules vertical module & 5-field cron parser", () => {
       probeConfig: { prefix: "rel" },
     });
 
-    const reloaded = db.getSchedule(sch.id);
+    const reloaded = mgr.get(sch.id);
     expect(reloaded?.probeType).toBe("test_custom_rev");
     expect(reloaded?.probeConfig).toEqual({ prefix: "rel" });
 
@@ -258,7 +260,7 @@ describe("schedules vertical module & 5-field cron parser", () => {
     expect(runs).toHaveLength(2);
   });
 
-  it("AC-5: schedules vertical module runs independently with only KernelDb + stub executor", async () => {
+  it("AC-5: schedules vertical module runs independently with a real durable queue and stub executor", async () => {
     const tmp = makeTempDir("mgb-arch-sched-");
     const ws = path.join(tmp, "ws");
     mkdirSync(ws, { recursive: true });
@@ -269,7 +271,7 @@ describe("schedules vertical module & 5-field cron parser", () => {
 
     db.upsertTopic({ id: "t1", title: "Isolated", workspacePath: ws });
     const prompts: string[] = [];
-    const schedules = new ScheduleManager({
+    const schedules = testManager({
       db,
       engine: {
         async runTurn(req) {
@@ -313,7 +315,10 @@ describe("schedules vertical module & 5-field cron parser", () => {
       },
     });
     const app = new Hono();
-    app.route("/api", createSchedulesRoutes({ db, schedules, trackInFlight: (p) => p }));
+    app.route(
+      "/api",
+      createSchedulesRoutes({ db: scheduleData(db), schedules, trackInFlight: (p) => p }),
+    );
 
     const createRes = await app.request("/api/schedules", {
       method: "POST",

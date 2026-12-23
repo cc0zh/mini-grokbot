@@ -14,8 +14,6 @@ import {
   cancelPendingDecision,
   createDecisionService,
   type DecisionContinuationHandler,
-  type DecisionContinueTurnParams,
-  type DecisionContinueTurnResult,
   type DecisionLifecycleEvent,
   type DecisionService,
   type ExecuteApprovedToolParams,
@@ -117,35 +115,6 @@ export function createCoreRuntimeTracker(): CoreRuntimeTracker {
   };
 }
 
-/**
- * Builds a tracked post-decision turn continuation callback bound to thread abort & in-flight tracking.
- */
-export function createTrackedContinueTurn(
-  runTurn: (req: CoreRunTurnRequest) => Promise<CoreRunTurnResult>,
-  runtime: Pick<
-    CoreRuntimeTracker,
-    "registerThreadAbort" | "unregisterThreadAbort" | "trackInFlight"
-  >,
-): (params: DecisionContinueTurnParams) => Promise<DecisionContinueTurnResult | null> {
-  return async ({ run, workspacePath, inputText, signal, traceId, parentSpanId }) => {
-    const result = await executeTrackedTurn(
-      runtime,
-      { runTurn },
-      {
-        threadId: run.threadId,
-        workspacePath,
-        inputText,
-        policy: run.policy,
-        takeCheckpoint: true,
-        ...(signal ? { signal } : {}),
-        ...(traceId ? { traceId } : {}),
-        ...(parentSpanId ? { parentSpanId } : {}),
-      },
-    );
-    return { run: result.run, replyText: result.replyText };
-  };
-}
-
 export interface KernelRuntimeEngine {
   runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
   resolveDecision(ctx: DecisionResolveContext): Promise<DecisionResolveOutcome>;
@@ -206,6 +175,7 @@ function recordJobTraceEvent(db: KernelDb, evt: ExecutionJobEvent): void {
     ...(job.error ? { errorCode: job.error } : {}),
     summary: {
       kind: job.kind,
+      executionId: job.executionId,
       ...(job.parentJobId ? { parentJobId: job.parentJobId } : {}),
       ...(job.idempotencyKey ? { idempotencyKey: job.idempotencyKey } : {}),
       ...(job.error ? { error: job.error } : {}),
@@ -233,6 +203,8 @@ function mapTurnResultToJobResult(
     decisionId,
     outcome: {
       [outcomeRunKey]: turnRes.run.id,
+      effectivePolicy: turnRes.run.policy,
+      changedFiles: turnRes.changedFiles,
       replyText: turnRes.replyText,
       outcome: turnRes.outcome,
     },
@@ -436,16 +408,7 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
     emit: tracker.emit,
     resolveDecision: (ctx) => engine.resolveDecision(ctx),
     ...(engine.decisionResolvers ? { decisionResolvers: engine.decisionResolvers } : {}),
-    ...(engine.executeApprovedTool
-      ? {
-          executeApprovedTool: (params) => {
-            if (!engine.executeApprovedTool) {
-              throw new Error("executeApprovedTool is not available");
-            }
-            return engine.executeApprovedTool(params);
-          },
-        }
-      : {}),
+
     ...(deps.continuationHandlers ? { continuationHandlers: deps.continuationHandlers } : {}),
     ...(deps.onDecisionEvent ? { onDecisionEvent: deps.onDecisionEvent } : {}),
     finishWaitingInTx: jobs.settleWaiting,
@@ -457,13 +420,13 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
         kind: command.kind,
         traceId,
         parentJobId: source?.id ?? null,
+        continuationOf: source?.id ?? null,
         idempotencyKey: `decision_continue:${decision.id}`,
         targetThreadId: decision.threadId,
         deferSchedule: true,
         payload: {
           ...command.payload,
           decisionId: decision.id,
-          continuationOf: source?.id ?? null,
           parentSpanId,
           approval: Boolean(approval),
         },
@@ -488,6 +451,7 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
       const source = jobs.waitingFor(decision.id);
       const submitted = jobs.submit({
         parentJobId: source?.id ?? null,
+        continuationOf: source?.id ?? null,
         traceId,
         idempotencyKey: `decision_continue:${decision.id}`,
         kind: "decision_continue",
@@ -495,7 +459,6 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
         payload: {
           decisionId: decision.id,
           sourceRunId: run.id,
-          continuationOf: source?.id ?? null,
           ...(approval ? { approval: true, skipTurn: !deps.canContinueTurn } : {}),
           threadId: run.threadId,
           workspacePath,

@@ -1,14 +1,14 @@
 import type { SseEvent } from "../../shared/protocol.js";
 import type { BusinessModule } from "../core/module.js";
-import type { KernelDb } from "../db.js";
+
 import { type Clock, systemClock } from "../infra/timers.js";
 import { ADVANCE_COMMAND, WorkflowEngine, type WorkflowTurnExecutor } from "./engine.js";
 import { createWorkflowRoutes } from "./routes.js";
-import { bindWorkflowData, type WorkflowData, type WorkflowStore } from "./store.js";
+import type { WorkflowData, WorkflowStore } from "./store.js";
 import type { VerifyCommandRunner } from "./verify-runner.js";
 
 export interface CreateWorkflowModuleDeps {
-  readonly db: KernelDb | WorkflowData;
+  readonly db: WorkflowData;
   readonly defaultWorkspacePath: string;
   readonly queuedAdvances?: () => ReadonlySet<string>;
 
@@ -32,7 +32,7 @@ export interface WorkflowBusinessModule extends BusinessModule {
  * - Mounts `/workflows/*` Hono routes
  */
 export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBusinessModule {
-  const db = bindWorkflowData(deps.db, deps.emit);
+  const db = deps.db;
   const store = db.store;
   const workflowEngine = new WorkflowEngine({
     db,

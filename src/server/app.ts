@@ -11,19 +11,22 @@ import {
 import { createCollaborationModule } from "./collaboration/module.js";
 import { grant } from "./core/capabilities.js";
 import type { DecisionService } from "./core/decisions.js";
-import { durableTurns } from "./core/durable-turns.js";
+import { bindDispatch } from "./core/dispatch.js";
+import { type DurableTurns, durableTurns } from "./core/durable-turns.js";
 import type { JobRunner } from "./core/jobs.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
 import { createCoreRuntimeTracker, createKernelRuntime } from "./core/runtime.js";
-import { type KernelDb, openKernelDb } from "./db.js";
+import type { KernelDb } from "./db.js";
 import { createStaticWebUiHandler } from "./http/static-ui.js";
 import { readModelInfo } from "./infra/http-json.js";
 import { type Clock, systemClock } from "./infra/timers.js";
 import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
 import { createMemoryModule } from "./memory/module.js";
+import { openAppDb } from "./module-storage.js";
 import { createSchedulesModule } from "./schedules/module.js";
 import type { ScheduleManager } from "./schedules/schedules.js";
+import { scheduleData } from "./schedules/store.js";
 import { createSecretaryModule } from "./secretary/module.js";
 import { SessionEngine } from "./session.js";
 import { createSkillsModule } from "./skills/module.js";
@@ -31,7 +34,16 @@ import type { WebSearchImpl } from "./tools.js";
 import { createWorkflowModule } from "./workflow/module.js";
 import { workflowData } from "./workflow/store.js";
 
+/** Trusted host adapter. Bind repositories here, never pass db to a module. */
+export interface ModuleRegistration {
+  readonly id: string;
+  readonly tables: readonly string[];
+  readonly threadId: string;
+  readonly policy: import("../shared/protocol.js").RunPolicy;
+  bind(db: KernelDb, turns: DurableTurns): BusinessModule;
+}
 export interface CreateKernelAppOptions {
+  readonly extensions?: readonly ModuleRegistration[];
   readonly dbPath: string;
   readonly accessToken: string;
   readonly defaultWorkspacePath: string;
@@ -67,8 +79,41 @@ const serviceCreatedChannel = channel("mini-grokbot.service.created");
  */
 export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance {
   const clock = opts.clock ?? systemClock;
-  const db = openKernelDb(opts.dbPath, { clock, trackLifecycle: false });
+  const extensions = opts.extensions ?? [];
+  const tables: Record<string, readonly string[]> = Object.create(null);
+  for (const mod of extensions) {
+    if (
+      !/^[a-z][a-z0-9_-]*$/.test(mod.id) ||
+      [
+        "decision_continue",
+        "memory",
+        "skills",
+        "attachments",
+        "collaboration",
+        "secretary",
+        "schedules",
+        "workflow",
+      ].includes(mod.id) ||
+      Object.hasOwn(tables, mod.id)
+    )
+      throw Error("Invalid or duplicate module: " + mod.id);
+    tables[mod.id] = mod.tables;
+  }
+  const db = openAppDb(opts.dbPath, { clock, trackLifecycle: false }, tables);
+  try {
+    return composeApp(opts, extensions, clock, db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
 
+function composeApp(
+  opts: CreateKernelAppOptions,
+  extensions: readonly ModuleRegistration[],
+  clock: Clock,
+  db: KernelDb,
+): KernelAppInstance {
   const defaultWs = path.resolve(opts.defaultWorkspacePath);
   const globalDataDir = opts.globalDataDir
     ? path.resolve(opts.globalDataDir)
@@ -87,21 +132,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
 
   const schedulesModule = createSchedulesModule({
     turns: durableTurns("schedules", () => kernelRuntime.jobs),
-    db: grant(
-      db,
-      "transaction",
-      "afterCommit",
-      "getThread",
-      "getTopic",
-      "upsertThread",
-      "listSchedules",
-      "listDueSchedules",
-      "deleteSchedule",
-      "upsertSchedule",
-      "getSchedule",
-      "activeOccurrence",
-      "bindOccurrence",
-    ),
+    db: scheduleData(db),
     clock,
     emit,
     autoStart: !opts.disableScheduleRunner,
@@ -110,6 +141,17 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
 
   const lookup = grant(db, "getTopic");
   const modules: readonly BusinessModule[] = [
+    ...extensions.map((adapter) => {
+      const module = adapter.bind(
+        db,
+        durableTurns(adapter.id, () => kernelRuntime.jobs, {
+          threadId: adapter.threadId,
+          policy: structuredClone(adapter.policy),
+        }),
+      );
+      if (module.id !== adapter.id) throw Error("Module identity mismatch");
+      return module;
+    }),
     createMemoryModule({ db: lookup, defaultWorkspacePath: defaultWs, globalDataDir }),
     createSkillsModule({
       db: lookup,
@@ -138,7 +180,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
         "listPendingDecisions",
         "getDecision",
       ),
-      getEngine,
+      dispatch: bindDispatch(() => kernelRuntime.jobs),
       settleDecision: (req) => decisionService.settle(req),
       clock,
       emit,
@@ -189,7 +231,13 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     engine,
     tracker: runtime,
     commandHandlers: collectJobHandlers(modules),
-    canContinueTurn: Boolean(opts.llmFetch),
+    canContinueTurn: Boolean(
+      opts.llmFetch ||
+        opts.apiKey ||
+        opts.baseUrl ||
+        process.env.OPENAI_API_KEY ||
+        process.env.OPENAI_BASE_URL,
+    ),
     continuationHandlers: modules.flatMap(
       (mod) => mod.createDecisionContinuationHandlers?.() ?? [],
     ),
@@ -228,13 +276,12 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
       protectedThreadIds: modules.flatMap((mod) => mod.protectedThreadIds ?? []),
       listeners: runtime.listeners,
       emit,
-      canContinueTurn: Boolean(opts.llmFetch),
+
       registerThreadAbort: runtime.registerThreadAbort,
       unregisterThreadAbort: runtime.unregisterThreadAbort,
       abortThreadRuns: runtime.abortThreadRuns,
       trackInFlight,
-      resolveDecision: (ctx) => engine.resolveDecision(ctx),
-      decisionResolvers: engine.decisionResolvers,
+
       decisionService,
       jobs: kernelRuntime.jobs,
       validateAttachments: ({ workspacePath, rawAttachments }) =>

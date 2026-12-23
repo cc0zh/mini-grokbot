@@ -11,8 +11,10 @@ import { type KernelDb, openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { systemClock } from "../infra/timers.js";
 import { rmSafeSync } from "../workspace.js";
+import { workflowDecisions } from "./decision-fixture.js";
 import { WorkflowEngine } from "./engine.js";
 import { createWorkflowModule } from "./module.js";
+import { WORKFLOW_TABLES, workflowData } from "./store.js";
 import {
   findWorkflowTemplate,
   loadWorkflowTemplates,
@@ -232,7 +234,7 @@ steps:
     let attempt = 0;
 
     const wfModule = createWorkflowModule({
-      db,
+      db: workflowData(db),
       defaultWorkspacePath: ws,
       engine: {
         async runTurn(req) {
@@ -304,7 +306,7 @@ steps:
     const topic = db.upsertTopic({ id: "topic_wf_2", title: "Exhaust", workspacePath: ws });
 
     const wfModule = createWorkflowModule({
-      db,
+      db: workflowData(db),
       defaultWorkspacePath: ws,
       engine: {
         async runTurn(req) {
@@ -375,13 +377,15 @@ steps:
     };
 
     const wfModule = createWorkflowModule({
-      db,
+      db: workflowData(db),
       defaultWorkspacePath: ws,
       engine: stubEngine,
       emit: (e) => emitted.push(e),
     });
     wfModule.initDb?.();
 
+    const runtime = workflowDecisions(db, wfModule.workflowEngine);
+    onTestFinished(() => runtime.close());
     const api = new Hono();
     const coreRoutes = createCoreRoutes({
       db,
@@ -390,14 +394,12 @@ steps:
       defaultWorkspacePath: ws,
       listeners: new Set(),
       emit: (e) => emitted.push(e),
-      canContinueTurn: false,
       registerThreadAbort() {},
       unregisterThreadAbort() {},
       abortThreadRuns: () => 0,
       trackInFlight: (p) => p,
-      resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
-      decisionResolvers: wfModule.createDecisionResolvers?.() ?? [],
-      continuationHandlers: wfModule.createDecisionContinuationHandlers?.() ?? [],
+
+      decisionService: runtime.decisionService,
     });
     api.route("/api", coreRoutes);
     const wfRoutes = wfModule.createRoutes?.();
@@ -485,9 +487,9 @@ steps:
 
     // Verify clean restart compatibility with workflow_runs table present
     db.close();
-    const reopened = trackDb(openKernelDb(dbPath));
+    const reopened = trackDb(openKernelDb(dbPath, { moduleTables: WORKFLOW_TABLES }));
     const wfModule2 = createWorkflowModule({
-      db: reopened,
+      db: workflowData(reopened),
       defaultWorkspacePath: ws,
       engine: stubEngine,
     });
@@ -533,9 +535,15 @@ steps:
       resetThreadPrefix() {},
     };
 
-    const wfModule = createWorkflowModule({ db, defaultWorkspacePath: ws, engine: stubEngine });
+    const wfModule = createWorkflowModule({
+      db: workflowData(db),
+      defaultWorkspacePath: ws,
+      engine: stubEngine,
+    });
     wfModule.initDb?.();
 
+    const runtime = workflowDecisions(db, wfModule.workflowEngine);
+    onTestFinished(() => runtime.close());
     const api = new Hono();
     api.route(
       "/api",
@@ -546,14 +554,12 @@ steps:
         defaultWorkspacePath: ws,
         listeners: new Set(),
         emit() {},
-        canContinueTurn: false,
         registerThreadAbort() {},
         unregisterThreadAbort() {},
         abortThreadRuns: () => 0,
         trackInFlight: (p) => p,
-        resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
-        decisionResolvers: wfModule.createDecisionResolvers?.() ?? [],
-        continuationHandlers: wfModule.createDecisionContinuationHandlers?.() ?? [],
+
+        decisionService: runtime.decisionService,
       }),
     );
     const wfRoutes = wfModule.createRoutes?.();
@@ -628,7 +634,7 @@ steps:
 
     let attempts = 0;
     const engine = new WorkflowEngine({
-      db,
+      db: workflowData(db),
       executor: {
         async runTurn(req) {
           attempts += 1;
@@ -675,7 +681,7 @@ steps:
     const prompts: string[] = [];
     let verifyCalls = 0;
     const wfMod = createWorkflowModule({
-      db,
+      db: workflowData(db),
       defaultWorkspacePath: ws,
       engine: {
         async runTurn(req) {
@@ -758,4 +764,55 @@ steps:
     });
     expect(wfTemplatesRes.status).toBe(200);
   });
+});
+it("replays only the unstarted step at a durable boundary after restart", async () => {
+  const tmp = makeTempDir("wf-boundary-");
+  const db = trackDb(openKernelDb(":memory:"));
+  db.upsertTopic({ id: "p", title: "p", workspacePath: tmp });
+  const snapshot = path.join(tmp, "boundary.sqlite");
+  const data = workflowData(db);
+  const save = data.store.upsertRun;
+  data.store.upsertRun = (run, next) => {
+    const result = save(run, next);
+    if (next?.startIndex === 1) db.raw.prepare("VACUUM INTO ?").run(snapshot);
+    return result;
+  };
+  const engine = new WorkflowEngine({
+    db: data,
+    executor: { runTurn: async (req) => makeStubTurnResult(req, { replyText: "ok" }) },
+  });
+  const original = await engine.startRun({
+    topicId: "p",
+    template: {
+      name: "boundary",
+      steps: [
+        { id: "a", kind: "agent", title: "A", prompt: "first" },
+        { id: "b", kind: "agent", title: "B", prompt: "second" },
+      ],
+    },
+  });
+  engine.close();
+  expect(original.status).toBe("completed");
+  const restored = trackDb(openKernelDb(snapshot, { moduleTables: WORKFLOW_TABLES }));
+  const seen: string[] = [];
+  const tasks: Promise<unknown>[] = [];
+  const replay = new WorkflowEngine({
+    db: workflowData(restored),
+    trackInFlight: (task) => {
+      tasks.push(task);
+      return task;
+    },
+    executor: {
+      runTurn: async (req) => {
+        seen.push(req.inputText);
+        return makeStubTurnResult(req, { replyText: "ok" });
+      },
+    },
+  });
+  onTestFinished(() => replay.close());
+  replay.recoverOrphanRuns();
+  await Promise.all(tasks);
+  expect(seen).toEqual(["second"]);
+  expect(replay.store.getRun(original.id)?.status).toBe("completed");
+  expect(replay.store.pendingAdvance(original.id)).toBeNull();
 });

@@ -2,11 +2,10 @@ import { randomUUID } from "node:crypto";
 import { type ExecutionJob, isTerminalExecutionJobStatus } from "../../shared/jobs.js";
 import type { RunPolicy, Schedule, ScheduleKind, SseEvent } from "../../shared/protocol.js";
 import type { DurableTurns } from "../core/durable-turns.js";
-import { type ExecutionTarget, executeTurn } from "../core/execution.js";
-import type { KernelDb } from "../db.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import { computeWorkspaceTreeSha256, readGitRefRevision } from "../workspace.js";
 import { nextCronTimeMs } from "./cron.js";
+import type { ScheduleData } from "./store.js";
 
 export interface ScheduleProbeContext {
   readonly workspacePath: string;
@@ -51,28 +50,11 @@ export function listScheduleProbes(): string[] {
   ].sort();
 }
 
-export type ScheduleTurnExecutor = ExecutionTarget;
-
-export type ScheduleData = Pick<
-  KernelDb,
-  | "transaction"
-  | "afterCommit"
-  | "getThread"
-  | "getTopic"
-  | "upsertThread"
-  | "listSchedules"
-  | "listDueSchedules"
-  | "deleteSchedule"
-  | "upsertSchedule"
-  | "getSchedule"
-  | "activeOccurrence"
-  | "bindOccurrence"
->;
 export interface ScheduleRunnerOptions {
   readonly db: ScheduleData;
-  readonly turns?: DurableTurns;
+  readonly turns: DurableTurns;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
-  readonly engine?: ScheduleTurnExecutor;
+
   readonly clock?: Clock;
   readonly tickIntervalMs?: number;
   readonly probes?: Readonly<Record<string, ScheduleProbeFn>>;
@@ -99,7 +81,12 @@ export interface CreateScheduleInput {
 export interface ScheduleTickResult {
   readonly scheduleId: string;
   readonly triggered: boolean;
-  readonly skippedReason?: "workspace_unchanged" | "topic_missing" | "disabled" | "in_flight";
+  readonly skippedReason?:
+    | "workspace_unchanged"
+    | "topic_missing"
+    | "disabled"
+    | "in_flight"
+    | "already_submitted";
   readonly digest?: string;
 }
 
@@ -116,7 +103,7 @@ export class ScheduleManager {
   private closed = false;
   bindCompletions() {
     const turns = this.opts.turns;
-    if (!turns || this.unsubscribe) return;
+    if (this.unsubscribe) return;
     this.unsubscribe = turns.subscribe((job) => this.complete(job));
     // Crash after settlement but before the module consumed its result.
     for (const s of this.opts.db.listSchedules()) {
@@ -148,6 +135,12 @@ export class ScheduleManager {
       db.afterCommit(() => this.opts.onEvent?.({ type: "schedule.upsert", schedule: updated }));
     });
   }
+  get(id: string) {
+    return this.opts.db.getSchedule(id);
+  }
+  activeOccurrence(id: string) {
+    return this.opts.db.activeOccurrence(id);
+  }
   start(): void {
     this.closed = false;
     this.bindCompletions();
@@ -172,6 +165,8 @@ export class ScheduleManager {
   }
 
   create(input: CreateScheduleInput): Schedule {
+    if (input.threadId != null && this.opts.db.getThread(input.threadId)?.topicId !== input.topicId)
+      throw Error("Schedule thread does not belong to this project");
     const now = this.clock.nowMs();
     const intervalMs =
       input.kind === "interval" ? Math.max(1_000, input.intervalMs ?? 60_000) : null;
@@ -277,7 +272,7 @@ export class ScheduleManager {
     const schedule = this.opts.db.getSchedule(id);
     if (!schedule) return { scheduleId: id, triggered: false, skippedReason: "disabled" };
 
-    if (this.opts.turns && this.opts.db.activeOccurrence(id))
+    if (this.opts.db.activeOccurrence(id))
       return { scheduleId: id, triggered: false, skippedReason: "in_flight" };
     const topic = this.opts.db.getTopic(schedule.topicId);
     if (!topic) return { scheduleId: id, triggered: false, skippedReason: "topic_missing" };
@@ -292,111 +287,62 @@ export class ScheduleManager {
       schedule,
       config: schedule.probeConfig ?? {},
     });
-    if (this.closed || !this.opts.db.getSchedule(id))
-      return { scheduleId: id, triggered: false, skippedReason: "disabled" };
-    const shouldDedupe = options?.dedupeByDigest ?? schedule.onlyOnWorkspaceChange === true;
-    const now = this.clock.nowMs();
-
-    if (shouldDedupe && schedule.lastWorkspaceDigest && schedule.lastWorkspaceDigest === digest) {
-      const nextSchedule: Schedule = {
-        ...schedule,
-        lastRunAt: now,
-        nextRunAt: this.computeNextRunAt(schedule, now),
-        enabled: schedule.kind === "once" ? false : schedule.enabled,
-      };
-      this.opts.db.upsertSchedule(nextSchedule);
-      this.opts.onEvent?.({ type: "schedule.upsert", schedule: nextSchedule });
-      return {
-        scheduleId: id,
-        triggered: false,
-        skippedReason: "workspace_unchanged",
-        digest,
-      };
-    }
-
-    let threadId = schedule.threadId;
-    if (!threadId || !this.opts.db.getThread(threadId)) {
-      threadId = `th_sch_${schedule.id}`;
-      this.opts.db.upsertThread({
-        id: threadId,
-        topicId: topic.id,
-        title: schedule.title,
-        defaultPolicy: schedule.policy,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-
-    const turns = this.opts.turns;
-    if (turns) {
-      const db = this.opts.db;
-      const jobId = db.transaction(() => {
-        const current = db.getSchedule(id);
-        if (
-          !current ||
-          db.activeOccurrence(id) ||
-          current.nextRunAt !== schedule.nextRunAt ||
-          (options?.automatic && !current.enabled)
-        )
-          return null;
-        const key = options?.automatic
-          ? `${id}:${current.nextRunAt}`
-          : `${id}:manual:${randomUUID()}`;
-        const jobId = turns.submit(
-          key,
-          {
-            threadId,
-            workspacePath: topic.workspacePath,
-            inputText: current.prompt,
-            policy: current.policy,
-          },
-          { scheduleId: id, digest, due: current.nextRunAt },
-        );
-        db.upsertSchedule({ ...current, threadId });
-        db.bindOccurrence(id, jobId);
-        return jobId;
-      });
-      if (!jobId) return { scheduleId: id, triggered: false, skippedReason: "in_flight" };
-      await turns.wait(jobId);
-      const result = turns.inspect(jobId);
-      if (result) this.complete(result);
-      return { scheduleId: id, triggered: true, digest };
-    }
-    if (!this.opts.engine) throw Error("Missing turn capability");
-    const turnRes = await executeTurn(this.opts.engine, {
-      threadId,
-      workspacePath: topic.workspacePath,
-      inputText: schedule.prompt,
-      policy: schedule.policy,
-    });
-
-    let settledOk: boolean;
-    switch (turnRes.outcome.kind) {
-      case "completed":
-        settledOk = true;
-        break;
-      case "waiting_decision":
-      case "canceled":
-      case "failed":
-        settledOk = false;
-        break;
-      default: {
-        const _exhaustive: never = turnRes.outcome;
-        throw new Error(`Unhandled ExecutionOutcome kind: ${JSON.stringify(_exhaustive)}`);
+    const { db, turns } = this.opts;
+    if (this.closed) return { scheduleId: id, triggered: false, skippedReason: "disabled" };
+    // Probing may yield to PATCH, DELETE or another tick. Revalidate and reserve
+    // the occurrence before creating a thread or publishing any update.
+    const reservation = db.transaction(() => {
+      const current = db.getSchedule(id);
+      if (!current || (options?.automatic && !current.enabled)) return "disabled";
+      if (db.activeOccurrence(id) || JSON.stringify(current) !== JSON.stringify(schedule))
+        return "in_flight";
+      const now = this.clock.nowMs();
+      if (
+        (options?.dedupeByDigest ?? current.onlyOnWorkspaceChange) &&
+        current.lastWorkspaceDigest &&
+        current.lastWorkspaceDigest === digest
+      ) {
+        const next = {
+          ...current,
+          lastRunAt: now,
+          nextRunAt: this.computeNextRunAt(current, now),
+          enabled: current.kind === "once" ? false : current.enabled,
+        };
+        db.upsertSchedule(next);
+        db.afterCommit(() => this.opts.onEvent?.({ type: "schedule.upsert", schedule: next }));
+        return "workspace_unchanged";
       }
-    }
-    const postNow = this.clock.nowMs();
-    const updated: Schedule = {
-      ...schedule,
-      threadId,
-      lastWorkspaceDigest: settledOk ? digest : schedule.lastWorkspaceDigest,
-      lastRunAt: postNow,
-      nextRunAt: this.computeNextRunAt(schedule, postNow),
-      enabled: settledOk && schedule.kind === "once" ? false : schedule.enabled,
-    };
-    this.opts.db.upsertSchedule(updated);
-    this.opts.onEvent?.({ type: "schedule.upsert", schedule: updated });
-
+      let thread = current.threadId ? db.getThread(current.threadId) : null;
+      if (thread && thread.topicId !== current.topicId)
+        throw Error("Schedule thread belongs to another project");
+      if (!thread) {
+        thread = db.upsertThread({
+          id: `th_sch_${randomUUID()}`,
+          topicId: topic.id,
+          title: current.title,
+          defaultPolicy: current.policy,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      const key = options?.automatic
+        ? `${id}:${current.nextRunAt}`
+        : `${id}:manual:${randomUUID()}`;
+      const jobId = turns.submit(
+        key,
+        { threadId: thread.id, inputText: current.prompt, policy: current.policy },
+        { scheduleId: id, digest, due: current.nextRunAt },
+      );
+      if (!jobId) return "already_submitted";
+      db.upsertSchedule({ ...current, threadId: thread.id });
+      db.bindOccurrence(id, jobId);
+      return { jobId };
+    });
+    if (typeof reservation === "string")
+      return { scheduleId: id, triggered: false, skippedReason: reservation, digest };
+    await turns.wait(reservation.jobId);
+    const job = turns.inspect(reservation.jobId);
+    if (job) this.complete(job);
     return { scheduleId: id, triggered: true, digest };
   }
 

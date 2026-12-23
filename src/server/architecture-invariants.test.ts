@@ -16,13 +16,13 @@ import { createKernelApp } from "./app.js";
 import { grant, threadTools } from "./core/capabilities.js";
 import type { BusinessModule } from "./core/module.js";
 import { intersectRunPolicy } from "./core/policy.js";
-import { createCoreRoutes } from "./core/routes.js";
 import { CoreSessionEngine } from "./core/session.js";
 import { createToolRegistry, type KernelToolDefinition } from "./core/tools.js";
 import { openKernelDb } from "./db.js";
 import { sseText, sseTools } from "./http/openai-stream-fixture.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
 import { systemClock } from "./infra/timers.js";
+import { testRoutes as createCoreRoutes } from "./routes-fixture.js";
 import { SessionEngine } from "./session.js";
 import type { ToolExecutionContext } from "./tools/types.js";
 import { rmSafeSync } from "./workspace.js";
@@ -360,6 +360,22 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(files).not.toContain("token.secret");
   });
 
+  it("does not compose business storage in the kernel or launch direct schedule turns", () => {
+    const readServer = (name: string) => readFileSync(path.join(import.meta.dirname, name), "utf8");
+    expect(readServer("db.ts")).not.toMatch(
+      /module-storage|schedules\/|workflow\/|bindModuleStorage/,
+    );
+    expect(readServer("schedules/schedules.ts")).not.toMatch(
+      /executeTurn|ExecutionTarget|ScheduleTurnExecutor/,
+    );
+    expect(readServer("core/routes.ts")).not.toContain("createDecisionService");
+    expect(readServer("workflow/engine.ts")).not.toMatch(
+      /new AbortController|runMutex|resumeFromAgentDecision/,
+    );
+    expect(readServer("review-fixture.ts")).not.toMatch(
+      /KernelDb|SessionEngine|JobRunner|node:sqlite|\.raw\b/,
+    );
+  });
   it("vertical modules cannot construct a runtime, open storage or settle execution records", () => {
     const modules = [
       "secretary",
@@ -375,6 +391,13 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
         const ast = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
         const forbidden = new Set([
           "createKernelRuntime",
+          "JobRunner",
+          "createExecutionJobStore",
+          "createCoreRoutes",
+          "executeApprovedTool",
+          "DatabaseSync",
+          "createKeyedAsyncMutex",
+          "createTrackedContinueTurn",
           "createJobRunner",
           "runTurn",
           "createDecisionService",

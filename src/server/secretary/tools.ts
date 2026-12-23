@@ -1,13 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { RunPolicy, SseEvent, Thread } from "../../shared/protocol.js";
 import type { DecisionService } from "../core/decisions.js";
-import { childExecutor, type ExecutionTarget, executeTurn } from "../core/execution.js";
+import type { Dispatch } from "../core/dispatch.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import type { KernelToolContext, KernelToolDefinition } from "../core/tools.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
-
-export type SecretaryEngineAdapter = ExecutionTarget;
 
 export type SecretaryData = Pick<
   KernelDb,
@@ -22,7 +20,7 @@ export type SecretaryData = Pick<
 >;
 export interface SecretaryToolsDeps {
   readonly db: SecretaryData;
-  readonly getEngine: () => SecretaryEngineAdapter;
+  readonly dispatch: Dispatch;
   readonly settleDecision: DecisionService["settle"];
   readonly clock?: Clock;
 
@@ -191,27 +189,14 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         deps.emit?.({ type: "thread.upsert", thread: targetThread });
       }
 
-      const workspacePath = targetThread.worktreePath ?? topic.workspacePath;
-      const res = await executeTurn(childExecutor(ctx, deps.getEngine()), {
+      const res = await deps.dispatch(ctx, {
         threadId: targetThread.id,
-        workspacePath,
         inputText: prompt,
         policy: childPolicy,
-        signal: ctx.signal,
       });
-
       return {
-        content: JSON.stringify({
-          topicId: topic.id,
-          threadId: targetThread.id,
-          runId: res.run.id,
-          status: res.run.status,
-          effectivePolicy: res.run.policy,
-          replyText: res.replyText,
-          changedFiles: res.changedFiles,
-          decisionId: res.decisionCard?.id ?? null,
-        }),
-        isError: res.run.status === "failed",
+        content: JSON.stringify({ topicId: topic.id, threadId: targetThread.id, ...res }),
+        isError: res.status === "failed",
       };
     },
   };

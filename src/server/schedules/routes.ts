@@ -1,8 +1,8 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import type { KernelDb } from "../db.js";
 import { readValidatedJson, runPolicySchema } from "../infra/http-json.js";
 import type { ScheduleManager } from "./schedules.js";
+import type { ScheduleData } from "./store.js";
 
 const createScheduleSchema = z.object({
   topicId: z.string().optional().default(""),
@@ -36,7 +36,7 @@ const patchScheduleSchema = z.object({
 });
 
 export function createSchedulesRoutes(deps: {
-  readonly db: Pick<KernelDb, "getTopic" | "listSchedules">;
+  readonly db: Pick<ScheduleData, "getTopic" | "listSchedules">;
   readonly schedules: ScheduleManager;
   readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
 }) {

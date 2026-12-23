@@ -8,15 +8,16 @@ import type {
   WorkflowTemplate,
 } from "../../shared/workflow.js";
 import { type ExecutionTarget, executeTurn } from "../core/execution.js";
+import { ExecutionScopes } from "../core/execution-scopes.js";
 import type { JobHandler } from "../core/jobs.js";
 import type { DecisionContinuationHandler, DecisionResolver } from "../core/module.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import type { CoreRunTurnResult } from "../core/session.js";
 import { formatDecisionAnswerText } from "../core/tools.js";
 import { createSpanId, createTraceId } from "../core/trace.js";
-import type { KernelDb } from "../db.js";
-import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
-import { bindWorkflowData, type WorkflowData, type WorkflowStore } from "./store.js";
+import { type Clock, systemClock } from "../infra/timers.js";
+import type { WorkflowData, WorkflowStore } from "./store.js";
+import { type Advance, reduceWorkflow, retryTarget } from "./transitions.js";
 import {
   createVerifyCommandRunner,
   DEFAULT_WORKFLOW_VERIFIER,
@@ -32,7 +33,7 @@ const MAX_TOTAL_STEP_TRANSITIONS = 64;
 export type WorkflowTurnExecutor = ExecutionTarget;
 
 export interface WorkflowEngineConfig {
-  readonly db: KernelDb | WorkflowData;
+  readonly db: WorkflowData;
   readonly store?: WorkflowStore;
 
   readonly executor?: WorkflowTurnExecutor;
@@ -49,15 +50,6 @@ export interface StartWorkflowRunParams {
   readonly template: WorkflowTemplate;
   readonly threadId?: string | null;
   readonly input?: string;
-}
-
-export interface ResumeFromAgentDecisionOptions {
-  readonly stepId?: string;
-  readonly decisionId?: string;
-  readonly decisionStatus: "resolved" | "canceled" | "expired";
-  readonly inputText?: string;
-  readonly turnResult?: CoreRunTurnResult;
-  readonly stepCompleted?: boolean;
 }
 
 export interface WorkflowRecoveryReport {
@@ -115,18 +107,17 @@ export class WorkflowEngine {
   private readonly resolveExecutor: () => WorkflowTurnExecutor;
   private readonly clock: Clock;
   private readonly onEvent?: (event: SseEvent) => void;
-  private readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
+
   private readonly verifyRunner: VerifyCommandRunner;
   private readonly customVerifiers: Readonly<Record<string, WorkflowVerifierFn>>;
-  private readonly runMutex = createKeyedAsyncMutex();
-  private readonly activeAborts = new Map<string, AbortController>();
+  private readonly scopes: ExecutionScopes;
 
   constructor(config: WorkflowEngineConfig) {
-    this.db = bindWorkflowData(config.db, config.onEvent);
+    this.db = config.db;
     this.store = config.store ?? this.db.store;
     this.clock = config.clock ?? systemClock;
     if (config.onEvent) this.onEvent = config.onEvent;
-    this.trackInFlight = config.trackInFlight ?? ((p) => p);
+    this.scopes = new ExecutionScopes(config.trackInFlight);
     this.verifyRunner = config.verifyRunner ?? createVerifyCommandRunner(this.clock);
     this.customVerifiers = config.verifiers ?? {};
     if (config.getExecutor) {
@@ -150,6 +141,8 @@ export class WorkflowEngine {
     if (!topic) {
       throw new Error(`Topic not found: ${params.topicId}`);
     }
+    if (params.threadId != null && this.db.getThread(params.threadId)?.topicId !== params.topicId)
+      throw Error("Workflow thread does not belong to this project");
     if (params.template.steps.length === 0) {
       throw new Error(`Workflow template "${params.template.name}" has no steps`);
     }
@@ -186,11 +179,9 @@ export class WorkflowEngine {
       updatedAt: now,
       finishedAt: null,
     };
-    this.store.upsertRun(run);
-    return await this.advanceRun(run.id, {
-      startIndex: 0,
-      feedbackContext: params.input?.trim() ? params.input.trim() : null,
-    });
+    const advance = { startIndex: 0, feedbackContext: params.input?.trim() || null };
+    this.store.upsertRun(run, advance);
+    return this.advanceRun(run.id, advance);
   }
 
   /**
@@ -201,10 +192,7 @@ export class WorkflowEngine {
     return this.db.transaction(() => {
       const existing = this.store.getRun(workflowRunId);
       if (!existing) return null;
-      const activeAbort = this.activeAborts.get(workflowRunId);
-      if (activeAbort) {
-        this.db.afterCommit(() => activeAbort.abort(new Error("workflow_canceled")));
-      }
+      this.db.afterCommit(() => this.scopes.cancel(workflowRunId, "workflow_canceled"));
 
       if (
         existing.status === "completed" ||
@@ -219,21 +207,9 @@ export class WorkflowEngine {
         this.db.cancelDecision(existing.decisionId, "workflow_canceled", now);
       }
 
-      const updatedSteps: WorkflowStepState[] = existing.steps.map((st) =>
-        st.status === "running" || st.status === "waiting_decision" || st.status === "retrying"
-          ? { ...st, status: "canceled", finishedAt: now }
-          : st,
+      return this.store.upsertRun(
+        reduceWorkflow(existing, { kind: "stop", status: "canceled" }, now).run,
       );
-
-      const updated: WorkflowRun = {
-        ...existing,
-        status: "canceled",
-        decisionId: null,
-        steps: updatedSteps,
-        updatedAt: now,
-        finishedAt: now,
-      };
-      return this.store.upsertRun(updated);
     });
   }
 
@@ -244,172 +220,6 @@ export class WorkflowEngine {
   findRunWaitingForDecision(decisionId: string): WorkflowRun | null {
     const waiting = this.store.listRuns({ status: "waiting_decision" });
     return waiting.find((r) => r.decisionId === decisionId) ?? null;
-  }
-
-  /**
-   * Resumes or settles a workflow run paused on an `agent` step's run-bound decision.
-   */
-  async resumeFromAgentDecision(
-    workflowRunId: string,
-    opts: ResumeFromAgentDecisionOptions,
-  ): Promise<WorkflowRun | null> {
-    let nextAdvance: {
-      readonly startIndex: number;
-      readonly feedbackContext: string | null;
-    } | null = null;
-
-    const settled = await this.runMutex.withLock(workflowRunId, async () => {
-      const loaded = this.store.getRun(workflowRunId);
-      if (!loaded) return null;
-      if (loaded.status !== "waiting_decision") return loaded;
-
-      const stepIdx = opts.stepId
-        ? loaded.template.steps.findIndex((s) => s.id === opts.stepId)
-        : loaded.currentStepId
-          ? loaded.template.steps.findIndex((s) => s.id === loaded.currentStepId)
-          : loaded.steps.findIndex((s) => s.status === "waiting_decision");
-      const step = stepIdx >= 0 ? loaded.template.steps[stepIdx] : undefined;
-      const loadedStepState = stepIdx >= 0 ? loaded.steps[stepIdx] : undefined;
-      if (!step || !loadedStepState || step.kind !== "agent") {
-        return loaded;
-      }
-      if (loadedStepState.status !== "waiting_decision") {
-        return loaded;
-      }
-      if (
-        opts.decisionId &&
-        loaded.decisionId !== opts.decisionId &&
-        loadedStepState.decisionId !== opts.decisionId
-      ) {
-        return loaded;
-      }
-
-      const run: WorkflowRun = {
-        ...loaded,
-        steps: loaded.steps.map((s) => ({ ...s })),
-      };
-      const stepState = run.steps[stepIdx]!;
-      const now = this.clock.nowMs();
-
-      if (opts.decisionStatus === "canceled" || opts.decisionStatus === "expired") {
-        stepState.status = "canceled";
-        stepState.decisionId = null;
-        stepState.finishedAt = now;
-        run.status = "canceled";
-        run.decisionId = null;
-        run.error =
-          opts.inputText?.trim() || `Agent step "${step.id}" decision ${opts.decisionStatus}.`;
-        run.updatedAt = now;
-        run.finishedAt = now;
-        return this.store.upsertRun(run);
-      }
-
-      if (opts.turnResult) {
-        const turnRes = opts.turnResult;
-        stepState.runId = turnRes.run.id;
-        stepState.outputSummary =
-          (turnRes.outcome.replyText ?? turnRes.replyText ?? "").slice(0, 2_000) || null;
-        const outcome = turnRes.outcome;
-        switch (outcome.kind) {
-          case "completed": {
-            stepState.status = "passed";
-            stepState.decisionId = null;
-            stepState.finishedAt = now;
-            run.status = "running";
-            run.decisionId = null;
-            run.currentStepId = run.template.steps[stepIdx + 1]?.id ?? null;
-            run.updatedAt = now;
-            this.store.upsertRun(run);
-            nextAdvance = { startIndex: stepIdx + 1, feedbackContext: null };
-            return run;
-          }
-          case "waiting_decision": {
-            stepState.status = "waiting_decision";
-            stepState.decisionId = outcome.decisionId;
-            run.status = "waiting_decision";
-            run.decisionId = outcome.decisionId;
-            run.currentStepId = step.id;
-            run.updatedAt = now;
-            return this.store.upsertRun(run);
-          }
-          case "canceled": {
-            stepState.status = "canceled";
-            stepState.decisionId = null;
-            stepState.finishedAt = now;
-            run.status = "canceled";
-            run.decisionId = null;
-            run.updatedAt = now;
-            run.finishedAt = now;
-            return this.store.upsertRun(run);
-          }
-          case "failed": {
-            const errMsg =
-              outcome.error ||
-              turnRes.run.error ||
-              turnRes.livenessReason ||
-              `Agent step "${step.id}" failed (${outcome.failureCode})`;
-            const routed = this.tryRouteOnFail(run, step, stepState, errMsg, now);
-            if (routed) {
-              run.status = "running";
-              run.decisionId = null;
-              stepState.decisionId = null;
-              run.currentStepId = run.template.steps[routed.targetIdx]?.id ?? null;
-              this.store.upsertRun(run);
-              nextAdvance = { startIndex: routed.targetIdx, feedbackContext: routed.feedback };
-              return run;
-            }
-            stepState.status = "failed";
-            stepState.decisionId = null;
-            stepState.lastError = errMsg;
-            stepState.finishedAt = now;
-            run.status = "failed";
-            run.decisionId = null;
-            run.error = errMsg;
-            run.updatedAt = now;
-            run.finishedAt = now;
-            return this.store.upsertRun(run);
-          }
-          default: {
-            const _exhaustive: never = outcome;
-            throw new Error(`Unhandled ExecutionOutcome kind: ${JSON.stringify(_exhaustive)}`);
-          }
-        }
-      }
-
-      if (opts.stepCompleted) {
-        stepState.status = "passed";
-        stepState.decisionId = null;
-        stepState.finishedAt = now;
-        run.status = "running";
-        run.decisionId = null;
-        run.currentStepId = run.template.steps[stepIdx + 1]?.id ?? null;
-        run.updatedAt = now;
-        this.store.upsertRun(run);
-        nextAdvance = {
-          startIndex: stepIdx + 1,
-          feedbackContext: opts.inputText?.trim() ? opts.inputText.trim() : null,
-        };
-        return run;
-      }
-
-      stepState.decisionId = null;
-      run.status = "running";
-      run.decisionId = null;
-      run.currentStepId = step.id;
-      run.updatedAt = now;
-      this.store.upsertRun(run);
-      nextAdvance = {
-        startIndex: stepIdx,
-        feedbackContext:
-          opts.inputText?.trim() || "Decision resolved. Continue completing this step.",
-      };
-      return run;
-    });
-
-    if (nextAdvance) {
-      return await this.advanceRun(workflowRunId, nextAdvance);
-    }
-    return settled;
   }
 
   /**
@@ -435,30 +245,30 @@ export class WorkflowEngine {
     ];
     for (const run of activeRuns) {
       if (queued.has(run.id)) continue;
-      if (run.decisionId) {
-        this.db.cancelDecision(run.decisionId, "interrupted_by_restart", now);
+      const checkpoint = this.store.pendingAdvance(run.id);
+      if (checkpoint) {
+        void this.advanceRun(run.id, checkpoint).catch((err) => {
+          const latest = this.store.getRun(run.id);
+          if (latest)
+            this.store.upsertRun(
+              reduceWorkflow(
+                latest,
+                { kind: "stop", status: "failed", reason: String(err) },
+                this.clock.nowMs(),
+              ).run,
+            );
+        });
+        continue;
       }
-
-      const updatedSteps: WorkflowStepState[] = run.steps.map((st) =>
-        st.status === "running" || st.status === "retrying" || st.status === "waiting_decision"
-          ? {
-              ...st,
-              status: "failed",
-              decisionId: null,
-              lastError: "interrupted_by_restart",
-              finishedAt: now,
-            }
-          : st,
-      );
-
-      this.store.upsertRun({
-        ...run,
-        status: "failed",
-        decisionId: null,
-        steps: updatedSteps,
-        error: "interrupted_by_restart",
-        updatedAt: now,
-        finishedAt: now,
+      this.db.transaction(() => {
+        if (run.decisionId) this.db.cancelDecision(run.decisionId, "interrupted_by_restart", now);
+        this.store.upsertRun(
+          reduceWorkflow(
+            run,
+            { kind: "stop", status: "failed", reason: "interrupted_by_restart" },
+            now,
+          ).run,
+        );
       });
       interruptedRunIds.push(run.id);
     }
@@ -468,26 +278,9 @@ export class WorkflowEngine {
       const decision = run.decisionId ? this.db.getDecision(run.decisionId) : null;
       if (!decision || decision.status === "expired" || decision.status === "canceled") {
         const errorCode = decision?.status === "expired" ? "decision_expired" : "decision_canceled";
-        const updatedSteps: WorkflowStepState[] = run.steps.map((st) =>
-          st.status === "waiting_decision" || st.status === "running" || st.status === "retrying"
-            ? {
-                ...st,
-                status: "canceled",
-                decisionId: null,
-                lastError: errorCode,
-                finishedAt: now,
-              }
-            : st,
+        this.store.upsertRun(
+          reduceWorkflow(run, { kind: "stop", status: "canceled", reason: errorCode }, now).run,
         );
-        this.store.upsertRun({
-          ...run,
-          status: "canceled",
-          decisionId: null,
-          steps: updatedSteps,
-          error: errorCode,
-          updatedAt: now,
-          finishedAt: now,
-        });
         canceledWaitingRunIds.push(run.id);
       } else {
         preservedWaitingRunIds.push(run.id);
@@ -505,10 +298,7 @@ export class WorkflowEngine {
    * Aborts all currently executing workflow runs cleanly (called on module shutdown).
    */
   close(): void {
-    for (const controller of this.activeAborts.values()) {
-      controller.abort(new Error("workflow_shutdown"));
-    }
-    this.activeAborts.clear();
+    this.scopes.close();
   }
 
   /**
@@ -551,13 +341,8 @@ export class WorkflowEngine {
         const rejected = isRejectionOption(ctx.optionId, ctx.decision.options);
 
         if (rejected) {
-          const maxRetries = step.onFail?.maxRetries ?? DEFAULT_MAX_RETRIES;
-          const targetIdx = step.onFail
-            ? run.template.steps.findIndex((s) => s.id === step.onFail?.goto)
-            : -1;
-          const canRetry = Boolean(
-            step.onFail && targetIdx >= 0 && stepState.attempts <= maxRetries,
-          );
+          const targetIdx = retryTarget(run, step, stepState);
+          const canRetry = targetIdx >= 0;
 
           if (canRetry && step.onFail) {
             return {
@@ -603,313 +388,106 @@ export class WorkflowEngine {
     };
   }
 
-  /**
-   * Returns a `DecisionContinuationHandler` that atomically updates `workflow_runs` in the
-   * same SQLite transaction as decision settlement (`prepareInTx`) and resumes workflow
-   * execution post-commit (`afterCommit`) for both:
-   * - Case A: standalone `workflow_gate` decisions
-   * - Case B: run-bound `agent` step decisions (e.g., `ask_user` or tool approval gates)
-   */
   createDecisionContinuationHandler(): DecisionContinuationHandler {
     return {
-      claim: (ctx) => {
-        if (ctx.outcome.kind === "conflict") {
+      claim: ({ decision, outcome, now }) => {
+        if (outcome.kind === "conflict") return null;
+        const meta = decision.meta;
+        const gate = meta?.kind === "workflow_gate";
+        const waiting =
+          gate && typeof meta.workflowRunId === "string"
+            ? this.store.getRun(meta.workflowRunId)
+            : this.findRunWaitingForDecision(decision.id);
+        if (!waiting || waiting.decisionId !== decision.id || waiting.status !== "waiting_decision")
           return null;
-        }
-        const outcome = ctx.outcome;
-        const meta = ctx.decision.meta;
-
-        // Case A: workflow_gate decision
+        const stepId = waiting.currentStepId;
+        const state = waiting.steps.find((s) => s.stepId === stepId);
         if (
-          meta?.kind === "workflow_gate" &&
-          typeof meta.workflowRunId === "string" &&
-          typeof meta.stepId === "string"
-        ) {
-          const workflowRunId = meta.workflowRunId;
-          const stepId = meta.stepId;
-          const apply = outcome.applyResult ?? {};
-          const action = typeof apply.action === "string" ? apply.action : null;
-          if (action !== "approve" && action !== "retry" && action !== "cancel") {
-            return null;
-          }
-          const answerText = typeof apply.answerText === "string" ? apply.answerText : "";
-          const routedTo = typeof apply.routedTo === "string" ? apply.routedTo : undefined;
-          const feedbackContext =
-            typeof apply.feedbackContext === "string" ? apply.feedbackContext : null;
-
-          let preparedRun: WorkflowRun | null = null;
-          let stepStartedAt: number | null = null;
-          let nextAdvance: {
-            readonly startIndex: number;
-            readonly feedbackContext: string | null;
-          } | null = null;
-
-          return {
-            claimed: true,
-            prepareInTx: () => {
-              const loaded = this.store.getRun(workflowRunId);
-              if (
-                !loaded ||
-                loaded.status === "completed" ||
-                loaded.status === "failed" ||
-                loaded.status === "canceled"
-              ) {
-                return;
-              }
-              const run: WorkflowRun = {
-                ...loaded,
-                steps: loaded.steps.map((s) => ({ ...s })),
-              };
-              const stepIdx = run.template.steps.findIndex((s) => s.id === stepId);
-              const step = stepIdx >= 0 ? run.template.steps[stepIdx] : undefined;
-              const stepState = stepIdx >= 0 ? run.steps[stepIdx] : undefined;
-              if (!step || !stepState) return;
-              stepStartedAt = stepState.startedAt ?? null;
-
-              if (action === "retry") {
-                const targetIdx =
-                  typeof apply.targetIdx === "number"
-                    ? apply.targetIdx
-                    : step.onFail
-                      ? run.template.steps.findIndex((s) => s.id === step.onFail?.goto)
-                      : -1;
-                if (step.onFail && targetIdx >= 0) {
-                  stepState.status = "retrying";
-                  stepState.decisionId = null;
-                  stepState.lastError = answerText;
-                  stepState.finishedAt = ctx.now;
-                  run.status = "running";
-                  run.decisionId = null;
-                  run.currentStepId = step.onFail.goto;
-                  run.updatedAt = ctx.now;
-                  preparedRun = this.store.upsertRun(run);
-                  nextAdvance = { startIndex: targetIdx, feedbackContext };
-                  return;
-                }
-              }
-
-              if (action === "cancel") {
-                stepState.status = "canceled";
-                stepState.decisionId = null;
-                stepState.outputSummary = answerText;
-                stepState.finishedAt = ctx.now;
-                run.status = "canceled";
-                run.decisionId = null;
-                run.error = `Rejected at decision gate "${step.title}": ${answerText}`;
-                run.updatedAt = ctx.now;
-                run.finishedAt = ctx.now;
-                preparedRun = this.store.upsertRun(run);
-                return;
-              }
-
-              stepState.status = "passed";
-              stepState.decisionId = null;
-              stepState.outputSummary = answerText;
-              stepState.finishedAt = ctx.now;
-              const nextIndex = stepIdx + 1;
-              run.status = "running";
-              run.decisionId = null;
-              run.currentStepId = run.template.steps[nextIndex]?.id ?? null;
-              run.updatedAt = ctx.now;
-              preparedRun = this.store.upsertRun(run);
-              nextAdvance = { startIndex: nextIndex, feedbackContext };
-            },
-            command: () => {
-              if (preparedRun) {
-                const traceId = this.resolveRunTraceId(preparedRun);
-                const parentSpanId =
-                  typeof meta.parentSpanId === "string" ? meta.parentSpanId : null;
-                const durationMs =
-                  stepStartedAt !== null ? Math.max(0, ctx.now - stepStartedAt) : 0;
-                this.db.trace.record({
-                  traceId,
-                  parentSpanId,
-                  threadId: preparedRun.threadId,
-                  decisionId: ctx.decision.id,
-                  jobId: preparedRun.id,
-                  eventType: action === "approve" ? "step.completed" : "step.failed",
-                  status:
-                    action === "approve"
-                      ? "completed"
-                      : action === "cancel"
-                        ? "canceled"
-                        : "failed",
-                  durationMs,
-                  ...(action === "cancel"
-                    ? { errorCode: "rejected" }
-                    : action === "retry"
-                      ? { errorCode: "retry_requested" }
-                      : {}),
-                  summary: { stepId, kind: "decision", action },
-                  createdAt: ctx.now,
-                });
-              }
-              return preparedRun && nextAdvance
-                ? {
-                    kind: ADVANCE_COMMAND,
-                    payload: {
-                      workflowRunId,
-                      ...nextAdvance,
-                      expectedStep: preparedRun.currentStepId,
-                      expectedAt: preparedRun.updatedAt,
-                      routedTo,
-                    },
-                  }
-                : null;
-            },
-            afterCommit: async () => {
-              if (nextAdvance) {
-                const resumed = await this.advanceRun(workflowRunId, nextAdvance);
-                return {
-                  workflowRunId,
-                  status: resumed.status,
-                  ...(routedTo ? { routedTo } : {}),
-                  workflowRun: resumed,
-                };
-              }
-              if (preparedRun) {
-                return {
-                  workflowRunId,
-                  status: preparedRun.status,
-                  workflowRun: preparedRun,
-                };
-              }
-              return undefined;
-            },
-          };
-        }
-
-        // Case B: run-bound agent step decision
-        const waitingRun = this.findRunWaitingForDecision(ctx.decision.id);
-        if (!waitingRun) {
+          !state ||
+          waiting.template.steps.find((step) => step.id === stepId)?.kind !==
+            (gate ? "decision" : "agent")
+        )
           return null;
-        }
-        const waitingStepIdx = waitingRun.currentStepId
-          ? waitingRun.template.steps.findIndex((s) => s.id === waitingRun.currentStepId)
-          : waitingRun.steps.findIndex((s) => s.status === "waiting_decision");
-        const waitingStep =
-          waitingStepIdx >= 0 ? waitingRun.template.steps[waitingStepIdx] : undefined;
-        const waitingStepState = waitingStepIdx >= 0 ? waitingRun.steps[waitingStepIdx] : undefined;
-        if (!waitingStep || !waitingStepState || waitingStep.kind !== "agent") {
+        const apply = outcome.applyResult ?? {};
+        const action = gate
+          ? apply.action
+          : outcome.decisionStatus === "canceled"
+            ? "cancel"
+            : outcome.kind === "continue_turn"
+              ? "continue"
+              : "approve";
+        if (
+          action !== "approve" &&
+          action !== "continue" &&
+          action !== "cancel" &&
+          action !== "retry"
+        )
           return null;
-        }
-
-        const workflowRunId = waitingRun.id;
-        const stepId = waitingStep.id;
-        let preparedRun: WorkflowRun | null = null;
-        let stepStartedAt: number | null = waitingStepState.startedAt ?? null;
-        let nextAdvance: {
-          readonly startIndex: number;
-          readonly feedbackContext: string | null;
-        } | null = null;
-
+        const feedback =
+          outcome.kind === "continue_turn"
+            ? outcome.inputText.trim() || "Decision resolved. Continue completing this step."
+            : typeof apply.feedbackContext === "string"
+              ? apply.feedbackContext
+              : null;
+        const workflowRunId = waiting.id;
+        let prepared: ReturnType<typeof reduceWorkflow>;
         return {
           claimed: true,
           prepareInTx: () => {
-            const loaded = this.store.getRun(workflowRunId);
-            if (!loaded || loaded.status !== "waiting_decision") return;
-            const stepIdx = loaded.template.steps.findIndex((s) => s.id === stepId);
-            const step = stepIdx >= 0 ? loaded.template.steps[stepIdx] : undefined;
-            const loadedStepState = stepIdx >= 0 ? loaded.steps[stepIdx] : undefined;
-            if (!step || !loadedStepState || step.kind !== "agent") return;
-            if (loadedStepState.status !== "waiting_decision") return;
-            stepStartedAt = loadedStepState.startedAt ?? stepStartedAt;
-
-            const run: WorkflowRun = {
-              ...loaded,
-              steps: loaded.steps.map((s) => ({ ...s })),
-            };
-            const stepState = run.steps[stepIdx]!;
-
-            if (outcome.decisionStatus === "canceled") {
-              stepState.status = "canceled";
-              stepState.decisionId = null;
-              stepState.finishedAt = ctx.now;
-              run.status = "canceled";
-              run.decisionId = null;
-              run.error = `Agent step "${step.id}" decision canceled.`;
-              run.updatedAt = ctx.now;
-              run.finishedAt = ctx.now;
-              preparedRun = this.store.upsertRun(run);
-              return;
-            }
-
-            if (outcome.kind === "continue_turn") {
-              stepState.status = "running";
-              stepState.decisionId = null;
-              run.status = "running";
-              run.decisionId = null;
-              run.currentStepId = step.id;
-              run.updatedAt = ctx.now;
-              preparedRun = this.store.upsertRun(run);
-              nextAdvance = {
-                startIndex: stepIdx,
-                feedbackContext:
-                  outcome.inputText.trim() || "Decision resolved. Continue completing this step.",
-              };
-              return;
-            }
-
-            stepState.status = "passed";
-            stepState.decisionId = null;
-            stepState.finishedAt = ctx.now;
-            const nextIndex = stepIdx + 1;
-            run.status = "running";
-            run.decisionId = null;
-            run.currentStepId = run.template.steps[nextIndex]?.id ?? null;
-            run.updatedAt = ctx.now;
-            preparedRun = this.store.upsertRun(run);
-            nextAdvance = { startIndex: nextIndex, feedbackContext: null };
-          },
-          command: () => {
-            if (preparedRun && outcome.kind !== "continue_turn") {
-              const traceId = this.resolveRunTraceId(preparedRun);
-              const durationMs = stepStartedAt !== null ? Math.max(0, ctx.now - stepStartedAt) : 0;
-              const isCanceled = outcome.decisionStatus === "canceled";
+            const current = this.store.getRun(workflowRunId);
+            if (!current || current.decisionId !== decision.id)
+              throw Error("Stale workflow decision");
+            prepared = reduceWorkflow(
+              current,
+              {
+                kind: "answer",
+                decisionId: decision.id,
+                action,
+                feedback,
+                answer: typeof apply.answerText === "string" ? apply.answerText : "",
+              },
+              now,
+            );
+            this.store.upsertRun(prepared.run);
+            if (action !== "continue")
               this.db.trace.record({
-                traceId,
-                threadId: preparedRun.threadId,
-                runId: ctx.decision.runId,
-                decisionId: ctx.decision.id,
-                jobId: preparedRun.id,
-                eventType: isCanceled ? "step.failed" : "step.completed",
-                status: isCanceled ? "canceled" : "completed",
-                durationMs,
-                ...(isCanceled ? { errorCode: "canceled" } : {}),
-                summary: { stepId, kind: "agent" },
-                createdAt: ctx.now,
+                traceId: this.resolveRunTraceId(prepared.run),
+                parentSpanId: typeof meta?.parentSpanId === "string" ? meta.parentSpanId : null,
+                threadId: current.threadId,
+                runId: decision.runId,
+                decisionId: decision.id,
+                jobId: current.id,
+                eventType: action === "approve" ? "step.completed" : "step.failed",
+                status:
+                  action === "approve" ? "completed" : action === "retry" ? "failed" : "canceled",
+                durationMs: Math.max(0, now - (state.startedAt ?? now)),
+                createdAt: now,
+                ...(action === "cancel"
+                  ? { errorCode: gate ? "rejected" : "canceled" }
+                  : action === "retry"
+                    ? { errorCode: "retry_requested" }
+                    : {}),
+                summary: { stepId, kind: state.kind, action },
               });
-            }
-            return preparedRun && nextAdvance
+          },
+          command: () =>
+            prepared.advance
               ? {
                   kind: ADVANCE_COMMAND,
                   payload: {
                     workflowRunId,
-                    ...nextAdvance,
-                    expectedStep: preparedRun.currentStepId,
-                    expectedAt: preparedRun.updatedAt,
+                    ...prepared.advance,
+                    expectedStep: prepared.run.currentStepId,
+                    expectedAt: now,
+                    routedTo: apply.routedTo,
                   },
                 }
-              : null;
-          },
-          afterCommit: async () => {
-            if (nextAdvance) {
-              const resumed = await this.advanceRun(workflowRunId, nextAdvance);
-              return {
-                workflowRunId,
-                status: resumed.status,
-                workflowRun: resumed,
-              };
-            }
-            if (preparedRun) {
-              return {
-                workflowRunId,
-                status: preparedRun.status,
-                workflowRun: preparedRun,
-              };
-            }
-            return undefined;
-          },
+              : null,
+          afterCommit: () => ({
+            workflowRunId,
+            status: prepared.run.status,
+            workflowRun: prepared.run,
+          }),
         };
       },
     };
@@ -974,6 +552,8 @@ export class WorkflowEngine {
     }
     if (run.threadId) {
       const existing = this.db.getThread(run.threadId);
+      if (existing && existing.topicId !== run.topicId)
+        throw Error("Workflow thread does not belong to this project");
       if (existing) return existing;
     }
     const now = this.clock.nowMs();
@@ -1001,474 +581,458 @@ export class WorkflowEngine {
     return thread;
   }
 
-  private async advanceRun(
-    workflowRunId: string,
-    opts: { readonly startIndex: number; readonly feedbackContext: string | null },
-  ): Promise<WorkflowRun> {
-    return await this.trackInFlight(
-      this.runMutex.withLock(workflowRunId, async () => {
-        const loaded = this.store.getRun(workflowRunId);
-        if (!loaded) {
-          throw new Error(`Workflow run not found: ${workflowRunId}`);
-        }
-        if (
-          loaded.status === "completed" ||
-          loaded.status === "failed" ||
-          loaded.status === "canceled"
-        ) {
-          return loaded;
-        }
+  private async advanceRun(workflowRunId: string, opts: Advance): Promise<WorkflowRun> {
+    return this.scopes.run(workflowRunId, async (signal) => {
+      const loaded = this.store.getRun(workflowRunId);
+      if (!loaded) {
+        throw new Error(`Workflow run not found: ${workflowRunId}`);
+      }
+      if (
+        loaded.status === "completed" ||
+        loaded.status === "failed" ||
+        loaded.status === "canceled"
+      ) {
+        return loaded;
+      }
 
-        const run: WorkflowRun = {
-          ...loaded,
-          steps: loaded.steps.map((s) => ({ ...s })),
-        };
-        const traceId = this.resolveRunTraceId(run);
-        const topic = this.db.getTopic(run.topicId);
-        if (!topic) {
+      const run: WorkflowRun = {
+        ...loaded,
+        steps: loaded.steps.map((s) => ({ ...s })),
+      };
+      const traceId = this.resolveRunTraceId(run);
+      const topic = this.db.getTopic(run.topicId);
+      if (!topic) {
+        const now = this.clock.nowMs();
+        run.status = "failed";
+        run.error = `Topic not found: ${run.topicId}`;
+        run.updatedAt = now;
+        run.finishedAt = now;
+        return this.store.upsertRun(run);
+      }
+
+      let stepIndex = opts.startIndex;
+      let feedbackContext = opts.feedbackContext;
+      let transitions = opts.transitions ?? 0;
+      while (stepIndex < run.template.steps.length) {
+        transitions += 1;
+        if (transitions > MAX_TOTAL_STEP_TRANSITIONS) {
           const now = this.clock.nowMs();
           run.status = "failed";
-          run.error = `Topic not found: ${run.topicId}`;
+          run.error = `Workflow exceeded maximum step transitions (${MAX_TOTAL_STEP_TRANSITIONS}).`;
           run.updatedAt = now;
           run.finishedAt = now;
           return this.store.upsertRun(run);
         }
 
-        const abortController = new AbortController();
-        this.activeAborts.set(workflowRunId, abortController);
-        let stepIndex = opts.startIndex;
-        let feedbackContext = opts.feedbackContext;
-        let transitions = 0;
+        const latestPersisted = this.store.getRun(workflowRunId);
+        if (signal.aborted || latestPersisted?.status === "canceled") {
+          const now = this.clock.nowMs();
+          run.status = "canceled";
+          run.decisionId = null;
+          run.updatedAt = now;
+          run.finishedAt = now;
+          return this.store.upsertRun(run);
+        }
 
-        try {
-          while (stepIndex < run.template.steps.length) {
-            transitions += 1;
-            if (transitions > MAX_TOTAL_STEP_TRANSITIONS) {
-              const now = this.clock.nowMs();
-              run.status = "failed";
-              run.error = `Workflow exceeded maximum step transitions (${MAX_TOTAL_STEP_TRANSITIONS}).`;
-              run.updatedAt = now;
-              run.finishedAt = now;
-              return this.store.upsertRun(run);
-            }
+        const step = run.template.steps[stepIndex];
+        const stepState = run.steps[stepIndex];
+        if (!step || !stepState) break;
 
-            const latestPersisted = this.store.getRun(workflowRunId);
-            if (abortController.signal.aborted || latestPersisted?.status === "canceled") {
-              const now = this.clock.nowMs();
-              run.status = "canceled";
-              run.decisionId = null;
-              run.updatedAt = now;
-              run.finishedAt = now;
-              return this.store.upsertRun(run);
-            }
+        const startNow = this.clock.nowMs();
+        const stepSpanId = createSpanId();
+        stepState.status = "running";
+        stepState.attempts += 1;
+        stepState.startedAt = startNow;
+        stepState.finishedAt = null;
+        stepState.lastError = null;
+        run.status = "running";
+        run.currentStepId = step.id;
+        run.updatedAt = startNow;
+        this.store.upsertRun(run);
+        this.db.trace.record({
+          traceId,
+          spanId: stepSpanId,
+          threadId: run.threadId,
+          jobId: run.id,
+          eventType: "step.started",
+          status: "running",
+          summary: {
+            stepId: step.id,
+            kind: step.kind,
+            attempt: stepState.attempts,
+          },
+          createdAt: startNow,
+        });
 
-            const step = run.template.steps[stepIndex];
-            const stepState = run.steps[stepIndex];
-            if (!step || !stepState) break;
-
-            const startNow = this.clock.nowMs();
-            const stepSpanId = createSpanId();
-            stepState.status = "running";
-            stepState.attempts += 1;
-            stepState.startedAt = startNow;
-            stepState.finishedAt = null;
-            stepState.lastError = null;
-            run.status = "running";
-            run.currentStepId = step.id;
-            run.updatedAt = startNow;
-            this.store.upsertRun(run);
+        if (step.kind === "agent") {
+          const thread = this.ensureWorkflowThread(run, step);
+          const effectivePolicy = intersectRunPolicy(topic.defaultPolicy ?? {}, step.policy, {
+            stripOrchestrator: true,
+          });
+          const inputText = buildAgentInput(step, feedbackContext);
+          let turnRes: CoreRunTurnResult;
+          try {
+            turnRes = await executeTurn(this.resolveExecutor(), {
+              threadId: thread.id,
+              workspacePath: thread.worktreePath ?? topic.workspacePath,
+              inputText,
+              policy: effectivePolicy,
+              signal: signal,
+              takeCheckpoint: true,
+              traceId,
+              parentSpanId: stepSpanId,
+            });
+          } catch (err) {
+            const failNow = this.clock.nowMs();
+            const errMsg = err instanceof Error ? err.message : String(err);
             this.db.trace.record({
               traceId,
               spanId: stepSpanId,
-              threadId: run.threadId,
+              threadId: thread.id,
               jobId: run.id,
-              eventType: "step.started",
-              status: "running",
-              summary: {
-                stepId: step.id,
-                kind: step.kind,
-                attempt: stepState.attempts,
-              },
-              createdAt: startNow,
+              eventType: "step.failed",
+              status: "failed",
+              durationMs: Math.max(0, failNow - startNow),
+              errorCode: "error",
+              summary: { stepId: step.id, kind: step.kind },
+              createdAt: failNow,
             });
+            stepState.status = "failed";
+            stepState.lastError = errMsg;
+            stepState.finishedAt = failNow;
+            run.status = "failed";
+            run.error = errMsg;
+            run.updatedAt = failNow;
+            run.finishedAt = failNow;
+            return this.store.upsertRun(run);
+          }
 
-            if (step.kind === "agent") {
-              const thread = this.ensureWorkflowThread(run, step);
-              const effectivePolicy = intersectRunPolicy(topic.defaultPolicy ?? {}, step.policy, {
-                stripOrchestrator: true,
-              });
-              const inputText = buildAgentInput(step, feedbackContext);
-              let turnRes: CoreRunTurnResult;
-              try {
-                turnRes = await executeTurn(this.resolveExecutor(), {
-                  threadId: thread.id,
-                  workspacePath: thread.worktreePath ?? topic.workspacePath,
-                  inputText,
-                  policy: effectivePolicy,
-                  signal: abortController.signal,
-                  takeCheckpoint: true,
-                  traceId,
-                  parentSpanId: stepSpanId,
-                });
-              } catch (err) {
-                const failNow = this.clock.nowMs();
-                const errMsg = err instanceof Error ? err.message : String(err);
-                this.db.trace.record({
-                  traceId,
-                  spanId: stepSpanId,
-                  threadId: thread.id,
-                  jobId: run.id,
-                  eventType: "step.failed",
-                  status: "failed",
-                  durationMs: Math.max(0, failNow - startNow),
-                  errorCode: "error",
-                  summary: { stepId: step.id, kind: step.kind },
-                  createdAt: failNow,
-                });
-                stepState.status = "failed";
-                stepState.lastError = errMsg;
-                stepState.finishedAt = failNow;
-                run.status = "failed";
-                run.error = errMsg;
-                run.updatedAt = failNow;
-                run.finishedAt = failNow;
-                return this.store.upsertRun(run);
-              }
+          const endNow = this.clock.nowMs();
+          stepState.threadId = thread.id;
+          stepState.runId = turnRes.run.id;
+          stepState.outputSummary =
+            (turnRes.outcome.replyText ?? turnRes.replyText ?? "").slice(0, 2_000) || null;
 
-              const endNow = this.clock.nowMs();
-              stepState.threadId = thread.id;
-              stepState.runId = turnRes.run.id;
-              stepState.outputSummary =
-                (turnRes.outcome.replyText ?? turnRes.replyText ?? "").slice(0, 2_000) || null;
+          if (signal.aborted) {
+            this.db.trace.record({
+              traceId,
+              spanId: stepSpanId,
+              threadId: thread.id,
+              runId: turnRes.run.id,
+              jobId: run.id,
+              eventType: "step.failed",
+              status: "canceled",
+              durationMs: Math.max(0, endNow - startNow),
+              errorCode: "canceled",
+              summary: { stepId: step.id, kind: step.kind },
+              createdAt: endNow,
+            });
+            stepState.status = "canceled";
+            stepState.decisionId = null;
+            stepState.finishedAt = endNow;
+            run.status = "canceled";
+            run.decisionId = null;
+            run.updatedAt = endNow;
+            run.finishedAt = endNow;
+            return this.store.upsertRun(run);
+          }
 
-              if (abortController.signal.aborted) {
-                this.db.trace.record({
-                  traceId,
-                  spanId: stepSpanId,
-                  threadId: thread.id,
-                  runId: turnRes.run.id,
-                  jobId: run.id,
-                  eventType: "step.failed",
-                  status: "canceled",
-                  durationMs: Math.max(0, endNow - startNow),
-                  errorCode: "canceled",
-                  summary: { stepId: step.id, kind: step.kind },
-                  createdAt: endNow,
-                });
-                stepState.status = "canceled";
-                stepState.decisionId = null;
-                stepState.finishedAt = endNow;
-                run.status = "canceled";
-                run.decisionId = null;
-                run.updatedAt = endNow;
-                run.finishedAt = endNow;
-                return this.store.upsertRun(run);
-              }
-
-              const outcome = turnRes.outcome;
-              switch (outcome.kind) {
-                case "completed": {
-                  this.db.trace.record({
-                    traceId,
-                    spanId: stepSpanId,
-                    threadId: thread.id,
-                    runId: turnRes.run.id,
-                    jobId: run.id,
-                    eventType: "step.completed",
-                    status: "completed",
-                    durationMs: Math.max(0, endNow - startNow),
-                    summary: { stepId: step.id, kind: step.kind },
-                    createdAt: endNow,
-                  });
-                  stepState.status = "passed";
-                  stepState.decisionId = null;
-                  stepState.finishedAt = endNow;
-                  feedbackContext = null;
-                  run.decisionId = null;
-                  run.updatedAt = endNow;
-                  this.store.upsertRun(run);
-                  stepIndex += 1;
-                  continue;
-                }
-                case "waiting_decision": {
-                  this.db.trace.record({
-                    traceId,
-                    spanId: stepSpanId,
-                    threadId: thread.id,
-                    runId: turnRes.run.id,
-                    decisionId: outcome.decisionId,
-                    jobId: run.id,
-                    eventType: "step.waiting_decision",
-                    status: "waiting_decision",
-                    durationMs: Math.max(0, endNow - startNow),
-                    summary: { stepId: step.id, kind: step.kind },
-                    createdAt: endNow,
-                  });
-                  stepState.status = "waiting_decision";
-                  stepState.decisionId = outcome.decisionId;
-                  run.status = "waiting_decision";
-                  run.decisionId = outcome.decisionId;
-                  run.currentStepId = step.id;
-                  run.updatedAt = endNow;
-                  return this.store.upsertRun(run);
-                }
-                case "canceled": {
-                  this.db.trace.record({
-                    traceId,
-                    spanId: stepSpanId,
-                    threadId: thread.id,
-                    runId: turnRes.run.id,
-                    jobId: run.id,
-                    eventType: "step.failed",
-                    status: "canceled",
-                    durationMs: Math.max(0, endNow - startNow),
-                    errorCode: "canceled",
-                    summary: { stepId: step.id, kind: step.kind },
-                    createdAt: endNow,
-                  });
-                  stepState.status = "canceled";
-                  stepState.decisionId = null;
-                  stepState.finishedAt = endNow;
-                  run.status = "canceled";
-                  run.decisionId = null;
-                  run.updatedAt = endNow;
-                  run.finishedAt = endNow;
-                  return this.store.upsertRun(run);
-                }
-                case "failed": {
-                  const errMsg =
-                    outcome.error ||
-                    turnRes.run.error ||
-                    turnRes.livenessReason ||
-                    `Agent step "${step.id}" failed (${outcome.failureCode})`;
-                  const routed = this.tryRouteOnFail(run, step, stepState, errMsg, endNow);
-                  this.db.trace.record({
-                    traceId,
-                    spanId: stepSpanId,
-                    threadId: thread.id,
-                    runId: turnRes.run.id,
-                    jobId: run.id,
-                    eventType: "step.failed",
-                    status: "failed",
-                    durationMs: Math.max(0, endNow - startNow),
-                    errorCode: outcome.failureCode,
-                    summary: { stepId: step.id, kind: step.kind, retrying: Boolean(routed) },
-                    createdAt: endNow,
-                  });
-                  if (routed) {
-                    stepIndex = routed.targetIdx;
-                    feedbackContext = routed.feedback;
-                    this.store.upsertRun(run);
-                    continue;
-                  }
-                  stepState.status = "failed";
-                  stepState.decisionId = null;
-                  stepState.lastError = errMsg;
-                  stepState.finishedAt = endNow;
-                  run.status = "failed";
-                  run.decisionId = null;
-                  run.error = errMsg;
-                  run.updatedAt = endNow;
-                  run.finishedAt = endNow;
-                  return this.store.upsertRun(run);
-                }
-                default: {
-                  const _exhaustive: never = outcome;
-                  throw new Error(
-                    `Unhandled ExecutionOutcome kind: ${JSON.stringify(_exhaustive)}`,
-                  );
-                }
-              }
-            }
-
-            if (step.kind === "verify") {
-              const verifierName = step.verifier ?? DEFAULT_WORKFLOW_VERIFIER;
-              const verifierFn =
-                this.customVerifiers[verifierName] ?? getWorkflowVerifier(verifierName);
-              const verifyRes = verifierFn
-                ? await verifierFn({
-                    workspacePath: topic.workspacePath,
-                    step,
-                    ...(step.policy?.timeoutMs !== undefined
-                      ? { timeoutMs: step.policy.timeoutMs }
-                      : {}),
-                    signal: abortController.signal,
-                    runCommand: this.verifyRunner,
-                  })
-                : {
-                    ok: false,
-                    exitCode: -1,
-                    stdout: "",
-                    stderr: `Unknown workflow verifier "${verifierName}".`,
-                    summary: `Unknown workflow verifier "${verifierName}".`,
-                    timedOut: false,
-                  };
-              const endNow = this.clock.nowMs();
-              stepState.outputSummary = verifyRes.summary;
-
-              if (abortController.signal.aborted) {
-                this.db.trace.record({
-                  traceId,
-                  spanId: stepSpanId,
-                  threadId: run.threadId,
-                  jobId: run.id,
-                  eventType: "step.failed",
-                  status: "canceled",
-                  durationMs: Math.max(0, endNow - startNow),
-                  errorCode: "canceled",
-                  summary: { stepId: step.id, kind: step.kind },
-                  createdAt: endNow,
-                });
-                stepState.status = "canceled";
-                stepState.finishedAt = endNow;
-                run.status = "canceled";
-                run.updatedAt = endNow;
-                run.finishedAt = endNow;
-                return this.store.upsertRun(run);
-              }
-
-              if (verifyRes.ok) {
-                this.db.trace.record({
-                  traceId,
-                  spanId: stepSpanId,
-                  threadId: run.threadId,
-                  jobId: run.id,
-                  eventType: "step.completed",
-                  status: "completed",
-                  durationMs: Math.max(0, endNow - startNow),
-                  summary: { stepId: step.id, kind: step.kind, exitCode: verifyRes.exitCode },
-                  createdAt: endNow,
-                });
-                stepState.status = "passed";
-                stepState.finishedAt = endNow;
-                feedbackContext = null;
-                run.updatedAt = endNow;
-                this.store.upsertRun(run);
-                stepIndex += 1;
-                continue;
-              }
-
-              const routed = this.tryRouteOnFail(run, step, stepState, verifyRes.summary, endNow);
+          const outcome = turnRes.outcome;
+          switch (outcome.kind) {
+            case "completed": {
               this.db.trace.record({
                 traceId,
                 spanId: stepSpanId,
-                threadId: run.threadId,
+                threadId: thread.id,
+                runId: turnRes.run.id,
+                jobId: run.id,
+                eventType: "step.completed",
+                status: "completed",
+                durationMs: Math.max(0, endNow - startNow),
+                summary: { stepId: step.id, kind: step.kind },
+                createdAt: endNow,
+              });
+              stepState.status = "passed";
+              stepState.decisionId = null;
+              stepState.finishedAt = endNow;
+              feedbackContext = null;
+              run.decisionId = null;
+              run.updatedAt = endNow;
+              stepIndex += 1;
+              this.store.upsertRun(run, { startIndex: stepIndex, feedbackContext, transitions });
+              continue;
+            }
+            case "waiting_decision": {
+              this.db.trace.record({
+                traceId,
+                spanId: stepSpanId,
+                threadId: thread.id,
+                runId: turnRes.run.id,
+                decisionId: outcome.decisionId,
+                jobId: run.id,
+                eventType: "step.waiting_decision",
+                status: "waiting_decision",
+                durationMs: Math.max(0, endNow - startNow),
+                summary: { stepId: step.id, kind: step.kind },
+                createdAt: endNow,
+              });
+              stepState.status = "waiting_decision";
+              stepState.decisionId = outcome.decisionId;
+              run.status = "waiting_decision";
+              run.decisionId = outcome.decisionId;
+              run.currentStepId = step.id;
+              run.updatedAt = endNow;
+              return this.store.upsertRun(run);
+            }
+            case "canceled": {
+              this.db.trace.record({
+                traceId,
+                spanId: stepSpanId,
+                threadId: thread.id,
+                runId: turnRes.run.id,
+                jobId: run.id,
+                eventType: "step.failed",
+                status: "canceled",
+                durationMs: Math.max(0, endNow - startNow),
+                errorCode: "canceled",
+                summary: { stepId: step.id, kind: step.kind },
+                createdAt: endNow,
+              });
+              stepState.status = "canceled";
+              stepState.decisionId = null;
+              stepState.finishedAt = endNow;
+              run.status = "canceled";
+              run.decisionId = null;
+              run.updatedAt = endNow;
+              run.finishedAt = endNow;
+              return this.store.upsertRun(run);
+            }
+            case "failed": {
+              const errMsg =
+                outcome.error ||
+                turnRes.run.error ||
+                turnRes.livenessReason ||
+                `Agent step "${step.id}" failed (${outcome.failureCode})`;
+              const routed = this.tryRouteOnFail(run, step, stepState, errMsg, endNow);
+              this.db.trace.record({
+                traceId,
+                spanId: stepSpanId,
+                threadId: thread.id,
+                runId: turnRes.run.id,
                 jobId: run.id,
                 eventType: "step.failed",
                 status: "failed",
                 durationMs: Math.max(0, endNow - startNow),
-                errorCode: verifyRes.timedOut ? "timeout" : "verify_failed",
-                summary: {
-                  stepId: step.id,
-                  kind: step.kind,
-                  exitCode: verifyRes.exitCode,
-                  retrying: Boolean(routed),
-                },
+                errorCode: outcome.failureCode,
+                summary: { stepId: step.id, kind: step.kind, retrying: Boolean(routed) },
                 createdAt: endNow,
               });
               if (routed) {
                 stepIndex = routed.targetIdx;
                 feedbackContext = routed.feedback;
-                this.store.upsertRun(run);
+                this.store.upsertRun(run, { startIndex: stepIndex, feedbackContext, transitions });
                 continue;
               }
-
               stepState.status = "failed";
-              stepState.lastError = verifyRes.summary;
+              stepState.decisionId = null;
+              stepState.lastError = errMsg;
               stepState.finishedAt = endNow;
               run.status = "failed";
-              run.error = verifyRes.summary;
+              run.decisionId = null;
+              run.error = errMsg;
               run.updatedAt = endNow;
               run.finishedAt = endNow;
               return this.store.upsertRun(run);
             }
-
-            if (step.kind === "decision") {
-              const gateNow = this.clock.nowMs();
-              const decisionId = `dec_wf_${randomUUID().slice(0, 8)}`;
-              const options: DecisionOption[] =
-                step.options && step.options.length > 0
-                  ? step.options
-                  : [
-                      { id: "approve", label: "Approve & Continue", tone: "primary" },
-                      { id: "reject", label: "Reject & Cancel", tone: "danger" },
-                    ];
-
-              return this.db.transaction(() => {
-                const decisionRecord = this.db.requestGate({
-                  id: decisionId,
-                  runId: null,
-                  threadId: run.threadId,
-                  topicId: run.topicId,
-                  owner: { kind: "workflow", id: run.id },
-                  title: step.title,
-                  blocks: [{ kind: "markdown", text: buildDecisionGateMarkdown(run, step) }],
-                  options,
-                  allowFreeText: true,
-                  status: "pending",
-                  expiresAt: null,
-                  meta: {
-                    kind: "workflow_gate",
-                    workflowRunId: run.id,
-                    stepId: step.id,
-                    traceId,
-                    parentSpanId: stepSpanId,
-                  },
-                  createdAt: gateNow,
-                  updatedAt: gateNow,
-                });
-                this.db.afterCommit(() =>
-                  this.onEvent?.({ type: "decision.upsert", decision: decisionRecord }),
-                );
-                this.db.trace.record({
-                  traceId,
-                  parentSpanId: stepSpanId,
-                  threadId: run.threadId,
-                  decisionId,
-                  jobId: run.id,
-                  eventType: "decision.created",
-                  status: "pending",
-                  summary: { ownerKind: "workflow", stepId: step.id, title: step.title },
-                  createdAt: gateNow,
-                });
-                this.db.trace.record({
-                  traceId,
-                  spanId: stepSpanId,
-                  threadId: run.threadId,
-                  decisionId,
-                  jobId: run.id,
-                  eventType: "step.waiting_decision",
-                  status: "waiting_decision",
-                  durationMs: Math.max(0, gateNow - startNow),
-                  summary: { stepId: step.id, kind: step.kind },
-                  createdAt: gateNow,
-                });
-
-                stepState.status = "waiting_decision";
-                stepState.decisionId = decisionId;
-                run.status = "waiting_decision";
-                run.decisionId = decisionId;
-                run.currentStepId = step.id;
-                run.updatedAt = gateNow;
-                return this.store.upsertRun(run);
-              });
+            default: {
+              const _exhaustive: never = outcome;
+              throw new Error(`Unhandled ExecutionOutcome kind: ${JSON.stringify(_exhaustive)}`);
             }
           }
-
-          const doneNow = this.clock.nowMs();
-          run.status = "completed";
-          run.currentStepId = null;
-          run.decisionId = null;
-          run.updatedAt = doneNow;
-          run.finishedAt = doneNow;
-          return this.store.upsertRun(run);
-        } finally {
-          if (this.activeAborts.get(workflowRunId) === abortController) {
-            this.activeAborts.delete(workflowRunId);
-          }
         }
-      }),
-    );
+
+        if (step.kind === "verify") {
+          const verifierName = step.verifier ?? DEFAULT_WORKFLOW_VERIFIER;
+          const verifierFn =
+            this.customVerifiers[verifierName] ?? getWorkflowVerifier(verifierName);
+          const verifyRes = verifierFn
+            ? await verifierFn({
+                workspacePath: topic.workspacePath,
+                step,
+                ...(step.policy?.timeoutMs !== undefined
+                  ? { timeoutMs: step.policy.timeoutMs }
+                  : {}),
+                signal: signal,
+                runCommand: this.verifyRunner,
+              })
+            : {
+                ok: false,
+                exitCode: -1,
+                stdout: "",
+                stderr: `Unknown workflow verifier "${verifierName}".`,
+                summary: `Unknown workflow verifier "${verifierName}".`,
+                timedOut: false,
+              };
+          const endNow = this.clock.nowMs();
+          stepState.outputSummary = verifyRes.summary;
+
+          if (signal.aborted) {
+            this.db.trace.record({
+              traceId,
+              spanId: stepSpanId,
+              threadId: run.threadId,
+              jobId: run.id,
+              eventType: "step.failed",
+              status: "canceled",
+              durationMs: Math.max(0, endNow - startNow),
+              errorCode: "canceled",
+              summary: { stepId: step.id, kind: step.kind },
+              createdAt: endNow,
+            });
+            stepState.status = "canceled";
+            stepState.finishedAt = endNow;
+            run.status = "canceled";
+            run.updatedAt = endNow;
+            run.finishedAt = endNow;
+            return this.store.upsertRun(run);
+          }
+
+          if (verifyRes.ok) {
+            this.db.trace.record({
+              traceId,
+              spanId: stepSpanId,
+              threadId: run.threadId,
+              jobId: run.id,
+              eventType: "step.completed",
+              status: "completed",
+              durationMs: Math.max(0, endNow - startNow),
+              summary: { stepId: step.id, kind: step.kind, exitCode: verifyRes.exitCode },
+              createdAt: endNow,
+            });
+            stepState.status = "passed";
+            stepState.finishedAt = endNow;
+            feedbackContext = null;
+            run.updatedAt = endNow;
+            stepIndex += 1;
+            this.store.upsertRun(run, { startIndex: stepIndex, feedbackContext, transitions });
+            continue;
+          }
+
+          const routed = this.tryRouteOnFail(run, step, stepState, verifyRes.summary, endNow);
+          this.db.trace.record({
+            traceId,
+            spanId: stepSpanId,
+            threadId: run.threadId,
+            jobId: run.id,
+            eventType: "step.failed",
+            status: "failed",
+            durationMs: Math.max(0, endNow - startNow),
+            errorCode: verifyRes.timedOut ? "timeout" : "verify_failed",
+            summary: {
+              stepId: step.id,
+              kind: step.kind,
+              exitCode: verifyRes.exitCode,
+              retrying: Boolean(routed),
+            },
+            createdAt: endNow,
+          });
+          if (routed) {
+            stepIndex = routed.targetIdx;
+            feedbackContext = routed.feedback;
+            this.store.upsertRun(run, { startIndex: stepIndex, feedbackContext, transitions });
+            continue;
+          }
+
+          stepState.status = "failed";
+          stepState.lastError = verifyRes.summary;
+          stepState.finishedAt = endNow;
+          run.status = "failed";
+          run.error = verifyRes.summary;
+          run.updatedAt = endNow;
+          run.finishedAt = endNow;
+          return this.store.upsertRun(run);
+        }
+
+        if (step.kind === "decision") {
+          const gateNow = this.clock.nowMs();
+          const decisionId = `dec_wf_${randomUUID().slice(0, 8)}`;
+          const options: DecisionOption[] =
+            step.options && step.options.length > 0
+              ? step.options
+              : [
+                  { id: "approve", label: "Approve & Continue", tone: "primary" },
+                  { id: "reject", label: "Reject & Cancel", tone: "danger" },
+                ];
+
+          return this.db.transaction(() => {
+            const decisionRecord = this.db.requestGate({
+              id: decisionId,
+              runId: null,
+              threadId: run.threadId,
+              topicId: run.topicId,
+              owner: { kind: "workflow", id: run.id },
+              title: step.title,
+              blocks: [{ kind: "markdown", text: buildDecisionGateMarkdown(run, step) }],
+              options,
+              allowFreeText: true,
+              status: "pending",
+              expiresAt: null,
+              meta: {
+                kind: "workflow_gate",
+                workflowRunId: run.id,
+                stepId: step.id,
+                traceId,
+                parentSpanId: stepSpanId,
+              },
+              createdAt: gateNow,
+              updatedAt: gateNow,
+            });
+            this.db.afterCommit(() =>
+              this.onEvent?.({ type: "decision.upsert", decision: decisionRecord }),
+            );
+            this.db.trace.record({
+              traceId,
+              parentSpanId: stepSpanId,
+              threadId: run.threadId,
+              decisionId,
+              jobId: run.id,
+              eventType: "decision.created",
+              status: "pending",
+              summary: { ownerKind: "workflow", stepId: step.id, title: step.title },
+              createdAt: gateNow,
+            });
+            this.db.trace.record({
+              traceId,
+              spanId: stepSpanId,
+              threadId: run.threadId,
+              decisionId,
+              jobId: run.id,
+              eventType: "step.waiting_decision",
+              status: "waiting_decision",
+              durationMs: Math.max(0, gateNow - startNow),
+              summary: { stepId: step.id, kind: step.kind },
+              createdAt: gateNow,
+            });
+
+            stepState.status = "waiting_decision";
+            stepState.decisionId = decisionId;
+            run.status = "waiting_decision";
+            run.decisionId = decisionId;
+            run.currentStepId = step.id;
+            run.updatedAt = gateNow;
+            return this.store.upsertRun(run);
+          });
+        }
+      }
+
+      const doneNow = this.clock.nowMs();
+      run.status = "completed";
+      run.currentStepId = null;
+      run.decisionId = null;
+      run.updatedAt = doneNow;
+      run.finishedAt = doneNow;
+      return this.store.upsertRun(run);
+    });
   }
 
   private tryRouteOnFail(
@@ -1480,10 +1044,7 @@ export class WorkflowEngine {
   ): { readonly targetIdx: number; readonly feedback: string } | null {
     if (!step.onFail) return null;
     const maxRetries = step.onFail.maxRetries ?? DEFAULT_MAX_RETRIES;
-    if (stepState.attempts > maxRetries) {
-      return null;
-    }
-    const targetIdx = run.template.steps.findIndex((s) => s.id === step.onFail?.goto);
+    const targetIdx = retryTarget(run, step, stepState);
     if (targetIdx < 0) return null;
 
     stepState.status = "retrying";

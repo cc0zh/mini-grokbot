@@ -80,18 +80,6 @@ export interface DecisionEnqueuedContinuation {
     | null;
 }
 
-export interface DecisionContinueTurnParams {
-  readonly decision: DecisionRecord;
-  readonly run: Run;
-  readonly thread: Thread;
-  readonly workspacePath: string;
-  readonly inputText: string;
-  readonly answeredBy?: string;
-  readonly signal?: AbortSignal;
-  readonly traceId?: string;
-  readonly parentSpanId?: string;
-}
-
 export interface DecisionContinueTurnResult {
   readonly applyResult?: Record<string, unknown>;
   readonly run: Run | null;
@@ -106,7 +94,7 @@ export interface DecisionServiceDeps {
   readonly emit?: (event: SseEvent) => void;
   readonly resolveDecision: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
   readonly decisionResolvers?: readonly DecisionResolver[];
-  readonly executeApprovedTool?: (params: ExecuteApprovedToolParams) => Promise<ToolCallResult>;
+
   readonly continuationHandlers?: readonly DecisionContinuationHandler[];
   readonly enqueueCommandInTx?: (params: {
     decision: DecisionRecord;
@@ -119,9 +107,7 @@ export interface DecisionServiceDeps {
   readonly enqueueContinuationInTx?: (
     params: DecisionEnqueueContinuationParams,
   ) => DecisionEnqueuedContinuation | void;
-  readonly continueTurn?: (
-    params: DecisionContinueTurnParams,
-  ) => Promise<DecisionContinueTurnResult | null>;
+
   readonly onDecisionEvent?: (evt: DecisionLifecycleEvent) => void;
 }
 
@@ -328,21 +314,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     const card: DecisionCard = run?.decision ?? decisionRecordToCard(record);
     const threadId = run?.threadId ?? record.threadId;
     const thread = threadId ? deps.db.getThread(threadId) : null;
-    const executeApprovedToolFn = deps.executeApprovedTool;
-    const executeApprovedTool =
-      run && thread && executeApprovedToolFn
-        ? (toolParams: { toolName: string; args: Record<string, unknown> }) =>
-            executeApprovedToolFn({
-              threadId: run.threadId,
-              runId: run.id,
-              workspacePath: resolveThreadWorkspacePath(thread),
-              policy: run.policy,
-              toolName: toolParams.toolName,
-              args: toolParams.args,
-              ...(signal ? { signal } : {}),
-            })
-        : undefined;
-
+    signal?.throwIfAborted();
     const outcome = await dispatchDecisionResolver({
       run,
       decisionRecord: record,
@@ -351,8 +323,6 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       ...(text !== undefined ? { text } : {}),
       ...(answeredBy !== undefined ? { answeredBy } : {}),
       now,
-      ...(deps.enqueueCommandInTx && executeApprovedTool ? { deferApproval: true } : {}),
-      ...(executeApprovedTool ? { executeApprovedTool } : {}),
     });
 
     if (outcome.kind === "conflict") {
@@ -450,6 +420,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
 
         let enqueuedContinuation: DecisionEnqueuedContinuation | null = null;
         let awaitCommand: (() => Promise<Record<string, unknown> | null>) | undefined;
+        signal?.throwIfAborted();
         recordSettledTrace();
         if (claim) {
           claim.prepareInTx?.();
@@ -462,9 +433,10 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
               parentSpanId: decisionSpanId,
               ...(approval ? { approval } : {}),
             });
-          else if (approval) throw new Error("Missing durable continuation for approval");
+          else if (approval || command) throw new Error("Missing durable continuation handler");
         } else {
-          if (outcome.kind === "continue_turn" && run && deps.enqueueContinuationInTx) {
+          if (outcome.kind === "continue_turn" && run) {
+            if (!deps.enqueueContinuationInTx) throw Error("Missing durable continuation handler");
             const workspacePath = thread
               ? resolveThreadWorkspacePath(thread)
               : (deps.defaultWorkspacePath ?? "");
@@ -526,30 +498,6 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
         if (contRes.applyResult) continuationResult = contRes.applyResult;
         continuedRun = contRes.run;
         replyText = contRes.replyText;
-      }
-    } else if (
-      outcome.kind === "continue_turn" &&
-      run &&
-      !deps.enqueueContinuationInTx &&
-      deps.continueTurn
-    ) {
-      const targetThread = deps.db.getThread(run.threadId);
-      if (targetThread) {
-        const contRes = await deps.continueTurn({
-          decision: committed.decision,
-          run: committed.run ?? run,
-          thread: targetThread,
-          workspacePath: resolveThreadWorkspacePath(targetThread),
-          inputText: outcome.inputText,
-          ...(answeredBy !== undefined ? { answeredBy } : {}),
-          ...(signal ? { signal } : {}),
-          traceId: decisionTraceId,
-          parentSpanId: decisionSpanId,
-        });
-        if (contRes) {
-          continuedRun = contRes.run;
-          replyText = contRes.replyText;
-        }
       }
     }
 

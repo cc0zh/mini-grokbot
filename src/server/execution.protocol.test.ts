@@ -61,6 +61,11 @@ it("settles the source job after a chain of two questions", async () => {
   expect(jobs.inspect(root.id)?.status).toBe("completed");
   expect(jobs.list().map((j) => j.status)).toEqual(["completed", "completed", "completed"]);
   expect(jobs.list()[1]?.parentJobId).toBe(root.id);
+  expect(jobs.list({ executionId: root.id }).map((job) => job.continuationOf)).toEqual([
+    null,
+    root.id,
+    jobs.list()[1]?.id,
+  ]);
 });
 
 it("rolls back job cancellation when decision cancellation fails", async () => {
@@ -107,7 +112,7 @@ it("one schedule occurrence survives repeated ticks while waiting and completes 
   await post(`decisions/${db.listPendingDecisions()[0]!.id}/resolve`, { optionId: "yes" });
   await schedules.tick();
   expect(calls()).toBe(2);
-  expect(db.getSchedule(s.id)?.enabled).toBe(false);
+  expect(schedules.get(s.id)?.enabled).toBe(false);
 });
 
 it("canceling a paused workflow settles the bound run", async () => {
@@ -208,8 +213,8 @@ it("reconciles a paused once occurrence across a disk restart and consumes its r
   expect(res.status).toBe(200);
   await restored.schedules.tick();
   expect(calls()).toBe(2);
-  expect(restored.db.getSchedule(s.id)?.enabled).toBe(false);
-  expect(restored.db.activeOccurrence(s.id)).toBeNull();
+  expect(restored.schedules.get(s.id)?.enabled).toBe(false);
+  expect(restored.schedules.activeOccurrence(s.id)).toBeNull();
 });
 
 it("suppresses duplicate automatic submissions but allows explicit manual runs", async () => {
@@ -262,4 +267,49 @@ it("committed approvals survive a restart but an interrupted effect is never bli
     status: "failed",
     error: "effect_outcome_unknown",
   });
+});
+it("preserves a dispatched child across restart and groups its continuation by execution ID", async () => {
+  const { post, ws, db, jobs, open } = setup((n) =>
+    n === 1
+      ? sseToolCall("dispatch_to_project", { topicId: "p", prompt: "review" })
+      : n === 2
+        ? ask()
+        : sseText("ok"),
+  );
+  await post("threads/global/messages", { text: "dispatch" });
+  const [child] = jobs.list();
+  expect(child?.status).toBe("waiting_decision");
+  const file = path.join(ws, "child.sqlite");
+  db.raw.prepare("VACUUM INTO ?").run(file);
+  const next = open(file);
+  const headers = { authorization: "Bearer test", "content-type": "application/json" };
+  const done = await next.app.request(`/api/decisions/${child?.decisionId}/resolve`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ optionId: "yes" }),
+  });
+  expect(done.status).toBe(200);
+  const list = await next.app.request(`/api/jobs?executionId=${child?.executionId}`, { headers });
+  const { jobs: chain } = await list.json();
+  expect(chain).toMatchObject([
+    { status: "completed", id: child?.id },
+    { status: "completed", executionId: child?.id, continuationOf: child?.id },
+  ]);
+});
+
+it("rejects project and target thread mismatches before reserving work", async () => {
+  const { db, post, calls, jobs } = setup();
+  db.upsertTopic({ id: "q", title: "Different", workspacePath: db.getTopic("p")!.workspacePath });
+  await expect(
+    post("schedules", { topicId: "q", threadId: "child", prompt: "wrong", kind: "once" }),
+  ).rejects.toThrow(/thread/i);
+  await expect(
+    post("workflows/runs", {
+      topicId: "q",
+      threadId: "child",
+      template: { name: "bad", steps: [{ id: "one", title: "A", kind: "agent", prompt: "wrong" }] },
+    }),
+  ).rejects.toThrow(/thread/i);
+  expect(calls()).toBe(0);
+  expect(jobs.list()).toEqual([]);
 });

@@ -908,6 +908,32 @@ describe("Parent-Child Collaboration (#3) & Worktree Resource Reclamation (#7)",
       ).rejects.toThrow("delegate_turn_exploded");
       assertZeroLeakedWorktrees(ws, observedWorktrees);
 
+      let notifications = 0;
+      await expect(
+        compareCandidates({
+          db,
+          clock,
+          parentThread,
+          workspacePath: ws,
+          title: "Setup failure",
+          engine: {
+            async runTurn(req) {
+              observedWorktrees.push(req.workspacePath);
+              return makeStubTurnResult(req, clock.nowMs());
+            },
+          },
+          candidates: [
+            { label: "one", prompt: "one" },
+            { label: "two", prompt: "two" },
+          ],
+          onEvent() {
+            if (++notifications === 1) throw Error("setup aborted");
+          },
+        }),
+      ).rejects.toThrow("setup aborted");
+      expect(listRefsUnder(ws, "refs/desk/candidates")).toEqual([]);
+      assertZeroLeakedWorktrees(ws, observedWorktrees);
+
       const cmpPartialErr = await compareCandidates({
         db,
         engine: {

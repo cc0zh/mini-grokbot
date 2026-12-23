@@ -295,6 +295,21 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
     }
   });
 
+  it("keeps a bare kernel free of module tables, reserves internal names and rolls back invalid declarations", () => {
+    expect(() => openKernelDb(":memory:", { moduleTables: ["Runs"] })).toThrow(/Reserved/);
+    const db = openKernelDb(":memory:");
+    try {
+      expect(db).not.toHaveProperty("getSchedule");
+      expect(db.listSchemaObjects().tables).not.toContain("schedules");
+      expect(() =>
+        db.applyModuleSchema("CREATE TABLE partial (id TEXT) STRICT", ["missing"]),
+      ).toThrow(/Missing declared/);
+      expect(db.listSchemaObjects().tables).not.toContain("partial");
+    } finally {
+      db.close();
+    }
+  });
+
   it("supports pluggable module schemas via applyModuleSchema while rejecting unknown tables", () => {
     const dir = makeTempDir();
     const dbPath = path.join(dir, "modular.sqlite");
@@ -314,8 +329,9 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
       db1.close();
     }
 
-    // Reopen succeeds because table was registered
-    const db2 = openKernelDb(dbPath);
+    // Loading a module on one connection must not grant it to every database.
+    expect(() => openKernelDb(dbPath)).toThrow(IncompatibleDatabaseError);
+    const db2 = openKernelDb(dbPath, { moduleTables: ["custom_plugin_items"] });
     try {
       const row = db2.raw
         .prepare("SELECT label FROM custom_plugin_items WHERE id = ?")

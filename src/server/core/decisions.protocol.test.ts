@@ -105,24 +105,30 @@ describe("DecisionService protocol invariants", () => {
       defaultWorkspacePath: "/tmp/ws-default",
       emit: (e) => events.push(e),
       onDecisionEvent: (e) => lifecycleEvents.push(e),
-      executeApprovedTool: async (params) => {
-        toolExecCalls += 1;
-        expect(params.runId).toBe(run.id);
-        expect(params.threadId).toBe(run.threadId);
-        expect(params.workspacePath).toBe("/tmp/ws-dec");
-        return { content: "tool_applied_once", isError: false };
-      },
+      enqueueContinuationInTx: (params) => ({
+        afterCommit: async () => {
+          expect(db.getDecision(params.decision.id)?.status).toBe("resolved");
+          expect(db.raw.isTransaction).toBe(false);
+          toolExecCalls++;
+          expect(params.run.id).toBe(run.id);
+          expect(params.run.threadId).toBe(run.threadId);
+          expect(params.workspacePath).toBe("/tmp/ws-dec");
+          return {
+            run: null,
+            replyText: null,
+            applyResult: { applied: true, output: "tool_applied_once" },
+          };
+        },
+      }),
       resolveDecision: async (ctx) => {
-        resolverCalls += 1;
+        resolverCalls++;
+        expect(ctx).not.toHaveProperty("executeApprovedTool");
         await resolverGate.promise;
-        const toolRes = await ctx.executeApprovedTool?.({
-          toolName: "write_file",
-          args: { path: "a.txt" },
-        });
         return {
-          kind: "settled",
+          kind: "continue_turn",
           decisionStatus: "resolved",
-          applyResult: { applied: true, output: toolRes?.content ?? null },
+          inputText: "approved",
+          approvedTool: true,
         };
       },
     });
@@ -174,7 +180,7 @@ describe("DecisionService protocol invariants", () => {
       expect(winner.decision.status).toBe("resolved");
       expect(winner.decision.resolution?.answeredBy).toBe("user-1");
       expect(winner.run?.status).toBe("completed");
-      expect(winner.applyResult).toEqual({ applied: true, output: "tool_applied_once" });
+      expect(winner.continuationResult).toEqual({ applied: true, output: "tool_applied_once" });
     }
 
     expect(events.filter((e) => e.type === "decision.upsert")).toHaveLength(1);
@@ -331,7 +337,7 @@ describe("DecisionService protocol invariants", () => {
     expect(lifecycleEvents.map((e) => e.type)).toEqual(["decision.resolved"]);
   });
 
-  it("supports atomic enqueueContinuationInTx and falls back to synchronous continueTurn when not provided", async () => {
+  it("commits queued continuations atomically and rejects an unwired execution path", async () => {
     const clock = createDeterministicVirtualClock(1_700_000_000_000);
     const db = openKernelDb(":memory:", { clock });
     onTestFinished(() => db.close());
@@ -345,7 +351,7 @@ describe("DecisionService protocol invariants", () => {
       ["queued_continuations"],
     );
 
-    // Case 1: enqueueContinuationInTx commits atomically and suppresses continueTurn
+    // A queue writer participates in the transaction.
     const seeded1 = seedRunBoundDecision(db, {
       decisionId: "dec_enq",
       runId: "run_enq",
@@ -353,7 +359,6 @@ describe("DecisionService protocol invariants", () => {
       topicId: "topic_enq",
       now: clock.nowMs(),
     });
-    let syncContinueCalls = 0;
 
     const enqueueService = createDecisionService({
       db,
@@ -368,10 +373,6 @@ describe("DecisionService protocol invariants", () => {
           .prepare("INSERT INTO queued_continuations (id, run_id, input_text) VALUES (?, ?, ?)")
           .run(`job_${decision.id}`, run.id, inputText);
       },
-      continueTurn: async () => {
-        syncContinueCalls += 1;
-        return null;
-      },
     });
 
     const res1 = await enqueueService.settle({
@@ -379,12 +380,12 @@ describe("DecisionService protocol invariants", () => {
       optionId: "approve",
     });
     expect(res1.ok).toBe(true);
-    expect(syncContinueCalls).toBe(0);
+
     expect(db.raw.prepare("SELECT * FROM queued_continuations").all()).toEqual([
       { id: "job_dec_enq", run_id: "run_enq", input_text: "Resume via job queue" },
     ]);
 
-    // Case 2: without enqueueContinuationInTx, synchronous continueTurn is invoked post-commit
+    // Without a destination, leave both the decision and the run retryable.
     const seeded2 = seedRunBoundDecision(db, {
       decisionId: "dec_sync",
       runId: "run_sync",
@@ -401,34 +402,12 @@ describe("DecisionService protocol invariants", () => {
         decisionStatus: "resolved",
         inputText: "Resume synchronously",
       }),
-      continueTurn: async (params) => {
-        expect(db.getDecision(params.decision.id)?.status).toBe("resolved");
-        expect(db.getRun(params.run.id)?.status).toBe("completed");
-        expect(params.inputText).toBe("Resume synchronously");
-        const nextRun: Run = {
-          id: "run_sync_cont",
-          threadId: params.thread.id,
-          status: "completed",
-          policy: params.run.policy,
-          decision: null,
-          usage: null,
-          error: null,
-          startedAt: clock.nowMs(),
-          finishedAt: clock.nowMs(),
-        };
-        return { run: nextRun, replyText: "Continued reply" };
-      },
     });
-
-    const res2 = await syncService.settle({
-      decisionId: seeded2.decision.id,
-      optionId: "approve",
-    });
-    expect(res2.ok).toBe(true);
-    if (res2.ok) {
-      expect(res2.continuedRun?.id).toBe("run_sync_cont");
-      expect(res2.replyText).toBe("Continued reply");
-    }
+    await expect(
+      syncService.settle({ decisionId: seeded2.decision.id, optionId: "approve" }),
+    ).rejects.toThrow("Missing durable continuation handler");
+    expect(db.getDecision(seeded2.decision.id)?.status).toBe("pending");
+    expect(db.getRun(seeded2.run.id)?.status).toBe("waiting_decision");
   });
 
   it("handles expiration via CAS transition, emits decision.upsert and decision.expired once, and never runs resolver", async () => {

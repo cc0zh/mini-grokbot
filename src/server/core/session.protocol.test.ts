@@ -25,8 +25,8 @@ import {
 } from "../infra/sim-harness.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { testRoutes as createCoreRoutes } from "../routes-fixture.js";
 import { computeWorkspaceTreeSha256, rewindWorkspace, rmSafeSync } from "../workspace.js";
-import { createCoreRoutes } from "./routes.js";
 import { CoreSessionEngine, findSafeCompactionCutoff } from "./session.js";
 import { createToolRegistry, type KernelToolDefinition } from "./tools.js";
 

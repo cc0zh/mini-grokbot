@@ -11,7 +11,6 @@ import type {
 } from "../../shared/protocol.js";
 import type { WorkflowRun, WorkflowTemplate } from "../../shared/workflow.js";
 import { createKernelApp } from "../app.js";
-import { createDecisionService } from "../core/decisions.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { type KernelDb, openKernelDb } from "../db.js";
 import { sseText, sseTools } from "../http/openai-stream-fixture.js";
@@ -25,7 +24,9 @@ import {
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { rmSafeSync } from "../workspace.js";
+import { settleWorkflow } from "./decision-fixture.js";
 import { WorkflowEngine } from "./engine.js";
+import { WORKFLOW_TABLES, workflowData } from "./store.js";
 
 const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "canceled"]);
 const ACTIVE_STEP_STATUSES = new Set(["running", "waiting_decision", "retrying"]);
@@ -249,7 +250,7 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       stateRef: { current: BmcState },
     ): WorkflowEngine =>
       new WorkflowEngine({
-        db,
+        db: workflowData(db),
         clock,
         executor: {
           async runTurn(req) {
@@ -422,7 +423,10 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
           // Simulate abrupt process restart: close engine & disk DB, reopen fresh instances on same SQLite file
           s.engine.close();
           s.db.close();
-          const reopenedDb = openKernelDb(s.dbPath, { clock: s.clock });
+          const reopenedDb = openKernelDb(s.dbPath, {
+            clock: s.clock,
+            moduleTables: WORKFLOW_TABLES,
+          });
           reopenedDb.recoverOrphanRuns(s.clock.nowMs());
           const ref = { current: s };
           s.db = reopenedDb;
@@ -441,14 +445,7 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
           if (!run?.decisionId) return s;
 
           s.nextAgentOk = action.shipOk;
-          const decisionService = createDecisionService({
-            db: s.db,
-            clock: s.clock,
-            resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
-            decisionResolvers: [s.engine.createDecisionResolver()],
-            continuationHandlers: [s.engine.createDecisionContinuationHandler()],
-          });
-          await decisionService.settle({
+          await settleWorkflow(s.db, s.engine, {
             decisionId: run.decisionId,
             optionId: action.optionId,
             text: action.optionId === "reject" ? "needs rework" : "looks good",
@@ -529,7 +526,7 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       ref: { current: TraceState },
     ): WorkflowEngine =>
       new WorkflowEngine({
-        db,
+        db: workflowData(db),
         clock,
         executor: {
           async runTurn(req) {
@@ -661,7 +658,10 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
         if (action.kind === "restart_db") {
           s.engine.close();
           s.db.close();
-          const reopened = openKernelDb(s.dbPath, { clock: s.clock });
+          const reopened = openKernelDb(s.dbPath, {
+            clock: s.clock,
+            moduleTables: WORKFLOW_TABLES,
+          });
           reopened.recoverOrphanRuns(s.clock.nowMs());
           s.db = reopened;
           s.engine = makeEngine(reopened, s.clock, { current: s });
@@ -679,14 +679,7 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
           s.agentFailBudget = action.shipOk ? 0 : 1;
         }
         const optionId = action.kind === "approve" ? "approve" : "reject";
-        const decisionService = createDecisionService({
-          db: s.db,
-          clock: s.clock,
-          resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
-          decisionResolvers: [s.engine.createDecisionResolver()],
-          continuationHandlers: [s.engine.createDecisionContinuationHandler()],
-        });
-        await decisionService.settle({
+        await settleWorkflow(s.db, s.engine, {
           decisionId: run.decisionId,
           optionId,
         });
@@ -696,14 +689,7 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
         // If still paused at decision gate when maxSteps ran out, resolve with approve to test terminal convergence
         const run = s.engine.store.getRun(s.runId);
         if (run && run.status === "waiting_decision" && run.decisionId) {
-          const decisionService = createDecisionService({
-            db: s.db,
-            clock: s.clock,
-            resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
-            decisionResolvers: [s.engine.createDecisionResolver()],
-            continuationHandlers: [s.engine.createDecisionContinuationHandler()],
-          });
-          await decisionService.settle({
+          await settleWorkflow(s.db, s.engine, {
             decisionId: run.decisionId,
             optionId: "approve",
           });
@@ -920,7 +906,7 @@ steps:
 
     const stepStarted = createDeterministicGate<void>();
     const engine = new WorkflowEngine({
-      db,
+      db: workflowData(db),
       clock,
       executor: {
         async runTurn(req) {
@@ -992,7 +978,7 @@ steps:
     };
 
     const engine = new WorkflowEngine({
-      db,
+      db: workflowData(db),
       clock,
       executor: {
         async runTurn(req) {
@@ -1062,18 +1048,13 @@ steps:
     expect(reloaded?.steps[0]?.status).toBe("waiting_decision");
     expect(reloaded?.steps[0]?.decisionId).toBe(decisionCard.id);
 
-    // Resolving the decision and calling resumeFromAgentDecision completes the workflow
-    const dec = db.getDecision(decisionCard.id);
-    expect(dec).toBeTruthy();
-    if (dec) {
-      db.upsertDecision({ ...dec, status: "resolved", updatedAt: clock.nowMs() });
-    }
-    const completed = await engine.resumeFromAgentDecision(paused.id, {
-      stepId: "implement",
+    const settlement = await settleWorkflow(db, engine, {
       decisionId: decisionCard.id,
-      decisionStatus: "resolved",
-      inputText: "Approved by operator",
+      optionId: "approve",
+      text: "Approved by operator",
     });
+    expect(settlement.ok).toBe(true);
+    const completed = engine.store.getRun(paused.id);
     expect(completed?.status).toBe("completed");
     expect(completed?.decisionId).toBeNull();
     expect(completed?.steps[0]?.status).toBe("passed");

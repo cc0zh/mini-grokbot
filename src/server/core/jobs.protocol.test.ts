@@ -38,6 +38,64 @@ function openStandaloneDb(dbPath: string): DatabaseSync {
 }
 
 describe("Execution JobRunner Protocol & Restart Durability", () => {
+  it("separates child identity from continuation identity, including migrated rows", async () => {
+    const raw = openStandaloneDb(":memory:");
+    raw.exec(EXECUTION_JOBS_SCHEMA_SQL);
+    const insert = raw.prepare(
+      `INSERT INTO execution_jobs(id,trace_id,parent_job_id,kind,idempotency_key,decision_id,status,created_at,updated_at,payload_json) VALUES(?,'trace',?,'test',?,?,?,0,0,?)`,
+    );
+    insert.run("root", null, null, "q1", "waiting_decision", "{}");
+    insert.run(
+      "follow",
+      "root",
+      "decision_continue:q1",
+      "q2",
+      "waiting_decision",
+      '{"decisionId":"q1"}',
+    );
+    insert.run("leaf", "follow", "decision_continue:q2", null, "queued", '{"decisionId":"q2"}');
+    insert.run(
+      "child",
+      "root",
+      null,
+      null,
+      "queued",
+      '{"decisionId":"q1","continuationOf":"root"}',
+    );
+    const store = createExecutionJobStore(raw);
+    expect(store.get("leaf")).toMatchObject({ executionId: "root", continuationOf: "follow" });
+    expect(store.get("child")).toMatchObject({ executionId: "child", continuationOf: null });
+    expect(store.transitionStatus("leaf", ["queued"], { status: "completed" })).toBeNull();
+    const runner = createJobRunner({ store });
+    onTestFinished(() => runner.close());
+    runner.cancel("child");
+    expect(store.get("root")?.status).toBe("waiting_decision");
+    runner.cancel("leaf");
+    expect(store.list({ executionId: "root" }).map((j) => j.status)).toEqual([
+      "canceled",
+      "canceled",
+      "canceled",
+    ]);
+    expect(store.transitionStatus("root", ["canceled"], { status: "running" })).toBeNull();
+    expect(createExecutionJobStore(raw).get("leaf")?.executionId).toBe("root");
+  });
+  it("allows a synchronous child when its parent owns the only queue slot", async () => {
+    const raw = openStandaloneDb(":memory:");
+    const runner = createJobRunner({ rawDb: raw, maxConcurrency: 1 });
+    onTestFinished(() => runner.close());
+    runner.registerHandler("child", () => ({ status: "completed" }));
+    runner.registerHandler("parent", async ({ job, signal }) => {
+      const child = await runner.runChild({ kind: "child", parentJobId: job.id }, signal);
+      return {
+        status: "completed",
+        outcome: { child: child.status, execution: child.executionId },
+      };
+    });
+    const root = runner.submit({ kind: "parent" }).job;
+    const done = await runner.waitForJob(root.id);
+    expect(done?.outcome?.child).toBe("completed");
+    expect(done?.outcome?.execution).not.toBe(root.id);
+  });
   it("idempotent submit with same idempotencyKey executes handler strictly once", async () => {
     const tmp = makeTempDir("mgb-jobs-idem-");
     const dbPath = path.join(tmp, "jobs.sqlite");
@@ -525,7 +583,7 @@ describe("Execution JobRunner Protocol & Restart Durability", () => {
     const clock = createDeterministicVirtualClock();
     const kdb = openKernelDb(dbPath, {
       clock,
-      moduleTables: [EXECUTION_JOBS_TABLE],
+
       trackLifecycle: false,
     });
     onTestFinished(() => kdb.close());

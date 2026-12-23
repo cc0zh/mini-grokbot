@@ -3,11 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DecisionRecord, RunPolicy, SseEvent } from "../../shared/protocol.js";
-import {
-  createDecisionService,
-  type DecisionContinueTurnParams,
-  type DecisionServiceDeps,
-} from "../core/decisions.js";
+import type { DecisionServiceDeps } from "../core/decisions.js";
+import { bindDispatch } from "../core/dispatch.js";
+import { createKernelRuntime } from "../core/runtime.js";
 import { CoreSessionEngine } from "../core/session.js";
 import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
@@ -40,22 +38,18 @@ function decisionFixture(
   emit?: (e: SseEvent) => void,
   resume = true,
 ) {
-  return createDecisionService({
+  const runtime = createKernelRuntime({
     db,
-    resolveDecision,
-    ...(emit ? { emit } : {}),
-    ...(resume
-      ? {
-          continueTurn: async ({ run, inputText, workspacePath }: DecisionContinueTurnParams) =>
-            getEngine().runTurn({
-              threadId: run.threadId,
-              policy: run.policy,
-              inputText,
-              workspacePath,
-            }),
-        }
-      : {}),
-  }).settle;
+    defaultWorkspacePath: "",
+    canContinueTurn: resume,
+    engine: { runTurn: (req) => getEngine().runTurn(req), resolveDecision },
+  });
+  if (emit) runtime.listeners.add(emit);
+  onTestFinished(() => runtime.close());
+  return {
+    dispatch: bindDispatch(() => runtime.jobs),
+    settleDecision: runtime.decisionService.settle,
+  };
 }
 describe("Secretary vertical business module", () => {
   it("blocks non-orchestrator threads via orchestratorOnly policy gate and schema filtering", async () => {
@@ -65,8 +59,7 @@ describe("Secretary vertical business module", () => {
       let engine!: CoreSessionEngine<ToolExecutionContext>;
       const secModule = createSecretaryModule({
         db,
-        getEngine: () => engine,
-        settleDecision: decisionFixture(
+        ...decisionFixture(
           db,
           () => engine,
           (ctx) => registry.resolveDecision(ctx),
@@ -151,8 +144,7 @@ describe("Secretary vertical business module", () => {
       let engine!: CoreSessionEngine<ToolExecutionContext>;
       const secModule = createSecretaryModule({
         db,
-        getEngine: () => engine,
-        settleDecision: decisionFixture(
+        ...decisionFixture(
           db,
           () => engine,
           (ctx) => registry.resolveDecision(ctx),
@@ -242,8 +234,7 @@ describe("Secretary vertical business module", () => {
       let engine!: CoreSessionEngine<ToolExecutionContext>;
       const secModule = createSecretaryModule({
         db,
-        getEngine: () => engine,
-        settleDecision: decisionFixture(
+        ...decisionFixture(
           db,
           () => engine,
           (ctx) => registry.resolveDecision(ctx),
@@ -372,8 +363,7 @@ describe("Secretary vertical business module", () => {
       let engine!: CoreSessionEngine<ToolExecutionContext>;
       const secModule = createSecretaryModule({
         db,
-        getEngine: () => engine,
-        settleDecision: decisionFixture(
+        ...decisionFixture(
           db,
           () => engine,
           (ctx) => registry.resolveDecision(ctx),
@@ -471,8 +461,7 @@ describe("Secretary vertical business module", () => {
     let engine!: CoreSessionEngine<ToolExecutionContext>;
     const sec = createSecretaryModule({
       db,
-      getEngine: () => engine,
-      settleDecision: decisionFixture(
+      ...decisionFixture(
         db,
         () => engine,
         (ctx) => reg.resolveDecision(ctx),

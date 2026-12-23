@@ -20,6 +20,8 @@ export function isTerminalExecutionJobStatus(
 }
 
 export interface ExecutionJob {
+  readonly executionId: string;
+  readonly continuationOf: string | null;
   readonly id: string;
   readonly traceId: string;
   readonly parentJobId: string | null;
