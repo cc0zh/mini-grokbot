@@ -3,6 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DecisionRecord, RunPolicy, SseEvent } from "../../shared/protocol.js";
+import {
+  createDecisionService,
+  type DecisionContinueTurnParams,
+  type DecisionServiceDeps,
+} from "../core/decisions.js";
 import { CoreSessionEngine } from "../core/session.js";
 import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
@@ -28,6 +33,30 @@ afterEach(() => {
   }
 });
 
+function decisionFixture(
+  db: ReturnType<typeof openKernelDb>,
+  getEngine: () => CoreSessionEngine<ToolExecutionContext>,
+  resolveDecision: DecisionServiceDeps["resolveDecision"],
+  emit?: (e: SseEvent) => void,
+  resume = true,
+) {
+  return createDecisionService({
+    db,
+    resolveDecision,
+    ...(emit ? { emit } : {}),
+    ...(resume
+      ? {
+          continueTurn: async ({ run, inputText, workspacePath }: DecisionContinueTurnParams) =>
+            getEngine().runTurn({
+              threadId: run.threadId,
+              policy: run.policy,
+              inputText,
+              workspacePath,
+            }),
+        }
+      : {}),
+  }).settle;
+}
 describe("Secretary vertical business module", () => {
   it("blocks non-orchestrator threads via orchestratorOnly policy gate and schema filtering", async () => {
     const tmp = makeTempDir("mgb-sec-gate-");
@@ -37,10 +66,13 @@ describe("Secretary vertical business module", () => {
       const secModule = createSecretaryModule({
         db,
         getEngine: () => engine,
-        resolveDecision: (ctx) => registry.resolveDecision(ctx),
-        defaultWorkspacePath: tmp,
+        settleDecision: decisionFixture(
+          db,
+          () => engine,
+          (ctx) => registry.resolveDecision(ctx),
+        ),
       });
-      secModule.initDb?.(db);
+      secModule.initDb?.();
 
       expect(db.getThread(GLOBAL_THREAD_ID)?.defaultPolicy.orchestrator).toBe(true);
 
@@ -120,11 +152,15 @@ describe("Secretary vertical business module", () => {
       const secModule = createSecretaryModule({
         db,
         getEngine: () => engine,
-        resolveDecision: (ctx) => registry.resolveDecision(ctx),
-        defaultWorkspacePath: tmp,
+        settleDecision: decisionFixture(
+          db,
+          () => engine,
+          (ctx) => registry.resolveDecision(ctx),
+          (e) => events.push(e),
+        ),
         emit: (e) => events.push(e),
       });
-      secModule.initDb?.(db);
+      secModule.initDb?.();
 
       const registry = createToolRegistry<ToolExecutionContext>([
         ...corePrimitiveTools,
@@ -207,11 +243,15 @@ describe("Secretary vertical business module", () => {
       const secModule = createSecretaryModule({
         db,
         getEngine: () => engine,
-        resolveDecision: (ctx) => registry.resolveDecision(ctx),
-        defaultWorkspacePath: tmp,
+        settleDecision: decisionFixture(
+          db,
+          () => engine,
+          (ctx) => registry.resolveDecision(ctx),
+          (e) => events.push(e),
+        ),
         emit: (e) => events.push(e),
       });
-      secModule.initDb?.(db);
+      secModule.initDb?.();
 
       const registry = createToolRegistry<ToolExecutionContext>([
         ...corePrimitiveTools,
@@ -333,10 +373,13 @@ describe("Secretary vertical business module", () => {
       const secModule = createSecretaryModule({
         db,
         getEngine: () => engine,
-        resolveDecision: (ctx) => registry.resolveDecision(ctx),
-        defaultWorkspacePath: tmp,
+        settleDecision: decisionFixture(
+          db,
+          () => engine,
+          (ctx) => registry.resolveDecision(ctx),
+        ),
       });
-      secModule.initDb?.(db);
+      secModule.initDb?.();
 
       const globalThread = db.getThread(GLOBAL_THREAD_ID);
       expect(globalThread?.defaultPolicy).toEqual({ orchestrator: true, readOnly: true });
@@ -429,11 +472,15 @@ describe("Secretary vertical business module", () => {
     const sec = createSecretaryModule({
       db,
       getEngine: () => engine,
-      resolveDecision: (ctx) => reg.resolveDecision(ctx),
-      defaultWorkspacePath: tmp,
-      canContinueTurn: false,
+      settleDecision: decisionFixture(
+        db,
+        () => engine,
+        (ctx) => reg.resolveDecision(ctx),
+        undefined,
+        false,
+      ),
     });
-    sec.initDb?.(db);
+    sec.initDb?.();
     const reg = createToolRegistry<ToolExecutionContext>([
       ...corePrimitiveTools,
       ...(sec.createTools?.() ?? []),

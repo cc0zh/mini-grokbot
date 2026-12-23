@@ -20,6 +20,7 @@ import type {
 import type { KernelDb } from "../db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
 import { createSnapshot } from "../workspace.js";
+import { threadTools } from "./capabilities.js";
 import type {
   CompactionContext,
   CompactionStrategy,
@@ -469,7 +470,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
   }): Promise<ToolCallResult> {
     const signal = params.signal ?? new AbortController().signal;
     const baseCtx: KernelToolContext = {
-      db: this.cfg.db,
+      db: threadTools(this.cfg.db, params.threadId),
       threadId: params.threadId,
       runId: params.runId,
       workspacePath: params.workspacePath,
@@ -1720,8 +1721,9 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
 
               const currentDepth = req.delegationDepth ?? 0;
               const baseCtx: KernelToolContext = {
-                db: this.cfg.db,
+                db: threadTools(this.cfg.db, req.threadId),
                 threadId: req.threadId,
+                delegationDepth: currentDepth,
                 runId,
                 workspacePath: req.workspacePath,
                 policy: effectivePolicy,

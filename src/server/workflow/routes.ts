@@ -21,7 +21,7 @@ const startWorkflowRunSchema = z.object({
 });
 
 export interface CreateWorkflowRoutesDeps {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic">;
   readonly engine: WorkflowEngine;
   readonly defaultWorkspacePath: string;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;

@@ -1363,10 +1363,13 @@ steps:
       "step.waiting_decision",
       "decision.resolved",
       "step.completed",
+      "job.submitted",
+      "job.started",
       "step.started",
       "run.started",
       "run.completed",
       "step.completed",
+      "job.completed",
     ]);
 
     const postGateRunId = finalRun.steps[1]?.runId;

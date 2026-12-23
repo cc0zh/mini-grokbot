@@ -1,41 +1,31 @@
 import { randomUUID } from "node:crypto";
 import type { RunPolicy, SseEvent, Thread } from "../../shared/protocol.js";
-import { createDecisionService, type DecisionService } from "../core/decisions.js";
+import type { DecisionService } from "../core/decisions.js";
+import { childExecutor, type ExecutionTarget, executeTurn } from "../core/execution.js";
 import { intersectRunPolicy } from "../core/policy.js";
-import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
-import type {
-  DecisionResolveContext,
-  DecisionResolveOutcome,
-  KernelToolContext,
-  KernelToolDefinition,
-  ToolCallResult,
-} from "../core/tools.js";
+import type { KernelToolContext, KernelToolDefinition } from "../core/tools.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 
-export interface SecretaryEngineAdapter {
-  runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
-  executeApprovedTool?(params: {
-    readonly threadId: string;
-    readonly runId: string;
-    readonly workspacePath: string;
-    readonly policy: RunPolicy;
-    readonly toolName: string;
-    readonly args: Record<string, unknown>;
-    readonly signal?: AbortSignal;
-  }): Promise<ToolCallResult>;
-}
+export type SecretaryEngineAdapter = ExecutionTarget;
 
+export type SecretaryData = Pick<
+  KernelDb,
+  | "getThread"
+  | "upsertThread"
+  | "getTopic"
+  | "listTopics"
+  | "listThreads"
+  | "getActiveRunForThread"
+  | "listPendingDecisions"
+  | "getDecision"
+>;
 export interface SecretaryToolsDeps {
-  readonly db: KernelDb;
+  readonly db: SecretaryData;
   readonly getEngine: () => SecretaryEngineAdapter;
-  readonly decisionService?: DecisionService;
-  readonly getDecisionService?: () => DecisionService;
-  readonly settleDecision?: DecisionService["settle"];
-  readonly resolveDecision?: (ctx: DecisionResolveContext) => Promise<DecisionResolveOutcome>;
-  readonly defaultWorkspacePath: string;
+  readonly settleDecision: DecisionService["settle"];
   readonly clock?: Clock;
-  readonly canContinueTurn?: boolean;
+
   readonly emit?: (event: SseEvent) => void;
 }
 
@@ -43,51 +33,6 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
   deps: SecretaryToolsDeps,
 ): readonly KernelToolDefinition<TContext>[] {
   const clock = deps.clock ?? systemClock;
-  let fallbackDecisionService: DecisionService | null = null;
-
-  const getSettleDecision = (): DecisionService["settle"] => {
-    if (deps.settleDecision) return deps.settleDecision;
-    if (deps.decisionService) return deps.decisionService.settle;
-    if (deps.getDecisionService) return deps.getDecisionService().settle;
-    fallbackDecisionService ??= createDecisionService({
-      db: deps.db,
-      clock,
-      defaultWorkspacePath: deps.defaultWorkspacePath,
-      ...(deps.emit ? { emit: deps.emit } : {}),
-      resolveDecision: (ctx) => {
-        if (!deps.resolveDecision) {
-          throw new Error(
-            "SecretaryTools requires decisionService, getDecisionService, settleDecision, or resolveDecision",
-          );
-        }
-        return deps.resolveDecision(ctx);
-      },
-      executeApprovedTool: async (params) => {
-        const engine = deps.getEngine();
-        if (!engine.executeApprovedTool) {
-          return { content: "executeApprovedTool is not supported", isError: true };
-        }
-        return await engine.executeApprovedTool(params);
-      },
-      ...(deps.canContinueTurn !== false
-        ? {
-            continueTurn: async ({ run, workspacePath, inputText, signal }) => {
-              const contRes = await deps.getEngine().runTurn({
-                threadId: run.threadId,
-                workspacePath,
-                inputText,
-                policy: run.policy,
-                ...(signal ? { signal } : {}),
-                takeCheckpoint: true,
-              });
-              return { run: contRes.run, replyText: contRes.replyText };
-            },
-          }
-        : {}),
-    });
-    return fallbackDecisionService.settle;
-  };
-
   const listProjectsTool: KernelToolDefinition<TContext> = {
     declaration: {
       name: "list_projects",
@@ -102,13 +47,13 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
     },
     async execute(_args, ctx) {
       const now = clock.nowMs();
-      const topics = ctx.db.listTopics();
-      const pendingAll = ctx.db.listPendingDecisions(now);
+      const topics = deps.db.listTopics();
+      const pendingAll = deps.db.listPendingDecisions(now);
       const projects = topics.map((topic) => {
-        const threads = ctx.db.listThreads({ topicId: topic.id });
+        const threads = deps.db.listThreads({ topicId: topic.id });
         const threadIds = new Set(threads.map((th) => th.id));
         const threadSummaries = threads.map((th) => {
-          const activeRun = ctx.db.getActiveRunForThread(th.id);
+          const activeRun = deps.db.getActiveRunForThread(th.id);
           return {
             id: th.id,
             title: th.title,
@@ -178,7 +123,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
       if (!topicId) return fail("dispatch_to_project requires topicId.", "invalid_args");
       if (!prompt) return fail("dispatch_to_project requires a non-empty prompt.", "invalid_args");
 
-      const topic = ctx.db.getTopic(topicId);
+      const topic = deps.db.getTopic(topicId);
       if (!topic) {
         return fail(`Project topic not found: ${topicId}`, "topic_not_found");
       }
@@ -210,7 +155,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
       let targetThread: Thread;
       const requestedThreadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
       if (requestedThreadId) {
-        const existing = ctx.db.getThread(requestedThreadId);
+        const existing = deps.db.getThread(requestedThreadId);
         if (!existing) {
           return fail(`Target thread not found: ${requestedThreadId}`, "thread_not_found");
         }
@@ -234,7 +179,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         const now = clock.nowMs();
         const title =
           (typeof args.title === "string" ? args.title.trim() : "") || `Dispatched: ${topic.title}`;
-        targetThread = ctx.db.upsertThread({
+        targetThread = deps.db.upsertThread({
           id: `th_sec_${randomUUID().slice(0, 8)}`,
           topicId: topic.id,
           parentThreadId: ctx.threadId,
@@ -247,7 +192,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
       }
 
       const workspacePath = targetThread.worktreePath ?? topic.workspacePath;
-      const res = await deps.getEngine().runTurn({
+      const res = await executeTurn(childExecutor(ctx, deps.getEngine()), {
         threadId: targetThread.id,
         workspacePath,
         inputText: prompt,
@@ -289,7 +234,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
       const now = clock.nowMs();
       const filterTopicId = typeof args.topicId === "string" ? args.topicId.trim() : "";
       const filterThreadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
-      let decisions = ctx.db.listPendingDecisions(now);
+      let decisions = deps.db.listPendingDecisions(now);
       if (filterTopicId) {
         decisions = decisions.filter((d) => d.topicId === filterTopicId);
       }
@@ -356,7 +301,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         return fail("answer_decision_on_behalf requires optionId or text.", "invalid_args");
       }
 
-      const record = ctx.db.getDecision(decisionId);
+      const record = deps.db.getDecision(decisionId);
       if (!record) {
         return fail(`Decision not found: ${decisionId}`, "decision_not_found");
       }
@@ -367,7 +312,7 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         );
       }
 
-      const settled = await getSettleDecision()({
+      const settled = await deps.settleDecision({
         decisionId,
         ...(optionId !== undefined ? { optionId } : {}),
         ...(text !== undefined ? { text } : {}),

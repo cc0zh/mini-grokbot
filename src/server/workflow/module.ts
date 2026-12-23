@@ -2,14 +2,16 @@ import type { SseEvent } from "../../shared/protocol.js";
 import type { BusinessModule } from "../core/module.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
-import { WorkflowEngine, type WorkflowTurnExecutor } from "./engine.js";
+import { ADVANCE_COMMAND, WorkflowEngine, type WorkflowTurnExecutor } from "./engine.js";
 import { createWorkflowRoutes } from "./routes.js";
-import { createWorkflowStore, initWorkflowDb, type WorkflowStore } from "./store.js";
+import { bindWorkflowData, type WorkflowData, type WorkflowStore } from "./store.js";
 import type { VerifyCommandRunner } from "./verify-runner.js";
 
 export interface CreateWorkflowModuleDeps {
-  readonly db: KernelDb;
+  readonly db: KernelDb | WorkflowData;
   readonly defaultWorkspacePath: string;
+  readonly queuedAdvances?: () => ReadonlySet<string>;
+
   readonly engine?: WorkflowTurnExecutor;
   readonly getEngine?: () => WorkflowTurnExecutor;
   readonly clock?: Clock;
@@ -30,9 +32,10 @@ export interface WorkflowBusinessModule extends BusinessModule {
  * - Mounts `/workflows/*` Hono routes
  */
 export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBusinessModule {
-  const store = createWorkflowStore(deps.db);
+  const db = bindWorkflowData(deps.db, deps.emit);
+  const store = db.store;
   const workflowEngine = new WorkflowEngine({
-    db: deps.db,
+    db,
     store,
     ...(deps.engine ? { executor: deps.engine } : {}),
     ...(deps.getEngine ? { getExecutor: deps.getEngine } : {}),
@@ -46,11 +49,17 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     id: "workflow",
     store,
     workflowEngine,
-    initDb(db) {
-      initWorkflowDb(db);
+    initDb() {
+      store.init();
+    },
+    createJobHandlers() {
+      return { [ADVANCE_COMMAND]: workflowEngine.resumeCommand };
     },
     start() {
-      workflowEngine.recoverOrphanRuns((deps.clock ?? systemClock).nowMs());
+      workflowEngine.recoverOrphanRuns(
+        (deps.clock ?? systemClock).nowMs(),
+        deps.queuedAdvances?.(),
+      );
     },
     createDecisionResolvers() {
       return [workflowEngine.createDecisionResolver()];
@@ -60,7 +69,7 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     },
     createRoutes() {
       return createWorkflowRoutes({
-        db: deps.db,
+        db,
         engine: workflowEngine,
         defaultWorkspacePath: deps.defaultWorkspacePath,
         ...(deps.trackInFlight ? { trackInFlight: deps.trackInFlight } : {}),

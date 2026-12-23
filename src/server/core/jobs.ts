@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS execution_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_execution_jobs_status_created ON execution_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_execution_jobs_trace ON execution_jobs(trace_id);
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_decision ON execution_jobs(decision_id,status);
 CREATE INDEX IF NOT EXISTS idx_execution_jobs_parent ON execution_jobs(parent_job_id);
 `;
 
@@ -79,6 +80,7 @@ export interface ExecutionJobListFilter {
   readonly traceId?: string;
   readonly parentJobId?: string | null;
   readonly targetThreadId?: string | null;
+  readonly decisionId?: string;
   readonly kind?: string;
   readonly limit?: number;
 }
@@ -262,6 +264,10 @@ export function createExecutionJobStore(
           params.push(filter.targetThreadId);
         }
       }
+      if (filter?.decisionId !== undefined) {
+        clauses.push("decision_id = ?");
+        params.push(filter.decisionId);
+      }
       if (filter?.kind !== undefined) {
         clauses.push("kind = ?");
         params.push(filter.kind);
@@ -337,6 +343,7 @@ export interface JobBindingPatch {
 }
 
 export interface JobHandlerContext {
+  readonly approvedInput?: () => Promise<string | undefined>;
   readonly job: ExecutionJob;
   readonly signal: AbortSignal;
   readonly updateBinding: (patch: JobBindingPatch) => ExecutionJob | null;
@@ -388,6 +395,8 @@ export interface JobRunnerDeps {
   readonly idGenerator?: () => string;
   readonly onCancelRunning?: (job: ExecutionJob) => void;
   readonly onCancelWaitingDecision?: (decisionId: string, job: ExecutionJob) => void;
+  readonly transaction?: <T>(fn: () => T) => T;
+  readonly afterCommit?: (fn: () => void) => void;
   readonly inspectDecisionStatus?: (decisionId: string) => DecisionRecordStatus | null;
   readonly onJobEvent?: (evt: ExecutionJobEvent) => void;
 }
@@ -401,6 +410,8 @@ export interface JobRunner {
   inspect(id: string): ExecutionJob | null;
   list(filter?: ExecutionJobListFilter): ExecutionJob[];
   cancel(id: string, reason?: string): ExecutionJob | null;
+  waitingFor(decisionId: string): ExecutionJob | null;
+  settleWaiting(decisionId: string, status: "completed" | "canceled"): void;
   recover(nowMs?: number): JobRecoveryReport;
   onJobSettled(listener: (job: ExecutionJob) => void): () => void;
   close(): Promise<void>;
@@ -450,7 +461,41 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     }
   };
 
+  const atomic = deps.transaction ?? (<T>(fn: () => T) => fn());
+  const publish = deps.afterCommit ?? ((fn: () => void) => fn());
+  const waitingFor = (decisionId: string) =>
+    store.list({ status: "waiting_decision", decisionId, limit: 1 })[0] ?? null;
+  // A continuation completes its source. An independent child never does.
+  const settleSource = (
+    source: ExecutionJob,
+    status: "completed" | "failed" | "canceled",
+    error: string | null,
+    outcome: ExecutionJob["outcome"],
+  ) => {
+    const now = clock.nowMs();
+    const result = store.transitionStatus(source.id, ["waiting_decision"], {
+      status,
+      error,
+      outcome,
+      updatedAt: now,
+      finishedAt: now,
+    });
+    if (result)
+      publish(() => {
+        emitEvent(`job.${status}`, result);
+        notifySettled(result);
+      });
+  };
   const notifySettled = (job: ExecutionJob): void => {
+    if (
+      job.parentJobId &&
+      job.payload.continuationOf === job.parentJobId &&
+      isTerminalExecutionJobStatus(job.status)
+    ) {
+      const source = store.get(job.parentJobId);
+      if (source?.status === "waiting_decision" && source.decisionId === job.payload.decisionId)
+        settleSource(source, job.status, job.error, job.outcome);
+    }
     resolveJobWaiters(job.id, job);
     for (const listener of [...settledListeners]) {
       try {
@@ -625,7 +670,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         emitEvent("job.submitted", result.job);
       }
       if (!req.deferSchedule && result.job.status === "queued") {
-        scheduleDrain();
+        publish(scheduleDrain);
       }
       return result;
     },
@@ -665,6 +710,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       return store.list(filter);
     },
 
+    waitingFor,
+    settleWaiting(decisionId, status) {
+      const job = waitingFor(decisionId);
+      if (job) settleSource(job, status, null, job.outcome);
+    },
     cancel(id, reason) {
       for (let attempt = 0; attempt < 4; attempt++) {
         const current = store.get(id);
@@ -709,18 +759,23 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         }
 
         if (current.status === "waiting_decision") {
-          const canceled = store.transitionStatus(id, ["waiting_decision"], cancelPatch);
-          if (!canceled) continue;
-          if (canceled.decisionId && deps.onCancelWaitingDecision) {
-            try {
-              deps.onCancelWaitingDecision(canceled.decisionId, canceled);
-            } catch {
-              // Cancellation hook errors must not block job settlement delivery.
+          return atomic(() => {
+            const canceled = store.transitionStatus(id, ["waiting_decision"], cancelPatch);
+            if (!canceled) return store.get(id);
+            if (canceled.decisionId) deps.onCancelWaitingDecision?.(canceled.decisionId, canceled);
+            for (const child of store.list({ parentJobId: id })) {
+              if (
+                child.payload.continuationOf === id &&
+                !isTerminalExecutionJobStatus(child.status)
+              )
+                this.cancel(child.id, reason);
             }
-          }
-          emitEvent("job.canceled", canceled);
-          notifySettled(canceled);
-          return canceled;
+            publish(() => {
+              emitEvent("job.canceled", canceled);
+              notifySettled(canceled);
+            });
+            return canceled;
+          });
         }
       }
 
@@ -738,7 +793,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       for (const job of runningJobs) {
         const recovered = store.transitionStatus(job.id, ["running"], {
           status: "failed",
-          error: "interrupted_by_restart",
+          error: job.payload.approval ? "effect_outcome_unknown" : "interrupted_by_restart",
           updatedAt: now,
           finishedAt: now,
         });
@@ -772,7 +827,26 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         }
 
         const decisionStatus = deps.inspectDecisionStatus(job.decisionId);
-        if (decisionStatus === "canceled") {
+        if (decisionStatus === "resolved") {
+          const successor =
+            store.list({ parentJobId: job.id }).find((j) => j.payload.continuationOf === job.id) ??
+            store.getByIdempotencyKey("decision_continue:" + job.decisionId);
+          if (successor && !isTerminalExecutionJobStatus(successor.status))
+            preservedWaitingDecisionIds.push(job.id);
+          else {
+            settleSource(
+              job,
+              successor?.status === "failed"
+                ? "failed"
+                : successor?.status === "canceled"
+                  ? "canceled"
+                  : "completed",
+              successor?.error ?? null,
+              successor?.outcome ?? job.outcome,
+            );
+            settledWaitingDecisionIds.push(job.id);
+          }
+        } else if (decisionStatus === "canceled") {
           const canceled = store.transitionStatus(job.id, ["waiting_decision"], {
             status: "canceled",
             error: "decision_canceled",

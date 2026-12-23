@@ -10,7 +10,7 @@ const writeDocumentSchema = z.object({
 });
 
 export function createMemoryRoutes(deps: {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic">;
   readonly globalDataDir: string;
 }) {
   const routes = new Hono();

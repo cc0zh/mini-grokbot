@@ -1,0 +1,265 @@
+import { existsSync, mkdtempSync, unlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { expect, it } from "vitest";
+import { createKernelApp } from "./app.js";
+import { sseText, sseToolCall } from "./http/openai-stream-fixture.js";
+import { onTestFinished } from "./infra/test-scope-fixture.js";
+import { rmSafeSync } from "./workspace.js";
+
+const ask = () =>
+  sseToolCall("ask_user", {
+    title: "Question",
+    markdown: "Continue?",
+    options: [{ id: "yes", label: "Yes" }],
+  });
+function setup(
+  reply: (call: number) => Response | Promise<Response> = (n) =>
+    n === 1 ? ask() : sseText("done"),
+) {
+  const ws = mkdtempSync(path.join(os.tmpdir(), "exec-contract-"));
+  onTestFinished(() => rmSafeSync(ws, true));
+  let calls = 0;
+  function open(dbPath: string) {
+    const instance = createKernelApp({
+      dbPath,
+      accessToken: "test",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async () => reply(++calls),
+    });
+    onTestFinished(() => instance.close());
+    return instance;
+  }
+  const instance = open(":memory:");
+  const { db, app } = instance;
+  db.upsertTopic({ id: "p", title: "project", workspacePath: ws });
+  db.upsertThread({ id: "child", title: "target", topicId: "p", defaultPolicy: {} });
+  async function post(route: string, body: unknown = {}) {
+    const res = await app.request("/api/" + route, {
+      method: "POST",
+      headers: { authorization: "Bearer test", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw Error(await res.text());
+    return res.json();
+  }
+  const submit = () =>
+    instance.jobs.submit({ kind: "turn", targetThreadId: "child", payload: { inputText: "hello" } })
+      .job;
+  return { ...instance, open, ws, post, submit, calls: () => calls };
+}
+
+it("settles the source job after a chain of two questions", async () => {
+  const { jobs, submit, post, db } = setup((n) => (n <= 2 ? ask() : sseText("done")));
+  const root = submit();
+  await jobs.waitForJob(root.id);
+  for (let i = 0; i < 2; i++) {
+    const d = db.listPendingDecisions()[0]!;
+    await post(`decisions/${d.id}/resolve`, { optionId: "yes" });
+  }
+  expect(jobs.inspect(root.id)?.status).toBe("completed");
+  expect(jobs.list().map((j) => j.status)).toEqual(["completed", "completed", "completed"]);
+  expect(jobs.list()[1]?.parentJobId).toBe(root.id);
+});
+
+it("rolls back job cancellation when decision cancellation fails", async () => {
+  const { jobs, db, submit } = setup();
+  const root = submit();
+  const wait = await jobs.waitForJob(root.id);
+  db.raw.exec(
+    `CREATE TEMP TRIGGER stop_cancel BEFORE UPDATE ON decisions WHEN NEW.status='canceled' BEGIN SELECT RAISE(ABORT,'stop_cancel'); END`,
+  );
+  expect(() => jobs.cancel(root.id)).toThrow(/stop_cancel/);
+  expect(jobs.inspect(root.id)?.status).toBe("waiting_decision");
+  db.raw.exec("DROP TRIGGER stop_cancel");
+  jobs.cancel(root.id);
+  expect(db.getRun(wait!.runId!)?.status).toBe("canceled");
+});
+
+it("does not execute an approved tool before durable approval", async () => {
+  const { post, db, ws } = setup((n) =>
+    n === 1
+      ? sseToolCall("write_project_file", { path: "answer.txt", content: "ok" })
+      : sseText("ok"),
+  );
+  const msg = await post("threads/child/messages", {
+    text: "please write",
+    policy: { requireApprovalFor: ["write_project_file"] },
+  });
+  const route = `decisions/${msg.decisionCard.id}/resolve`;
+  db.raw.exec(
+    `CREATE TEMP TRIGGER stop_resolve BEFORE UPDATE ON decisions WHEN NEW.status='resolved' BEGIN SELECT RAISE(ABORT,'stop_resolve'); END`,
+  );
+  await expect(post(route, { optionId: "approve" })).rejects.toThrow();
+  expect(existsSync(path.join(ws, "answer.txt"))).toBe(false);
+  db.raw.exec("DROP TRIGGER stop_resolve");
+  await post(route, { optionId: "approve" });
+  expect(existsSync(path.join(ws, "answer.txt"))).toBe(true);
+});
+
+it("one schedule occurrence survives repeated ticks while waiting and completes once", async () => {
+  const { schedules, db, post, calls } = setup();
+  const s = schedules.create({ kind: "once", topicId: "p", title: "once", prompt: "ask" });
+  await schedules.tick();
+  await schedules.tick();
+  expect(calls()).toBe(1);
+  await post(`decisions/${db.listPendingDecisions()[0]!.id}/resolve`, { optionId: "yes" });
+  await schedules.tick();
+  expect(calls()).toBe(2);
+  expect(db.getSchedule(s.id)?.enabled).toBe(false);
+});
+
+it("canceling a paused workflow settles the bound run", async () => {
+  const { post, db } = setup();
+  const { run } = await post("workflows/runs", {
+    topicId: "p",
+    template: { name: "x", steps: [{ id: "one", kind: "agent", title: "A", prompt: "ask" }] },
+  });
+  const d = db.getDecision(run.decisionId)!;
+  await post("workflows/runs/" + run.id + "/cancel");
+  expect(db.getDecision(d.id)?.status).toBe("canceled");
+  expect(db.getRun(d.runId!)?.status).toBe("canceled");
+});
+
+it.each(["gate", "agent"])(
+  "recovers a committed %s continuation before its wakeup",
+  async (mode) => {
+    const { post, db, ws, open, calls } = setup((n) =>
+      mode === "agent" && n === 1 ? ask() : sseText("done"),
+    );
+    const agent = { id: "one", kind: "agent", title: "A", prompt: "ask" };
+    const steps =
+      mode === "agent" ? [agent] : [{ id: "gate", kind: "decision", title: "Gate" }, agent];
+    const { run } = await post("workflows/runs", { topicId: "p", template: { name: "x", steps } });
+    const snapshot = path.join(ws, "at-commit.sqlite");
+    const transaction = db.transaction;
+    db.transaction = (fn) => {
+      const result = transaction(fn);
+      if (
+        !db.raw.isTransaction &&
+        !existsSync(snapshot) &&
+        db.getDecision(run.decisionId)?.status === "resolved"
+      )
+        db.raw.prepare("VACUUM INTO ?").run(snapshot);
+      return result;
+    };
+    await post(`decisions/${run.decisionId}/resolve`, {
+      optionId: mode === "agent" ? "yes" : "approve",
+    });
+    expect(existsSync(snapshot)).toBe(true);
+    const previous = calls();
+    const restored = open(snapshot);
+    await restored.jobs.waitForIdle();
+    expect(
+      restored.db.raw.prepare("SELECT status FROM workflow_runs WHERE id=?").get(run.id)?.status,
+    ).toBe("completed");
+    expect(calls()).toBe(previous + 1);
+  },
+);
+
+it("binds a secretary child to its parent trace and target stop scope", async () => {
+  let stopped = false;
+  const { post, db } = setup(async (n) => {
+    if (n === 1)
+      return sseToolCall("dispatch_to_project", {
+        topicId: "p",
+        threadId: "child",
+        prompt: "hello",
+      });
+    if (n === 2) stopped = (await post("threads/child/stop")).aborted;
+    return sseText("ok");
+  });
+  await post("threads/global/messages", { text: "go" });
+  const runs = db.trace.listEvents().filter((e) => e.eventType === "run.started");
+  expect(runs).toHaveLength(2);
+  expect(runs[1]?.traceId).toBe(runs[0]?.traceId);
+  expect(runs[1]?.parentSpanId).toBeTruthy();
+  expect(stopped).toBe(true);
+});
+
+it("increments delegation depth through the production module", async () => {
+  const { post, db } = setup((n) =>
+    n === 1 ? sseToolCall("delegate_task", { prompt: "summarize", readOnly: true }) : sseText("ok"),
+  );
+  await post("threads/child/messages", { text: "go" });
+  expect(
+    db.trace
+      .listEvents()
+      .filter((e) => e.eventType === "run.started")
+      .map((e) => e.summary.delegationDepth),
+  ).toEqual([0, 1]);
+});
+it("reconciles a paused once occurrence across a disk restart and consumes its result once", async () => {
+  const { schedules, db, ws, open, calls } = setup();
+  const s = schedules.create({ kind: "once", topicId: "p", title: "once", prompt: "ask" });
+  await schedules.tick();
+  const decision = db.listPendingDecisions()[0]!;
+  const snapshot = path.join(ws, "paused.sqlite");
+  db.raw.prepare("VACUUM INTO ?").run(snapshot);
+  const restored = open(snapshot);
+  await restored.schedules.tick();
+  expect(calls()).toBe(1);
+  const res = await restored.app.request(`/api/decisions/${decision.id}/resolve`, {
+    method: "POST",
+    headers: { authorization: "Bearer test", "content-type": "application/json" },
+    body: JSON.stringify({ optionId: "yes" }),
+  });
+  expect(res.status).toBe(200);
+  await restored.schedules.tick();
+  expect(calls()).toBe(2);
+  expect(restored.db.getSchedule(s.id)?.enabled).toBe(false);
+  expect(restored.db.activeOccurrence(s.id)).toBeNull();
+});
+
+it("suppresses duplicate automatic submissions but allows explicit manual runs", async () => {
+  const { schedules, calls } = setup(() => sseText("done"));
+  const s = schedules.create({ kind: "once", topicId: "p", title: "one", prompt: "hello" });
+  await Promise.all(Array.from({ length: 8 }, () => schedules.runNow(s.id, { automatic: true })));
+  expect(calls()).toBe(1);
+  await schedules.runNow(s.id);
+  expect(calls()).toBe(2);
+});
+it("committed approvals survive a restart but an interrupted effect is never blindly reissued", async () => {
+  const { ws, open, post, db } = setup((n) =>
+    n === 1
+      ? sseToolCall("write_project_file", { path: "approved.txt", content: "once" })
+      : sseText("done"),
+  );
+  const { decisionCard } = await post("threads/child/messages", {
+    text: "write",
+    policy: { requireApprovalFor: ["write_project_file"] },
+  });
+  const snapshot = path.join(ws, "before-effect.sqlite");
+  const tx = db.transaction;
+  db.transaction = (fn) => {
+    const result = tx(fn);
+    if (
+      !db.raw.isTransaction &&
+      !existsSync(snapshot) &&
+      db.getDecision(decisionCard.id)?.status === "resolved"
+    )
+      db.raw.prepare("VACUUM INTO ?").run(snapshot);
+    return result;
+  };
+  await post(`decisions/${decisionCard.id}/resolve`, { optionId: "approve" });
+  const target = path.join(ws, "approved.txt");
+  expect(existsSync(target)).toBe(true);
+  unlinkSync(target);
+  const restored = open(snapshot);
+  await restored.jobs.waitForIdle();
+  expect(existsSync(target)).toBe(true);
+  const during = path.join(ws, "during-effect.sqlite");
+  restored.db.raw.exec(
+    "UPDATE execution_jobs SET status='running',finished_at=NULL WHERE kind='decision_continue'",
+  );
+  restored.db.raw.prepare("VACUUM INTO ?").run(during);
+  unlinkSync(target);
+  const interrupted = open(during);
+  await interrupted.jobs.waitForIdle();
+  expect(existsSync(target)).toBe(false);
+  expect(interrupted.jobs.list()[0]).toMatchObject({
+    status: "failed",
+    error: "effect_outcome_unknown",
+  });
+});

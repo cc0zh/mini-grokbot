@@ -6,7 +6,7 @@ import { createAttachmentsRoutes } from "./routes.js";
 export { loadAttachmentDataUrl, validateStoredAttachments };
 
 export interface AttachmentsModuleDeps {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic">;
 }
 
 export function createAttachmentsModule(deps: AttachmentsModuleDeps): BusinessModule {

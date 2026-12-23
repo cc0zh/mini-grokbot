@@ -1,12 +1,15 @@
 import type { SseEvent } from "../../shared/protocol.js";
+import type { DurableTurns } from "../core/durable-turns.js";
+import { executeTurn, type TurnInput } from "../core/execution.js";
 import type { BusinessModule } from "../core/module.js";
-import type { KernelDb } from "../db.js";
+
 import type { Clock } from "../infra/timers.js";
 import { createSchedulesRoutes } from "./routes.js";
-import { ScheduleManager, type ScheduleTurnExecutor } from "./schedules.js";
+import { type ScheduleData, ScheduleManager, type ScheduleTurnExecutor } from "./schedules.js";
 
 export interface SchedulesModuleDeps {
-  readonly db: KernelDb;
+  readonly db: ScheduleData;
+  readonly turns?: DurableTurns;
   readonly schedules?: ScheduleManager;
   readonly getEngine?: () => ScheduleTurnExecutor;
   readonly clock?: Clock;
@@ -20,16 +23,14 @@ export interface SchedulesBusinessModule extends BusinessModule {
 }
 
 export function createSchedulesModule(deps: SchedulesModuleDeps): SchedulesBusinessModule {
+  const getEngine = deps.getEngine;
   const manager =
     deps.schedules ??
     new ScheduleManager({
       db: deps.db,
-      engine: {
-        runTurn: (req) => {
-          if (!deps.getEngine) throw new Error("Schedules module requires getEngine or schedules");
-          return deps.getEngine().runTurn(req);
-        },
-      },
+      ...(deps.turns ? { turns: deps.turns } : {}),
+      trackInFlight: deps.trackInFlight,
+      ...(getEngine ? { engine: (req: TurnInput) => executeTurn(getEngine(), req) } : {}),
       ...(deps.clock ? { clock: deps.clock } : {}),
       ...(deps.emit ? { onEvent: deps.emit } : {}),
     });
@@ -38,6 +39,7 @@ export function createSchedulesModule(deps: SchedulesModuleDeps): SchedulesBusin
     id: "schedules",
     manager,
     start() {
+      manager.bindCompletions();
       if (deps.autoStart !== false) manager.start();
     },
     createRoutes() {

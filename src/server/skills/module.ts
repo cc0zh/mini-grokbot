@@ -6,7 +6,7 @@ import { createSkillsRoutes } from "./routes.js";
 import { skillTools } from "./tools.js";
 
 export interface SkillsModuleDeps {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic">;
   readonly defaultWorkspacePath: string;
   readonly globalSkillsDir: string;
   readonly builtinSkillsDir: string;

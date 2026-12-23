@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { type ExecutionJob, isTerminalExecutionJobStatus } from "../../shared/jobs.js";
 import type { RunPolicy, Schedule, ScheduleKind, SseEvent } from "../../shared/protocol.js";
-import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
+import type { DurableTurns } from "../core/durable-turns.js";
+import { type ExecutionTarget, executeTurn } from "../core/execution.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import { computeWorkspaceTreeSha256, readGitRefRevision } from "../workspace.js";
@@ -49,13 +51,28 @@ export function listScheduleProbes(): string[] {
   ].sort();
 }
 
-export interface ScheduleTurnExecutor {
-  runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
-}
+export type ScheduleTurnExecutor = ExecutionTarget;
 
+export type ScheduleData = Pick<
+  KernelDb,
+  | "transaction"
+  | "afterCommit"
+  | "getThread"
+  | "getTopic"
+  | "upsertThread"
+  | "listSchedules"
+  | "listDueSchedules"
+  | "deleteSchedule"
+  | "upsertSchedule"
+  | "getSchedule"
+  | "activeOccurrence"
+  | "bindOccurrence"
+>;
 export interface ScheduleRunnerOptions {
-  readonly db: KernelDb;
-  readonly engine: ScheduleTurnExecutor;
+  readonly db: ScheduleData;
+  readonly turns?: DurableTurns;
+  readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
+  readonly engine?: ScheduleTurnExecutor;
   readonly clock?: Clock;
   readonly tickIntervalMs?: number;
   readonly probes?: Readonly<Record<string, ScheduleProbeFn>>;
@@ -82,7 +99,7 @@ export interface CreateScheduleInput {
 export interface ScheduleTickResult {
   readonly scheduleId: string;
   readonly triggered: boolean;
-  readonly skippedReason?: "workspace_unchanged" | "topic_missing" | "disabled";
+  readonly skippedReason?: "workspace_unchanged" | "topic_missing" | "disabled" | "in_flight";
   readonly digest?: string;
 }
 
@@ -95,15 +112,59 @@ export class ScheduleManager {
     this.clock = opts.clock ?? systemClock;
   }
 
+  private unsubscribe: (() => void) | undefined;
+  private closed = false;
+  bindCompletions() {
+    const turns = this.opts.turns;
+    if (!turns || this.unsubscribe) return;
+    this.unsubscribe = turns.subscribe((job) => this.complete(job));
+    // Crash after settlement but before the module consumed its result.
+    for (const s of this.opts.db.listSchedules()) {
+      const id = this.opts.db.activeOccurrence(s.id);
+      const job = id ? turns.inspect(id) : null;
+      if (job) this.complete(job);
+    }
+  }
+  private complete(job: ExecutionJob) {
+    const metadata = job.payload.metadata as { scheduleId: string; digest: string; due: number };
+    if (!metadata || !isTerminalExecutionJobStatus(job.status)) return;
+    const db = this.opts.db;
+    db.transaction(() => {
+      const s = db.getSchedule(metadata.scheduleId);
+      if (!s || db.activeOccurrence(s.id) !== job.id) return;
+      const now = job.finishedAt ?? this.clock.nowMs();
+      const updated = {
+        ...s,
+        lastRunAt: now,
+        lastWorkspaceDigest: job.status === "completed" ? metadata.digest : s.lastWorkspaceDigest,
+        nextRunAt: s.nextRunAt === metadata.due ? this.computeNextRunAt(s, now) : s.nextRunAt,
+        enabled:
+          s.kind === "once" && job.status === "completed" && s.nextRunAt === metadata.due
+            ? false
+            : s.enabled,
+      };
+      db.upsertSchedule(updated);
+      db.bindOccurrence(s.id, null);
+      db.afterCommit(() => this.opts.onEvent?.({ type: "schedule.upsert", schedule: updated }));
+    });
+  }
   start(): void {
+    this.closed = false;
+    this.bindCompletions();
     if (this.timer) return;
     const intervalMs = this.opts.tickIntervalMs ?? 30_000;
     this.timer = this.clock.interval(() => {
-      void this.tick();
+      const turn = this.tick();
+      void (this.opts.trackInFlight?.(turn) ?? turn).catch((err) => {
+        if (!this.closed) console.error("Schedule tick failed", err);
+      });
     }, intervalMs);
   }
 
   close(): void {
+    this.closed = true;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     if (this.timer) {
       this.timer.clear();
       this.timer = null;
@@ -209,10 +270,15 @@ export class ScheduleManager {
     return schedule.nextRunAt;
   }
 
-  async runNow(id: string, options?: { dedupeByDigest?: boolean }): Promise<ScheduleTickResult> {
+  async runNow(
+    id: string,
+    options?: { dedupeByDigest?: boolean; automatic?: boolean },
+  ): Promise<ScheduleTickResult> {
     const schedule = this.opts.db.getSchedule(id);
     if (!schedule) return { scheduleId: id, triggered: false, skippedReason: "disabled" };
 
+    if (this.opts.turns && this.opts.db.activeOccurrence(id))
+      return { scheduleId: id, triggered: false, skippedReason: "in_flight" };
     const topic = this.opts.db.getTopic(schedule.topicId);
     if (!topic) return { scheduleId: id, triggered: false, skippedReason: "topic_missing" };
 
@@ -226,6 +292,8 @@ export class ScheduleManager {
       schedule,
       config: schedule.probeConfig ?? {},
     });
+    if (this.closed || !this.opts.db.getSchedule(id))
+      return { scheduleId: id, triggered: false, skippedReason: "disabled" };
     const shouldDedupe = options?.dedupeByDigest ?? schedule.onlyOnWorkspaceChange === true;
     const now = this.clock.nowMs();
 
@@ -259,7 +327,43 @@ export class ScheduleManager {
       });
     }
 
-    const turnRes = await this.opts.engine.runTurn({
+    const turns = this.opts.turns;
+    if (turns) {
+      const db = this.opts.db;
+      const jobId = db.transaction(() => {
+        const current = db.getSchedule(id);
+        if (
+          !current ||
+          db.activeOccurrence(id) ||
+          current.nextRunAt !== schedule.nextRunAt ||
+          (options?.automatic && !current.enabled)
+        )
+          return null;
+        const key = options?.automatic
+          ? `${id}:${current.nextRunAt}`
+          : `${id}:manual:${randomUUID()}`;
+        const jobId = turns.submit(
+          key,
+          {
+            threadId,
+            workspacePath: topic.workspacePath,
+            inputText: current.prompt,
+            policy: current.policy,
+          },
+          { scheduleId: id, digest, due: current.nextRunAt },
+        );
+        db.upsertSchedule({ ...current, threadId });
+        db.bindOccurrence(id, jobId);
+        return jobId;
+      });
+      if (!jobId) return { scheduleId: id, triggered: false, skippedReason: "in_flight" };
+      await turns.wait(jobId);
+      const result = turns.inspect(jobId);
+      if (result) this.complete(result);
+      return { scheduleId: id, triggered: true, digest };
+    }
+    if (!this.opts.engine) throw Error("Missing turn capability");
+    const turnRes = await executeTurn(this.opts.engine, {
       threadId,
       workspacePath: topic.workspacePath,
       inputText: schedule.prompt,
@@ -303,7 +407,7 @@ export class ScheduleManager {
       const due = this.opts.db.listDueSchedules(this.clock.nowMs());
       const results: ScheduleTickResult[] = [];
       for (const s of due) {
-        results.push(await this.runNow(s.id));
+        results.push(await this.runNow(s.id, { automatic: true }));
       }
       return results;
     } finally {

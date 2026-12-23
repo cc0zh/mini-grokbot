@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { WorkflowStep } from "../../shared/workflow.js";
-import { resolveExecArgv, spawnSafeChild, terminateProcessTree } from "../infra/exec-argv.js";
+import { resolveExecArgv } from "../infra/exec-argv.js";
+import { captureProcess } from "../infra/process.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import { resolveWorkspacePathChecked } from "../workspace.js";
 
@@ -147,77 +148,10 @@ export function createVerifyCommandRunner(clock: Clock = systemClock): VerifyCom
     const cwd = path.resolve(req.workspacePath);
     const timeoutMs = req.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
 
-    return await new Promise<VerifyCommandResult>((resolve) => {
-      const child = spawnSafeChild(parsed.rawBin, parsed.argList, {
-        cwd,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      const outChunks: Buffer[] = [];
-      let outBytes = 0;
-      const errChunks: Buffer[] = [];
-      let errBytes = 0;
-      let timedOut = false;
-      let settled = false;
-
-      const onAbort = () => terminateProcessTree(child);
-      if (req.signal?.aborted) {
-        onAbort();
-      } else {
-        req.signal?.addEventListener("abort", onAbort, { once: true });
-      }
-
-      const timer =
-        timeoutMs > 0
-          ? clock.timer(() => {
-              timedOut = true;
-              terminateProcessTree(child);
-            }, timeoutMs)
-          : undefined;
-
-      const finish = (ok: boolean, exitCode: number, spawnError?: string) => {
-        if (settled) return;
-        settled = true;
-        timer?.clear();
-        req.signal?.removeEventListener("abort", onAbort);
-        const stdout = Buffer.concat(outChunks).toString("utf8");
-        const stderrBase = Buffer.concat(errChunks).toString("utf8");
-        const stderr = spawnError
-          ? stderrBase
-            ? `${stderrBase}\n${spawnError}`
-            : spawnError
-          : stderrBase;
-        const base = { ok, exitCode, stdout, stderr, timedOut };
-        resolve({
-          ...base,
-          summary: formatVerifySummary(req.command, base),
-        });
-      };
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (outBytes >= MAX_CAPTURE_BYTES) return;
-        const remaining = MAX_CAPTURE_BYTES - outBytes;
-        const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
-        outChunks.push(slice);
-        outBytes += slice.byteLength;
-      });
-
-      child.stderr?.on("data", (chunk: Buffer) => {
-        if (errBytes >= MAX_CAPTURE_BYTES) return;
-        const remaining = MAX_CAPTURE_BYTES - errBytes;
-        const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
-        errChunks.push(slice);
-        errBytes += slice.byteLength;
-      });
-
-      child.on("error", (err) => {
-        finish(false, -1, err.message);
-      });
-
-      child.on("close", (code) => {
-        const exitCode = code ?? -1;
-        finish(!timedOut && exitCode === 0, exitCode);
-      });
-    });
+    const base = await captureProcess(
+      { cwd, command: parsed.rawBin, args: parsed.argList, signal: req.signal, clock, timeoutMs },
+      MAX_CAPTURE_BYTES,
+    );
+    return { ...base, summary: formatVerifySummary(req.command, base) };
   };
 }

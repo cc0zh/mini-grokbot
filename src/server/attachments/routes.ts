@@ -12,7 +12,7 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".gif": "image/gif",
 };
 
-export function createAttachmentsRoutes(deps: { readonly db: KernelDb }) {
+export function createAttachmentsRoutes(deps: { readonly db: Pick<KernelDb, "getTopic"> }) {
   const routes = new Hono();
 
   routes.post("/topics/:id/attachments", async (c) => {

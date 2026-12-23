@@ -9,9 +9,11 @@ import {
   validateStoredAttachments,
 } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
+import { grant } from "./core/capabilities.js";
 import type { DecisionService } from "./core/decisions.js";
+import { durableTurns } from "./core/durable-turns.js";
 import type { JobRunner } from "./core/jobs.js";
-import type { BusinessModule } from "./core/module.js";
+import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
 import { createCoreRuntimeTracker, createKernelRuntime } from "./core/runtime.js";
 import { type KernelDb, openKernelDb } from "./db.js";
@@ -27,6 +29,7 @@ import { SessionEngine } from "./session.js";
 import { createSkillsModule } from "./skills/module.js";
 import type { WebSearchImpl } from "./tools.js";
 import { createWorkflowModule } from "./workflow/module.js";
+import { workflowData } from "./workflow/store.js";
 
 export interface CreateKernelAppOptions {
   readonly dbPath: string;
@@ -80,33 +83,75 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
   const modelInfo = readModelInfo(opts.model);
   let engine!: SessionEngine;
   let decisionService!: DecisionService;
-  const getEngine = () => engine;
-  const getDecisionService = () => decisionService;
+  const getEngine = () => kernelRuntime.execute;
+
   const schedulesModule = createSchedulesModule({
-    db,
-    getEngine,
+    turns: durableTurns("schedules", () => kernelRuntime.jobs),
+    db: grant(
+      db,
+      "transaction",
+      "afterCommit",
+      "getThread",
+      "getTopic",
+      "upsertThread",
+      "listSchedules",
+      "listDueSchedules",
+      "deleteSchedule",
+      "upsertSchedule",
+      "getSchedule",
+      "activeOccurrence",
+      "bindOccurrence",
+    ),
     clock,
     emit,
     autoStart: !opts.disableScheduleRunner,
     trackInFlight,
   });
 
+  const lookup = grant(db, "getTopic");
   const modules: readonly BusinessModule[] = [
-    createMemoryModule({ db, defaultWorkspacePath: defaultWs, globalDataDir }),
-    createSkillsModule({ db, defaultWorkspacePath: defaultWs, globalSkillsDir, builtinSkillsDir }),
-    createAttachmentsModule({ db }),
-    createCollaborationModule({ db, getEngine, emit }),
-    createSecretaryModule({
-      db,
-      getEngine,
-      getDecisionService,
+    createMemoryModule({ db: lookup, defaultWorkspacePath: defaultWs, globalDataDir }),
+    createSkillsModule({
+      db: lookup,
       defaultWorkspacePath: defaultWs,
+      globalSkillsDir,
+      builtinSkillsDir,
+    }),
+    createAttachmentsModule({ db: lookup }),
+    createCollaborationModule({
+      db: {
+        ...grant(db, "clock", "getThread", "upsertThread", "updateThreadRefs"),
+        trace: { record: db.trace.record },
+      },
+      getEngine,
+      emit,
+    }),
+    createSecretaryModule({
+      db: grant(
+        db,
+        "getThread",
+        "upsertThread",
+        "getTopic",
+        "listTopics",
+        "listThreads",
+        "getActiveRunForThread",
+        "listPendingDecisions",
+        "getDecision",
+      ),
+      getEngine,
+      settleDecision: (req) => decisionService.settle(req),
       clock,
       emit,
     }),
     schedulesModule,
     createWorkflowModule({
-      db,
+      queuedAdvances: () =>
+        new Set(
+          kernelRuntime.jobs
+            .list({ status: "queued", kind: "workflow.advance" })
+            .map((j) => String(j.payload.workflowRunId)),
+        ),
+      db: workflowData(db, (id, reason) => kernelRuntime.cancelDecision(id, reason), emit),
       defaultWorkspacePath: defaultWs,
       getEngine,
       clock,
@@ -115,7 +160,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     }),
   ];
 
-  for (const mod of modules) mod.initDb?.(db);
+  for (const mod of modules) mod.initDb?.();
 
   engine = new SessionEngine({
     db,
@@ -143,6 +188,7 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     defaultWorkspacePath: defaultWs,
     engine,
     tracker: runtime,
+    commandHandlers: collectJobHandlers(modules),
     canContinueTurn: Boolean(opts.llmFetch),
     continuationHandlers: modules.flatMap(
       (mod) => mod.createDecisionContinuationHandlers?.() ?? [],

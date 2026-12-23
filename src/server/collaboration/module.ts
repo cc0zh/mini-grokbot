@@ -1,8 +1,13 @@
 import type { SseEvent } from "../../shared/protocol.js";
+import { childExecutor } from "../core/execution.js";
 import type { BusinessModule } from "../core/module.js";
-import type { KernelDb } from "../db.js";
+
 import type { ToolDefinition, ToolExecutionContext } from "../tools/types.js";
-import { createCollaborationCallbacks, type DelegationTurnExecutor } from "./delegation.js";
+import {
+  type CollaborationData,
+  createCollaborationCallbacks,
+  type DelegationTurnExecutor,
+} from "./delegation.js";
 import {
   collaborationTools,
   compareCandidatesTool,
@@ -11,7 +16,7 @@ import {
 } from "./tools.js";
 
 export interface CollaborationModuleDeps {
-  readonly db: KernelDb;
+  readonly db: CollaborationData;
   readonly getEngine: () => DelegationTurnExecutor;
   readonly emit: (event: SseEvent) => void;
 }
@@ -33,8 +38,11 @@ export function createCollaborationModule(
     };
   }
 
-  const callbacks = createCollaborationCallbacks(deps);
   const withBoundCallbacks = (ctx: ToolExecutionContext): ToolExecutionContext => {
+    const callbacks = createCollaborationCallbacks({
+      ...deps,
+      getEngine: () => childExecutor(ctx, deps.getEngine()),
+    });
     const traceMeta = {
       ...(ctx.traceId ? { traceId: ctx.traceId } : {}),
       ...(ctx.spanId ? { parentSpanId: ctx.spanId } : {}),

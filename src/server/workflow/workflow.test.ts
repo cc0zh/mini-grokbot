@@ -245,7 +245,7 @@ steps:
         },
       },
     });
-    wfModule.initDb?.(db);
+    wfModule.initDb?.();
 
     const parsed = parseWorkflowTemplateYaml(`
 name: auto-reject-loop
@@ -320,7 +320,7 @@ steps:
         timedOut: false,
       }),
     });
-    wfModule.initDb?.(db);
+    wfModule.initDb?.();
 
     const parsed = parseWorkflowTemplateYaml(`
 name: exhaust-test
@@ -380,7 +380,7 @@ steps:
       engine: stubEngine,
       emit: (e) => emitted.push(e),
     });
-    wfModule.initDb?.(db);
+    wfModule.initDb?.();
 
     const api = new Hono();
     const coreRoutes = createCoreRoutes({
@@ -491,7 +491,7 @@ steps:
       defaultWorkspacePath: ws,
       engine: stubEngine,
     });
-    wfModule2.initDb?.(reopened);
+    wfModule2.initDb?.();
     const persistedRuns = wfModule2.store.listRuns({ topicId: topic.id });
     expect(persistedRuns).toHaveLength(2);
     expect(persistedRuns.some((r) => r.id === pausedRun.id && r.status === "completed")).toBe(true);
@@ -534,7 +534,7 @@ steps:
     };
 
     const wfModule = createWorkflowModule({ db, defaultWorkspacePath: ws, engine: stubEngine });
-    wfModule.initDb?.(db);
+    wfModule.initDb?.();
 
     const api = new Hono();
     api.route(
@@ -705,7 +705,7 @@ steps:
         };
       },
     });
-    wfMod.initDb?.(db);
+    wfMod.initDb?.();
 
     const parsedTemplate = parseWorkflowTemplateYaml(
       [

@@ -11,6 +11,7 @@ import type {
 import type { KernelDb, OrphanRecoveryReport } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import {
+  cancelPendingDecision,
   createDecisionService,
   type DecisionContinuationHandler,
   type DecisionContinueTurnParams,
@@ -19,8 +20,10 @@ import {
   type DecisionService,
   type ExecuteApprovedToolParams,
 } from "./decisions.js";
+import { executeTrackedTurn } from "./execution.js";
 import {
   createJobRunner,
+  type JobHandler,
   type JobHandlerResult,
   type JobRecoveryReport,
   type JobRunner,
@@ -75,7 +78,8 @@ export function createCoreRuntimeTracker(): CoreRuntimeTracker {
 
   const trackInFlight = <T>(promise: Promise<T>): Promise<T> => {
     inFlightRuns.add(promise);
-    void promise.finally(() => inFlightRuns.delete(promise));
+    const release = () => inFlightRuns.delete(promise);
+    void promise.then(release, release);
     return promise;
   };
 
@@ -124,31 +128,21 @@ export function createTrackedContinueTurn(
   >,
 ): (params: DecisionContinueTurnParams) => Promise<DecisionContinueTurnResult | null> {
   return async ({ run, workspacePath, inputText, signal, traceId, parentSpanId }) => {
-    const abortController = new AbortController();
-    const onExternalAbort = () => abortController.abort(signal?.reason);
-    if (signal) {
-      if (signal.aborted) abortController.abort(signal.reason);
-      else signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-    runtime.registerThreadAbort(run.threadId, abortController);
-    try {
-      const contRes = await runtime.trackInFlight(
-        runTurn({
-          threadId: run.threadId,
-          workspacePath,
-          inputText,
-          policy: run.policy,
-          signal: abortController.signal,
-          takeCheckpoint: true,
-          ...(traceId ? { traceId } : {}),
-          ...(parentSpanId ? { parentSpanId } : {}),
-        }),
-      );
-      return { run: contRes.run, replyText: contRes.replyText };
-    } finally {
-      signal?.removeEventListener("abort", onExternalAbort);
-      runtime.unregisterThreadAbort(run.threadId, abortController);
-    }
+    const result = await executeTrackedTurn(
+      runtime,
+      { runTurn },
+      {
+        threadId: run.threadId,
+        workspacePath,
+        inputText,
+        policy: run.policy,
+        takeCheckpoint: true,
+        ...(signal ? { signal } : {}),
+        ...(traceId ? { traceId } : {}),
+        ...(parentSpanId ? { parentSpanId } : {}),
+      },
+    );
+    return { run: result.run, replyText: result.replyText };
   };
 }
 
@@ -168,6 +162,7 @@ export interface CreateKernelRuntimeDeps {
   readonly canContinueTurn: boolean;
   readonly continuationHandlers?: readonly DecisionContinuationHandler[];
   readonly onDecisionEvent?: (evt: DecisionLifecycleEvent) => void;
+  readonly commandHandlers?: Readonly<Record<string, JobHandler>>;
   readonly maxJobConcurrency?: number;
 }
 
@@ -177,6 +172,8 @@ export interface KernelRuntimeRecoveryReport {
 }
 
 export interface KernelRuntime extends CoreRuntimeTracker {
+  readonly execute: (request: CoreRunTurnRequest) => Promise<CoreRunTurnResult>;
+  readonly cancelDecision: (id: string, reason: string) => void;
   readonly jobs: JobRunner;
   readonly decisionService: DecisionService;
   readonly recover: (nowMs?: number) => KernelRuntimeRecoveryReport;
@@ -258,100 +255,101 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
     return thread.worktreePath ?? topic?.workspacePath ?? defaultWorkspacePath;
   };
 
-  const runTrackedTurnForJob = async (params: {
-    readonly threadId: string;
-    readonly workspacePath: string;
-    readonly inputText: string;
-    readonly runId: string;
-    readonly traceId: string;
-    readonly parentSpanId?: string;
-    readonly policy?: RunPolicy;
-    readonly modelOverride?: ModelOverride;
-    readonly attachments?: MessageAttachmentRef[];
-    readonly takeCheckpoint?: boolean;
-    readonly delegationDepth?: number;
-    readonly signal: AbortSignal;
-  }): Promise<CoreRunTurnResult> => {
-    const abortController = new AbortController();
-    const onExternalAbort = () => abortController.abort(params.signal.reason);
-    if (params.signal.aborted) {
-      abortController.abort(params.signal.reason);
-    } else {
-      params.signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-    tracker.registerThreadAbort(params.threadId, abortController);
-    try {
-      return await tracker.trackInFlight(
-        engine.runTurn({
-          threadId: params.threadId,
-          workspacePath: params.workspacePath,
-          inputText: params.inputText,
-          runId: params.runId,
-          traceId: params.traceId,
-          signal: abortController.signal,
-          ...(params.parentSpanId ? { parentSpanId: params.parentSpanId } : {}),
-          ...(params.policy ? { policy: params.policy } : {}),
-          ...(params.modelOverride ? { modelOverride: params.modelOverride } : {}),
-          ...(params.attachments ? { attachments: params.attachments } : {}),
-          ...(params.takeCheckpoint !== undefined ? { takeCheckpoint: params.takeCheckpoint } : {}),
-          ...(params.delegationDepth !== undefined
-            ? { delegationDepth: params.delegationDepth }
-            : {}),
-        }),
-      );
-    } finally {
-      params.signal.removeEventListener("abort", onExternalAbort);
-      tracker.unregisterThreadAbort(params.threadId, abortController);
-    }
-  };
+  const execute = (req: CoreRunTurnRequest) => executeTrackedTurn(tracker, engine, req);
 
-  const jobs = createJobRunner({
+  const cancelDecision = (decisionId: string, reason: string, job?: ExecutionJob) =>
+    db.transaction(() => {
+      const now = clock.nowMs();
+      const decision = cancelPendingDecision(db, decisionId, reason, now, tracker.emit);
+      if (!decision) return;
+      const traceId =
+        job?.traceId ??
+        (decision.runId ? db.trace.findTraceIdByRunId(decision.runId) : null) ??
+        readOptionalString(decision.meta?.traceId);
+      if (traceId)
+        db.trace.record({
+          traceId,
+          threadId: decision.threadId,
+          runId: decision.runId,
+          decisionId,
+          jobId: job?.id ?? null,
+          eventType: "decision.canceled",
+          status: "canceled",
+          durationMs: Math.max(0, now - decision.createdAt),
+          summary: { ownerKind: decision.owner.kind, reason },
+          createdAt: now,
+        });
+      if (!job) jobs.settleWaiting(decisionId, "canceled");
+    });
+
+  const jobs: JobRunner = createJobRunner({
     rawDb: db.raw,
     clock,
+    transaction: db.transaction,
+    afterCommit: db.afterCommit,
     ...(deps.maxJobConcurrency !== undefined ? { maxConcurrency: deps.maxJobConcurrency } : {}),
     onJobEvent: (evt) => recordJobTraceEvent(db, evt),
     inspectDecisionStatus: (decisionId) => db.getDecision(decisionId)?.status ?? null,
-    onCancelRunning: (job) => {
-      if (job.targetThreadId) {
-        tracker.abortThreadRuns(job.targetThreadId, "job_canceled");
-      }
-    },
-    onCancelWaitingDecision: (decisionId, job) => {
-      const now = clock.nowMs();
-      const canceledDecision = db.transitionDecisionStatus({
-        id: decisionId,
-        expectedStatuses: ["pending"],
-        status: "canceled",
-        updatedAt: now,
-      });
-      if (!canceledDecision) return;
-      tracker.emit({ type: "decision.upsert", decision: canceledDecision });
-      db.trace.record({
-        traceId: job.traceId,
-        threadId: canceledDecision.threadId,
-        runId: canceledDecision.runId,
-        decisionId: canceledDecision.id,
-        jobId: job.id,
-        eventType: "decision.canceled",
-        status: "canceled",
-        durationMs: Math.max(0, now - canceledDecision.createdAt),
-        summary: { ownerKind: canceledDecision.owner.kind, reason: job.error ?? "job_canceled" },
-        createdAt: now,
-      });
-      if (canceledDecision.runId) {
-        const updatedRun = db.updateRun(canceledDecision.runId, {
-          status: "canceled",
-          error: job.error ?? "job_canceled",
-          finishedAt: now,
-          expectedStatuses: ["waiting_decision"],
-        });
-        if (updatedRun) {
-          tracker.emit({ type: "run.upsert", run: updatedRun });
-        }
-      }
-    },
+    onCancelWaitingDecision: (id, job) => cancelDecision(id, job.error ?? "job_canceled", job),
   });
 
+  // Only a committed command can reach an approved tool. Interrupted running
+  // effects are not replayed: the external operation may already have succeeded.
+  const applyApproval = async (job: ExecutionJob, signal: AbortSignal) => {
+    if (!job.payload.approval) return null;
+    const id = readOptionalString(job.payload.decisionId);
+    const decision = id ? db.getDecision(id) : null;
+    const run = decision?.runId ? db.getRun(decision.runId) : null;
+    const thread = run ? db.getThread(run.threadId) : null;
+    if (
+      !decision ||
+      decision.status !== "resolved" ||
+      decision.resolution?.optionId !== "approve" ||
+      decision.meta?.kind !== "tool_approval" ||
+      !run ||
+      !thread ||
+      job.targetThreadId !== thread.id ||
+      job.idempotencyKey !== `decision_continue:${id}`
+    )
+      throw Error("Missing committed tool approval");
+    const approval: ExecuteApprovedToolParams = {
+      runId: run.id,
+      threadId: thread.id,
+      workspacePath: resolveThreadWorkspacePath(thread),
+      policy: run.policy,
+      toolName: String(decision.meta.toolName),
+      args: asRecord(decision.meta.args) ?? {},
+    };
+    if (!engine.executeApprovedTool) throw Error("Approved tool unavailable");
+    signal.throwIfAborted();
+    const result = await engine.executeApprovedTool({ ...approval, signal });
+    const note = readOptionalString(decision.resolution.text);
+    return {
+      inputText: `Approved tool "${approval.toolName}" executed.\nResult:\n${result.content}${note ? `\nUser note: ${note}` : ""}`,
+      applyResult: {
+        approved: true,
+        toolName: approval.toolName,
+        isError: result.isError,
+        content: result.content,
+      },
+    };
+  };
+  for (const [kind, handler] of Object.entries(deps.commandHandlers ?? {})) {
+    if (kind === "turn" || kind === "decision_continue") throw Error(`Reserved command: ${kind}`);
+    jobs.registerHandler(kind, async (ctx) => {
+      if (!ctx.job.payload.approval) return handler(ctx);
+      let pending: ReturnType<typeof applyApproval> | undefined;
+      const approvedInput = async () => {
+        pending ??= applyApproval(ctx.job, ctx.signal);
+        return (await pending)?.inputText;
+      };
+      const result = await handler({ ...ctx, approvedInput });
+      const approval = await pending;
+      return approval
+        ? { ...result, outcome: { ...result.outcome, ...approval.applyResult } }
+        : result;
+    });
+  }
   jobs.registerHandler("turn", async ({ job, signal, updateBinding }) => {
     const threadId = readOptionalString(job.payload.threadId) ?? job.targetThreadId ?? undefined;
     if (!threadId) {
@@ -377,7 +375,7 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
       : undefined;
 
     updateBinding({ runId });
-    const turnRes = await runTrackedTurnForJob({
+    const turnRes = await execute({
       threadId,
       workspacePath,
       inputText,
@@ -406,15 +404,18 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
     const workspacePath =
       readOptionalString(job.payload.workspacePath) ?? resolveThreadWorkspacePath(thread);
     const inputText = typeof job.payload.inputText === "string" ? job.payload.inputText : "";
+    const approved = await applyApproval(job, signal);
+    if (job.payload.skipTurn === true)
+      return { status: "completed", outcome: { applyResult: approved?.applyResult } };
     const runId = `run_${randomUUID().slice(0, 12)}`;
     const parentSpanId = readOptionalString(job.payload.parentSpanId);
     const policy = asRecord(job.payload.policy) as RunPolicy | null;
 
     updateBinding({ runId });
-    const turnRes = await runTrackedTurnForJob({
+    const turnRes = await execute({
       threadId,
       workspacePath,
-      inputText,
+      inputText: approved?.inputText ?? inputText,
       runId,
       traceId: job.traceId,
       signal,
@@ -422,7 +423,10 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
       ...(parentSpanId ? { parentSpanId } : {}),
       ...(policy ? { policy } : {}),
     });
-    return mapTurnResultToJobResult(turnRes, "continuedRunId");
+    const result = mapTurnResultToJobResult(turnRes, "continuedRunId");
+    return approved
+      ? { ...result, outcome: { ...result.outcome, applyResult: approved.applyResult } }
+      : result;
   });
 
   const decisionService = createDecisionService({
@@ -444,57 +448,93 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
       : {}),
     ...(deps.continuationHandlers ? { continuationHandlers: deps.continuationHandlers } : {}),
     ...(deps.onDecisionEvent ? { onDecisionEvent: deps.onDecisionEvent } : {}),
-    ...(deps.canContinueTurn
-      ? {
-          enqueueContinuationInTx: ({
-            decision,
-            run,
-            workspacePath,
-            inputText,
-            answeredBy,
-            traceId,
-            parentSpanId,
-          }) => {
-            const submitted = jobs.submit({
-              traceId,
-              idempotencyKey: `decision_continue:${decision.id}`,
-              kind: "decision_continue",
-              targetThreadId: run.threadId,
-              payload: {
-                decisionId: decision.id,
-                sourceRunId: run.id,
-                threadId: run.threadId,
-                workspacePath,
-                inputText,
-                policy: run.policy,
-                ...(answeredBy !== undefined ? { answeredBy } : {}),
-                parentSpanId,
-              },
-              deferSchedule: true,
-            });
+    finishWaitingInTx: jobs.settleWaiting,
+    enqueueCommandInTx: ({ decision, command, traceId, parentSpanId, approval }) => {
+      if (!Object.hasOwn(deps.commandHandlers ?? {}, command.kind))
+        throw Error(`Unknown continuation: ${command.kind}`);
+      const source = jobs.waitingFor(decision.id);
+      const { job } = jobs.submit({
+        kind: command.kind,
+        traceId,
+        parentJobId: source?.id ?? null,
+        idempotencyKey: `decision_continue:${decision.id}`,
+        targetThreadId: decision.threadId,
+        deferSchedule: true,
+        payload: {
+          ...command.payload,
+          decisionId: decision.id,
+          continuationOf: source?.id ?? null,
+          parentSpanId,
+          approval: Boolean(approval),
+        },
+      });
+      return async () => {
+        jobs.scheduleDrain();
+        const result = await jobs.waitForJob(job.id);
+        return result?.outcome ?? null;
+      };
+    },
+    enqueueContinuationInTx: ({
+      decision,
+      run,
+      workspacePath,
+      inputText,
+      answeredBy,
+      approval,
+      traceId,
+      parentSpanId,
+    }) => {
+      if (!deps.canContinueTurn && !approval) return;
+      const source = jobs.waitingFor(decision.id);
+      const submitted = jobs.submit({
+        parentJobId: source?.id ?? null,
+        traceId,
+        idempotencyKey: `decision_continue:${decision.id}`,
+        kind: "decision_continue",
+        targetThreadId: run.threadId,
+        payload: {
+          decisionId: decision.id,
+          sourceRunId: run.id,
+          continuationOf: source?.id ?? null,
+          ...(approval ? { approval: true, skipTurn: !deps.canContinueTurn } : {}),
+          threadId: run.threadId,
+          workspacePath,
+          inputText,
+          policy: run.policy,
+          ...(answeredBy !== undefined ? { answeredBy } : {}),
+          parentSpanId,
+        },
+        deferSchedule: true,
+      });
+      return {
+        jobId: submitted.job.id,
+        afterCommit: async () => {
+          jobs.scheduleDrain();
+          const settledJob = await jobs.waitForJob(submitted.job.id);
+          if (!settledJob) return null;
+          const continuedRunId =
+            settledJob.runId ??
+            (typeof settledJob.outcome?.continuedRunId === "string"
+              ? settledJob.outcome.continuedRunId
+              : null);
+          const continuedRun = continuedRunId ? db.getRun(continuedRunId) : null;
+          const replyText =
+            typeof settledJob.outcome?.replyText === "string" ? settledJob.outcome.replyText : null;
+          const applyResult = asRecord(settledJob.outcome?.applyResult);
+          if (!continuedRun)
             return {
-              jobId: submitted.job.id,
-              afterCommit: async () => {
-                jobs.scheduleDrain();
-                const settledJob = await jobs.waitForJob(submitted.job.id);
-                if (!settledJob) return null;
-                const continuedRunId =
-                  settledJob.runId ??
-                  (typeof settledJob.outcome?.continuedRunId === "string"
-                    ? settledJob.outcome.continuedRunId
-                    : null);
-                const continuedRun = continuedRunId ? db.getRun(continuedRunId) : null;
-                const replyText =
-                  typeof settledJob.outcome?.replyText === "string"
-                    ? settledJob.outcome.replyText
-                    : null;
-                if (!continuedRun) return null;
-                return { run: continuedRun, replyText };
+              run: null,
+              replyText: null,
+              applyResult: applyResult ?? {
+                jobId: settledJob.id,
+                status: settledJob.status,
+                error: settledJob.error,
               },
             };
-          },
-        }
-      : {}),
+          return { run: continuedRun, replyText, ...(applyResult ? { applyResult } : {}) };
+        },
+      };
+    },
   });
 
   const recover = (nowMs = clock.nowMs()): KernelRuntimeRecoveryReport => {
@@ -511,6 +551,8 @@ export function createKernelRuntime(deps: CreateKernelRuntimeDeps): KernelRuntim
 
   return {
     ...tracker,
+    execute,
+    cancelDecision,
     jobs,
     decisionService,
     recover,

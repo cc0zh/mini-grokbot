@@ -6,7 +6,7 @@ import type {
   RunPolicy,
   Thread,
 } from "../../shared/protocol.js";
-import type { KernelDb } from "../db.js";
+import type { ThreadTools } from "./capabilities.js";
 import {
   type ApprovalEvaluator,
   type ApprovalVerdict,
@@ -26,7 +26,8 @@ export interface ToolDeclaration extends PolicyToolDeclaration {
 }
 
 export interface KernelToolContext {
-  readonly db: KernelDb;
+  readonly delegationDepth?: number;
+  readonly db: ThreadTools;
   readonly threadId: string;
   readonly runId: string;
   readonly workspacePath: string;
@@ -56,6 +57,7 @@ export interface DecisionResolveContext {
   readonly text?: string;
   readonly answeredBy?: string;
   readonly now: number;
+  readonly deferApproval?: boolean;
   readonly executeApprovedTool?: (params: {
     toolName: string;
     args: Record<string, unknown>;
@@ -86,6 +88,7 @@ export type DecisionResolveOutcome =
   | {
       readonly kind: "continue_turn";
       readonly decisionStatus: "resolved" | "canceled";
+      readonly approvedTool?: boolean;
       readonly inputText: string;
       readonly applyResult?: Record<string, unknown> | null;
     };
@@ -406,6 +409,15 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
             kind: "settled",
             decisionStatus: "canceled",
             applyResult: { approved: false, toolName },
+          };
+        }
+        if (ctx.deferApproval) {
+          return {
+            kind: "continue_turn",
+            decisionStatus: "resolved",
+            approvedTool: true,
+            inputText: ctx.text?.trim() ?? "",
+            applyResult: { approved: true, toolName },
           };
         }
         if (ctx.executeApprovedTool) {

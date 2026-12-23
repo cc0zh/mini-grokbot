@@ -25,7 +25,12 @@ export interface DecisionContinuationClaimContext {
   readonly now: number;
 }
 
+export interface ContinuationCommand {
+  readonly kind: string;
+  readonly payload: Record<string, unknown>;
+}
 export interface DecisionContinuationClaim {
+  readonly command?: () => ContinuationCommand | null;
   readonly claimed: true;
   readonly prepareInTx?: () => void;
   readonly afterCommit?: () =>
@@ -63,6 +68,7 @@ export interface DecisionEnqueueContinuationParams {
   readonly answeredBy?: string;
   readonly traceId: string;
   readonly parentSpanId: string;
+  readonly approval?: boolean;
   readonly now: number;
 }
 
@@ -87,7 +93,8 @@ export interface DecisionContinueTurnParams {
 }
 
 export interface DecisionContinueTurnResult {
-  readonly run: Run;
+  readonly applyResult?: Record<string, unknown>;
+  readonly run: Run | null;
   readonly replyText: string | null;
 }
 
@@ -101,6 +108,14 @@ export interface DecisionServiceDeps {
   readonly decisionResolvers?: readonly DecisionResolver[];
   readonly executeApprovedTool?: (params: ExecuteApprovedToolParams) => Promise<ToolCallResult>;
   readonly continuationHandlers?: readonly DecisionContinuationHandler[];
+  readonly enqueueCommandInTx?: (params: {
+    decision: DecisionRecord;
+    command: ContinuationCommand;
+    traceId: string;
+    parentSpanId: string;
+    approval?: boolean;
+  }) => () => Promise<Record<string, unknown> | null>;
+  readonly finishWaitingInTx?: (decisionId: string, status: "completed" | "canceled") => void;
   readonly enqueueContinuationInTx?: (
     params: DecisionEnqueueContinuationParams,
   ) => DecisionEnqueuedContinuation | void;
@@ -148,6 +163,36 @@ export interface DecisionService {
   settleByRunId(req: SettleDecisionByRunRequest): Promise<SettleDecisionResult>;
 }
 
+export function cancelPendingDecision(
+  db: KernelDb,
+  id: string,
+  reason: string,
+  now: number,
+  emit?: (event: SseEvent) => void,
+) {
+  return db.transaction(() => {
+    const decision = db.transitionDecisionStatus({
+      id,
+      expectedStatuses: ["pending"],
+      status: "canceled",
+      updatedAt: now,
+    });
+    if (!decision) return null;
+    const run = decision.runId
+      ? db.updateRun(decision.runId, {
+          status: "canceled",
+          error: reason,
+          finishedAt: now,
+          expectedStatuses: ["waiting_decision"],
+        })
+      : null;
+    db.afterCommit(() => {
+      emit?.({ type: "decision.upsert", decision });
+      if (run) emit?.({ type: "run.upsert", run });
+    });
+    return decision;
+  });
+}
 class DecisionAlreadySettledError extends Error {
   constructor() {
     super("decision_already_resolved");
@@ -223,11 +268,27 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     const now = clock.nowMs();
 
     if (record.status === "pending" && record.expiresAt !== null && record.expiresAt <= now) {
-      const expired = deps.db.transitionDecisionStatus({
-        id: record.id,
-        expectedStatuses: ["pending"],
-        status: "expired",
-        updatedAt: now,
+      const expired = deps.db.transaction(() => {
+        const result = deps.db.transitionDecisionStatus({
+          id: record.id,
+          expectedStatuses: ["pending"],
+          status: "expired",
+          updatedAt: now,
+        });
+        if (result) {
+          deps.finishWaitingInTx?.(record.id, "canceled");
+          if (run) {
+            const updated = deps.db.updateRun(run.id, {
+              status: "canceled",
+              expectedStatuses: ["waiting_decision"],
+              error: "decision_expired",
+              finishedAt: now,
+            });
+            if (updated)
+              deps.db.afterCommit(() => deps.emit?.({ type: "run.upsert", run: updated }));
+          }
+        }
+        return result;
       });
       if (expired) {
         deps.emit?.({ type: "decision.upsert", decision: expired });
@@ -290,6 +351,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       ...(text !== undefined ? { text } : {}),
       ...(answeredBy !== undefined ? { answeredBy } : {}),
       now,
+      ...(deps.enqueueCommandInTx && executeApprovedTool ? { deferApproval: true } : {}),
       ...(executeApprovedTool ? { executeApprovedTool } : {}),
     });
 
@@ -327,6 +389,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       }
     }
 
+    const approval = outcome.kind === "continue_turn" && outcome.approvedTool;
     const decisionTraceId = resolveTraceId(record, run?.id ?? record.runId);
     const decisionParentSpanId = resolveParentSpanId(record);
     const decisionSpanId = createSpanId();
@@ -335,6 +398,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       readonly decision: DecisionRecord;
       readonly run: Run | null;
       readonly enqueuedContinuation: DecisionEnqueuedContinuation | null;
+      readonly awaitCommand: (() => Promise<Record<string, unknown> | null>) | undefined;
     };
     try {
       committed = deps.db.transaction(() => {
@@ -385,11 +449,21 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
         };
 
         let enqueuedContinuation: DecisionEnqueuedContinuation | null = null;
+        let awaitCommand: (() => Promise<Record<string, unknown> | null>) | undefined;
+        recordSettledTrace();
         if (claim) {
           claim.prepareInTx?.();
-          recordSettledTrace();
+          const command = claim.command?.();
+          if (command && deps.enqueueCommandInTx)
+            awaitCommand = deps.enqueueCommandInTx({
+              decision: updatedDecision,
+              command,
+              traceId: decisionTraceId,
+              parentSpanId: decisionSpanId,
+              ...(approval ? { approval } : {}),
+            });
+          else if (approval) throw new Error("Missing durable continuation for approval");
         } else {
-          recordSettledTrace();
           if (outcome.kind === "continue_turn" && run && deps.enqueueContinuationInTx) {
             const workspacePath = thread
               ? resolveThreadWorkspacePath(thread)
@@ -401,6 +475,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
                 thread,
                 workspacePath,
                 inputText: outcome.inputText,
+                ...(approval ? { approval } : {}),
                 ...(answeredBy !== undefined ? { answeredBy } : {}),
                 traceId: decisionTraceId,
                 parentSpanId: decisionSpanId,
@@ -409,7 +484,12 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
           }
         }
 
-        return { decision: updatedDecision, run: updatedRun, enqueuedContinuation };
+        if (!awaitCommand && !enqueuedContinuation)
+          deps.finishWaitingInTx?.(
+            record.id,
+            updatedDecision.status === "canceled" ? "canceled" : "completed",
+          );
+        return { decision: updatedDecision, run: updatedRun, enqueuedContinuation, awaitCommand };
       });
     } catch (err) {
       if (err instanceof DecisionAlreadySettledError) {
@@ -433,7 +513,9 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     let replyText: string | null = null;
     let continuationResult: Record<string, unknown> | null = null;
 
-    if (claim) {
+    if (committed.awaitCommand) {
+      continuationResult = await committed.awaitCommand();
+    } else if (claim) {
       const afterRes = await claim.afterCommit?.();
       if (afterRes && typeof afterRes === "object") {
         continuationResult = afterRes;
@@ -441,6 +523,7 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     } else if (committed.enqueuedContinuation?.afterCommit) {
       const contRes = await committed.enqueuedContinuation.afterCommit();
       if (contRes) {
+        if (contRes.applyResult) continuationResult = contRes.applyResult;
         continuedRun = contRes.run;
         replyText = contRes.replyText;
       }

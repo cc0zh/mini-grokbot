@@ -3,7 +3,7 @@ import type { KernelDb } from "../db.js";
 import { listSkills } from "./skills.js";
 
 export function createSkillsRoutes(deps: {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic">;
   readonly defaultWorkspacePath: string;
   readonly globalSkillsDir: string;
   readonly builtinSkillsDir: string;

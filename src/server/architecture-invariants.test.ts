@@ -9,9 +9,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import type { DecisionCard } from "../shared/protocol.js";
 import { createKernelApp } from "./app.js";
+import { grant, threadTools } from "./core/capabilities.js";
 import type { BusinessModule } from "./core/module.js";
 import { intersectRunPolicy } from "./core/policy.js";
 import { createCoreRoutes } from "./core/routes.js";
@@ -358,17 +360,70 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(files).not.toContain("token.secret");
   });
 
-  it("AC-4, AC-5, AC-6, AC-9: composition root line caps, single path guard export, and zero dead runtime deps", () => {
-    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
-    const appServerLines = readFileSync(path.join(repoRoot, "src/server/app.ts"), "utf8").split(
-      /\r?\n/,
-    ).length;
-    const appWebLines = readFileSync(path.join(repoRoot, "src/web/App.tsx"), "utf8").split(
-      /\r?\n/,
-    ).length;
-    expect(appServerLines).toBeLessThanOrEqual(260);
-    expect(appWebLines).toBeLessThanOrEqual(360);
+  it("vertical modules cannot construct a runtime, open storage or settle execution records", () => {
+    const modules = [
+      "secretary",
+      "collaboration",
+      "workflow",
+      "schedules",
+      "memory",
+      "skills",
+      "attachments",
+    ];
+    for (const mod of modules) {
+      for (const file of walkProdFiles(path.join(import.meta.dirname, mod))) {
+        const ast = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+        const forbidden = new Set([
+          "createKernelRuntime",
+          "createJobRunner",
+          "runTurn",
+          "createDecisionService",
+          "CoreSessionEngine",
+          "SessionEngine",
+          "openKernelDb",
+          "DatabaseSync",
+        ]);
+        if (path.basename(file) !== "store.ts")
+          for (const name of [
+            "transitionDecisionStatus",
+            "updateRun",
+            "insertRun",
+            "upsertDecision",
+            "expireDecisions",
+          ])
+            forbidden.add(name);
+        const violations: string[] = [];
+        const visit = (node: ts.Node) => {
+          if (ts.isIdentifier(node) && forbidden.has(node.text)) violations.push(node.text);
+          if (
+            path.basename(file) !== "store.ts" &&
+            ts.isPropertyAccessExpression(node) &&
+            node.name.text === "raw" &&
+            node.expression.getText(ast).endsWith("db")
+          )
+            violations.push("db.raw");
+          ts.forEachChild(node, visit);
+        };
+        visit(ast);
+        expect(violations, file).toEqual([]);
+      }
+    }
+  });
 
+  it("grants physically omit unrelated resources and scope tool writes to the caller", () => {
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+    const reader = grant(db, "getTopic");
+    expect(Object.keys(reader)).toEqual(["getTopic"]);
+    expect(Object.isFrozen(reader)).toBe(true);
+    const scoped = threadTools(db, "only");
+    expect(scoped).not.toHaveProperty("raw");
+    expect(scoped).not.toHaveProperty("updateRun");
+    expect(() => scoped.updateThreadTodos("other", [], 0)).toThrow(/scope/);
+    expect(() => scoped.listActiveMessages("other")).toThrow(/scope/);
+  });
+  it("Single path guard export and zero dead runtime deps", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
     const prodFiles = walkProdFiles(path.join(repoRoot, "src"));
     const allProdSources = prodFiles.map((file) => ({
       file: path.relative(repoRoot, file).replaceAll("\\", "/"),

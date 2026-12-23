@@ -7,7 +7,7 @@ import { createMemoryRoutes } from "./routes.js";
 import { memoryTools } from "./tools.js";
 
 export interface MemoryModuleDeps {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic">;
   readonly defaultWorkspacePath: string;
   readonly globalDataDir: string;
 }

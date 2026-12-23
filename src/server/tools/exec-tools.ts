@@ -3,12 +3,11 @@ import { closeSync, existsSync, mkdirSync, openSync, statSync, writeSync } from 
 import path from "node:path";
 import {
   resolveExecArgv,
-  spawnSafeChild,
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
   TOOL_OUTPUT_SPILL_REL_DIR,
-  terminateProcessTree,
 } from "../infra/exec-argv.js";
+import { runProcess } from "../infra/process.js";
 import { resolveWorkspacePathChecked } from "../workspace.js";
 import type { ToolDefinition } from "./types.js";
 
@@ -160,7 +159,7 @@ class BoundedStreamBuffer {
   }
 }
 
-function runDirectScript(params: {
+async function runDirectScript(params: {
   workspacePath: string;
   cwd?: string;
   command: string;
@@ -177,58 +176,31 @@ function runDirectScript(params: {
   const cwdPath = params.cwd
     ? path.resolve(params.workspacePath, params.cwd)
     : path.resolve(params.workspacePath);
-  return new Promise((resolve) => {
-    const child = spawnSafeChild(params.command, params.args, {
-      cwd: cwdPath,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const combinedBuf = new BoundedStreamBuffer(params.workspacePath);
-    let wroteStderrHeader = false;
-    let settled = false;
-
-    const onAbort = () => terminateProcessTree(child);
-    if (params.signal.aborted) {
-      onAbort();
-    } else {
-      params.signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    const finish = (ok: boolean, exitCode: number, extraError?: string) => {
-      if (settled) return;
-      settled = true;
-      params.signal.removeEventListener("abort", onAbort);
-      if (extraError) {
-        combinedBuf.push(Buffer.from(extraError, "utf8"));
+  const buffer = new BoundedStreamBuffer(params.workspacePath);
+  let stderr = false;
+  const result = await runProcess({
+    cwd: cwdPath,
+    command: params.command,
+    args: params.args,
+    signal: params.signal,
+    onChunk(stream, chunk) {
+      if (stream === "stderr" && !stderr) {
+        stderr = true;
+        buffer.push(Buffer.from("\n[stderr]\n"));
       }
-      const fin = combinedBuf.finalize();
-      resolve({
-        ok,
-        exitCode,
-        outputText: fin.text,
-        truncated: fin.truncated,
-        ...(fin.spilledOutputPath ? { spilledOutputPath: fin.spilledOutputPath } : {}),
-        timedOut: params.signal.aborted,
-      });
-    };
-
-    child.stdout?.on("data", (c: Buffer) => {
-      combinedBuf.push(c);
-    });
-    child.stderr?.on("data", (c: Buffer) => {
-      if (!wroteStderrHeader) {
-        wroteStderrHeader = true;
-        combinedBuf.push(Buffer.from("\n[stderr]\n", "utf8"));
-      }
-      combinedBuf.push(c);
-    });
-    child.on("error", (err) => {
-      finish(false, -1, err.message);
-    });
-    child.on("close", (code) => {
-      const exitCode = code ?? -1;
-      finish(exitCode === 0, exitCode);
-    });
+      buffer.push(chunk);
+    },
   });
+  if (result.error) buffer.push(Buffer.from(result.error));
+  const output = buffer.finalize();
+  return {
+    ok: result.ok,
+    exitCode: result.exitCode,
+    outputText: output.text,
+    truncated: output.truncated,
+    ...(output.spilledOutputPath ? { spilledOutputPath: output.spilledOutputPath } : {}),
+    timedOut: params.signal.aborted,
+  };
 }
 
 export const runProjectScriptTool: ToolDefinition = {

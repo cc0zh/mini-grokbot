@@ -424,6 +424,8 @@ function isSameFsPath(a: string, b: string): boolean {
     : normA === normB;
 }
 
+const openingRepos = new Map<string, Promise<WorkspaceRepoInfo>>();
+
 /**
  * Ensures the workspace is managed by either its own root Git repo (without touching HEAD/index)
  * or an isolated shadow bare repo at `<workspace>/.desk/shadow.git`.
@@ -433,7 +435,20 @@ function isSameFsPath(a: string, b: string): boolean {
 export async function ensureWorkspaceRepo(workspacePath: string): Promise<WorkspaceRepoInfo> {
   const workTree = path.resolve(workspacePath);
   mkdirSync(workTree, { recursive: true });
+  const real = realpathSync.native(workTree);
+  const key = process.platform === "win32" ? real.toLowerCase() : real;
+  const opening = openingRepos.get(key);
+  if (opening) return opening;
+  const next = openWorkspaceRepo(workTree);
+  openingRepos.set(key, next);
+  try {
+    return await next;
+  } finally {
+    openingRepos.delete(key);
+  }
+}
 
+async function openWorkspaceRepo(workTree: string): Promise<WorkspaceRepoInfo> {
   const probe = await runGit(
     ["rev-parse", "--is-inside-work-tree", "--absolute-git-dir", "--show-toplevel"],
     { cwd: workTree },

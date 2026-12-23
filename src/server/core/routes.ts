@@ -37,6 +37,7 @@ import {
   type DecisionService,
   type SettleDecisionResult,
 } from "./decisions.js";
+import { executeTrackedTurn } from "./execution.js";
 import type { ExecutionJobListFilter, JobRunner } from "./jobs.js";
 import type { DecisionResolver } from "./module.js";
 import { intersectRunPolicy } from "./policy.js";
@@ -487,32 +488,21 @@ export function createCoreRoutes(deps: CoreRoutesDeps) {
     }
 
     const modelOverride = resolveRequestModelOverride(parsed.data.model, parsed.data.modelOverride);
-    const abortController = new AbortController();
-    const runId = `run_${randomUUID().slice(0, 12)}`;
-    deps.registerThreadAbort(threadId, abortController);
-    try {
-      const result = await deps.trackInFlight(
-        deps.engine.runTurn({
-          threadId,
-          workspacePath,
-          inputText: text,
-          runId,
-          takeCheckpoint: true,
-          signal: abortController.signal,
-          ...(validatedAttachments.length > 0 ? { attachments: validatedAttachments } : {}),
-          ...(parsed.data.policy ? { policy: parsed.data.policy } : {}),
-          ...(modelOverride ? { modelOverride } : {}),
-        }),
-      );
-      return c.json({
-        run: result.run,
-        replyText: result.replyText,
-        decisionCard: result.decisionCard,
-        ...(result.traceId ? { traceId: result.traceId } : {}),
-      });
-    } finally {
-      deps.unregisterThreadAbort(threadId, abortController);
-    }
+    const result = await executeTrackedTurn(deps, deps.engine, {
+      threadId,
+      workspacePath,
+      inputText: text,
+      takeCheckpoint: true,
+      ...(validatedAttachments.length > 0 ? { attachments: validatedAttachments } : {}),
+      ...(parsed.data.policy ? { policy: parsed.data.policy } : {}),
+      ...(modelOverride ? { modelOverride } : {}),
+    });
+    return c.json({
+      run: result.run,
+      replyText: result.replyText,
+      decisionCard: result.decisionCard,
+      ...(result.traceId ? { traceId: result.traceId } : {}),
+    });
   });
 
   routes.post("/threads/:id/side-query", async (c) => {

@@ -8,11 +8,11 @@ import type {
   SseEvent,
   Thread,
 } from "../../shared/protocol.js";
+import { type ExecutionTarget, executeTurn } from "../core/execution.js";
 import { intersectRunPolicy } from "../core/policy.js";
-import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { createSpanId, createTraceId } from "../core/trace.js";
 import type { KernelDb } from "../db.js";
-import { spawnSafeChild, terminateProcessTree } from "../infra/exec-argv.js";
+import { captureProcess } from "../infra/process.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import {
   applySnapshotToWorkspace,
@@ -24,12 +24,14 @@ import {
   snapshotIsolatedWorktree,
 } from "../workspace.js";
 
-export interface DelegationTurnExecutor {
-  runTurn(req: CoreRunTurnRequest): Promise<CoreRunTurnResult>;
-}
+export type CollaborationData = Pick<
+  KernelDb,
+  "clock" | "getThread" | "upsertThread" | "updateThreadRefs"
+> & { trace: Pick<KernelDb["trace"], "record"> };
+export type DelegationTurnExecutor = ExecutionTarget;
 
 export interface DelegateTaskInput {
-  readonly db: KernelDb;
+  readonly db: CollaborationData;
   readonly engine: DelegationTurnExecutor;
   readonly parentThread: Thread;
   readonly parentPolicy?: RunPolicy;
@@ -82,7 +84,7 @@ export interface CompareCandidatesMetadata {
 }
 
 export interface CompareCandidatesInput {
-  readonly db: KernelDb;
+  readonly db: CollaborationData;
   readonly engine: DelegationTurnExecutor;
   readonly parentThread: Thread;
   readonly parentPolicy?: RunPolicy;
@@ -119,7 +121,7 @@ export function mergeChildPolicy(parent: RunPolicy, requested?: RunPolicy): RunP
 
 const DEFAULT_VERIFY_TIMEOUT_MS = 60_000;
 
-function runVerifyCommand(
+async function runVerifyCommand(
   cwd: string,
   command: string,
   args: readonly string[],
@@ -127,53 +129,20 @@ function runVerifyCommand(
   timeoutMs: number = DEFAULT_VERIFY_TIMEOUT_MS,
   clock: Clock = systemClock,
 ): Promise<{ ok: boolean; exitCode: number; summary: string }> {
-  return new Promise((resolve) => {
-    const child = spawnSafeChild(command, args, {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    let settled = false;
-    let timedOut = false;
-
-    const onAbort = () => {
-      terminateProcessTree(child);
-    };
-    if (signal?.aborted) {
-      onAbort();
-    } else if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    const timer =
-      timeoutMs > 0
-        ? clock.timer(() => {
-            timedOut = true;
-            terminateProcessTree(child);
-          }, timeoutMs)
-        : null;
-
-    const finish = (ok: boolean, exitCode: number) => {
-      if (settled) return;
-      settled = true;
-      timer?.clear();
-      signal?.removeEventListener("abort", onAbort);
-      const combined =
-        `${Buffer.concat(out).toString("utf8")}\n${Buffer.concat(err).toString("utf8")}`.trim();
-      const summary = timedOut
-        ? `${combined ? `${combined}\n` : ""}[verification timed out after ${timeoutMs}ms]`.slice(
-            0,
-            600,
-          )
-        : combined.slice(0, 600);
-      resolve({ ok: ok && !timedOut, exitCode, summary });
-    };
-    child.stdout?.on("data", (c: Buffer) => out.push(c));
-    child.stderr?.on("data", (c: Buffer) => err.push(c));
-    child.on("error", () => finish(false, -1));
-    child.on("close", (code) => finish(code === 0, code ?? -1));
+  const { ok, exitCode, stdout, stderr, timedOut } = await captureProcess({
+    cwd,
+    command,
+    args,
+    signal,
+    timeoutMs,
+    clock,
   });
+  const summary = [stdout, stderr, timedOut ? `[verification timed out after ${timeoutMs}ms]` : ""]
+    .filter(Boolean)
+    .join("\n")
+    .trim()
+    .slice(0, 600);
+  return { ok, exitCode, summary };
 }
 
 function candidateRefPrefix(decisionId: string): string {
@@ -248,7 +217,7 @@ export async function delegateTask(input: DelegateTaskInput): Promise<DelegateTa
 
   try {
     const execWorkspace = worktreePath ?? input.workspacePath;
-    const res = await input.engine.runTurn({
+    const res = await executeTurn(input.engine, {
       threadId,
       workspacePath: execWorkspace,
       inputText: input.prompt,
@@ -407,7 +376,7 @@ export async function compareCandidates(
       let changedFiles: string[] = [];
 
       try {
-        const turn = await input.engine.runTurn({
+        const turn = await executeTurn(input.engine, {
           threadId,
           workspacePath: worktreePath,
           inputText: spec.prompt,
@@ -604,7 +573,7 @@ export async function resolveCompareDecision(params: {
 }
 
 export interface DeriveCandidateInput {
-  readonly db: KernelDb;
+  readonly db: CollaborationData;
   readonly engine?: DelegationTurnExecutor;
   readonly parentThread: Thread;
   readonly parentPolicy?: RunPolicy;
@@ -702,7 +671,7 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
 
   try {
     const execWorkspace = worktreePath ?? input.workspacePath;
-    const res = await input.engine.runTurn({
+    const res = await executeTurn(input.engine, {
       threadId,
       workspacePath: execWorkspace,
       inputText: trimmedPrompt,
@@ -797,7 +766,7 @@ export async function deriveCandidate(input: DeriveCandidateInput): Promise<Deri
  * Wires `delegate_task`, `compare_candidates`, and `derive_candidate` session tool callbacks for the composition root.
  */
 export function createCollaborationCallbacks(deps: {
-  readonly db: KernelDb;
+  readonly db: CollaborationData;
   readonly getEngine: () => DelegationTurnExecutor;
   readonly emit: (event: SseEvent) => void;
   readonly clock?: Clock;

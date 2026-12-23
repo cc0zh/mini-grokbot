@@ -1,5 +1,4 @@
 import type { Hono } from "hono";
-import type { KernelDb } from "../db.js";
 import type {
   CompactionStrategy,
   ContextContributor,
@@ -9,6 +8,7 @@ import type {
   TurnToolObserver,
 } from "./context.js";
 import type { DecisionContinuationHandler } from "./decisions.js";
+import type { JobHandler } from "./jobs.js";
 import type {
   ApprovalEvaluator,
   DecisionResolver,
@@ -28,8 +28,9 @@ export type { DecisionContinuationHandler, DecisionResolver };
 export interface BusinessModule<TContext extends KernelToolContext = any> {
   readonly id: string;
   readonly protectedThreadIds?: readonly string[];
-  initDb?(db: KernelDb): void;
+  initDb?(): void;
   start?(): void;
+  createJobHandlers?(): Readonly<Record<string, JobHandler>>;
   createTools?(): readonly KernelToolDefinition<TContext>[];
   createToolProviders?(): readonly DynamicToolProvider<TContext>[];
   createDecisionResolvers?(): readonly DecisionResolver[];
@@ -44,4 +45,15 @@ export interface BusinessModule<TContext extends KernelToolContext = any> {
   createRoutes?(): Hono;
   getExtraState?(): Record<string, unknown>;
   close?(): Promise<void> | void;
+}
+export function collectJobHandlers(modules: readonly BusinessModule[]) {
+  const handlers: Record<string, JobHandler> = Object.create(null);
+  for (const mod of modules) {
+    for (const [kind, handler] of Object.entries(mod.createJobHandlers?.() ?? {})) {
+      if (!kind.startsWith(mod.id + ".") || Object.hasOwn(handlers, kind))
+        throw Error("Invalid or duplicate command: " + kind);
+      handlers[kind] = handler;
+    }
+  }
+  return handlers;
 }

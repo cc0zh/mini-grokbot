@@ -36,7 +36,7 @@ const patchScheduleSchema = z.object({
 });
 
 export function createSchedulesRoutes(deps: {
-  readonly db: KernelDb;
+  readonly db: Pick<KernelDb, "getTopic" | "listSchedules">;
   readonly schedules: ScheduleManager;
   readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
 }) {

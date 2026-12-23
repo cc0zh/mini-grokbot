@@ -1,12 +1,16 @@
+import type { SseEvent } from "../../shared/protocol.js";
 import type {
   WorkflowRun,
   WorkflowRunStatus,
   WorkflowStepState,
   WorkflowTemplate,
 } from "../../shared/workflow.js";
+import { grant } from "../core/capabilities.js";
+import { cancelPendingDecision } from "../core/decisions.js";
 import type { KernelDb } from "../db.js";
 
 export const WORKFLOW_RUNS_TABLE = "workflow_runs";
+export const WORKFLOW_TABLES = ["workflows", WORKFLOW_RUNS_TABLE] as const;
 
 const WORKFLOW_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -172,4 +176,46 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
       db.raw.prepare("DELETE FROM workflow_runs WHERE id = ?").run(id);
     },
   };
+}
+// Only the storage adapter sees the host connection. Business code receives
+// the repository and operations required to drive its own gates.
+export function workflowData(
+  db: KernelDb,
+  cancel?: (id: string, reason: string) => void,
+  emit?: (event: SseEvent) => void,
+) {
+  return {
+    ...grant(
+      db,
+      "getTopic",
+      "getThread",
+      "upsertThread",
+      "getDecision",
+      "transaction",
+      "afterCommit",
+    ),
+    trace: { record: db.trace.record },
+    store: createWorkflowStore(db),
+    requestGate(input: Parameters<KernelDb["upsertDecision"]>[0]) {
+      if (
+        input.owner.kind !== "workflow" ||
+        input.status !== "pending" ||
+        input.runId !== null ||
+        db.getDecision(input.id)
+      )
+        throw Error("Invalid new gate");
+      return db.upsertDecision(input);
+    },
+    cancelDecision(id: string, reason: string, now: number) {
+      if (cancel) cancel(id, reason);
+      else cancelPendingDecision(db, id, reason, now, emit);
+    },
+    recoverStandalone(now: number) {
+      if (!cancel) db.expireDecisions(now);
+    },
+  };
+}
+export type WorkflowData = ReturnType<typeof workflowData>;
+export function bindWorkflowData(db: KernelDb | WorkflowData, emit?: (event: SseEvent) => void) {
+  return "requestGate" in db ? db : workflowData(db, undefined, emit);
 }
