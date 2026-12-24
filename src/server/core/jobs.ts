@@ -492,6 +492,33 @@ export interface JobRunner {
   close(): Promise<void>;
 }
 
+export interface ScopedJobSubmissionPort {
+  submit(req: SubmitJobRequest): SubmitJobResult;
+  waitForJob(jobId: string): Promise<ExecutionJob | null>;
+}
+
+export function createScopedJobPort(
+  moduleId: string,
+  getJobs: () => Pick<JobRunner, "submit" | "waitForJob">,
+): ScopedJobSubmissionPort {
+  const tag = moduleId.trim();
+  if (!tag) throw Error("Module id must be non-empty");
+  const prefix = `${tag}.`;
+  return Object.freeze({
+    submit(req: SubmitJobRequest): SubmitJobResult {
+      if (!req.kind.startsWith(prefix)) {
+        throw Error(
+          `Module "${tag}" cannot submit job kind "${req.kind}" (must start with "${prefix}")`,
+        );
+      }
+      return getJobs().submit(req);
+    },
+    waitForJob(jobId: string): Promise<ExecutionJob | null> {
+      return getJobs().waitForJob(jobId);
+    },
+  });
+}
+
 const DEFAULT_MAX_CONCURRENCY = 4;
 
 interface ActiveExecution {

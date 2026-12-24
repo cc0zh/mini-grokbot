@@ -1,5 +1,5 @@
+import type { TopicLookupCapability } from "../core/capabilities.js";
 import type { BusinessModule } from "../core/module.js";
-import type { KernelDb } from "../db.js";
 import type { ToolExecutionContext } from "../tools/types.js";
 import { createMemoryContextContributor } from "./context.js";
 import {
@@ -11,7 +11,7 @@ import { createMemoryRoutes } from "./routes.js";
 import { createMemoryTools } from "./tools.js";
 
 export interface MemoryModuleDeps {
-  readonly db: Pick<KernelDb, "getTopic">;
+  readonly db: TopicLookupCapability;
   readonly defaultWorkspacePath: string;
   readonly globalDataDir: string;
 }

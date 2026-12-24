@@ -2,10 +2,38 @@ import { existsSync, mkdtempSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { createKernelApp } from "./app.js";
+import { createKernelApp, type KernelAppInstance } from "./app.js";
+import { grantModuleStorage } from "./core/capabilities.js";
+import { createSpawnTurn } from "./core/execution.js";
 import { sseText, sseToolCall } from "./http/openai-stream-fixture.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
+import { createSchedulesModule, SCHEDULE_TABLES } from "./schedules/module.js";
 import { rmSafeSync } from "./workspace.js";
+
+function attachSchedules(instance: KernelAppInstance) {
+  const mod = createSchedulesModule({
+    spawnTurn: createSpawnTurn({
+      badge: "schedules",
+      db: instance.db,
+      getJobs: () => instance.jobs,
+    }),
+    db: grantModuleStorage(
+      instance.db,
+      "schedules",
+      SCHEDULE_TABLES,
+      "transaction",
+      "afterCommit",
+      "getTopic",
+      "getThread",
+      "upsertThread",
+    ),
+    autoStart: false,
+    trackInFlight: (p) => p,
+  });
+  onTestFinished(() => mod.close?.());
+  mod.start?.();
+  return mod.manager;
+}
 
 const ask = () =>
   sseToolCall("ask_user", {
@@ -47,7 +75,15 @@ function setup(
   const submit = () =>
     instance.jobs.submit({ kind: "turn", targetThreadId: "child", payload: { inputText: "hello" } })
       .job;
-  return { ...instance, open, ws, post, submit, calls: () => calls };
+  return {
+    ...instance,
+    schedules: attachSchedules(instance),
+    open,
+    ws,
+    post,
+    submit,
+    calls: () => calls,
+  };
 }
 
 it("settles the source job after a chain of two questions", async () => {
@@ -203,7 +239,8 @@ it("reconciles a paused once occurrence across a disk restart and consumes its r
   const snapshot = path.join(ws, "paused.sqlite");
   db.raw.prepare("VACUUM INTO ?").run(snapshot);
   const restored = open(snapshot);
-  await restored.schedules.tick();
+  const restoredSchedules = attachSchedules(restored);
+  await restoredSchedules.tick();
   expect(calls()).toBe(1);
   const res = await restored.app.request(`/api/decisions/${decision.id}/resolve`, {
     method: "POST",
@@ -211,10 +248,10 @@ it("reconciles a paused once occurrence across a disk restart and consumes its r
     body: JSON.stringify({ optionId: "yes" }),
   });
   expect(res.status).toBe(200);
-  await restored.schedules.tick();
+  await restoredSchedules.tick();
   expect(calls()).toBe(2);
-  expect(restored.schedules.get(s.id)?.enabled).toBe(false);
-  expect(restored.schedules.activeOccurrence(s.id)).toBeNull();
+  expect(restoredSchedules.get(s.id)?.enabled).toBe(false);
+  expect(restoredSchedules.activeOccurrence(s.id)).toBeNull();
 });
 
 it("suppresses duplicate automatic submissions but allows explicit manual runs", async () => {

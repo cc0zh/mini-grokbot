@@ -263,9 +263,15 @@ export function scan(root = process.cwd()) {
       if (fileLayer !== "server" || destLayer !== "server") return;
       const other = group(dest);
       if (other === name) return;
-      if (mod && !typeOnly && !store && dest.endsWith("/db.ts"))
-        bad("host", node, "Database import must be type-only");
+      if (mod && dest === `${server}db.ts`)
+        bad("boundary", node, `${name} → ${dest} (use core/capabilities.ts instead of db.ts)`);
       if (mod) mod.imports.add(dest.slice(server.length));
+      if (
+        ["app.ts", "session.ts", "module-storage.ts"].includes(name) &&
+        modules.has(other) &&
+        dest !== `${server}${other}/module.ts`
+      )
+        bad("boundary", node, `${name} → ${dest} (host files may only import ${other}/module.ts)`);
       if (
         modules.has(other) &&
         (mod || ["core", "infra", "tools", "tools.ts", "http", "db.ts"].includes(name))

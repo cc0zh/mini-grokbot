@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { WorkflowTemplate } from "../../shared/workflow.js";
-import type { KernelDb } from "../db.js";
+import type { TopicLookupCapability } from "../core/capabilities.js";
 import { readValidatedJson } from "../infra/http-json.js";
 import type { WorkflowEngine } from "./engine.js";
 import {
@@ -21,7 +21,7 @@ const startWorkflowRunSchema = z.object({
 });
 
 export interface CreateWorkflowRoutesDeps {
-  readonly db: Pick<KernelDb, "getTopic">;
+  readonly db: TopicLookupCapability;
   readonly engine: WorkflowEngine;
   readonly defaultWorkspacePath: string;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;

@@ -2,12 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { Hono } from "hono";
-import type { RunPolicy, SseEvent, WorkflowRun } from "../shared/protocol.js";
-import {
-  createAttachmentsModule,
-  loadAttachmentDataUrl,
-  validateStoredAttachments,
-} from "./attachments/module.js";
+import type { RunPolicy, SseEvent } from "../shared/protocol.js";
+import { createAttachmentsModule } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
 import {
   deriveCapability,
@@ -15,9 +11,9 @@ import {
   grantModuleStorage,
   type ModuleStorageCapability,
 } from "./core/capabilities.js";
-import { type DecisionService, openPendingDecision } from "./core/decisions.js";
+import { createScopedDecisionGatePort, type DecisionService } from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
-import type { JobRunner } from "./core/jobs.js";
+import { createScopedJobPort, type JobRunner } from "./core/jobs.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
 import { createCoreRuntimeTracker, createKernelRuntime } from "./core/runtime.js";
@@ -28,16 +24,12 @@ import { type Clock, systemClock } from "./infra/timers.js";
 import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
 import { createMemoryModule } from "./memory/module.js";
 import { openAppDb } from "./module-storage.js";
-import { createSchedulesModule } from "./schedules/module.js";
-import type { ScheduleManager } from "./schedules/schedules.js";
-import { SCHEDULE_TABLES, scheduleData } from "./schedules/store.js";
+import { createSchedulesModule, SCHEDULE_TABLES } from "./schedules/module.js";
 import { createSecretaryModule } from "./secretary/module.js";
 import { SessionEngine } from "./session.js";
 import { createSkillsModule } from "./skills/module.js";
 import type { WebSearchImpl } from "./tools/types.js";
-import { ADVANCE_COMMAND } from "./workflow/engine.js";
-import { createWorkflowModule } from "./workflow/module.js";
-import { WORKFLOW_TABLES, workflowData } from "./workflow/store.js";
+import { createWorkflowModule, WORKFLOW_TABLES } from "./workflow/module.js";
 
 /** Trusted host adapter. Receives only a badged narrow capability and scoped spawnTurn. */
 export interface ModuleRegistration {
@@ -75,7 +67,6 @@ export interface KernelAppInstance {
   readonly db: KernelDb;
   readonly engine: SessionEngine;
   readonly jobs: JobRunner;
-  readonly schedules: ScheduleManager;
   emit(event: SseEvent): void;
   close(): Promise<void>;
 }
@@ -154,17 +145,15 @@ function composeApp(
 
   const schedulesModule = createSchedulesModule({
     spawnTurn: moduleSpawn("schedules"),
-    db: scheduleData(
-      grantModuleStorage(
-        db,
-        "schedules",
-        SCHEDULE_TABLES,
-        "transaction",
-        "afterCommit",
-        "getTopic",
-        "getThread",
-        "upsertThread",
-      ),
+    db: grantModuleStorage(
+      db,
+      "schedules",
+      SCHEDULE_TABLES,
+      "transaction",
+      "afterCommit",
+      "getTopic",
+      "getThread",
+      "upsertThread",
     ),
     clock,
     emit,
@@ -229,41 +218,24 @@ function composeApp(
     }),
     schedulesModule,
     createWorkflowModule({
-      db: workflowData(
-        grantModuleStorage(
-          db,
-          "workflow",
-          WORKFLOW_TABLES,
-          "getTopic",
-          "getThread",
-          "upsertThread",
-          "transaction",
-          "afterCommit",
-        ),
-        {
-          requestGate: (input) => openPendingDecision(db, input),
-          cancelDecision: (id, reason) => kernelRuntime.cancelDecision(id, reason),
-        },
+      db: grantModuleStorage(
+        db,
+        "workflow",
+        WORKFLOW_TABLES,
+        "getTopic",
+        "getThread",
+        "upsertThread",
+        "transaction",
+        "afterCommit",
       ),
+      decisionGate: createScopedDecisionGatePort({
+        ownerKind: "workflow",
+        db,
+        cancelDecision: (id, reason) => kernelRuntime.cancelDecision(id, reason),
+      }),
+      jobPort: createScopedJobPort("workflow", () => kernelRuntime.jobs),
       defaultWorkspacePath: defaultWs,
       spawnTurn: moduleSpawn("workflow"),
-      runAdvanceJob: async (req) => {
-        const { job } = kernelRuntime.jobs.submit({
-          kind: ADVANCE_COMMAND,
-          idempotencyKey: `workflow.start:${req.workflowRunId}`,
-          ...(req.traceId ? { traceId: req.traceId } : {}),
-          ...(req.targetThreadId ? { targetThreadId: req.targetThreadId } : {}),
-          payload: {
-            workflowRunId: req.workflowRunId,
-            startIndex: req.startIndex,
-            feedbackContext: req.feedbackContext,
-            expectedStep: req.expectedStep,
-            expectedAt: req.expectedAt,
-          },
-        });
-        const settled = await kernelRuntime.jobs.waitForJob(job.id);
-        return (settled?.outcome?.workflowRun as WorkflowRun | undefined) ?? null;
-      },
       clock,
       emit,
       trackInFlight,
@@ -281,7 +253,6 @@ function composeApp(
     contextWindow: modelInfo.contextWindow,
     ...(modelInfo.reasoningEffort ? { reasoningEffort: modelInfo.reasoningEffort } : {}),
     modules,
-    loadAttachmentDataUrl,
     mintSpawnTurn: (turnOpts) => kernelRuntime.mintSpawnTurn({ badge: "subtask", ...turnOpts }),
     clock,
     ...(opts.llmFetch ? { llmFetch: opts.llmFetch } : {}),
@@ -333,6 +304,8 @@ function composeApp(
     await next();
   });
 
+  const attachmentValidator = modules.find((mod) => mod.validateAttachments)?.validateAttachments;
+
   app.route(
     "/api",
     createCoreRoutes({
@@ -350,13 +323,17 @@ function composeApp(
       decisionService,
       cancelThreadPendingDecisions: kernelRuntime.cancelThreadPendingDecisions,
       jobs: kernelRuntime.jobs,
-      validateAttachments: ({ workspacePath, rawAttachments }) =>
-        validateStoredAttachments({
-          workspacePath,
-          rawAttachments,
-          supportsVision: modelInfo.supportsVision,
-          modelName: modelInfo.model,
-        }),
+      ...(attachmentValidator
+        ? {
+            validateAttachments: ({ workspacePath, rawAttachments }) =>
+              attachmentValidator({
+                workspacePath,
+                rawAttachments,
+                supportsVision: modelInfo.supportsVision,
+                modelName: modelInfo.model,
+              }),
+          }
+        : {}),
       getExtraState: () =>
         Object.assign({ modelInfo }, ...modules.map((mod) => mod.getExtraState?.() ?? {})),
     }),
@@ -375,7 +352,6 @@ function composeApp(
     db,
     engine,
     jobs: kernelRuntime.jobs,
-    schedules: schedulesModule.manager,
     emit,
     close() {
       closePromise ??= (async () => {

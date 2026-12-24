@@ -5,13 +5,20 @@ import type { BusinessModule } from "../core/module.js";
 import type { Clock } from "../infra/timers.js";
 import { createSchedulesRoutes } from "./routes.js";
 import { ScheduleManager } from "./schedules.js";
-import type { ScheduleData } from "./store.js";
+import {
+  SCHEDULE_TABLES,
+  type ScheduleData,
+  type ScheduleStorageCap,
+  scheduleData,
+} from "./store.js";
+
+export { SCHEDULE_TABLES };
 
 export type SchedulesModuleDeps = (
   | { readonly spawnTurn: SpawnTurnCapability; schedules?: never }
   | { readonly schedules: ScheduleManager; spawnTurn?: never }
 ) & {
-  readonly db: ScheduleData;
+  readonly db: ScheduleStorageCap | ScheduleData;
   readonly clock?: Clock;
   readonly emit?: (event: SseEvent) => void;
   readonly autoStart?: boolean;
@@ -23,10 +30,11 @@ export interface SchedulesBusinessModule extends BusinessModule {
 }
 
 export function createSchedulesModule(deps: SchedulesModuleDeps): SchedulesBusinessModule {
+  const db: ScheduleData = "listSchedules" in deps.db ? deps.db : scheduleData(deps.db);
   const manager =
     deps.schedules ??
     new ScheduleManager({
-      db: deps.db,
+      db,
       spawnTurn: deps.spawnTurn,
       trackInFlight: deps.trackInFlight,
       ...(deps.clock ? { clock: deps.clock } : {}),
@@ -42,13 +50,13 @@ export function createSchedulesModule(deps: SchedulesModuleDeps): SchedulesBusin
     },
     createRoutes() {
       return createSchedulesRoutes({
-        db: deps.db,
+        db,
         schedules: manager,
         trackInFlight: deps.trackInFlight,
       });
     },
     getExtraState() {
-      return { schedules: deps.db.listSchedules() };
+      return { schedules: db.listSchedules() };
     },
     close() {
       manager.close();

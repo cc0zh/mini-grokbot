@@ -390,6 +390,9 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(readServer("review-fixture.ts")).not.toMatch(
       /KernelDb|SessionEngine|JobRunner|node:sqlite|\.raw\b/,
     );
+    expect(readServer("app.ts")).not.toMatch(
+      /ADVANCE_COMMAND|scheduleData|workflowData|ScheduleManager|validateStoredAttachments/,
+    );
   });
   it("vertical modules cannot construct a runtime, open storage or settle execution records", async () => {
     const repoRoot = path.resolve(import.meta.dirname, "..", "..");
@@ -403,9 +406,10 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     };
     const result = scan(repoRoot);
     expect(result.violations).toEqual([]);
-    expect(result.signals.filter((s) => /type-only|node:fs|fs\/promises/i.test(s))).toEqual([]);
+    expect(result.signals).toEqual([]);
 
-    // Synthetic core type-only cycle and vertical module direct node:fs import must fail as blocking violations
+    // Synthetic core type-only cycle, vertical module direct node:fs/db.ts imports,
+    // and host imports bypassing module.ts must fail as blocking violations
     const syntheticRoot = makeTempDir("mgb-arch-scan-");
     writeFileSync(
       path.join(syntheticRoot, "tsconfig.json"),
@@ -413,6 +417,10 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     );
     mkdirSync(path.join(syntheticRoot, "src/server/core"), { recursive: true });
     mkdirSync(path.join(syntheticRoot, "src/server/demo"), { recursive: true });
+    writeFileSync(
+      path.join(syntheticRoot, "src/server/db.ts"),
+      `export interface KernelDb { getTopic(): unknown }\n`,
+    );
     writeFileSync(
       path.join(syntheticRoot, "src/server/core/a.ts"),
       `import type { B } from "./b.js"; export interface A { b?: B }\n`,
@@ -426,8 +434,24 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
       JSON.stringify({ id: "demo", ports: [], db: [], tables: [] }),
     );
     writeFileSync(
+      path.join(syntheticRoot, "src/server/demo/internal.ts"),
+      `import type { KernelDb } from "../db.js"; export type Leak = KernelDb; export const h = 1;\n`,
+    );
+    writeFileSync(
       path.join(syntheticRoot, "src/server/demo/module.ts"),
       `import { readFileSync } from "node:fs"; export const f = readFileSync;\n`,
+    );
+    writeFileSync(
+      path.join(syntheticRoot, "src/server/app.ts"),
+      `import { h } from "./demo/internal.js"; export const a = h;\n`,
+    );
+    writeFileSync(
+      path.join(syntheticRoot, "src/server/session.ts"),
+      `import { h } from "./demo/internal.js"; export const s = h;\n`,
+    );
+    writeFileSync(
+      path.join(syntheticRoot, "src/server/module-storage.ts"),
+      `import { h } from "./demo/internal.js"; export const m = h;\n`,
     );
     const synthetic = scan(syntheticRoot);
     expect(
@@ -443,6 +467,28 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
           v.message.includes("node:fs"),
       ),
     ).toBe(true);
+    expect(
+      synthetic.violations.some(
+        (v) =>
+          v.rule === "boundary" &&
+          v.file === "src/server/demo/internal.ts" &&
+          v.message.includes("src/server/db.ts"),
+      ),
+    ).toBe(true);
+    for (const hostFile of [
+      "src/server/app.ts",
+      "src/server/session.ts",
+      "src/server/module-storage.ts",
+    ]) {
+      expect(
+        synthetic.violations.some(
+          (v) =>
+            v.rule === "boundary" &&
+            v.file === hostFile &&
+            v.message.includes("src/server/demo/internal.ts"),
+        ),
+      ).toBe(true);
+    }
   });
 
   it("grants physically omit unrelated resources and scope tool writes to the caller", () => {

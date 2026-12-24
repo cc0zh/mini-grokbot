@@ -12,8 +12,9 @@ import {
   grantModuleStorage,
   type ModuleStorageCapability,
 } from "./core/capabilities.js";
-import { openPendingDecision } from "./core/decisions.js";
+import { createScopedDecisionGatePort, openPendingDecision } from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
+import { createScopedJobPort } from "./core/jobs.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createKernelRuntime, type KernelRuntime } from "./core/runtime.js";
 import { IncompatibleDatabaseError } from "./db.js";
@@ -61,13 +62,24 @@ it.each(declarations)(
     try {
       original.db.upsertTopic({ id: "p", title: "p", workspacePath: ws });
       original.db.upsertThread({ id: "t", topicId: "p", title: "t" });
-      scheduleId = original.schedules.create({
-        kind: "once",
-        topicId: "p",
-        prompt: "later",
-        title: "retained",
-        enabled: false,
-      }).id;
+      const createRes = await original.app.request("/api/schedules", {
+        method: "POST",
+        headers: { authorization: "Bearer test", "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "once",
+          topicId: "p",
+          prompt: "later",
+          title: "retained",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      scheduleId = ((await createRes.json()) as { schedule: { id: string } }).schedule.id;
+      const patchRes = await original.app.request(`/api/schedules/${scheduleId}`, {
+        method: "PATCH",
+        headers: { authorization: "Bearer test", "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(patchRes.status).toBe(200);
     } finally {
       await original.close();
     }
@@ -203,12 +215,82 @@ it.each(declarations)(
     }
     const restored = createKernelApp(host);
     try {
-      expect(restored.schedules.get(scheduleId)?.title).toBe("retained");
+      const listRes = await restored.app.request("/api/schedules", {
+        headers: { authorization: "Bearer test" },
+      });
+      expect(listRes.status).toBe(200);
+      const { schedules } = (await listRes.json()) as {
+        schedules: Array<{ id: string; title: string }>;
+      };
+      expect(schedules.find((s) => s.id === scheduleId)?.title).toBe("retained");
     } finally {
       await restored.close();
     }
   },
 );
+
+it("scoped job and decision-gate ports enforce module prefix and owner isolation", () => {
+  const db = openAppDb(":memory:", {});
+  onTestFinished(() => db.close());
+
+  const submitted: string[] = [];
+  const jobPort = createScopedJobPort("workflow", () => ({
+    submit(req) {
+      submitted.push(req.kind);
+      return { job: { id: "job_1" } as never, deduplicated: false };
+    },
+    async waitForJob() {
+      return null;
+    },
+  }));
+  expect(Object.isFrozen(jobPort)).toBe(true);
+  expect(() => jobPort.submit({ kind: "turn", payload: {} })).toThrow(
+    /must start with "workflow\."/,
+  );
+  expect(() => jobPort.submit({ kind: "schedules.run", payload: {} })).toThrow(
+    /must start with "workflow\."/,
+  );
+  jobPort.submit({ kind: "workflow.advance", payload: {} });
+  expect(submitted).toEqual(["workflow.advance"]);
+
+  const canceled: string[] = [];
+  const gatePort = createScopedDecisionGatePort({
+    ownerKind: "workflow",
+    db,
+    cancelDecision: (id) => canceled.push(id),
+  });
+  expect(Object.isFrozen(gatePort)).toBe(true);
+  const baseDecision = {
+    id: "dec_wf_1",
+    topicId: null,
+    runId: null,
+    threadId: null,
+    status: "pending" as const,
+    title: "Approve?",
+    blocks: [],
+    options: [{ id: "ok", label: "OK" }],
+    expiresAt: null,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  expect(() =>
+    gatePort.requestGate({ ...baseDecision, owner: { kind: "other", id: "o1" } }),
+  ).toThrow(/cannot open decision gate/);
+  const opened = gatePort.requestGate({
+    ...baseDecision,
+    owner: { kind: "workflow", id: "wf_1" },
+  });
+  expect(opened.id).toBe("dec_wf_1");
+
+  openPendingDecision(db, {
+    ...baseDecision,
+    id: "dec_other_1",
+    owner: { kind: "other", id: "o1" },
+  });
+  expect(() => gatePort.cancelDecision("dec_other_1", "nope")).toThrow(/cannot cancel decision/);
+  gatePort.cancelDecision("dec_wf_1", "done");
+  expect(canceled).toEqual(["dec_wf_1"]);
+});
 
 it("bound storage capabilities match their declared surface at runtime", () => {
   const db = openAppDb(":memory:", {});

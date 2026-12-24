@@ -8,10 +8,10 @@ import type {
   SseEvent,
   Thread,
 } from "../../shared/protocol.js";
+import type { BadgedDbCapability, TraceRecorderCapability } from "../core/capabilities.js";
 import { type ExecutionTarget, executeTurn, type SpawnTurnCapability } from "../core/execution.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import { createSpanId, createTraceId } from "../core/trace.js";
-import type { KernelDb } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 import {
   applySnapshotToWorkspace,
@@ -21,10 +21,9 @@ import {
   withIsolatedWorktreeSnapshot,
 } from "../workspace.js";
 
-export type CollaborationData = Pick<
-  KernelDb,
+export type CollaborationData = BadgedDbCapability<
   "clock" | "getThread" | "upsertThread" | "updateThreadRefs"
-> & { trace: Pick<KernelDb["trace"], "record"> };
+> & { readonly trace: TraceRecorderCapability };
 export type DelegationTurnExecutor = ExecutionTarget;
 
 export interface CandidateSpec {

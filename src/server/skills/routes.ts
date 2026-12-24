@@ -1,9 +1,9 @@
 import { Hono } from "hono";
-import type { KernelDb } from "../db.js";
+import type { TopicLookupCapability } from "../core/capabilities.js";
 import { listSkills } from "./skills.js";
 
 export function createSkillsRoutes(deps: {
-  readonly db: Pick<KernelDb, "getTopic">;
+  readonly db: TopicLookupCapability;
   readonly defaultWorkspacePath: string;
   readonly globalSkillsDir: string;
   readonly builtinSkillsDir: string;

@@ -7,10 +7,12 @@ import type { ExecutionJob, ExecutionTraceSummary } from "../shared/protocol.js"
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
 import { compareCandidates } from "./collaboration/delegation.js";
+import { grantModuleStorage } from "./core/capabilities.js";
 import { createSpawnTurn } from "./core/execution.js";
 import { createDeterministicGate, flushMicrotasks } from "./infra/sim-harness.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "./infra/virtual-clock.js";
+import { createSchedulesModule, SCHEDULE_TABLES } from "./schedules/module.js";
 import { GLOBAL_THREAD_ID } from "./secretary/module.js";
 import { subtaskTools } from "./tools/subtask-tools.js";
 import { createSnapshot, rmSafeSync } from "./workspace.js";
@@ -478,7 +480,29 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
       title: "Sched Topic",
       workspacePath: ws,
     });
-    const sch = inst.schedules.create({
+    const schedulesMod = createSchedulesModule({
+      spawnTurn: createSpawnTurn({
+        badge: "schedules",
+        db: inst.db,
+        getJobs: () => inst.jobs,
+      }),
+      db: grantModuleStorage(
+        inst.db,
+        "schedules",
+        SCHEDULE_TABLES,
+        "transaction",
+        "afterCommit",
+        "getTopic",
+        "getThread",
+        "upsertThread",
+      ),
+      autoStart: false,
+      trackInFlight: (p) => p,
+    });
+    onTestFinished(() => schedulesMod.close?.());
+    schedulesMod.start?.();
+
+    const sch = schedulesMod.manager.create({
       topicId: "top_s",
       title: "Digest check",
       prompt: "check changes",
@@ -486,15 +510,15 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
       intervalMs: 60_000,
     });
 
-    const first = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
+    const first = await schedulesMod.manager.runNow(sch.id, { dedupeByDigest: true });
     expect(first.triggered).toBe(true);
 
-    const second = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
+    const second = await schedulesMod.manager.runNow(sch.id, { dedupeByDigest: true });
     expect(second.triggered).toBe(false);
     expect(second.skippedReason).toBe("workspace_unchanged");
 
     writeFileSync(path.join(ws, "a.txt"), "v2\n", "utf8");
-    const third = await inst.schedules.runNow(sch.id, { dedupeByDigest: true });
+    const third = await schedulesMod.manager.runNow(sch.id, { dedupeByDigest: true });
     expect(third.triggered).toBe(true);
   });
 

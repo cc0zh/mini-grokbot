@@ -199,6 +199,44 @@ it("enforces runAdvanceJob port declarations", () => {
   expect(read().violations).toEqual([]);
 });
 
+it("enforces host entrypoint-only imports and bans direct db.ts imports from vertical modules", () => {
+  const { module, add, read } = fixture();
+  module("demo", ["demo_items"]);
+  add("db.ts", "export interface KernelDb { getTopic(): unknown; }");
+  add(
+    "demo/store.ts",
+    `import type { KernelDb } from '../db.js'; export const t: KernelDb | null = null;`,
+  );
+  add("demo/internal.ts", `export const helper = 1;`);
+  add(
+    "demo/module.ts",
+    `import type { KernelDb } from '../db.js'; export const ok: KernelDb | null = null;`,
+  );
+  add("app.ts", `import { helper } from './demo/internal.js'; export const a = helper;`);
+  add("session.ts", `import { helper } from './demo/internal.js'; export const s = helper;`);
+  add("module-storage.ts", `import { t } from './demo/store.js'; export const m = t;`);
+  const boundaries = read().violations.filter((v) => v.rule === "boundary");
+  expect(boundaries.map((v) => `${v.file}:${v.message}`)).toEqual(
+    expect.arrayContaining([
+      expect.stringContaining("src/server/demo/store.ts:demo → src/server/db.ts"),
+      expect.stringContaining("src/server/demo/module.ts:demo → src/server/db.ts"),
+      expect.stringContaining("src/server/app.ts:app.ts → src/server/demo/internal.ts"),
+      expect.stringContaining("src/server/session.ts:session.ts → src/server/demo/internal.ts"),
+      expect.stringContaining(
+        "src/server/module-storage.ts:module-storage.ts → src/server/demo/store.ts",
+      ),
+    ]),
+  );
+
+  // Importing module.ts from host files and removing db.ts imports from vertical modules passes
+  add("demo/store.ts", `export const t = 1;`);
+  add("demo/module.ts", `export const ok = 1;`);
+  add("app.ts", `import { ok } from './demo/module.js'; export const a = ok;`);
+  add("session.ts", `import { ok } from './demo/module.js'; export const s = ok;`);
+  add("module-storage.ts", `import { ok } from './demo/module.js'; export const m = ok;`);
+  expect(read().violations).toEqual([]);
+});
+
 it("covers the complete current server tree", () => {
   const result = scan();
   expect(result.modules.length).toBeGreaterThan(0);

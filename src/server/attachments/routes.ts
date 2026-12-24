@@ -1,6 +1,6 @@
 import path from "node:path";
 import { Hono } from "hono";
-import type { KernelDb } from "../db.js";
+import type { TopicLookupCapability } from "../core/capabilities.js";
 import { createHostWorkspaceFs } from "../workspace.js";
 import { AttachmentValidationError, storeImageAttachment } from "./attachments.js";
 
@@ -12,7 +12,7 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".gif": "image/gif",
 };
 
-export function createAttachmentsRoutes(deps: { readonly db: Pick<KernelDb, "getTopic"> }) {
+export function createAttachmentsRoutes(deps: { readonly db: TopicLookupCapability }) {
   const routes = new Hono();
 
   routes.post("/topics/:id/attachments", async (c) => {
