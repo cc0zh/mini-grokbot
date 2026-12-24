@@ -44,7 +44,7 @@ This change consolidates contract test orchestration, closes local and CI verifi
 ## 5. Scope
 
 - Modified: `scripts/architecture/contracts.mjs`, `package.json`, `scripts/test-changed.mjs`, `scripts/test-changed.test.ts`, `tsconfig.typecheck.json`, `.github/workflows/ci.yml`, `vitest.config.ts` (fixed pre-existing `readonly` `setupFiles` type error surfaced by `tsconfig.tools.json`), and `src/server/architecture-invariants.test.ts` (updated AC-17 to verify deduplicated `verify:ci` and standalone `test:e2e:server`).
-- Added: `tsconfig.tools.json`, `scripts/architecture/contracts.test.ts`, `docs/ci-contracts-and-quality-gates.md`.
+- Added: `tsconfig.tools.json`, `scripts/architecture/contracts.test.ts`, `docs/ci-contracts-and-quality-gates-pr158.md`.
 - Unchanged: `tsconfig.app.json`, standalone `pnpm run test:e2e:server`, and ordinary `src/**` `vitest related` routing.
 
 ## 6. Verification
