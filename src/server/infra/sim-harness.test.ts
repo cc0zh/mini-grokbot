@@ -267,15 +267,20 @@ describe("sim-harness: exploreBoundedModel (BMC)", () => {
     };
     type DbAction = "upsert_topic" | "advance_1000" | "upsert_thread";
 
+    let created = 0;
+    let tornDown = 0;
+
     const res = await exploreBoundedModel<DbState, DbAction>({
       name: "db-replay-bmc",
       replayFromInitial: true,
       initialState() {
+        created += 1;
         const clock = createDeterministicVirtualClock(1000, 1_700_000_000_000);
         const db = openKernelDb(":memory:", { clock });
         return { db, clock };
       },
       teardown(s) {
+        tornDown += 1;
         s.db.close();
       },
       stateKey(s) {
@@ -316,6 +321,7 @@ describe("sim-harness: exploreBoundedModel (BMC)", () => {
     });
 
     expect(res.statesExplored).toBeGreaterThan(2);
+    expect(tornDown).toBe(created);
   });
 });
 

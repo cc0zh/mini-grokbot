@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rebuild/fp-core]
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -31,9 +31,21 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Architecture report
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           trap 'if [ -f .mgb-tmp/architecture/architecture.md ]; then cat .mgb-tmp/architecture/architecture.md >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          BASE_SHA=""
+          if [ -n "$PR_BASE_SHA" ] && git rev-parse --verify --quiet "${PR_BASE_SHA}^{commit}" >/dev/null; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ] && git rev-parse --verify --quiet "${PUSH_BEFORE_SHA}^{commit}" >/dev/null; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+            BASE_SHA="$(git rev-parse HEAD~1)"
+          else
+            BASE_SHA="$(git rev-parse HEAD)"
+          fi
           pnpm run arch:report --base "$BASE_SHA"
       - uses: actions/upload-artifact@v4
         if: always()
