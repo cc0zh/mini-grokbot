@@ -1,5 +1,6 @@
+import path from "node:path";
 import type { TopicLookupCapability } from "../core/capabilities.js";
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 import type { ToolExecutionContext } from "../tools/types.js";
 import { createSkillInputAugmenter } from "./context.js";
 import { createSkillsRoutes } from "./routes.js";
@@ -36,3 +37,19 @@ export function createSkillsModule(deps: SkillsModuleDeps): BusinessModule<ToolE
     },
   };
 }
+
+export const skillsModuleRegistration = defineBuiltinModule({
+  id: "skills",
+  tables: [],
+  db: ["getTopic"],
+  dbBadge: "lookup",
+  ports: [],
+  bind({ db, env }) {
+    return createSkillsModule({
+      db,
+      defaultWorkspacePath: env.defaultWorkspacePath,
+      globalSkillsDir: path.join(env.globalDataDir, "skills"),
+      builtinSkillsDir: env.builtinAssetsDir ?? path.resolve("skills"),
+    });
+  },
+});

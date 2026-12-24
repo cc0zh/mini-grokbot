@@ -3,18 +3,30 @@ import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { Hono } from "hono";
 import type { RunPolicy, SseEvent } from "../shared/protocol.js";
-import { createAttachmentsModule } from "./attachments/module.js";
-import { createCollaborationModule } from "./collaboration/module.js";
+import { BUILTIN_MODULE_REGISTRATIONS, getBuiltinModuleIds } from "./builtin-modules.js";
 import {
+  type DirectGrantableDbKey,
   deriveCapability,
   grant,
   grantModuleStorage,
   type ModuleStorageCapability,
 } from "./core/capabilities.js";
-import { createScopedDecisionGatePort, type DecisionService } from "./core/decisions.js";
+import {
+  createScopedDecisionGatePort,
+  type DecisionService,
+  type ScopedDecisionGatePort,
+  type SettleDecisionRequest,
+  type SettleDecisionResult,
+} from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
-import { createScopedJobPort, type JobRunner } from "./core/jobs.js";
-import { type BusinessModule, collectJobHandlers } from "./core/module.js";
+import { createScopedJobPort, type JobRunner, type ScopedJobSubmissionPort } from "./core/jobs.js";
+import {
+  type BuiltinModuleHostEnv,
+  type BuiltinModulePorts,
+  type BuiltinModuleRegistration,
+  type BusinessModule,
+  collectJobHandlers,
+} from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
 import {
   createCoreRuntimeTracker,
@@ -26,14 +38,9 @@ import { createStaticWebUiHandler } from "./http/static-ui.js";
 import { readModelInfo } from "./infra/http-json.js";
 import { type Clock, systemClock } from "./infra/timers.js";
 import type { WebFetchDnsLookup, WebFetchFn } from "./infra/web-fetch-guard.js";
-import { createMemoryModule } from "./memory/module.js";
 import { openAppDb } from "./module-storage.js";
-import { createSchedulesModule, SCHEDULE_TABLES } from "./schedules/module.js";
-import { createSecretaryModule } from "./secretary/module.js";
 import { SessionEngine } from "./session.js";
-import { createSkillsModule } from "./skills/module.js";
 import type { WebSearchImpl } from "./tools/types.js";
-import { createWorkflowModule, WORKFLOW_TABLES } from "./workflow/module.js";
 
 /** Trusted host adapter. Receives only a badged narrow capability and scoped spawnTurn. */
 export interface ModuleRegistration {
@@ -47,14 +54,7 @@ export interface ModuleRegistration {
   ): BusinessModule;
 }
 
-export type BuiltinModuleId =
-  | "memory"
-  | "skills"
-  | "attachments"
-  | "collaboration"
-  | "secretary"
-  | "schedules"
-  | "workflow";
+export type BuiltinModuleId = string;
 
 export interface KernelAppTestHooks extends KernelDbTestHooks {
   readonly wrapExecuteApprovedTool?: ExecuteApprovedToolWrapper;
@@ -91,16 +91,63 @@ export interface KernelAppInstance {
 }
 
 const serviceCreatedChannel = channel("mini-grokbot.service.created");
-const RESERVED_MODULE_IDS = new Set([
-  "decision_continue",
-  "memory",
-  "skills",
-  "attachments",
-  "collaboration",
-  "secretary",
-  "schedules",
-  "workflow",
-]);
+const KERNEL_RESERVED_MODULE_IDS = new Set(["decision_continue"]);
+
+function grantBuiltinDb(
+  db: KernelDb,
+  reg: BuiltinModuleRegistration,
+): Readonly<Record<string, unknown>> {
+  const badge = reg.dbBadge ?? reg.id;
+  const keys = reg.db.filter((k): k is DirectGrantableDbKey => k !== "trace");
+  if (reg.tables.length > 0) {
+    return grantModuleStorage(db, badge, reg.tables, ...keys);
+  }
+  const base = grant(db, badge, ...keys);
+  return reg.db.includes("trace")
+    ? deriveCapability(base, { trace: Object.freeze({ record: db.trace.record }) })
+    : base;
+}
+
+function grantBuiltinPorts(
+  reg: BuiltinModuleRegistration,
+  db: KernelDb,
+  moduleSpawn: (
+    badge: string,
+    extra?: { scopeThreadId?: string; callerPolicy?: RunPolicy },
+  ) => SpawnTurnCapability,
+  getKernelRuntime: () => ReturnType<typeof createKernelRuntime<SseEvent>>,
+  getDecisionService: () => DecisionService,
+): BuiltinModulePorts {
+  const requested = new Set(reg.ports);
+  const granted: {
+    spawnTurn?: SpawnTurnCapability;
+    settleDecision?: (req: SettleDecisionRequest) => Promise<SettleDecisionResult>;
+    decisionGate?: ScopedDecisionGatePort;
+    jobPort?: ScopedJobSubmissionPort;
+  } = {};
+  if (requested.has("spawnTurn")) {
+    granted.spawnTurn = moduleSpawn(
+      reg.id,
+      reg.spawnPolicy !== undefined
+        ? { callerPolicy: structuredClone(reg.spawnPolicy) }
+        : undefined,
+    );
+  }
+  if (requested.has("settleDecision")) {
+    granted.settleDecision = (req) => getDecisionService().settle(req);
+  }
+  if (requested.has("decisionGate")) {
+    granted.decisionGate = createScopedDecisionGatePort({
+      ownerKind: reg.id,
+      db,
+      cancelDecision: (id, reason) => getKernelRuntime().cancelDecision(id, reason),
+    });
+  }
+  if (requested.has("jobPort")) {
+    granted.jobPort = createScopedJobPort(reg.id, () => getKernelRuntime().jobs);
+  }
+  return Object.freeze(granted);
+}
 
 /**
  * Thin HTTP composition root: wires the minimal execution kernel with vertically closed
@@ -109,11 +156,12 @@ const RESERVED_MODULE_IDS = new Set([
 export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance {
   const clock = opts.clock ?? systemClock;
   const extensions = opts.extensions ?? [];
+  const reservedModuleIds = new Set([...KERNEL_RESERVED_MODULE_IDS, ...getBuiltinModuleIds()]);
   const tables: Record<string, readonly string[]> = Object.create(null);
   for (const mod of extensions) {
     if (
       !/^[a-z][a-z0-9_-]*$/.test(mod.id) ||
-      RESERVED_MODULE_IDS.has(mod.id) ||
+      reservedModuleIds.has(mod.id) ||
       Object.hasOwn(tables, mod.id)
     ) {
       throw Error(`Invalid or duplicate module: ${mod.id}`);
@@ -147,8 +195,6 @@ function composeApp(
   const globalDataDir = opts.globalDataDir
     ? path.resolve(opts.globalDataDir)
     : path.join(defaultWs, ".desk");
-  const builtinSkillsDir = opts.builtinSkillsDir ?? path.resolve("skills");
-  const globalSkillsDir = path.join(globalDataDir, "skills");
   const webUiDir = opts.webUiDir ? path.resolve(opts.webUiDir) : path.resolve("dist/web-ui");
 
   const runtime = createCoreRuntimeTracker<SseEvent>();
@@ -171,109 +217,33 @@ function composeApp(
     });
 
   const omitted = new Set<string>(opts.omitModules ?? []);
+  const env: BuiltinModuleHostEnv<SseEvent> = Object.freeze({
+    defaultWorkspacePath: defaultWs,
+    globalDataDir,
+    ...(opts.builtinSkillsDir ? { builtinAssetsDir: opts.builtinSkillsDir } : {}),
+    autoStartRunners: !opts.disableScheduleRunner,
+    clock,
+    emit,
+    trackInFlight,
+  });
 
-  const lookup = grant(db, "lookup", "getTopic");
-  const builtinModules: BusinessModule[] = [];
-  if (!omitted.has("memory")) {
-    builtinModules.push(
-      createMemoryModule({ db: lookup, defaultWorkspacePath: defaultWs, globalDataDir }),
-    );
-  }
-  if (!omitted.has("skills")) {
-    builtinModules.push(
-      createSkillsModule({
-        db: lookup,
-        defaultWorkspacePath: defaultWs,
-        globalSkillsDir,
-        builtinSkillsDir,
-      }),
-    );
-  }
-  if (!omitted.has("attachments")) {
-    builtinModules.push(createAttachmentsModule({ db: lookup }));
-  }
-  if (!omitted.has("collaboration")) {
-    builtinModules.push(
-      createCollaborationModule({
-        db: deriveCapability(
-          grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
-          { trace: Object.freeze({ record: db.trace.record }) },
-        ),
-        spawnTurn: moduleSpawn("collaboration"),
-        emit,
-      }),
-    );
-  }
-  if (!omitted.has("secretary")) {
-    builtinModules.push(
-      createSecretaryModule({
-        db: grant(
-          db,
-          "secretary",
-          "getThread",
-          "upsertThread",
-          "getTopic",
-          "listTopics",
-          "listThreads",
-          "getActiveRunForThread",
-          "listPendingDecisions",
-          "getDecision",
-        ),
-        spawnTurn: moduleSpawn("secretary", { callerPolicy: {} }),
-        settleDecision: (req) => decisionService.settle(req),
-        clock,
-        emit,
-      }),
-    );
-  }
-  if (!omitted.has("schedules")) {
-    builtinModules.push(
-      createSchedulesModule({
-        spawnTurn: moduleSpawn("schedules"),
-        db: grantModuleStorage(
-          db,
-          "schedules",
-          SCHEDULE_TABLES,
-          "transaction",
-          "afterCommit",
-          "getTopic",
-          "getThread",
-          "upsertThread",
-        ),
-        clock,
-        emit,
-        autoStart: !opts.disableScheduleRunner,
-        trackInFlight,
-      }),
-    );
-  }
-  if (!omitted.has("workflow")) {
-    builtinModules.push(
-      createWorkflowModule({
-        db: grantModuleStorage(
-          db,
-          "workflow",
-          WORKFLOW_TABLES,
-          "getTopic",
-          "getThread",
-          "upsertThread",
-          "transaction",
-          "afterCommit",
-        ),
-        decisionGate: createScopedDecisionGatePort({
-          ownerKind: "workflow",
-          db,
-          cancelDecision: (id, reason) => kernelRuntime.cancelDecision(id, reason),
-        }),
-        jobPort: createScopedJobPort("workflow", () => kernelRuntime.jobs),
-        defaultWorkspacePath: defaultWs,
-        spawnTurn: moduleSpawn("workflow"),
-        clock,
-        emit,
-        trackInFlight,
-      }),
-    );
-  }
+  const builtinModules: BusinessModule[] = BUILTIN_MODULE_REGISTRATIONS.filter(
+    (reg) => !omitted.has(reg.id),
+  ).map((reg) => {
+    const mod = reg.bind({
+      db: grantBuiltinDb(db, reg),
+      ports: grantBuiltinPorts(
+        reg,
+        db,
+        moduleSpawn,
+        () => kernelRuntime,
+        () => decisionService,
+      ),
+      env,
+    });
+    if (mod.id !== reg.id) throw Error("Module identity mismatch");
+    return mod;
+  });
 
   const modules: readonly BusinessModule[] = [
     ...extensions.map((adapter) => {

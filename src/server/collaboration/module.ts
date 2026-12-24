@@ -1,6 +1,6 @@
 import type { SseEvent } from "../../shared/protocol.js";
 import type { SpawnTurnCapability } from "../core/execution.js";
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 
 import type { ToolExecutionContext } from "../tools/types.js";
 import { type CollaborationData, createCollaborationCallbacks } from "./delegation.js";
@@ -49,3 +49,17 @@ export function createCollaborationModule(
     },
   };
 }
+
+export const collaborationModuleRegistration = defineBuiltinModule({
+  id: "collaboration",
+  tables: [],
+  db: ["clock", "getThread", "upsertThread", "updateThreadRefs", "trace"],
+  ports: ["spawnTurn"],
+  bind({ db, ports, env }) {
+    return createCollaborationModule({
+      db,
+      spawnTurn: ports.spawnTurn,
+      emit: env.emit,
+    });
+  },
+});

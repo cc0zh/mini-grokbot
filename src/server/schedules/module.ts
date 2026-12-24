@@ -1,6 +1,6 @@
 import type { SseEvent } from "../../shared/protocol.js";
 import type { SpawnTurnCapability } from "../core/execution.js";
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 
 import type { Clock } from "../infra/timers.js";
 import { createSchedulesRoutes } from "./routes.js";
@@ -63,3 +63,20 @@ export function createSchedulesModule(deps: SchedulesModuleDeps): SchedulesBusin
     },
   };
 }
+
+export const schedulesModuleRegistration = defineBuiltinModule({
+  id: "schedules",
+  tables: SCHEDULE_TABLES,
+  db: ["transaction", "afterCommit", "getTopic", "getThread", "upsertThread"],
+  ports: ["spawnTurn"],
+  bind({ db, ports, env }) {
+    return createSchedulesModule({
+      db,
+      spawnTurn: ports.spawnTurn,
+      clock: env.clock,
+      emit: env.emit,
+      autoStart: env.autoStartRunners,
+      trackInFlight: env.trackInFlight,
+    });
+  },
+});

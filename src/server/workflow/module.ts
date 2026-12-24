@@ -3,7 +3,7 @@ import type { WorkflowRun } from "../../shared/workflow.js";
 import type { ScopedDecisionGatePort } from "../core/decisions.js";
 import type { SpawnTurnCapability } from "../core/execution.js";
 import type { ScopedJobSubmissionPort } from "../core/jobs.js";
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 
 import type { Clock } from "../infra/timers.js";
 import {
@@ -123,3 +123,22 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     },
   };
 }
+
+export const workflowModuleRegistration = defineBuiltinModule({
+  id: "workflow",
+  tables: WORKFLOW_TABLES,
+  db: ["getTopic", "getThread", "upsertThread", "transaction", "afterCommit"],
+  ports: ["spawnTurn", "decisionGate", "jobPort"],
+  bind({ db, ports, env }) {
+    return createWorkflowModule({
+      db,
+      decisionGate: ports.decisionGate,
+      jobPort: ports.jobPort,
+      defaultWorkspacePath: env.defaultWorkspacePath,
+      spawnTurn: ports.spawnTurn,
+      clock: env.clock,
+      emit: env.emit,
+      trackInFlight: env.trackInFlight,
+    });
+  },
+});

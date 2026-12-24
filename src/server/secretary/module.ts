@@ -1,4 +1,4 @@
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 
 import { systemClock } from "../infra/timers.js";
 import type { ToolExecutionContext } from "../tools/types.js";
@@ -40,3 +40,29 @@ export function createSecretaryModule(
     },
   };
 }
+
+export const secretaryModuleRegistration = defineBuiltinModule({
+  id: "secretary",
+  tables: [],
+  db: [
+    "getThread",
+    "upsertThread",
+    "getTopic",
+    "listTopics",
+    "listThreads",
+    "getActiveRunForThread",
+    "listPendingDecisions",
+    "getDecision",
+  ],
+  ports: ["spawnTurn", "settleDecision"],
+  spawnPolicy: {},
+  bind({ db, ports, env }) {
+    return createSecretaryModule({
+      db,
+      spawnTurn: ports.spawnTurn,
+      settleDecision: ports.settleDecision,
+      clock: env.clock,
+      emit: env.emit,
+    });
+  },
+});
