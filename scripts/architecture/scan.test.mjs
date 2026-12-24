@@ -49,8 +49,28 @@ it("follows re-exports, path aliases, type-only references, dynamic imports and 
   expect(result.violations.filter((v) => v.rule === "boundary")).toHaveLength(3);
   expect(result.violations.some((v) => v.rule === "cycle")).toBe(true);
   add("two/module.ts", `import type {X} from '../one/module.js'`);
-  expect(read().violations.some((v) => v.rule === "cycle")).toBe(false);
-  expect(read().signals.some((s) => s.includes("type"))).toBe(true);
+  expect(read().violations.some((v) => v.rule === "cycle")).toBe(true);
+  expect(read().signals.some((s) => s.includes("type"))).toBe(false);
+});
+
+it("blocks type-only cycles in src/server/core and direct node:fs imports in vertical modules", () => {
+  const { add, read, module } = fixture();
+  module("files");
+  add("core/a.ts", `import type { B } from './b.js'; export interface A { b?: B }`);
+  add("core/b.ts", `import type { A } from './a.js'; export interface B { a?: A }`);
+  add("files/reader.ts", `import { readFileSync } from 'node:fs'; export const r = readFileSync;`);
+  add(
+    "files/async-reader.ts",
+    `import { readFile } from 'node:fs/promises'; export const ar = readFile;`,
+  );
+  const result = read();
+  expect(
+    result.violations.some((v) => v.rule === "cycle" && v.message.includes("src/server/core/a.ts")),
+  ).toBe(true);
+  expect(
+    result.violations.filter((v) => v.rule === "host" && v.file.startsWith("src/server/files/")),
+  ).toHaveLength(2);
+  expect(result.signals.some((s) => s.includes("type-only") || s.includes("node:fs"))).toBe(false);
 });
 
 it("rejects table collisions and writes outside the declared store even with SQL case differences", () => {
@@ -183,4 +203,5 @@ it("covers the complete current server tree", () => {
   const result = scan();
   expect(result.modules.length).toBeGreaterThan(0);
   expect(result.violations).toEqual([]);
+  expect(result.signals.filter((s) => /type-only|node:fs|fs\/promises/i.test(s))).toEqual([]);
 });

@@ -4,8 +4,26 @@ import type { KernelDb } from "../db.js";
 import { forwardAbortSignals } from "../infra/timers.js";
 import type { JobRunner } from "./jobs.js";
 import { intersectRunPolicy } from "./policy.js";
-import type { CoreRuntimeTracker } from "./runtime.js";
-import type { CoreRunTurnRequest, CoreRunTurnResult } from "./session.js";
+import type {
+  CoreRunTurnRequest,
+  CoreRunTurnResult,
+  CoreRuntimeTracker,
+  SpawnDurableRequest,
+  SpawnDurableResult,
+  SpawnScopedRequest,
+  SpawnScopedResult,
+  SpawnTurnCapability,
+  SpawnTurnNursery,
+} from "./types.js";
+
+export type {
+  SpawnDurableRequest,
+  SpawnDurableResult,
+  SpawnScopedRequest,
+  SpawnScopedResult,
+  SpawnTurnCapability,
+  SpawnTurnNursery,
+};
 
 export { forwardAbortSignals };
 export const MAX_DELEGATION_DEPTH = 2;
@@ -50,50 +68,6 @@ export async function executeTrackedTurn(
     forwarded.release();
     tracker.unregisterThreadAbort(req.threadId, controller);
   }
-}
-
-interface SpawnBase {
-  readonly threadId: string;
-  readonly inputText: string;
-  readonly policy?: RunPolicy;
-  readonly maxDepth?: number;
-}
-export interface SpawnScopedRequest extends SpawnBase {
-  readonly mode: "scoped";
-  readonly workspacePath?: string;
-  readonly takeCheckpoint?: boolean;
-  readonly signal?: AbortSignal;
-  readonly traceId?: string;
-  readonly parentRunId?: string;
-  readonly parentSpanId?: string;
-}
-export interface SpawnDurableRequest extends SpawnBase {
-  readonly mode: "durable";
-  readonly idempotencyKey: string;
-  readonly metadata?: Record<string, unknown>;
-}
-export interface SpawnScopedResult {
-  readonly jobId: string;
-  readonly executionId: string;
-  readonly runId: string | null;
-  readonly status: string;
-  readonly decisionId: string | null;
-  readonly replyText: string | null;
-  readonly effectivePolicy: RunPolicy;
-  readonly changedFiles: string[];
-  readonly failureCode?: ExecutionFailureCode | null;
-  readonly error?: string;
-}
-export interface SpawnDurableResult {
-  readonly jobId: string | null;
-  readonly deduplicated: boolean;
-  readonly effectivePolicy: RunPolicy;
-}
-export interface SpawnTurnNursery {
-  register(controller: AbortController): () => void;
-  track<T>(promise: Promise<T>): Promise<T>;
-  abortAll(reason?: string): void;
-  settleAll(): Promise<void>;
 }
 
 export function createTurnNursery(): SpawnTurnNursery {
@@ -152,17 +126,6 @@ export function createExecutionScopes(track: <T>(task: Promise<T>) => Promise<T>
       return track(task);
     },
   };
-}
-
-export interface SpawnTurnCapability {
-  readonly badge: string;
-  (req: SpawnScopedRequest): Promise<SpawnScopedResult>;
-  (req: SpawnDurableRequest): SpawnDurableResult;
-  (req: SpawnScopedRequest | SpawnDurableRequest): Promise<SpawnScopedResult> | SpawnDurableResult;
-  inspect(id: string): ExecutionJob | null;
-  cancel(id: string): ExecutionJob | null;
-  wait(id: string): Promise<void>;
-  subscribe(listener: (job: ExecutionJob) => void): () => void;
 }
 
 export interface CreateSpawnTurnOptions {

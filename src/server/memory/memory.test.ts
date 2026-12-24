@@ -7,7 +7,7 @@ import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { corePrimitiveTools } from "../tools.js";
-import { rmSafeSync } from "../workspace.js";
+import { rmSafeSync, WorkspacePathConfinementError } from "../workspace.js";
 import {
   formatMemoryBlock,
   isRulesFilePath,
@@ -240,5 +240,103 @@ describe("file-based memory (zero SQL tables)", () => {
     expect(bypassBlocked.isError).toBe(true);
     expect(bypassBlocked.blockedCode).toBe("rules_write_forbidden");
     expect(readFileSync(path.join(ws, "RULES.md"), "utf8")).toBe("owner rule");
+  });
+
+  it("rejects symlinked .desk, .desk/RULES.md, and .desk/MEMORY.md targeting outside workspace root", async () => {
+    const outside = makeTempDir("fp-mem-outside-");
+    const globalDir = makeTempDir("fp-mem-global-");
+    writeFileSync(path.join(outside, "RULES.md"), "OUTSIDE-SECRET-RULES", "utf8");
+    writeFileSync(path.join(outside, "MEMORY.md"), "OUTSIDE-SECRET-MEMORY", "utf8");
+
+    // Case 1: .desk itself is a symlink/junction pointing outside workspace
+    const wsLinkDesk = makeTempDir("fp-mem-sym-desk-");
+    symlinkSync(
+      outside,
+      path.join(wsLinkDesk, ".desk"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const snapDesk = readMemorySnapshot(wsLinkDesk, globalDir);
+    expect(snapDesk.workspaceRules).toBe("");
+    expect(snapDesk.workspaceMemory).toBe("");
+
+    expect(() =>
+      writeRulesFileHumanOnly({
+        scope: "workspace",
+        workspacePath: wsLinkDesk,
+        content: "tampered-rules",
+      }),
+    ).toThrow(WorkspacePathConfinementError);
+    expect(() =>
+      writeMemoryFileForAgent({
+        scope: "workspace",
+        workspacePath: wsLinkDesk,
+        content: "tampered-memory",
+        mode: "replace",
+      }),
+    ).toThrow(WorkspacePathConfinementError);
+    expect(readFileSync(path.join(outside, "RULES.md"), "utf8")).toBe("OUTSIDE-SECRET-RULES");
+    expect(readFileSync(path.join(outside, "MEMORY.md"), "utf8")).toBe("OUTSIDE-SECRET-MEMORY");
+
+    // HTTP PUT routes reject with 403
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+    db.upsertTopic({ id: "top_esc_mem", title: "Esc Mem", workspacePath: wsLinkDesk });
+    const app = new Hono();
+    app.route("/api", createMemoryRoutes({ db, globalDataDir: globalDir }));
+    const putRulesEsc = await app.request("/api/topics/top_esc_mem/rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: "workspace", content: "tampered" }),
+    });
+    expect(putRulesEsc.status).toBe(403);
+    const putMemEsc = await app.request("/api/topics/top_esc_mem/memory", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: "workspace", content: "tampered" }),
+    });
+    expect(putMemEsc.status).toBe(403);
+
+    // Case 2: .desk/RULES.md and .desk/MEMORY.md are file symlinks pointing outside workspace
+    const wsLinkFiles = makeTempDir("fp-mem-sym-files-");
+    mkdirSync(path.join(wsLinkFiles, ".desk"), { recursive: true });
+    try {
+      symlinkSync(
+        path.join(outside, "RULES.md"),
+        path.join(wsLinkFiles, ".desk", "RULES.md"),
+        "file",
+      );
+      symlinkSync(
+        path.join(outside, "MEMORY.md"),
+        path.join(wsLinkFiles, ".desk", "MEMORY.md"),
+        "file",
+      );
+
+      const snapFiles = readMemorySnapshot(wsLinkFiles, globalDir);
+      expect(snapFiles.workspaceRules).toBe("");
+      expect(snapFiles.workspaceMemory).toBe("");
+
+      expect(() =>
+        writeRulesFileHumanOnly({
+          scope: "workspace",
+          workspacePath: wsLinkFiles,
+          content: "overwrite-rules",
+        }),
+      ).toThrow(WorkspacePathConfinementError);
+      expect(() =>
+        writeMemoryFileForAgent({
+          scope: "workspace",
+          workspacePath: wsLinkFiles,
+          content: "overwrite-memory",
+          mode: "append",
+        }),
+      ).toThrow(WorkspacePathConfinementError);
+      expect(readFileSync(path.join(outside, "RULES.md"), "utf8")).toBe("OUTSIDE-SECRET-RULES");
+      expect(readFileSync(path.join(outside, "MEMORY.md"), "utf8")).toBe("OUTSIDE-SECRET-MEMORY");
+    } catch (err) {
+      if (!(process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM")) {
+        throw err;
+      }
+    }
   });
 });

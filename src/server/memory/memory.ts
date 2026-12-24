@@ -1,10 +1,15 @@
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { TurnLifecycleHook } from "../core/context.js";
 import type { ApprovalEvaluator } from "../core/tools.js";
 import type { ToolExecutionContext } from "../tools/types.js";
-import { resolveWorkspacePathChecked } from "../workspace.js";
+import {
+  type ConfinedFs,
+  createConfinedRootFs,
+  createHostWorkspaceFs,
+  resolveWorkspacePathChecked,
+  WorkspacePathConfinementError,
+} from "../workspace.js";
 
 const MEMORY_BLOCK_MAX_BYTES = 16 * 1024;
 const TRUNCATION_NOTICE = "\n\n... [memory block truncated to 16 KiB limit]";
@@ -29,25 +34,20 @@ export interface MemorySnapshot {
 
 export type MemoryScope = "workspace" | "global";
 
-function resolveDeskDir(workspacePath: string): string {
-  return path.join(path.resolve(workspacePath), ".desk");
-}
-
-function writeFileAtomicSync(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(tmpPath, content, "utf8");
-    renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore temp cleanup error
-    }
-    throw err;
+function resolveMemoryTarget(
+  scope: MemoryScope,
+  fileName: "RULES.md" | "MEMORY.md",
+  workspacePath: string,
+  globalDataDir?: string,
+): { readonly fs: ConfinedFs; readonly relPath: string } {
+  if (scope === "global") {
+    if (!globalDataDir) throw new Error(`globalDataDir is required for global ${fileName}`);
+    return { fs: createConfinedRootFs(globalDataDir), relPath: fileName };
   }
+  return {
+    fs: createHostWorkspaceFs(workspacePath, { allowDeskMeta: true }),
+    relPath: `.desk/${fileName}`,
+  };
 }
 
 export function getRulesFilePath(
@@ -55,11 +55,12 @@ export function getRulesFilePath(
   workspacePath: string,
   globalDataDir?: string,
 ): string {
-  if (scope === "global") {
-    if (!globalDataDir) throw new Error("globalDataDir is required for global RULES.md");
-    return path.join(path.resolve(globalDataDir), "RULES.md");
+  const { fs, relPath } = resolveMemoryTarget(scope, "RULES.md", workspacePath, globalDataDir);
+  const checked = fs.resolve(relPath, { forWrite: true });
+  if (!checked.ok) {
+    throw new WorkspacePathConfinementError(checked.code, checked.reason);
   }
-  return path.join(resolveDeskDir(workspacePath), "RULES.md");
+  return checked.absPath;
 }
 
 export function getMemoryFilePath(
@@ -67,20 +68,17 @@ export function getMemoryFilePath(
   workspacePath: string,
   globalDataDir?: string,
 ): string {
-  if (scope === "global") {
-    if (!globalDataDir) throw new Error("globalDataDir is required for global MEMORY.md");
-    return path.join(path.resolve(globalDataDir), "MEMORY.md");
+  const { fs, relPath } = resolveMemoryTarget(scope, "MEMORY.md", workspacePath, globalDataDir);
+  const checked = fs.resolve(relPath, { forWrite: true });
+  if (!checked.ok) {
+    throw new WorkspacePathConfinementError(checked.code, checked.reason);
   }
-  return path.join(resolveDeskDir(workspacePath), "MEMORY.md");
+  return checked.absPath;
 }
 
-function safeReadUtf8(filePath: string): string {
-  if (!existsSync(filePath)) return "";
-  try {
-    return readFileSync(filePath, "utf8");
-  } catch {
-    return "";
-  }
+function safeReadConfinedUtf8(fs: ConfinedFs, relPath: string): string {
+  const res = fs.readText(relPath);
+  return res.ok ? res.content : "";
 }
 
 export function isRulesFilePath(candidatePath: string): boolean {
@@ -154,10 +152,12 @@ export function createMemoryRulesLifecycleHook(): TurnLifecycleHook {
 }
 
 export function readMemorySnapshot(workspacePath: string, globalDataDir?: string): MemorySnapshot {
-  const globalRules = globalDataDir ? safeReadUtf8(path.join(globalDataDir, "RULES.md")) : "";
-  const workspaceRules = safeReadUtf8(path.join(resolveDeskDir(workspacePath), "RULES.md"));
-  const globalMemory = globalDataDir ? safeReadUtf8(path.join(globalDataDir, "MEMORY.md")) : "";
-  const workspaceMemory = safeReadUtf8(path.join(resolveDeskDir(workspacePath), "MEMORY.md"));
+  const wsFs = createHostWorkspaceFs(workspacePath, { allowDeskMeta: true });
+  const globalFs = globalDataDir ? createConfinedRootFs(globalDataDir) : null;
+  const globalRules = globalFs ? safeReadConfinedUtf8(globalFs, "RULES.md") : "";
+  const workspaceRules = safeReadConfinedUtf8(wsFs, ".desk/RULES.md");
+  const globalMemory = globalFs ? safeReadConfinedUtf8(globalFs, "MEMORY.md") : "";
+  const workspaceMemory = safeReadConfinedUtf8(wsFs, ".desk/MEMORY.md");
 
   const fingerprint = createHash("sha256")
     .update(globalRules)
@@ -207,9 +207,17 @@ export function writeRulesFileHumanOnly(params: {
   globalDataDir?: string;
   content: string;
 }): string {
-  const filePath = getRulesFilePath(params.scope, params.workspacePath, params.globalDataDir);
-  writeFileAtomicSync(filePath, params.content);
-  return filePath;
+  const { fs, relPath } = resolveMemoryTarget(
+    params.scope,
+    "RULES.md",
+    params.workspacePath,
+    params.globalDataDir,
+  );
+  const writeRes = fs.writeTextAtomic(relPath, params.content);
+  if (!writeRes.ok) {
+    throw new WorkspacePathConfinementError(writeRes.code, writeRes.reason);
+  }
+  return writeRes.absPath;
 }
 
 export function writeMemoryFileForAgent(params: {
@@ -223,16 +231,34 @@ export function writeMemoryFileForAgent(params: {
   if (params.targetFileName && isRulesFilePath(params.targetFileName)) {
     throw new RulesWriteForbiddenError(params.targetFileName);
   }
-  const filePath = getMemoryFilePath(params.scope, params.workspacePath, params.globalDataDir);
-  if (isRulesFilePath(filePath)) {
-    throw new RulesWriteForbiddenError(filePath);
+  const { fs, relPath } = resolveMemoryTarget(
+    params.scope,
+    "MEMORY.md",
+    params.workspacePath,
+    params.globalDataDir,
+  );
+  const resolved = fs.resolve(relPath, { forWrite: true });
+  if (!resolved.ok) {
+    throw new WorkspacePathConfinementError(resolved.code, resolved.reason);
   }
-  if (params.mode === "append" && existsSync(filePath)) {
-    const existing = safeReadUtf8(filePath);
-    const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-    writeFileAtomicSync(filePath, `${existing}${sep}${params.content}`);
-  } else {
-    writeFileAtomicSync(filePath, params.content);
+  if (isRulesFilePath(resolved.absPath)) {
+    throw new RulesWriteForbiddenError(resolved.absPath);
   }
-  return filePath;
+  let nextContent = params.content;
+  if (params.mode === "append") {
+    const existingRes = fs.readText(relPath);
+    if (!existingRes.ok && existingRes.code !== "not_found") {
+      throw new WorkspacePathConfinementError(existingRes.code, existingRes.reason);
+    }
+    if (existingRes.ok) {
+      const existing = existingRes.content;
+      const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+      nextContent = `${existing}${sep}${params.content}`;
+    }
+  }
+  const writeRes = fs.writeTextAtomic(relPath, nextContent);
+  if (!writeRes.ok) {
+    throw new WorkspacePathConfinementError(writeRes.code, writeRes.reason);
+  }
+  return writeRes.absPath;
 }

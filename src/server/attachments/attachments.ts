@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { MessageAttachmentRef } from "../../shared/protocol.js";
 import { ImagePolicy } from "../infra/image-policy.js";
+import { createHostWorkspaceFs } from "../workspace.js";
 
 export class AttachmentValidationError extends Error {
   readonly code: string;
@@ -25,10 +25,10 @@ export function storeImageAttachment(params: {
   const ext = ImagePolicy.mimeToExtension(inspection.mimeType);
   const sha256 = createHash("sha256").update(params.bytes).digest("hex");
   const relPath = `.desk/attachments/${sha256}.${ext}`;
-  const absPath = path.join(path.resolve(params.workspacePath), relPath);
-  mkdirSync(path.dirname(absPath), { recursive: true });
-  if (!existsSync(absPath)) {
-    writeFileSync(absPath, params.bytes);
+  const hostFs = createHostWorkspaceFs(params.workspacePath, { allowDeskMeta: true });
+  const writeRes = hostFs.writeBufferIfAbsent(relPath, params.bytes);
+  if (!writeRes.ok) {
+    throw new AttachmentValidationError("attachment_forbidden", writeRes.reason);
   }
   return {
     sha256,
@@ -67,7 +67,7 @@ export function validateStoredAttachments(params: {
       message: `Current model "${params.modelName}" does not support image attachments.`,
     };
   }
-  const attachDir = path.join(path.resolve(params.workspacePath), ".desk", "attachments");
+  const hostFs = createHostWorkspaceFs(params.workspacePath, { allowDeskMeta: true });
   const validated: MessageAttachmentRef[] = [];
   for (const item of params.rawAttachments) {
     if (!item || typeof item !== "object") {
@@ -78,17 +78,15 @@ export function validateStoredAttachments(params: {
     if (!/^[a-f0-9]{64}\.(png|jpg|webp|gif)$/i.test(fileName)) {
       return { ok: false, status: 400, error: "invalid_attachment_path" };
     }
-    const abs = path.join(attachDir, fileName);
-    if (!existsSync(abs) || !existsSync(attachDir)) {
-      return { ok: false, status: 400, error: "attachment_not_found" };
+    const relPath = `.desk/attachments/${fileName}`;
+    const readRes = hostFs.readBuffer(relPath);
+    if (!readRes.ok) {
+      if (readRes.code === "not_found") {
+        return { ok: false, status: 400, error: "attachment_not_found" };
+      }
+      return { ok: false, status: 403, error: "attachment_forbidden", message: readRes.reason };
     }
-    const attachDirReal = realpathSync.native(attachDir);
-    const absReal = realpathSync.native(abs);
-    const attachRel = path.relative(attachDirReal, absReal);
-    if (attachRel.startsWith("..") || path.isAbsolute(attachRel)) {
-      return { ok: false, status: 403, error: "attachment_forbidden" };
-    }
-    const bytes = readFileSync(absReal);
+    const bytes = readRes.bytes;
     const inspection = ImagePolicy.inspectRasterImage(bytes);
     if (!inspection.ok) {
       return { ok: false, status: 400, error: inspection.code, message: inspection.reason };
@@ -100,7 +98,7 @@ export function validateStoredAttachments(params: {
       width: inspection.width,
       height: inspection.height,
       bytes: inspection.bytes,
-      relPath: `.desk/attachments/${fileName}`,
+      relPath,
     });
   }
   return { ok: true, attachments: validated };
@@ -113,17 +111,8 @@ export function loadAttachmentDataUrl(
   if (!workspacePath) return null;
   const fileName = path.basename(att.relPath);
   if (!/^[a-f0-9]{64}\.(png|jpg|webp|gif)$/i.test(fileName)) return null;
-  const attachDir = path.join(path.resolve(workspacePath), ".desk", "attachments");
-  const abs = path.join(attachDir, fileName);
-  if (!existsSync(abs) || !existsSync(attachDir)) return null;
-  try {
-    const dirReal = realpathSync.native(attachDir);
-    const absReal = realpathSync.native(abs);
-    const rel = path.relative(dirReal, absReal);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
-    const base64 = readFileSync(absReal).toString("base64");
-    return `data:${att.mimeType};base64,${base64}`;
-  } catch {
-    return null;
-  }
+  const hostFs = createHostWorkspaceFs(workspacePath, { allowDeskMeta: true });
+  const readRes = hostFs.readBuffer(`.desk/attachments/${fileName}`);
+  if (!readRes.ok) return null;
+  return `data:${att.mimeType};base64,${readRes.bytes.toString("base64")}`;
 }

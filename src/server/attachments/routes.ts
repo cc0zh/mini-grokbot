@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import type { KernelDb } from "../db.js";
+import { createHostWorkspaceFs } from "../workspace.js";
 import { AttachmentValidationError, storeImageAttachment } from "./attachments.js";
 
 const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -33,7 +33,8 @@ export function createAttachmentsRoutes(deps: { readonly db: Pick<KernelDb, "get
       return c.json({ attachment: ref }, 201);
     } catch (err) {
       if (err instanceof AttachmentValidationError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        const status = err.code === "attachment_forbidden" ? 403 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
       }
       throw err;
     }
@@ -46,17 +47,14 @@ export function createAttachmentsRoutes(deps: { readonly db: Pick<KernelDb, "get
     if (!/^[a-f0-9]{64}\.(png|jpg|webp|gif)$/i.test(fileName)) {
       return c.json({ error: "invalid_filename" }, 400);
     }
-    const attachDir = path.join(topic.workspacePath, ".desk", "attachments");
-    const abs = path.join(attachDir, fileName);
-    if (!existsSync(abs)) return c.json({ error: "not_found" }, 404);
-    const attachDirReal = realpathSync.native(attachDir);
-    const absReal = realpathSync.native(abs);
-    const attachRel = path.relative(attachDirReal, absReal);
-    if (attachRel.startsWith("..") || path.isAbsolute(attachRel)) {
+    const hostFs = createHostWorkspaceFs(topic.workspacePath, { allowDeskMeta: true });
+    const readRes = hostFs.readBuffer(`.desk/attachments/${fileName}`);
+    if (!readRes.ok) {
+      if (readRes.code === "not_found") return c.json({ error: "not_found" }, 404);
       return c.json({ error: "forbidden" }, 403);
     }
     const ext = path.extname(fileName).toLowerCase();
-    return new Response(readFileSync(absReal), {
+    return new Response(new Uint8Array(readRes.bytes), {
       headers: { "Content-Type": IMAGE_MIME_BY_EXT[ext] ?? "application/octet-stream" },
     });
   });

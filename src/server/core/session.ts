@@ -25,23 +25,29 @@ import type {
   CompactionStrategy,
   ContextContributor,
   EphemeralReminderProvider,
-  ToolContextEnhancer,
   TurnInputAugmenter,
-  TurnLifecycleHook,
-  TurnToolObserver,
 } from "./context.js";
 import type { ExecuteApprovedToolParams } from "./decisions.js";
-import { createTurnNursery, type SpawnTurnCapability, type SpawnTurnNursery } from "./execution.js";
+import { createTurnNursery } from "./execution.js";
 import { intersectRunPolicy } from "./policy.js";
 import {
   createToolRegistry,
   ErrorCircuitBreaker,
-  type KernelToolContext,
   type OpenAiToolSchema,
-  type ToolCallResult,
   type ToolRegistry,
 } from "./tools.js";
 import { createSpanId, createTraceId, type ExecutionTraceRecorder } from "./trace.js";
+import type {
+  CoreRunTurnRequest,
+  CoreRunTurnResult,
+  KernelToolContext,
+  ToolCallResult,
+  ToolContextEnhancer,
+  TurnLifecycleHook,
+  TurnToolObserver,
+} from "./types.js";
+
+export type { CoreRunTurnRequest, CoreRunTurnResult };
 
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_TURNS = 24;
@@ -93,33 +99,6 @@ export interface CoreSessionConfig<TContext extends KernelToolContext = KernelTo
   readonly onEvent?: (event: CoreSseEvent) => void;
 }
 
-export interface CoreRunTurnRequest {
-  readonly threadId: string;
-  readonly workspacePath: string;
-  readonly inputText: string;
-  readonly attachments?: MessageAttachmentRef[];
-  readonly runId?: string;
-  readonly policy?: RunPolicy;
-  readonly modelOverride?: ModelOverride;
-  readonly signal?: AbortSignal;
-  readonly takeCheckpoint?: boolean;
-  readonly delegationDepth?: number;
-  readonly traceId?: string;
-  readonly parentSpanId?: string;
-  readonly observers?: readonly TurnToolObserver[];
-  readonly lifecycleHooks?: readonly TurnLifecycleHook[];
-  readonly enhanceToolContext?: ToolContextEnhancer<KernelToolContext>;
-  readonly mintSpawnTurn?: (opts: {
-    readonly callerPolicy: RunPolicy;
-    readonly parentRunId: string;
-    readonly parentSpanId: string;
-    readonly traceId: string;
-    readonly parentDepth: number;
-    readonly parentSignal: AbortSignal;
-    readonly nursery: SpawnTurnNursery;
-  }) => SpawnTurnCapability;
-}
-
 export interface SideQueryRequest {
   readonly prompt: string;
   readonly systemPrompt?: string;
@@ -134,22 +113,6 @@ export interface SideQueryResult {
   readonly usage: RunUsage;
   readonly finishReason: string;
   readonly model: string;
-}
-
-export interface CoreRunTurnResult {
-  readonly run: Run;
-  readonly outcome: ExecutionOutcome;
-  readonly replyText: string | null;
-  readonly failureCode: ExecutionFailureCode | null;
-  readonly stopReason: "stop" | "aborted" | "error";
-  readonly livenessReason: string | null;
-  readonly systemPromptHash: string;
-  readonly changedFiles: string[];
-  readonly blockedToolAttempts: Array<{ toolName: string; code: string }>;
-  readonly llmTurnCount: number;
-  readonly toolCallCount: number;
-  readonly decisionCard: DecisionCard | null;
-  readonly traceId?: string;
 }
 
 interface FrozenThreadPrefix {

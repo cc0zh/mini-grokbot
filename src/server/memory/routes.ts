@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { KernelDb } from "../db.js";
 import { readValidatedJson } from "../infra/http-json.js";
+import { WorkspacePathConfinementError } from "../workspace.js";
 import { readMemorySnapshot, writeMemoryFileForAgent, writeRulesFileHumanOnly } from "./memory.js";
 
 const writeDocumentSchema = z.object({
@@ -26,12 +27,19 @@ export function createMemoryRoutes(deps: {
     if (!topic) return c.json({ error: "Topic not found" }, 404);
     const parsed = await readValidatedJson(c.req.raw, writeDocumentSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    writeRulesFileHumanOnly({
-      scope: parsed.data.scope,
-      workspacePath: topic.workspacePath,
-      globalDataDir: deps.globalDataDir,
-      content: parsed.data.content,
-    });
+    try {
+      writeRulesFileHumanOnly({
+        scope: parsed.data.scope,
+        workspacePath: topic.workspacePath,
+        globalDataDir: deps.globalDataDir,
+        content: parsed.data.content,
+      });
+    } catch (err) {
+      if (err instanceof WorkspacePathConfinementError) {
+        return c.json({ error: err.code, message: err.message }, 403);
+      }
+      throw err;
+    }
     return c.json(readMemorySnapshot(topic.workspacePath, deps.globalDataDir));
   });
 
@@ -40,13 +48,20 @@ export function createMemoryRoutes(deps: {
     if (!topic) return c.json({ error: "Topic not found" }, 404);
     const parsed = await readValidatedJson(c.req.raw, writeDocumentSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    writeMemoryFileForAgent({
-      scope: parsed.data.scope,
-      workspacePath: topic.workspacePath,
-      globalDataDir: deps.globalDataDir,
-      content: parsed.data.content,
-      mode: "replace",
-    });
+    try {
+      writeMemoryFileForAgent({
+        scope: parsed.data.scope,
+        workspacePath: topic.workspacePath,
+        globalDataDir: deps.globalDataDir,
+        content: parsed.data.content,
+        mode: "replace",
+      });
+    } catch (err) {
+      if (err instanceof WorkspacePathConfinementError) {
+        return c.json({ error: err.code, message: err.message }, 403);
+      }
+      throw err;
+    }
     return c.json(readMemorySnapshot(topic.workspacePath, deps.globalDataDir));
   });
 

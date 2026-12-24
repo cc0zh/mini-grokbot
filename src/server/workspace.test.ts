@@ -1,16 +1,27 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openKernelDb } from "./db.js";
 import {
   applySnapshotToWorkspace,
+  createConfinedRootFs,
+  createHostWorkspaceFs,
   createIsolatedWorktree,
   createSnapshot,
   destroyIsolatedWorktree,
   diffRefs,
   ensureWorkspaceRepo,
+  resolveWorkspacePathChecked,
   rewindWorkspace,
   snapshotIsolatedWorktree,
 } from "./workspace.js";
@@ -266,5 +277,80 @@ describe("git-native workspace engine", () => {
       .filter(Boolean);
     expect(treeFiles).toContain("index.ts");
     expect(treeFiles).not.toContain(".env.local");
+  });
+
+  it("enforces desk_meta_forbidden in resolveWorkspacePathChecked while confining host .desk and non-workspace roots", () => {
+    const ws = makeTempDir("fp-ws-confine-");
+    const outside = makeTempDir("fp-ws-outside-");
+    const globalRoot = makeTempDir("fp-ws-global-");
+    writeFileSync(path.join(outside, "secret.txt"), "top-secret", "utf8");
+
+    // Agent tool path guard strictly preserves desk_meta_forbidden
+    const agentDesk = resolveWorkspacePathChecked(ws, ".desk/MEMORY.md");
+    expect(agentDesk.ok).toBe(false);
+    if (!agentDesk.ok) expect(agentDesk.code).toBe("desk_meta_forbidden");
+
+    // Default host workspace fs also denies .desk unless allowDeskMeta is explicitly enabled
+    const defaultHostFs = createHostWorkspaceFs(ws);
+    const deniedDesk = defaultHostFs.resolve(".desk/MEMORY.md");
+    expect(deniedDesk.ok).toBe(false);
+    if (!deniedDesk.ok) expect(deniedDesk.code).toBe("desk_meta_forbidden");
+
+    // Host workspace fs with allowDeskMeta: true allows confined .desk writes and reads
+    const deskFs = createHostWorkspaceFs(ws, { allowDeskMeta: true });
+    const writeOk = deskFs.writeTextAtomic(".desk/note.txt", "hello");
+    expect(writeOk.ok).toBe(true);
+    const readOk = deskFs.readText(".desk/note.txt");
+    expect(readOk.ok).toBe(true);
+    if (readOk.ok) expect(readOk.content).toBe("hello");
+
+    // Symlinked .desk directory pointing outside workspace is rejected fail-closed
+    const wsEsc = makeTempDir("fp-ws-esc-");
+    symlinkSync(
+      outside,
+      path.join(wsEsc, ".desk"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const escFs = createHostWorkspaceFs(wsEsc, { allowDeskMeta: true });
+    const escRead = escFs.readText(".desk/secret.txt");
+    expect(escRead.ok).toBe(false);
+    if (!escRead.ok) expect(escRead.code).toBe("symlink_escape");
+    const escWrite = escFs.writeTextAtomic(".desk/pwned.txt", "evil");
+    expect(escWrite.ok).toBe(false);
+    expect(existsSync(path.join(outside, "pwned.txt"))).toBe(false);
+
+    // Dangling symlink pointing to non-existent file outside workspace is rejected on write
+    const wsDangling = makeTempDir("fp-ws-dangling-");
+    mkdirSync(path.join(wsDangling, ".desk"), { recursive: true });
+    const danglingTarget = path.join(outside, "created-via-dangling.txt");
+    try {
+      symlinkSync(danglingTarget, path.join(wsDangling, ".desk", "dangling.txt"), "file");
+      const danglingFs = createHostWorkspaceFs(wsDangling, { allowDeskMeta: true });
+      const danglingWrite = danglingFs.writeTextAtomic(".desk/dangling.txt", "nope");
+      expect(danglingWrite.ok).toBe(false);
+      if (!danglingWrite.ok) expect(danglingWrite.code).toBe("symlink_escape");
+      expect(existsSync(danglingTarget)).toBe(false);
+    } catch (err) {
+      if (!(process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM")) {
+        throw err;
+      }
+    }
+
+    // Confined root helper confines non-workspace roots and rejects symlink escapes
+    const rootFs = createConfinedRootFs(globalRoot);
+    const rootWrite = rootFs.writeTextAtomic("data.txt", "global-ok");
+    expect(rootWrite.ok).toBe(true);
+    const rootRead = rootFs.readText("data.txt");
+    expect(rootRead.ok).toBe(true);
+    if (rootRead.ok) expect(rootRead.content).toBe("global-ok");
+
+    symlinkSync(
+      outside,
+      path.join(globalRoot, "escape-dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const rootEsc = rootFs.readText("escape-dir/secret.txt");
+    expect(rootEsc.ok).toBe(false);
+    if (!rootEsc.ok) expect(rootEsc.code).toBe("symlink_escape");
   });
 });

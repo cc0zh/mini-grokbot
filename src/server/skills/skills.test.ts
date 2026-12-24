@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -209,5 +209,58 @@ describe("skills vertical module (precedence, YAML frontmatter, tool, routes, sl
     expect(topicRes.status).toBe(200);
     const topicBody = (await topicRes.json()) as { skills: Array<{ name: string }> };
     expect(topicBody.skills.map((s) => s.name)).toEqual(["shared-builtin", "topic-only"]);
+  });
+
+  it("rejects symlinked skills/ directory, skill subdirs, and SKILL.md files escaping workspace root", () => {
+    const outside = makeTempDir("skills-outside-");
+    mkdirSync(path.join(outside, "escaped-skill"), { recursive: true });
+    writeFileSync(
+      path.join(outside, "escaped-skill", "SKILL.md"),
+      "---\nname: escaped-skill\ndescription: outside\n---\nSECRET OUTSIDE SKILL\n",
+      "utf8",
+    );
+
+    // Case 1: workspace/skills itself is a symlink/junction pointing outside workspace
+    const wsLinkRoot = makeTempDir("skills-sym-root-");
+    symlinkSync(
+      outside,
+      path.join(wsLinkRoot, "skills"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(listSkills({ workspacePath: wsLinkRoot })).toEqual([]);
+    expect(activateSkill("escaped-skill", { workspacePath: wsLinkRoot })).toBeNull();
+
+    // Case 2: workspace/skills/linked-sub is a symlink/junction pointing outside workspace
+    const wsLinkSub = makeTempDir("skills-sym-sub-");
+    mkdirSync(path.join(wsLinkSub, "skills", "safe-skill"), { recursive: true });
+    writeFileSync(
+      path.join(wsLinkSub, "skills", "safe-skill", "SKILL.md"),
+      "---\nname: safe-skill\ndescription: safe\n---\nSafe body\n",
+      "utf8",
+    );
+    symlinkSync(
+      path.join(outside, "escaped-skill"),
+      path.join(wsLinkSub, "skills", "linked-sub"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(listSkills({ workspacePath: wsLinkSub }).map((s) => s.name)).toEqual(["safe-skill"]);
+    expect(activateSkill("escaped-skill", { workspacePath: wsLinkSub })).toBeNull();
+
+    // Case 3: workspace/skills/file-link/SKILL.md is a file symlink pointing outside workspace
+    const wsLinkFile = makeTempDir("skills-sym-file-");
+    mkdirSync(path.join(wsLinkFile, "skills", "file-link"), { recursive: true });
+    try {
+      symlinkSync(
+        path.join(outside, "escaped-skill", "SKILL.md"),
+        path.join(wsLinkFile, "skills", "file-link", "SKILL.md"),
+        "file",
+      );
+      expect(listSkills({ workspacePath: wsLinkFile })).toEqual([]);
+      expect(activateSkill("escaped-skill", { workspacePath: wsLinkFile })).toBeNull();
+    } catch (err) {
+      if (!(process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM")) {
+        throw err;
+      }
+    }
   });
 });
