@@ -1,6 +1,6 @@
 import { type OpenKernelDbOptions, openKernelDb } from "./db.js";
-import { SCHEDULE_TABLES } from "./schedules/store.js";
-import { WORKFLOW_TABLES } from "./workflow/store.js";
+import { SCHEDULE_TABLES } from "./schedules/module.js";
+import { WORKFLOW_TABLES } from "./workflow/module.js";
 
 // Schema ownership is a composition decision. This is also the compatibility
 // list used before any module can open its repository on a v200 database.

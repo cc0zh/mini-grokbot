@@ -13,12 +13,18 @@ const FORBIDDEN = new Set([
   "applyModuleSchema",
 ]);
 
+export type { ModuleSql };
+
 export type BadgedDbCapability<K extends keyof KernelDb> = Readonly<Pick<KernelDb, K>>;
+
+export type TopicLookupCapability = BadgedDbCapability<"getTopic">;
+
+export type TraceRecorderCapability = Pick<KernelDb["trace"], "record">;
 
 export type ModuleStorageCapability<K extends keyof KernelDb = never> = BadgedDbCapability<K> & {
   readonly sql: ModuleSql;
   readonly applyModuleSchema: KernelDb["applyModuleSchema"];
-  readonly trace: Pick<KernelDb["trace"], "record">;
+  readonly trace: TraceRecorderCapability;
 };
 
 export function getCapabilityBadge(cap: unknown): string | undefined {

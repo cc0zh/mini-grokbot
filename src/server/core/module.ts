@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import type { MessageAttachmentRef } from "../../shared/core.js";
 import type {
   CompactionStrategy,
   ContextContributor,
@@ -9,6 +10,7 @@ import type {
 } from "./context.js";
 import type { DecisionContinuationHandler } from "./decisions.js";
 import type { JobHandler } from "./jobs.js";
+import type { AttachmentDataUrlLoader } from "./session.js";
 import type {
   ApprovalEvaluator,
   DecisionResolver,
@@ -17,7 +19,27 @@ import type {
   KernelToolDefinition,
 } from "./tools.js";
 
-export type { DecisionContinuationHandler, DecisionResolver };
+export type { AttachmentDataUrlLoader, DecisionContinuationHandler, DecisionResolver };
+
+export interface AttachmentValidationParams {
+  readonly workspacePath: string;
+  readonly rawAttachments: readonly unknown[];
+  readonly supportsVision: boolean;
+  readonly modelName: string;
+}
+
+export type AttachmentValidationResult =
+  | { readonly ok: true; readonly attachments: MessageAttachmentRef[] }
+  | {
+      readonly ok: false;
+      readonly status: 400 | 403;
+      readonly error: string;
+      readonly message?: string;
+    };
+
+export type AttachmentValidator = (
+  params: AttachmentValidationParams,
+) => AttachmentValidationResult;
 
 /**
  * Standard self-registration contract for vertically closed business modules.
@@ -42,6 +64,8 @@ export interface BusinessModule<TContext extends KernelToolContext = any> {
   createApprovalEvaluators?(): readonly ApprovalEvaluator<TContext>[];
   createReminderProviders?(): readonly EphemeralReminderProvider[];
   createCompactionStrategy?(): CompactionStrategy | null;
+  validateAttachments?: AttachmentValidator;
+  loadAttachmentDataUrl?: AttachmentDataUrlLoader;
   createRoutes?(): Hono;
   getExtraState?(): Record<string, unknown>;
   close?(): Promise<void> | void;

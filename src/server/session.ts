@@ -1,5 +1,5 @@
 import type { RunPolicy } from "../shared/protocol.js";
-import { loadAttachmentDataUrl } from "./attachments/attachments.js";
+import { loadAttachmentDataUrl } from "./attachments/module.js";
 import type {
   CompactionStrategy,
   EphemeralReminderProvider,
@@ -76,6 +76,7 @@ export class SessionEngine {
       const lifecycleHooks: TurnLifecycleHook[] = [];
       const reminderProviders: EphemeralReminderProvider[] = [];
       let compactionStrategy: CompactionStrategy | undefined;
+      let attachmentDataUrlLoader: AttachmentDataUrlLoader | undefined;
 
       for (const mod of modules) {
         if (mod.createTools) moduleTools.push(...mod.createTools());
@@ -95,11 +96,15 @@ export class SessionEngine {
           const candidate = mod.createCompactionStrategy();
           if (candidate) compactionStrategy = candidate;
         }
+        if (!attachmentDataUrlLoader && mod.loadAttachmentDataUrl) {
+          attachmentDataUrlLoader = mod.loadAttachmentDataUrl;
+        }
       }
 
       if (cfg.lifecycleHooks) lifecycleHooks.push(...cfg.lifecycleHooks);
       if (cfg.reminderProviders) reminderProviders.push(...cfg.reminderProviders);
       const effectiveCompactionStrategy = cfg.compactionStrategy ?? compactionStrategy;
+      const effectiveLoadAttachmentDataUrl = cfg.loadAttachmentDataUrl ?? attachmentDataUrlLoader;
 
       this.decisionResolvers = resolvers;
       this.toolRegistry = createToolRegistry<ToolExecutionContext>(
@@ -116,7 +121,9 @@ export class SessionEngine {
         lifecycleHooks,
         reminderProviders,
         ...(effectiveCompactionStrategy ? { compactionStrategy: effectiveCompactionStrategy } : {}),
-        loadAttachmentDataUrl: cfg.loadAttachmentDataUrl ?? loadAttachmentDataUrl,
+        ...(effectiveLoadAttachmentDataUrl
+          ? { loadAttachmentDataUrl: effectiveLoadAttachmentDataUrl }
+          : {}),
         enhanceToolContext: (base, meta) => this.buildToolContext(base, meta),
       });
     } else {

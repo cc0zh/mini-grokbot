@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { RunPolicy, SseEvent, Thread } from "../../shared/protocol.js";
+import type { BadgedDbCapability } from "../core/capabilities.js";
 import type { DecisionService } from "../core/decisions.js";
 import type { SpawnTurnCapability } from "../core/execution.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import type { KernelToolContext, KernelToolDefinition } from "../core/tools.js";
-import type { KernelDb } from "../db.js";
 import { type Clock, systemClock } from "../infra/timers.js";
 
-export type SecretaryData = Pick<
-  KernelDb,
+export type SecretaryData = BadgedDbCapability<
   | "getThread"
   | "upsertThread"
   | "getTopic"

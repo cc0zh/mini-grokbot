@@ -1,6 +1,8 @@
 import type { SseEvent } from "../../shared/protocol.js";
 import type { WorkflowRun } from "../../shared/workflow.js";
+import type { ScopedDecisionGatePort } from "../core/decisions.js";
 import type { SpawnTurnCapability } from "../core/execution.js";
+import type { ScopedJobSubmissionPort } from "../core/jobs.js";
 import type { BusinessModule } from "../core/module.js";
 
 import type { Clock } from "../infra/timers.js";
@@ -12,11 +14,21 @@ import {
   type WorkflowTurnExecutor,
 } from "./engine.js";
 import { createWorkflowRoutes } from "./routes.js";
-import type { WorkflowData, WorkflowStore } from "./store.js";
+import {
+  WORKFLOW_TABLES,
+  type WorkflowData,
+  type WorkflowStorageCap,
+  type WorkflowStore,
+  workflowData,
+} from "./store.js";
+
+export { WORKFLOW_TABLES };
 
 export interface CreateWorkflowModuleDeps {
-  readonly db: WorkflowData;
+  readonly db: WorkflowStorageCap | WorkflowData;
   readonly defaultWorkspacePath: string;
+  readonly decisionGate?: ScopedDecisionGatePort;
+  readonly jobPort?: ScopedJobSubmissionPort;
 
   readonly engine?: WorkflowTurnExecutor;
   readonly spawnTurn?: SpawnTurnCapability;
@@ -39,14 +51,43 @@ export interface WorkflowBusinessModule extends BusinessModule {
  * - Mounts `/workflows/*` Hono routes
  */
 export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBusinessModule {
-  const db = deps.db;
+  const db: WorkflowData =
+    "store" in deps.db
+      ? deps.db
+      : (() => {
+          if (!deps.decisionGate) {
+            throw Error("createWorkflowModule requires decisionGate for raw storage capability");
+          }
+          return workflowData(deps.db, deps.decisionGate);
+        })();
   const store = db.store;
+  const runAdvanceJob =
+    deps.runAdvanceJob ??
+    (deps.jobPort
+      ? async (req: WorkflowAdvanceRequest): Promise<WorkflowRun | null> => {
+          const { job } = deps.jobPort!.submit({
+            kind: ADVANCE_COMMAND,
+            idempotencyKey: `workflow.start:${req.workflowRunId}`,
+            ...(req.traceId ? { traceId: req.traceId } : {}),
+            ...(req.targetThreadId ? { targetThreadId: req.targetThreadId } : {}),
+            payload: {
+              workflowRunId: req.workflowRunId,
+              startIndex: req.startIndex,
+              feedbackContext: req.feedbackContext,
+              expectedStep: req.expectedStep,
+              expectedAt: req.expectedAt,
+            },
+          });
+          const settled = await deps.jobPort!.waitForJob(job.id);
+          return (settled?.outcome?.workflowRun as WorkflowRun | undefined) ?? null;
+        }
+      : undefined);
   const workflowEngine = new WorkflowEngine({
     db,
     store,
     ...(deps.engine ? { executor: deps.engine } : {}),
     ...(deps.spawnTurn ? { spawnTurn: deps.spawnTurn } : {}),
-    ...(deps.runAdvanceJob ? { runAdvanceJob: deps.runAdvanceJob } : {}),
+    ...(runAdvanceJob ? { runAdvanceJob } : {}),
     ...(deps.clock ? { clock: deps.clock } : {}),
     ...(deps.emit ? { onEvent: deps.emit } : {}),
     ...(deps.trackInFlight ? { trackInFlight: deps.trackInFlight } : {}),

@@ -161,6 +161,39 @@ export function openPendingDecision(
   });
 }
 
+export interface ScopedDecisionGatePort {
+  requestGate(input: DecisionRecord): DecisionRecord;
+  cancelDecision(id: string, reason: string, now?: number): void;
+}
+
+export function createScopedDecisionGatePort(params: {
+  readonly ownerKind: string;
+  readonly db: KernelDb;
+  readonly cancelDecision: (id: string, reason: string) => void;
+}): ScopedDecisionGatePort {
+  const ownerKind = params.ownerKind.trim();
+  if (!ownerKind) throw Error("Decision gate ownerKind must be non-empty");
+  return Object.freeze({
+    requestGate(input: DecisionRecord): DecisionRecord {
+      if (input.owner.kind !== ownerKind || input.status !== "pending" || input.runId !== null) {
+        throw Error(
+          `Module "${ownerKind}" cannot open decision gate for owner "${input.owner.kind}"`,
+        );
+      }
+      return openPendingDecision(params.db, input);
+    },
+    cancelDecision(id: string, reason: string): void {
+      const existing = params.db.getDecision(id);
+      if (existing && existing.owner.kind !== ownerKind && existing.owner.kind !== "run") {
+        throw Error(
+          `Module "${ownerKind}" cannot cancel decision owned by "${existing.owner.kind}"`,
+        );
+      }
+      params.cancelDecision(id, reason);
+    },
+  });
+}
+
 export function expirePendingDecisions(db: KernelDb, now: number): number {
   return db.expireDecisions(now);
 }

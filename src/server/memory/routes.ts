@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import type { KernelDb } from "../db.js";
+import type { TopicLookupCapability } from "../core/capabilities.js";
 import { readValidatedJson } from "../infra/http-json.js";
 import { WorkspacePathConfinementError } from "../workspace.js";
 import { readMemorySnapshot, writeMemoryFileForAgent, writeRulesFileHumanOnly } from "./memory.js";
@@ -11,7 +11,7 @@ const writeDocumentSchema = z.object({
 });
 
 export function createMemoryRoutes(deps: {
-  readonly db: Pick<KernelDb, "getTopic">;
+  readonly db: TopicLookupCapability;
   readonly globalDataDir: string;
 }) {
   const routes = new Hono();

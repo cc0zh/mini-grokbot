@@ -1,6 +1,9 @@
 import type { RunPolicy, Schedule, ScheduleKind } from "../../shared/protocol.js";
-import { deriveCapability, type ModuleStorageCapability } from "../core/capabilities.js";
-import type { ModuleSql } from "../db.js";
+import {
+  deriveCapability,
+  type ModuleSql,
+  type ModuleStorageCapability,
+} from "../core/capabilities.js";
 export const SCHEDULE_TABLES = ["schedules"] as const;
 export interface ScheduleStore {
   upsertSchedule(schedule: Schedule): Schedule;
