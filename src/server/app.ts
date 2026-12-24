@@ -305,6 +305,10 @@ function composeApp(
   });
 
   const attachmentValidator = modules.find((mod) => mod.validateAttachments)?.validateAttachments;
+  const attachmentUrlResolver = modules.find(
+    (mod) => mod.resolveAttachmentUrl,
+  )?.resolveAttachmentUrl;
+  const defaultThreadId = modules.find((mod) => mod.defaultThreadId)?.defaultThreadId;
 
   app.route(
     "/api",
@@ -313,6 +317,7 @@ function composeApp(
       engine,
       clock,
       defaultWorkspacePath: defaultWs,
+      ...(defaultThreadId ? { defaultThreadId } : {}),
       protectedThreadIds: modules.flatMap((mod) => mod.protectedThreadIds ?? []),
       listeners: runtime.listeners,
       emit,
@@ -325,15 +330,17 @@ function composeApp(
       jobs: kernelRuntime.jobs,
       ...(attachmentValidator
         ? {
-            validateAttachments: ({ workspacePath, rawAttachments }) =>
+            validateAttachments: ({ workspacePath, rawAttachments, topicId }) =>
               attachmentValidator({
                 workspacePath,
                 rawAttachments,
                 supportsVision: modelInfo.supportsVision,
                 modelName: modelInfo.model,
+                ...(topicId ? { topicId } : {}),
               }),
           }
         : {}),
+      ...(attachmentUrlResolver ? { resolveAttachmentUrl: attachmentUrlResolver } : {}),
       getExtraState: () =>
         Object.assign({ modelInfo }, ...modules.map((mod) => mod.getExtraState?.() ?? {})),
     }),

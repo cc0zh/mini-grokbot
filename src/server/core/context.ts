@@ -1,4 +1,4 @@
-import type { Message, ModelOverride, RunPolicy, RunUsage } from "../../shared/protocol.js";
+import type { Message, ModelOverride, RunPolicy, RunUsage } from "../../shared/core.js";
 import type {
   BeforeToolHookDecision,
   ToolContextEnhancer,

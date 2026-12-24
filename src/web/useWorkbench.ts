@@ -5,6 +5,7 @@ import {
   reconcileBootstrapState,
   reconcileThreadMessages,
   reduceSseEvent,
+  resolveFallbackThreadId,
   type WorkbenchState,
 } from "./store.js";
 
@@ -44,7 +45,7 @@ export function useWorkbench(token: string, fetchImpl?: typeof fetch) {
         const currentActiveId = activeThreadIdRef.current;
         const resolvedActiveId = data.threads.some((t) => t.id === currentActiveId)
           ? currentActiveId
-          : (data.threads[0]?.id ?? "global");
+          : resolveFallbackThreadId(data.threads, data.defaultThreadId ?? null);
         setState((prev) => reconcileBootstrapState(prev, data));
         if (opts?.refetchMessages && resolvedActiveId) {
           void loadThreadMessages(resolvedActiveId);

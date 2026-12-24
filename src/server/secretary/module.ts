@@ -20,6 +20,7 @@ export function createSecretaryModule(
 
   return {
     id: "secretary",
+    defaultThreadId: GLOBAL_THREAD_ID,
     protectedThreadIds: [GLOBAL_THREAD_ID],
     initDb() {
       const db = deps.db;

@@ -12,7 +12,8 @@ import { App } from "./App.js";
 import { Composer } from "./Composer.js";
 import { DecisionCardView } from "./DecisionCardView.js";
 import { Inspector } from "./Inspector.js";
-import { INITIAL_STATE, reduceSseEvent } from "./store.js";
+import { Sidebar } from "./Sidebar.js";
+import { INITIAL_STATE, reconcileBootstrapState, reduceSseEvent } from "./store.js";
 import { Timeline } from "./Timeline.js";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -701,5 +702,174 @@ describe("Stage 2 web workbench regressions", () => {
       view.container.querySelector('[data-testid="todo-item-t3"]')?.getAttribute("data-status"),
     ).toBe("pending");
     view.unmount();
+  });
+
+  it("renders Timeline image attachments via server-provided attachment.url without parsing relPath", async () => {
+    const fetchedUrls: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const mockFetch: typeof fetch = async (input) => {
+      fetchedUrls.push(String(input));
+      return new Response(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }), {
+        status: 200,
+      });
+    };
+    URL.createObjectURL = vi.fn(() => "blob:server-provided-url");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const att: MessageAttachmentRef = {
+        sha256: "c".repeat(64),
+        mimeType: "image/png",
+        name: "chart.png",
+        width: 100,
+        height: 80,
+        bytes: 400,
+        relPath: "opaque/internal/path/not-used.png",
+        url: "/api/custom-attachments/chart-123",
+      };
+      const msg: Message = {
+        id: 1,
+        threadId: "th_img",
+        runId: null,
+        role: "user",
+        content: {
+          parts: [{ type: "image", attachment: att }],
+        },
+        checkpointRef: null,
+        rewoundAt: null,
+        createdAt: 1,
+      };
+      const view = mount(
+        <Timeline
+          topicId="top_1"
+          token="tok_img"
+          thread={{
+            id: "th_img",
+            topicId: "top_1",
+            parentThreadId: null,
+            title: "Img Thread",
+            defaultPolicy: {},
+            worktreePath: null,
+            baseRef: null,
+            headRef: null,
+            compactedSummary: null,
+            compactedBeforeId: null,
+            todos: [],
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          messages={[msg]}
+          runs={[]}
+          streamingTextByRun={{}}
+          activeToolsByRun={{}}
+          onReset={async () => {}}
+          onRewind={async () => {}}
+          onRetry={async () => {}}
+          onResolveDecision={async () => {}}
+          fetchImpl={mockFetch}
+        />,
+      );
+      await flush();
+
+      expect(fetchedUrls).toEqual(["/api/custom-attachments/chart-123"]);
+      const img = view.container.querySelector('[data-testid="timeline-image-thumb"] img');
+      expect(img?.getAttribute("src")).toBe("blob:server-provided-url");
+      view.unmount();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it("uses server-provided defaultThreadId and protectedThreadIds for fallback and Sidebar protection", () => {
+    const customDefaultThread = {
+      id: "orchestrator-main",
+      topicId: null,
+      parentThreadId: null,
+      title: "Orchestrator",
+      defaultPolicy: { readOnly: true },
+      worktreePath: null,
+      baseRef: null,
+      headRef: null,
+      compactedSummary: null,
+      compactedBeforeId: null,
+      todos: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const topicThread = {
+      id: "th_work",
+      topicId: "top_work",
+      parentThreadId: null,
+      title: "Work Thread",
+      defaultPolicy: {},
+      worktreePath: null,
+      baseRef: null,
+      headRef: null,
+      compactedSummary: null,
+      compactedBeforeId: null,
+      todos: [],
+      createdAt: 2,
+      updatedAt: 2,
+    };
+
+    const bootstrapped = reconcileBootstrapState(INITIAL_STATE, {
+      topics: [
+        { id: "top_work", title: "Work", workspacePath: "/tmp/work", createdAt: 1, updatedAt: 1 },
+      ],
+      threads: [topicThread, customDefaultThread],
+      schedules: [],
+      activeRuns: [],
+      globalMemory: {
+        globalRules: "",
+        workspaceRules: "",
+        globalMemory: "",
+        workspaceMemory: "",
+        fingerprint: "fp",
+      },
+      defaultThreadId: "orchestrator-main",
+      protectedThreadIds: ["orchestrator-main"],
+    });
+
+    expect(bootstrapped.activeThreadId).toBe("orchestrator-main");
+    expect(bootstrapped.defaultThreadId).toBe("orchestrator-main");
+    expect(bootstrapped.protectedThreadIds).toEqual(["orchestrator-main"]);
+
+    // Deleting active topic thread falls back to server-provided defaultThreadId
+    const onTopicThread = { ...bootstrapped, activeThreadId: "th_work" };
+    const afterTopicDeleted = reduceSseEvent(onTopicThread, {
+      type: "topic.deleted",
+      topicId: "top_work",
+    });
+    expect(afterTopicDeleted.activeThreadId).toBe("orchestrator-main");
+
+    // Sidebar hides rename/delete buttons for server-declared protectedThreadIds
+    const sidebarView = mount(
+      <Sidebar
+        topics={bootstrapped.topics}
+        threads={bootstrapped.threads}
+        schedules={[]}
+        activeThreadId={bootstrapped.activeThreadId}
+        protectedThreadIds={bootstrapped.protectedThreadIds}
+        modelInfo={null}
+        pendingCountByThread={{}}
+        onSelectThread={() => {}}
+        onCreateTopic={async () => {}}
+        onRenameTopic={async () => {}}
+        onDeleteTopic={async () => {}}
+        onCreateThread={async () => {}}
+        onRenameThread={async () => {}}
+        onDeleteThread={async () => {}}
+        onOpenSchedules={() => {}}
+      />,
+    );
+    expect(
+      sidebarView.container.querySelector('[data-testid="delete-thread-orchestrator-main"]'),
+    ).toBeNull();
+    expect(
+      sidebarView.container.querySelector('[data-testid="delete-thread-th_work"]'),
+    ).not.toBeNull();
+    sidebarView.unmount();
   });
 });

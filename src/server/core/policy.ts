@@ -1,4 +1,5 @@
-import type { DecisionBlock, DecisionOption, RunPolicy } from "../../shared/protocol.js";
+import type { RunPolicy } from "../../shared/core.js";
+import type { DecisionBlock, DecisionOption } from "../../shared/decisions.js";
 import { intersectWritableGlobs, matchesWritableGlobs } from "../../shared/workspace-path.js";
 
 export interface PolicyToolDeclaration {

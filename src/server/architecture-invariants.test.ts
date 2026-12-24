@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import type { DecisionCard } from "../shared/protocol.js";
 import { createKernelApp } from "./app.js";
@@ -746,5 +747,170 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(verifyCi).toContain("node scripts/verify-e2e-server.mjs");
     expect(pkg.scripts?.["test:e2e:server"] ?? "").toContain("pnpm run build:server");
     expect(pkg.scripts?.["test:e2e:server"] ?? "").toContain("node scripts/verify-e2e-server.mjs");
+  });
+
+  it("AC-18: AST import invariant rejects protocol.ts, schedule.ts, and workflow.ts imports from kernel files", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const kernelFiles = [
+      ...walkProdFiles(path.join(repoRoot, "src", "server", "core")),
+      path.join(repoRoot, "src", "server", "db.ts"),
+      path.join(repoRoot, "src", "server", "workspace.ts"),
+      path.join(repoRoot, "src", "server", "tools.ts"),
+    ];
+    const forbiddenTargets = new Set([
+      "src/shared/protocol.ts",
+      "src/shared/schedule.ts",
+      "src/shared/workflow.ts",
+    ]);
+
+    const resolveRelImport = (fromAbs: string, specifier: string): string | null => {
+      if (!specifier.startsWith(".")) return null;
+      const base = path.resolve(path.dirname(fromAbs), specifier);
+      const candidates = [
+        base.replace(/\.js$/, ".ts"),
+        base.replace(/\.js$/, ".tsx"),
+        `${base}.ts`,
+        `${base}.tsx`,
+        base,
+      ];
+      for (const candidate of candidates) {
+        const rel = path.relative(repoRoot, candidate).replaceAll("\\", "/");
+        if (forbiddenTargets.has(rel)) return rel;
+      }
+      return null;
+    };
+
+    const violations: string[] = [];
+    for (const abs of kernelFiles) {
+      const rel = path.relative(repoRoot, abs).replaceAll("\\", "/");
+      const source = ts.createSourceFile(
+        abs,
+        readFileSync(abs, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const checkSpecifier = (spec: ts.Expression | undefined) => {
+        if (!spec || !ts.isStringLiteralLike(spec)) return;
+        const resolved = resolveRelImport(abs, spec.text);
+        if (resolved) {
+          violations.push(`${rel} -> ${resolved}`);
+        }
+      };
+      const visit = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+          checkSpecifier(node.moduleSpecifier);
+        } else if (
+          ts.isImportEqualsDeclaration(node) &&
+          ts.isExternalModuleReference(node.moduleReference)
+        ) {
+          checkSpecifier(node.moduleReference.expression);
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+          checkSpecifier(node.argument.literal);
+        } else if (
+          ts.isCallExpression(node) &&
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+        ) {
+          checkSpecifier(node.arguments[0]);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it("AC-19: AST shell boundary guardrails keep web shell and shared core/trace decoupled from vertical features", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const parseFile = (relPath: string) => {
+      const abs = path.join(repoRoot, relPath);
+      return ts.createSourceFile(abs, readFileSync(abs, "utf8"), ts.ScriptTarget.Latest, true);
+    };
+
+    // 1. Web shell thread files must not hardcode the "global" thread ID literal.
+    const webThreadShellFiles = [
+      "src/web/store.ts",
+      "src/web/Sidebar.tsx",
+      "src/web/App.tsx",
+      "src/web/useWorkbench.ts",
+    ];
+    const hardcodedGlobalViolations: string[] = [];
+    for (const rel of webThreadShellFiles) {
+      const ast = parseFile(rel);
+      const visit = (node: ts.Node) => {
+        if (ts.isStringLiteralLike(node) && node.text === "global") {
+          const line = ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1;
+          hardcodedGlobalViolations.push(`${rel}:${line}`);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ast);
+    }
+    expect(hardcodedGlobalViolations).toEqual([]);
+
+    // 2. Timeline.tsx must not access attachment.relPath or construct /attachments/ URLs.
+    const timelineAst = parseFile("src/web/Timeline.tsx");
+    const timelineViolations: string[] = [];
+    const visitTimeline = (node: ts.Node) => {
+      if (ts.isPropertyAccessExpression(node) && node.name.text === "relPath") {
+        const line = timelineAst.getLineAndCharacterOfPosition(node.getStart(timelineAst)).line + 1;
+        timelineViolations.push(`src/web/Timeline.tsx:${line} accesses .relPath`);
+      }
+      if (
+        ts.isElementAccessExpression(node) &&
+        ts.isStringLiteralLike(node.argumentExpression) &&
+        node.argumentExpression.text === "relPath"
+      ) {
+        const line = timelineAst.getLineAndCharacterOfPosition(node.getStart(timelineAst)).line + 1;
+        timelineViolations.push(`src/web/Timeline.tsx:${line} accesses ['relPath']`);
+      }
+      if (
+        (ts.isStringLiteralLike(node) && node.text.includes("/attachments/")) ||
+        (ts.isTemplateHead(node) && node.text.includes("/attachments/")) ||
+        (ts.isTemplateMiddle(node) && node.text.includes("/attachments/")) ||
+        (ts.isTemplateTail(node) && node.text.includes("/attachments/"))
+      ) {
+        const line = timelineAst.getLineAndCharacterOfPosition(node.getStart(timelineAst)).line + 1;
+        timelineViolations.push(`src/web/Timeline.tsx:${line} constructs /attachments/ URL`);
+      }
+      ts.forEachChild(node, visitTimeline);
+    };
+    visitTimeline(timelineAst);
+    expect(timelineViolations).toEqual([]);
+
+    // 3. src/shared/trace.ts and src/server/core/trace.ts must not contain step.* or delegation.* literals.
+    const traceViolations: string[] = [];
+    for (const rel of ["src/shared/trace.ts", "src/server/core/trace.ts"]) {
+      const ast = parseFile(rel);
+      const visit = (node: ts.Node) => {
+        if (ts.isStringLiteralLike(node) && /^(?:step|delegation)\./.test(node.text)) {
+          const line = ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1;
+          traceViolations.push(`${rel}:${line} -> ${node.text}`);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ast);
+    }
+    expect(traceViolations).toEqual([]);
+
+    // 4. src/shared/core.ts and src/shared/trace.ts must not import vertical shared contracts or protocol barrel.
+    const sharedViolations: string[] = [];
+    for (const rel of ["src/shared/core.ts", "src/shared/trace.ts"]) {
+      const ast = parseFile(rel);
+      const visit = (node: ts.Node) => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteralLike(node.moduleSpecifier) &&
+          /(?:^|\/)(?:protocol|schedule|workflow)(?:\.js|\.ts)?$/.test(node.moduleSpecifier.text)
+        ) {
+          sharedViolations.push(`${rel} -> ${node.moduleSpecifier.text}`);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ast);
+    }
+    expect(sharedViolations).toEqual([]);
   });
 });

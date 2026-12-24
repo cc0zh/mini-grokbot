@@ -136,6 +136,7 @@ export interface MessageAttachmentRef {
   height: number;
   bytes: number;
   relPath: string;
+  url?: string;
 }
 
 export interface ToolCallContent {

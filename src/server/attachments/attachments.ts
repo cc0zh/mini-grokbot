@@ -13,10 +13,19 @@ export class AttachmentValidationError extends Error {
   }
 }
 
+export function buildAttachmentUrl(topicId: string, relPath: string): string | undefined {
+  const fileName = path.basename(relPath);
+  if (!/^[a-f0-9]{64}\.(png|jpg|webp|gif)$/i.test(fileName)) {
+    return undefined;
+  }
+  return `/api/topics/${encodeURIComponent(topicId)}/attachments/${encodeURIComponent(fileName)}`;
+}
+
 export function storeImageAttachment(params: {
   workspacePath: string;
   name: string;
   bytes: Uint8Array;
+  topicId?: string;
 }): MessageAttachmentRef {
   const inspection = ImagePolicy.inspectRasterImage(params.bytes);
   if (!inspection.ok) {
@@ -30,6 +39,7 @@ export function storeImageAttachment(params: {
   if (!writeRes.ok) {
     throw new AttachmentValidationError("attachment_forbidden", writeRes.reason);
   }
+  const url = params.topicId ? buildAttachmentUrl(params.topicId, relPath) : undefined;
   return {
     sha256,
     mimeType: inspection.mimeType,
@@ -38,6 +48,7 @@ export function storeImageAttachment(params: {
     height: inspection.height,
     bytes: inspection.bytes,
     relPath,
+    ...(url ? { url } : {}),
   };
 }
 
@@ -55,6 +66,7 @@ export function validateStoredAttachments(params: {
   rawAttachments: readonly unknown[];
   supportsVision: boolean;
   modelName: string;
+  topicId?: string;
 }): ValidateMessageAttachmentsResult {
   if (params.rawAttachments.length === 0) {
     return { ok: true, attachments: [] };
@@ -91,6 +103,7 @@ export function validateStoredAttachments(params: {
     if (!inspection.ok) {
       return { ok: false, status: 400, error: inspection.code, message: inspection.reason };
     }
+    const url = params.topicId ? buildAttachmentUrl(params.topicId, relPath) : undefined;
     validated.push({
       sha256: createHash("sha256").update(bytes).digest("hex"),
       mimeType: inspection.mimeType,
@@ -99,6 +112,7 @@ export function validateStoredAttachments(params: {
       height: inspection.height,
       bytes: inspection.bytes,
       relPath,
+      ...(url ? { url } : {}),
     });
   }
   return { ok: true, attachments: validated };
