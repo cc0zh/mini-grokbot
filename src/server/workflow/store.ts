@@ -5,7 +5,7 @@ import type {
   WorkflowStepState,
   WorkflowTemplate,
 } from "../../shared/workflow.js";
-import type { ModuleStorageCapability } from "../core/capabilities.js";
+import { deriveCapability, type ModuleStorageCapability } from "../core/capabilities.js";
 
 import type { Advance } from "./transitions.js";
 export const WORKFLOW_RUNS_TABLE = "workflow_runs";
@@ -81,7 +81,9 @@ export function initWorkflowDb(cap: WorkflowStorageCap): void {
   cap.applyModuleSchema(WORKFLOW_SCHEMA_SQL, [WORKFLOW_RUNS_TABLE]);
   const cols = cap.sql.prepare("PRAGMA table_info(workflow_runs)").all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === "trace_id")) {
-    cap.sql.exec("ALTER TABLE workflow_runs ADD COLUMN trace_id TEXT;");
+    cap.applyModuleSchema("ALTER TABLE workflow_runs ADD COLUMN trace_id TEXT;", [
+      WORKFLOW_RUNS_TABLE,
+    ]);
   }
 }
 
@@ -187,18 +189,20 @@ export function createWorkflowStore(cap: WorkflowStorageCap): WorkflowStore {
 }
 // Only receives the badged ModuleStorageCapability and gate ops minted by app.ts.
 export function workflowData(cap: WorkflowStorageCap, ops: WorkflowGateOps) {
-  const { sql: _sql, applyModuleSchema: _schema, ...data } = cap;
-  return {
-    ...data,
-    store: createWorkflowStore(cap),
-    requestGate(input: DecisionRecord) {
-      if (input.owner.kind !== "workflow" || input.status !== "pending" || input.runId !== null)
-        throw Error("Invalid new gate");
-      return ops.requestGate(input);
+  return deriveCapability(
+    cap,
+    {
+      store: createWorkflowStore(cap),
+      requestGate(input: DecisionRecord) {
+        if (input.owner.kind !== "workflow" || input.status !== "pending" || input.runId !== null)
+          throw Error("Invalid new gate");
+        return ops.requestGate(input);
+      },
+      cancelDecision(id: string, reason: string, now: number) {
+        ops.cancelDecision(id, reason, now);
+      },
     },
-    cancelDecision(id: string, reason: string, now: number) {
-      ops.cancelDecision(id, reason, now);
-    },
-  };
+    { omit: ["sql", "applyModuleSchema"] },
+  );
 }
 export type WorkflowData = ReturnType<typeof workflowData>;

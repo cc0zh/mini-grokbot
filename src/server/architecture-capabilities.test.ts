@@ -5,7 +5,13 @@ import { expect, it } from "vitest";
 import { createKernelApp, type ModuleRegistration } from "./app.js";
 import { createAttachmentsModule } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
-import { grant, grantModuleStorage } from "./core/capabilities.js";
+import {
+  deriveCapability,
+  getCapabilityBadge,
+  grant,
+  grantModuleStorage,
+  type ModuleStorageCapability,
+} from "./core/capabilities.js";
 import { openPendingDecision } from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
@@ -141,10 +147,10 @@ it.each(declarations)(
         }),
       collaboration: () =>
         createCollaborationModule({
-          db: {
-            ...grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
-            trace: { record: db.trace.record },
-          },
+          db: deriveCapability(
+            grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
+            { trace: Object.freeze({ record: db.trace.record }) },
+          ),
           spawnTurn: createSpawnTurn({ badge: "collaboration", getJobs, db }),
           emit,
         }),
@@ -209,6 +215,13 @@ it("bound storage capabilities match their declared surface at runtime", () => {
   onTestFinished(() => db.close());
   for (const [id, port] of [
     [
+      "collaboration",
+      deriveCapability(
+        grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
+        { trace: Object.freeze({ record: db.trace.record }) },
+      ),
+    ],
+    [
       "schedules",
       scheduleData(
         grantModuleStorage(
@@ -244,9 +257,69 @@ it("bound storage capabilities match their declared surface at runtime", () => {
       readFileSync(path.join(import.meta.dirname, id, "module.manifest.json"), "utf8"),
     ) as { db: string[] };
     expect(Object.keys(port).sort(), id).toEqual([...declaration.db].sort());
+    expect(getCapabilityBadge(port), id).toBe(id);
+    expect(Object.isFrozen(port), id).toBe(true);
     expect(port).not.toHaveProperty("raw");
     expect(port).not.toHaveProperty("close");
   }
+});
+
+it("third-party extensions receive badged, frozen storage scoped strictly to owned tables", async () => {
+  const ws = workspace();
+  let capturedDb!: ModuleStorageCapability<
+    "getTopic" | "getThread" | "transaction" | "afterCommit"
+  >;
+  const extension: ModuleRegistration = {
+    id: "auditext",
+    tables: ["audit_notes"],
+    threadId: "t",
+    policy: { readOnly: true },
+    bind(modDb) {
+      capturedDb = modDb;
+      return {
+        id: "auditext",
+        initDb() {
+          modDb.applyModuleSchema(
+            "CREATE TABLE IF NOT EXISTS audit_notes (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;",
+            ["audit_notes"],
+          );
+        },
+      };
+    },
+  };
+  const app = createKernelApp({
+    dbPath: ":memory:",
+    defaultWorkspacePath: ws,
+    accessToken: "test",
+    disableScheduleRunner: true,
+    extensions: [extension],
+  });
+  onTestFinished(() => app.close());
+
+  expect(getCapabilityBadge(capturedDb)).toBe("auditext");
+  expect(Object.isFrozen(capturedDb)).toBe(true);
+  expect(Object.isFrozen(capturedDb.sql)).toBe(true);
+
+  // Owned table works normally
+  capturedDb.sql.prepare("INSERT INTO audit_notes (id, body) VALUES (?, ?)").run("n1", "ok");
+  expect(capturedDb.sql.prepare("SELECT id, body FROM audit_notes").all()).toEqual([
+    { id: "n1", body: "ok" },
+  ]);
+
+  // Kernel tables, sibling module tables, ATTACH, disallowed PRAGMA, and unowned DDL fail closed
+  expect(() => capturedDb.sql.prepare("SELECT * FROM topics")).toThrow(/SQL guard rejected/);
+  expect(() => capturedDb.sql.prepare("SELECT * FROM schedules")).toThrow(/SQL guard rejected/);
+  expect(() => capturedDb.sql.prepare("SELECT * FROM workflow_runs")).toThrow(/SQL guard rejected/);
+  expect(() => capturedDb.sql.exec("ATTACH DATABASE ':memory:' AS leak")).toThrow(
+    /SQL guard rejected/,
+  );
+  expect(() => capturedDb.sql.exec("PRAGMA foreign_keys = OFF")).toThrow(/SQL guard rejected/);
+  expect(() =>
+    capturedDb.applyModuleSchema(
+      "CREATE TABLE IF NOT EXISTS audit_notes (id TEXT PRIMARY KEY) STRICT; DROP TABLE topics;",
+      ["audit_notes"],
+    ),
+  ).toThrow(/SQL guard rejected/);
 });
 
 it("storage declarations agree with the trusted adapters and schedule writes stay local", () => {
