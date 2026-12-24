@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { createKernelApp, type KernelAppInstance } from "./app.js";
+import { createKernelApp, type KernelAppInstance, type KernelAppTestHooks } from "./app.js";
 import { grantModuleStorage } from "./core/capabilities.js";
 import { createSpawnTurn } from "./core/execution.js";
 import { sseText, sseToolCall } from "./http/openai-stream-fixture.js";
@@ -41,25 +41,28 @@ const ask = () =>
     markdown: "Continue?",
     options: [{ id: "yes", label: "Yes" }],
   });
+
 function setup(
   reply: (call: number) => Response | Promise<Response> = (n) =>
     n === 1 ? ask() : sseText("done"),
+  initialHooks?: KernelAppTestHooks,
 ) {
   const ws = mkdtempSync(path.join(os.tmpdir(), "exec-contract-"));
   onTestFinished(() => rmSafeSync(ws, true));
   let calls = 0;
-  function open(dbPath: string) {
+  function open(dbPath: string, testHooks?: KernelAppTestHooks) {
     const instance = createKernelApp({
       dbPath,
       accessToken: "test",
       defaultWorkspacePath: ws,
       disableScheduleRunner: true,
+      ...(testHooks ? { testHooks } : {}),
       llmFetch: async () => reply(++calls),
     });
     onTestFinished(() => instance.close());
     return instance;
   }
-  const instance = open(":memory:");
+  const instance = open(":memory:", initialHooks);
   const { db, app } = instance;
   db.upsertTopic({ id: "p", title: "project", workspacePath: ws });
   db.upsertThread({ id: "child", title: "target", topicId: "p", defaultPolicy: {} });
@@ -105,36 +108,42 @@ it("settles the source job after a chain of two questions", async () => {
 });
 
 it("rolls back job cancellation when decision cancellation fails", async () => {
-  const { jobs, db, submit } = setup();
+  let failCancel = true;
+  const { jobs, db, submit } = setup(undefined, {
+    beforeDecisionTransition({ status }) {
+      if (failCancel && status === "canceled") throw Error("stop_cancel");
+    },
+  });
   const root = submit();
   const wait = await jobs.waitForJob(root.id);
-  db.raw.exec(
-    `CREATE TEMP TRIGGER stop_cancel BEFORE UPDATE ON decisions WHEN NEW.status='canceled' BEGIN SELECT RAISE(ABORT,'stop_cancel'); END`,
-  );
   expect(() => jobs.cancel(root.id)).toThrow(/stop_cancel/);
   expect(jobs.inspect(root.id)?.status).toBe("waiting_decision");
-  db.raw.exec("DROP TRIGGER stop_cancel");
+  failCancel = false;
   jobs.cancel(root.id);
   expect(db.getRun(wait!.runId!)?.status).toBe("canceled");
 });
 
 it("does not execute an approved tool before durable approval", async () => {
-  const { post, db, ws } = setup((n) =>
-    n === 1
-      ? sseToolCall("write_project_file", { path: "answer.txt", content: "ok" })
-      : sseText("ok"),
+  let failResolve = true;
+  const { post, ws } = setup(
+    (n) =>
+      n === 1
+        ? sseToolCall("write_project_file", { path: "answer.txt", content: "ok" })
+        : sseText("ok"),
+    {
+      beforeDecisionTransition({ status }) {
+        if (failResolve && status === "resolved") throw Error("stop_resolve");
+      },
+    },
   );
   const msg = await post("threads/child/messages", {
     text: "please write",
     policy: { requireApprovalFor: ["write_project_file"] },
   });
   const route = `decisions/${msg.decisionCard.id}/resolve`;
-  db.raw.exec(
-    `CREATE TEMP TRIGGER stop_resolve BEFORE UPDATE ON decisions WHEN NEW.status='resolved' BEGIN SELECT RAISE(ABORT,'stop_resolve'); END`,
-  );
   await expect(post(route, { optionId: "approve" })).rejects.toThrow();
   expect(existsSync(path.join(ws, "answer.txt"))).toBe(false);
-  db.raw.exec("DROP TRIGGER stop_resolve");
+  failResolve = false;
   await post(route, { optionId: "approve" });
   expect(existsSync(path.join(ws, "answer.txt"))).toBe(true);
 });
@@ -166,35 +175,41 @@ it("canceling a paused workflow settles the bound run", async () => {
 it.each(["gate", "agent"])(
   "recovers a committed %s continuation before its wakeup",
   async (mode) => {
-    const { post, db, ws, open, calls } = setup((n) =>
-      mode === "agent" && n === 1 ? ask() : sseText("done"),
+    let targetDecisionId: string | null = null;
+    let snapshotPath: string | null = null;
+    const { post, ws, open, calls } = setup(
+      (n) => (mode === "agent" && n === 1 ? ask() : sseText("done")),
+      {
+        afterCommit(committedDb) {
+          if (
+            targetDecisionId &&
+            snapshotPath &&
+            !existsSync(snapshotPath) &&
+            committedDb.getDecision(targetDecisionId)?.status === "resolved"
+          ) {
+            committedDb.snapshotTo(snapshotPath);
+          }
+        },
+      },
     );
     const agent = { id: "one", kind: "agent", title: "A", prompt: "ask" };
     const steps =
       mode === "agent" ? [agent] : [{ id: "gate", kind: "decision", title: "Gate" }, agent];
     const { run } = await post("workflows/runs", { topicId: "p", template: { name: "x", steps } });
-    const snapshot = path.join(ws, "at-commit.sqlite");
-    const transaction = db.transaction;
-    db.transaction = (fn) => {
-      const result = transaction(fn);
-      if (
-        !db.raw.isTransaction &&
-        !existsSync(snapshot) &&
-        db.getDecision(run.decisionId)?.status === "resolved"
-      )
-        db.raw.prepare("VACUUM INTO ?").run(snapshot);
-      return result;
-    };
+    targetDecisionId = run.decisionId;
+    snapshotPath = path.join(ws, "at-commit.sqlite");
     await post(`decisions/${run.decisionId}/resolve`, {
       optionId: mode === "agent" ? "yes" : "approve",
     });
-    expect(existsSync(snapshot)).toBe(true);
+    expect(existsSync(snapshotPath)).toBe(true);
     const previous = calls();
-    const restored = open(snapshot);
+    const restored = open(snapshotPath);
     await restored.jobs.waitForIdle();
-    expect(
-      restored.db.raw.prepare("SELECT status FROM workflow_runs WHERE id=?").get(run.id)?.status,
-    ).toBe("completed");
+    const wfRes = await restored.app.request(`/api/workflows/runs/${run.id}`, {
+      headers: { authorization: "Bearer test" },
+    });
+    expect(wfRes.status).toBe(200);
+    expect(((await wfRes.json()) as { run: { status: string } }).run.status).toBe("completed");
     expect(calls()).toBe(previous + 1);
   },
 );
@@ -231,13 +246,14 @@ it("increments delegation depth through the production module", async () => {
       .map((e) => e.summary.delegationDepth),
   ).toEqual([0, 1]);
 });
+
 it("reconciles a paused once occurrence across a disk restart and consumes its result once", async () => {
   const { schedules, db, ws, open, calls } = setup();
   const s = schedules.create({ kind: "once", topicId: "p", title: "once", prompt: "ask" });
   await schedules.tick();
   const decision = db.listPendingDecisions()[0]!;
   const snapshot = path.join(ws, "paused.sqlite");
-  db.raw.prepare("VACUUM INTO ?").run(snapshot);
+  db.snapshotTo(snapshot);
   const restored = open(snapshot);
   const restoredSchedules = attachSchedules(restored);
   await restoredSchedules.tick();
@@ -262,40 +278,53 @@ it("suppresses duplicate automatic submissions but allows explicit manual runs",
   await schedules.runNow(s.id);
   expect(calls()).toBe(2);
 });
+
 it("committed approvals survive a restart but an interrupted effect is never blindly reissued", async () => {
-  const { ws, open, post, db } = setup((n) =>
-    n === 1
-      ? sseToolCall("write_project_file", { path: "approved.txt", content: "once" })
-      : sseText("done"),
+  let targetDecisionId: string | null = null;
+  let snapshotPath: string | null = null;
+  const { ws, open, post } = setup(
+    (n) =>
+      n === 1
+        ? sseToolCall("write_project_file", { path: "approved.txt", content: "once" })
+        : sseText("done"),
+    {
+      afterCommit(committedDb) {
+        if (
+          targetDecisionId &&
+          snapshotPath &&
+          !existsSync(snapshotPath) &&
+          committedDb.getDecision(targetDecisionId)?.status === "resolved"
+        ) {
+          committedDb.snapshotTo(snapshotPath);
+        }
+      },
+    },
   );
   const { decisionCard } = await post("threads/child/messages", {
     text: "write",
     policy: { requireApprovalFor: ["write_project_file"] },
   });
-  const snapshot = path.join(ws, "before-effect.sqlite");
-  const tx = db.transaction;
-  db.transaction = (fn) => {
-    const result = tx(fn);
-    if (
-      !db.raw.isTransaction &&
-      !existsSync(snapshot) &&
-      db.getDecision(decisionCard.id)?.status === "resolved"
-    )
-      db.raw.prepare("VACUUM INTO ?").run(snapshot);
-    return result;
-  };
+  targetDecisionId = decisionCard.id;
+  snapshotPath = path.join(ws, "before-effect.sqlite");
   await post(`decisions/${decisionCard.id}/resolve`, { optionId: "approve" });
   const target = path.join(ws, "approved.txt");
   expect(existsSync(target)).toBe(true);
   unlinkSync(target);
-  const restored = open(snapshot);
+
+  // Capture a real mid-effect snapshot while decision_continue is running before the tool completes
+  const during = path.join(ws, "during-effect.sqlite");
+  let restoredRef: KernelAppInstance | null = null;
+  const restored = open(snapshotPath, {
+    wrapExecuteApprovedTool: async (params, next) => {
+      if (!existsSync(during)) restoredRef?.db.snapshotTo(during);
+      return await next(params);
+    },
+  });
+  restoredRef = restored;
   await restored.jobs.waitForIdle();
   expect(existsSync(target)).toBe(true);
-  const during = path.join(ws, "during-effect.sqlite");
-  restored.db.raw.exec(
-    "UPDATE execution_jobs SET status='running',finished_at=NULL WHERE kind='decision_continue'",
-  );
-  restored.db.raw.prepare("VACUUM INTO ?").run(during);
+  expect(existsSync(during)).toBe(true);
+
   unlinkSync(target);
   const interrupted = open(during);
   await interrupted.jobs.waitForIdle();
@@ -305,6 +334,7 @@ it("committed approvals survive a restart but an interrupted effect is never bli
     error: "effect_outcome_unknown",
   });
 });
+
 it("preserves a dispatched child across restart and groups its continuation by execution ID", async () => {
   const { post, ws, db, jobs, open } = setup((n) =>
     n === 1
@@ -317,7 +347,7 @@ it("preserves a dispatched child across restart and groups its continuation by e
   const [child] = jobs.list();
   expect(child?.status).toBe("waiting_decision");
   const file = path.join(ws, "child.sqlite");
-  db.raw.prepare("VACUUM INTO ?").run(file);
+  db.snapshotTo(file);
   const next = open(file);
   const headers = { authorization: "Bearer test", "content-type": "application/json" };
   const done = await next.app.request(`/api/decisions/${child?.decisionId}/resolve`, {

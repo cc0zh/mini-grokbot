@@ -354,14 +354,12 @@ describe("ExecutionTraceStore & ExecutionTraceRecorder", () => {
     expect(indexSqls.some((sql) => /\(created_at\)/i.test(sql))).toBe(true);
   });
 
-  it("interoperates cleanly with KernelDb.raw without modifying db.ts", () => {
+  it("interoperates cleanly with KernelDb.trace without modifying db.ts", () => {
     const db = openKernelDb(":memory:");
     onTestFinished(() => db.close());
 
-    const store = createExecutionTraceStore(db.raw, db.clock);
-    const recorder = createExecutionTraceRecorder({ store, clock: db.clock });
     const traceId = createTraceId();
-    const evt = recorder.record({
+    const evt = db.trace.record({
       traceId,
       runId: "run_kdb_1",
       eventType: "run.completed",
@@ -370,8 +368,8 @@ describe("ExecutionTraceStore & ExecutionTraceRecorder", () => {
     });
 
     expect(evt.summary).toEqual({ apiKey: "[REDACTED]", ok: true });
-    expect(recorder.findTraceIdByRunId("run_kdb_1")).toBe(traceId);
-    expect(recorder.getTrace(traceId)?.terminalStatus).toBe("completed");
+    expect(db.trace.findTraceIdByRunId("run_kdb_1")).toBe(traceId);
+    expect(db.trace.getTrace(traceId)?.terminalStatus).toBe("completed");
   });
 
   it("derives terminalStatus from event.status or caller-registered terminal event mappings without hardcoded step.* entries", () => {

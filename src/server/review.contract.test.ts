@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { createKernelApp } from "./app.js";
+import type { ModuleStorageCapability } from "./core/capabilities.js";
 import { sseText, sseToolCall } from "./http/openai-stream-fixture.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
 import { moduleTableNames } from "./module-storage.js";
@@ -12,8 +13,9 @@ import { rmSafeSync } from "./workspace.js";
 it("adds a review module with scoped work, approval, private storage, cancellation and recovery", async () => {
   const ws = mkdtempSync(path.join(os.tmpdir(), "review-module-"));
   onTestFinished(() => rmSafeSync(ws, true));
-  let calls = 0,
-    review!: ReturnType<typeof reviewModule>;
+  let calls = 0;
+  let review!: ReturnType<typeof reviewModule>;
+  let reviewDb!: ModuleStorageCapability<"getTopic" | "getThread" | "transaction" | "afterCommit">;
   const open = () => {
     const instance = createKernelApp({
       dbPath: path.join(ws, "test.sqlite"),
@@ -35,6 +37,7 @@ it("adds a review module with scoped work, approval, private storage, cancellati
           threadId: "assigned",
           policy: { readOnly: true, network: false, allowDelegation: false },
           bind(db, spawnTurn) {
+            reviewDb = db;
             review = reviewModule(spawnTurn, {
               atomic: (fn) => db.transaction(fn),
               add: (id, job) =>
@@ -90,7 +93,7 @@ it("adds a review module with scoped work, approval, private storage, cancellati
   });
   expect(res.status).toBe(200);
   expect(
-    second.db.raw.prepare("SELECT status,summary FROM reviews WHERE job=?").get(id),
+    reviewDb.sql.prepare("SELECT status,summary FROM reviews WHERE job=?").get(id),
   ).toMatchObject({ status: "completed", summary: "checked" });
   const other = second.jobs.submit({
     kind: "turn",
@@ -105,7 +108,7 @@ it("adds a review module with scoped work, approval, private storage, cancellati
   expect(review.cancel(cancel)?.status).toBe("canceled");
   await second.jobs.waitForIdle();
   expect(calls).toBe(2);
-  expect(second.db.raw.prepare("SELECT status FROM reviews WHERE job=?").get(cancel)?.status).toBe(
+  expect(reviewDb.sql.prepare("SELECT status FROM reviews WHERE job=?").get(cancel)?.status).toBe(
     "canceled",
   );
   expect(() => moduleTableNames({ one: ["reviews"], two: ["REVIEWS"] })).toThrow(/overlapping/);

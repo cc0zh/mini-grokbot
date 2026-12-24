@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { SseEvent } from "../../shared/protocol.js";
-import { INITIAL_STATE, reduceSseEvent } from "../../web/store.js";
 import { createKernelApp } from "../app.js";
 import { openKernelDb } from "../db.js";
 import { createCompletionEncoder, sseText, sseTools } from "../http/openai-stream-fixture.js";
@@ -237,9 +236,14 @@ describe("CoreSessionEngine & SessionEngine (prefix freeze, compaction, retry, a
         calls += 1;
         if (calls === 1) {
           const encode = createCompletionEncoder("m", "eof_1");
+          let step = 0;
           const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.enqueue(encode({ content: "STALE_PARTIAL_" }));
+            pull(controller) {
+              if (step === 0) {
+                step = 1;
+                controller.enqueue(encode({ content: "STALE_PARTIAL_" }));
+                return;
+              }
               controller.error(new Error("unexpected EOF"));
             },
           });
@@ -260,20 +264,36 @@ describe("CoreSessionEngine & SessionEngine (prefix freeze, compaction, retry, a
     expect(res.run.status).toBe("completed");
     expect(res.replyText).toBe("CLEAN_FINAL_REPLY");
 
-    // Confirm run.delta.reset sits between the partial delta and clean retry delta
-    const resetIdx = events.findIndex((e) => e.type === "run.delta.reset");
+    // Confirm run.delta.reset sits between the stale partial delta and the clean retry delta
+    const deltaEvents = events.filter(
+      (e): e is Extract<SseEvent, { type: "run.delta" | "run.delta.reset" }> =>
+        e.type === "run.delta" || e.type === "run.delta.reset",
+    );
+    const resetIdx = deltaEvents.findIndex((e) => e.type === "run.delta.reset");
     expect(resetIdx).toBeGreaterThan(0);
-
-    // Feed all events into the frontend reducer and confirm zero doubled/stale text
-    let state = INITIAL_STATE;
-    let peakRunningText = "";
-    for (const ev of events) {
-      state = reduceSseEvent(state, ev);
-      const cur = state.streamingTextByRun.run_reset_1;
-      if (cur) peakRunningText = cur;
-    }
-    expect(peakRunningText).toBe("CLEAN_FINAL_REPLY");
-    expect(state.streamingTextByRun.run_reset_1).toBeUndefined();
+    expect(deltaEvents[resetIdx]).toEqual({
+      type: "run.delta.reset",
+      runId: "run_reset_1",
+      threadId: "th_r",
+    });
+    const beforeResetText = deltaEvents
+      .slice(0, resetIdx)
+      .filter((e): e is Extract<SseEvent, { type: "run.delta" }> => e.type === "run.delta")
+      .map((e) => e.text)
+      .join("");
+    const afterResetText = deltaEvents
+      .slice(resetIdx + 1)
+      .filter((e): e is Extract<SseEvent, { type: "run.delta" }> => e.type === "run.delta")
+      .map((e) => e.text)
+      .join("");
+    expect(beforeResetText).toBe("STALE_PARTIAL_");
+    expect(afterResetText).toBe("CLEAN_FINAL_REPLY");
+    expect(
+      events.some(
+        (e) =>
+          e.type === "run.upsert" && e.run.id === "run_reset_1" && e.run.status === "completed",
+      ),
+    ).toBe(true);
   });
 
   it("auto-compacts on context_overflow (including tool results) and recovers on retry", async () => {

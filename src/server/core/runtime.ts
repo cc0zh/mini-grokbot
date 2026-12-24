@@ -115,6 +115,11 @@ export interface KernelRuntimeEngine {
   executeApprovedTool?(params: ExecuteApprovedToolParams): Promise<ToolCallResult>;
 }
 
+export type ExecuteApprovedToolWrapper = (
+  params: ExecuteApprovedToolParams,
+  next: (params: ExecuteApprovedToolParams) => Promise<ToolCallResult>,
+) => Promise<ToolCallResult>;
+
 export interface CreateKernelRuntimeDeps<TExtraEvent extends { readonly type: string } = never> {
   readonly db: KernelDb;
   readonly clock?: Clock;
@@ -126,6 +131,7 @@ export interface CreateKernelRuntimeDeps<TExtraEvent extends { readonly type: st
   readonly onDecisionEvent?: (evt: DecisionLifecycleEvent) => void;
   readonly commandHandlers?: Readonly<Record<string, JobHandler>>;
   readonly maxJobConcurrency?: number;
+  readonly wrapExecuteApprovedTool?: ExecuteApprovedToolWrapper;
 }
 
 export interface KernelRuntimeRecoveryReport {
@@ -336,7 +342,10 @@ export function createKernelRuntime<TExtraEvent extends { readonly type: string 
     };
     if (!engine.executeApprovedTool) throw Error("Approved tool unavailable");
     signal.throwIfAborted();
-    const result = await engine.executeApprovedTool({ ...approval, signal });
+    const runApprovedTool = (p: ExecuteApprovedToolParams) => engine.executeApprovedTool!(p);
+    const result = deps.wrapExecuteApprovedTool
+      ? await deps.wrapExecuteApprovedTool({ ...approval, signal }, runApprovedTool)
+      : await runApprovedTool({ ...approval, signal });
     const note = readOptionalString(decision.resolution.text);
     return {
       inputText: `Approved tool "${approval.toolName}" executed.\nResult:\n${result.content}${note ? `\nUser note: ${note}` : ""}`,

@@ -464,6 +464,7 @@ export interface JobRecoveryReport {
 export interface JobRunnerDeps {
   readonly store?: ExecutionJobStore;
   readonly rawDb?: SqliteDatabaseLike;
+  readonly db?: { readonly raw: SqliteDatabaseLike };
   readonly clock?: Clock;
   readonly maxConcurrency?: number;
   readonly idGenerator?: () => string;
@@ -528,9 +529,10 @@ interface ActiveExecution {
 
 export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   const clock = deps.clock ?? systemClock;
-  const store = deps.store ?? (deps.rawDb ? createExecutionJobStore(deps.rawDb, clock) : undefined);
+  const rawDb = deps.rawDb ?? deps.db?.raw;
+  const store = deps.store ?? (rawDb ? createExecutionJobStore(rawDb, clock) : undefined);
   if (!store) {
-    throw new Error("createJobRunner requires either `store` or `rawDb`");
+    throw new Error("createJobRunner requires either `store`, `rawDb`, or `db`");
   }
 
   const maxConcurrency = Math.max(1, Math.trunc(deps.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY));
