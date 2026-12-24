@@ -87,6 +87,7 @@ export interface CoreSessionConfig<TContext extends KernelToolContext = KernelTo
   readonly reminderProviders?: readonly EphemeralReminderProvider[];
   readonly compactionStrategy?: CompactionStrategy;
   readonly enhanceToolContext?: ToolContextEnhancer<TContext>;
+  readonly mintSpawnTurn?: CoreRunTurnRequest["mintSpawnTurn"];
   readonly loadAttachmentDataUrl?: AttachmentDataUrlLoader;
   readonly trace?: ExecutionTraceRecorder;
   readonly onEvent?: (event: CoreSseEvent) => void;
@@ -454,6 +455,43 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
 
   async executeApprovedTool(params: ExecuteApprovedToolParams): Promise<ToolCallResult> {
     const signal = params.signal ?? new AbortController().signal;
+    const lifecycleHooks = this.cfg.lifecycleHooks ?? [];
+    let effectiveArgs: Record<string, unknown> = params.args;
+    for (const hook of lifecycleHooks) {
+      if (!hook.beforeTool) continue;
+      const decision = await hook.beforeTool({
+        threadId: params.threadId,
+        runId: params.runId,
+        toolName: params.toolName,
+        args: effectiveArgs,
+        workspacePath: params.workspacePath,
+        policy: params.policy,
+      });
+      if (!decision) continue;
+      if (decision.action === "rewrite") {
+        effectiveArgs = decision.args;
+      } else if (decision.action === "block") {
+        const code = decision.code ?? "hook_blocked";
+        return {
+          content: `BLOCKED (${code}): ${decision.reason}`,
+          isError: true,
+          blockedCode: code,
+        };
+      }
+    }
+
+    const nursery = createTurnNursery();
+    const traceId = this.trace.findTraceIdByRunId(params.runId) ?? createTraceId();
+    const spanId = createSpanId();
+    const spawnTurn = this.cfg.mintSpawnTurn?.({
+      callerPolicy: params.policy,
+      parentRunId: params.runId,
+      parentSpanId: spanId,
+      traceId,
+      parentDepth: 0,
+      parentSignal: signal,
+      nursery,
+    });
     const baseCtx: KernelToolContext = {
       db: threadTools(this.cfg.db, params.threadId),
       threadId: params.threadId,
@@ -461,7 +499,10 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
       workspacePath: params.workspacePath,
       policy: params.policy,
       signal,
+      traceId,
+      spanId,
       bypassApproval: true,
+      ...(spawnTurn ? { spawnTurn } : {}),
       onThreadUpdated: (updatedThread) => {
         this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
       },
@@ -473,11 +514,18 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
       policy: params.policy,
       delegationDepth: 0,
       signal,
+      traceId,
+      spanId,
     };
     const toolCtx: TContext = this.cfg.enhanceToolContext
       ? this.cfg.enhanceToolContext(baseCtx, meta)
       : (baseCtx as TContext);
-    return await this.toolRegistry.execute(toolCtx, params.toolName, params.args);
+    try {
+      return await this.toolRegistry.execute(toolCtx, params.toolName, effectiveArgs);
+    } finally {
+      nursery.abortAll();
+      await nursery.settleAll();
+    }
   }
 
   private getOrFreezePrefix(
@@ -1262,6 +1310,15 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         };
       };
 
+      const finishAborted = (replyText: string | null) =>
+        finishWith(didTimeout() ? "failed" : "canceled", {
+          replyText,
+          failureCode: didTimeout() ? "timeout" : "aborted",
+          stopReason: "aborted",
+          ...(didTimeout() ? { livenessReason: "policy_timeout" } : {}),
+          error: didTimeout() ? "policy_timeout" : "aborted",
+        });
+
       try {
         let checkpointRef: string | null = null;
         if (req.takeCheckpoint) {
@@ -1324,15 +1381,6 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           createdAt: this.clock.nowMs(),
         });
         this.cfg.onEvent?.({ type: "message.upsert", message: userMsg });
-
-        const finishAborted = (replyText: string | null) =>
-          finishWith(didTimeout() ? "failed" : "canceled", {
-            replyText,
-            failureCode: didTimeout() ? "timeout" : "aborted",
-            stopReason: "aborted",
-            ...(didTimeout() ? { livenessReason: "policy_timeout" } : {}),
-            error: didTimeout() ? "policy_timeout" : "aborted",
-          });
 
         const drainInjectedMessages = (): number => {
           if (isStaleWriteback()) return 0;
@@ -1667,7 +1715,8 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               }
 
               const currentDepth = req.delegationDepth ?? 0;
-              const spawnTurn = req.mintSpawnTurn?.({
+              const mintSpawnTurn = req.mintSpawnTurn ?? this.cfg.mintSpawnTurn;
+              const spawnTurn = mintSpawnTurn?.({
                 callerPolicy: effectivePolicy,
                 parentRunId: runId,
                 parentSpanId: toolSpanId,
@@ -1905,14 +1954,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           error: `Exceeded maxTurns (${maxTurns})`,
         });
       } catch (err) {
-        if (signal.aborted)
-          return didTimeout()
-            ? finishWith("failed", {
-                replyText: finalReply,
-                failureCode: "timeout",
-                error: "Timed out",
-              })
-            : finishWith("canceled", { replyText: finalReply, error: "aborted" });
+        if (signal.aborted) return finishAborted(finalReply);
         return finishWith("failed", {
           replyText: finalReply,
           error: err instanceof Error ? err.message : String(err),

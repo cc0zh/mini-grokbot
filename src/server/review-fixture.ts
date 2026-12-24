@@ -19,17 +19,18 @@ export function reviewModule(spawnTurn: SpawnTurnCapability, store: ReviewReposi
   return {
     id: "review",
     start() {
+      detach?.();
       detach = spawnTurn.subscribe((job) => refresh(job.id));
       for (const id of store.pending()) refresh(id);
     },
     close() {
       detach?.();
+      detach = undefined;
     },
     request(threadId: string, key: string) {
       return store.atomic(() => {
         const { jobId } = spawnTurn({
           mode: "durable",
-          inTx: true,
           idempotencyKey: key,
           threadId,
           inputText: "Review changes and ask before deciding.",

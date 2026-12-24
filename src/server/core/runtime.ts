@@ -217,6 +217,7 @@ function mapTurnResultToJobResult(
       effectivePolicy: turnRes.run.policy,
       changedFiles: turnRes.changedFiles,
       replyText: turnRes.replyText,
+      failureCode: turnRes.failureCode,
       outcome: turnRes.outcome,
     },
     ...(error !== null ? { error } : {}),
@@ -285,21 +286,24 @@ export function createKernelRuntime<TExtraEvent extends { readonly type: string 
           summary: { ownerKind: decision.owner.kind, reason },
           createdAt: now,
         });
-      if (!job) jobs.settleWaiting(decisionId, "canceled");
+      if (!job) jobs.settleWaiting(decisionId, "canceled", reason);
     });
 
   const cancelThreadPendingDecisions = (threadId: string, reason: string): number => {
     const now = clock.nowMs();
     const pending = db.listPendingDecisions(now).filter((d) => d.threadId === threadId);
     for (const d of pending) cancelDecision(d.id, reason);
-    for (const queued of jobs.list({
-      status: "queued",
-      kind: "decision_continue",
-      targetThreadId: threadId,
-    })) {
-      jobs.cancel(queued.id, reason);
+    let canceledQueued = 0;
+    for (const queued of jobs.list({ status: "queued", targetThreadId: threadId })) {
+      if (
+        queued.kind === "decision_continue" ||
+        queued.continuationOf !== null ||
+        Object.hasOwn(deps.commandHandlers ?? {}, queued.kind)
+      ) {
+        if (jobs.cancel(queued.id, reason)?.status === "canceled") canceledQueued += 1;
+      }
     }
-    return pending.length;
+    return pending.length + canceledQueued;
   };
 
   const mintSpawnTurn = (opts: Omit<CreateSpawnTurnOptions, "getJobs" | "db">) =>

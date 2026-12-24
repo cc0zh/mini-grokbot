@@ -3,10 +3,8 @@
   "db": [
     "afterCommit",
     "cancelDecision",
-    "getDecision",
     "getThread",
     "getTopic",
-    "recoverStandalone",
     "requestGate",
     "store",
     "trace",

@@ -2,14 +2,14 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { Hono } from "hono";
-import type { RunPolicy, SseEvent } from "../shared/protocol.js";
+import type { RunPolicy, SseEvent, WorkflowRun } from "../shared/protocol.js";
 import {
   createAttachmentsModule,
   loadAttachmentDataUrl,
   validateStoredAttachments,
 } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
-import { type BadgedDbCapability, grant, grantModuleStorage } from "./core/capabilities.js";
+import { grant, grantModuleStorage, type ModuleStorageCapability } from "./core/capabilities.js";
 import { type DecisionService, openPendingDecision } from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import type { JobRunner } from "./core/jobs.js";
@@ -30,6 +30,7 @@ import { createSecretaryModule } from "./secretary/module.js";
 import { SessionEngine } from "./session.js";
 import { createSkillsModule } from "./skills/module.js";
 import type { WebSearchImpl } from "./tools/types.js";
+import { ADVANCE_COMMAND } from "./workflow/engine.js";
 import { createWorkflowModule } from "./workflow/module.js";
 import { WORKFLOW_TABLES, workflowData } from "./workflow/store.js";
 
@@ -40,7 +41,7 @@ export interface ModuleRegistration {
   readonly threadId: string;
   readonly policy: RunPolicy;
   bind(
-    db: BadgedDbCapability<"getTopic" | "getThread">,
+    db: ModuleStorageCapability<"getTopic" | "getThread" | "transaction" | "afterCommit">,
     spawnTurn: SpawnTurnCapability,
   ): BusinessModule;
 }
@@ -170,7 +171,15 @@ function composeApp(
   const modules: readonly BusinessModule[] = [
     ...extensions.map((adapter) => {
       const module = adapter.bind(
-        grant(db, adapter.id, "getTopic", "getThread"),
+        grantModuleStorage(
+          db,
+          adapter.id,
+          adapter.tables,
+          "getTopic",
+          "getThread",
+          "transaction",
+          "afterCommit",
+        ),
         moduleSpawn(adapter.id, {
           scopeThreadId: adapter.threadId,
           callerPolicy: structuredClone(adapter.policy),
@@ -223,7 +232,6 @@ function composeApp(
           "getTopic",
           "getThread",
           "upsertThread",
-          "getDecision",
           "transaction",
           "afterCommit",
         ),
@@ -234,6 +242,23 @@ function composeApp(
       ),
       defaultWorkspacePath: defaultWs,
       spawnTurn: moduleSpawn("workflow"),
+      runAdvanceJob: async (req) => {
+        const { job } = kernelRuntime.jobs.submit({
+          kind: ADVANCE_COMMAND,
+          idempotencyKey: `workflow.start:${req.workflowRunId}`,
+          ...(req.traceId ? { traceId: req.traceId } : {}),
+          ...(req.targetThreadId ? { targetThreadId: req.targetThreadId } : {}),
+          payload: {
+            workflowRunId: req.workflowRunId,
+            startIndex: req.startIndex,
+            feedbackContext: req.feedbackContext,
+            expectedStep: req.expectedStep,
+            expectedAt: req.expectedAt,
+          },
+        });
+        const settled = await kernelRuntime.jobs.waitForJob(job.id);
+        return (settled?.outcome?.workflowRun as WorkflowRun | undefined) ?? null;
+      },
       clock,
       emit,
       trackInFlight,
@@ -252,6 +277,7 @@ function composeApp(
     ...(modelInfo.reasoningEffort ? { reasoningEffort: modelInfo.reasoningEffort } : {}),
     modules,
     loadAttachmentDataUrl,
+    mintSpawnTurn: (turnOpts) => kernelRuntime.mintSpawnTurn({ badge: "subtask", ...turnOpts }),
     clock,
     ...(opts.llmFetch ? { llmFetch: opts.llmFetch } : {}),
     ...(opts.webSearch ? { webSearch: opts.webSearch } : {}),
@@ -302,20 +328,11 @@ function composeApp(
     await next();
   });
 
-  const routeEngine = Object.create(engine) as SessionEngine;
-  routeEngine.runTurn = (req) =>
-    engine.runTurn({
-      ...req,
-      mintSpawnTurn:
-        req.mintSpawnTurn ??
-        ((turnOpts) => kernelRuntime.mintSpawnTurn({ badge: "subtask", ...turnOpts })),
-    });
-
   app.route(
     "/api",
     createCoreRoutes({
       db,
-      engine: routeEngine,
+      engine,
       clock,
       defaultWorkspacePath: defaultWs,
       protectedThreadIds: modules.flatMap((mod) => mod.protectedThreadIds ?? []),

@@ -100,21 +100,23 @@ export function forwardAbortSignals(...signals: (AbortSignal | undefined)[]): {
 } {
   const controller = new AbortController();
   const cleanups: Array<() => void> = [];
+  const release = () => {
+    for (const fn of cleanups) fn();
+    cleanups.length = 0;
+  };
   for (const sig of signals) {
     if (!sig) continue;
     if (sig.aborted) {
+      release();
       controller.abort(sig.reason);
       return { signal: controller.signal, release: () => {} };
     }
-    const onAbort = () => controller.abort(sig.reason);
+    const onAbort = () => {
+      release();
+      controller.abort(sig.reason);
+    };
     sig.addEventListener("abort", onAbort, { once: true });
     cleanups.push(() => sig.removeEventListener("abort", onAbort));
   }
-  return {
-    signal: controller.signal,
-    release() {
-      for (const fn of cleanups) fn();
-      cleanups.length = 0;
-    },
-  };
+  return { signal: controller.signal, release };
 }

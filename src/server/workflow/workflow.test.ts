@@ -941,7 +941,6 @@ it("replays only the unstarted step at a durable boundary after restart", async 
       "getTopic",
       "getThread",
       "upsertThread",
-      "getDecision",
       "transaction",
       "afterCommit",
     ),

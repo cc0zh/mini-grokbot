@@ -152,6 +152,10 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
 
       let targetThread: Thread;
       const requestedThreadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
+      if (!ctx.policy.orchestrator || (requestedThreadId && requestedThreadId === ctx.threadId)) {
+        return fail("Project dispatch not permitted.", "orchestrator_only");
+      }
+
       if (requestedThreadId) {
         const existing = deps.db.getThread(requestedThreadId);
         if (!existing) {
@@ -189,15 +193,13 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         deps.emit?.({ type: "thread.upsert", thread: targetThread });
       }
 
-      if (!ctx.policy.orchestrator || targetThread.id === ctx.threadId) {
-        return fail("Project dispatch not permitted.", "orchestrator_only");
-      }
       const res = await deps.spawnTurn({
         mode: "scoped",
         threadId: targetThread.id,
         inputText: prompt,
         policy: childPolicy,
         signal: ctx.signal,
+        parentRunId: ctx.runId,
         ...(ctx.traceId ? { traceId: ctx.traceId } : {}),
         ...(ctx.spanId ? { parentSpanId: ctx.spanId } : {}),
       });

@@ -136,12 +136,23 @@ const MAX_TOTAL_STEP_TRANSITIONS = 64;
 
 export type WorkflowTurnExecutor = ExecutionTarget;
 
+export interface WorkflowAdvanceRequest {
+  readonly workflowRunId: string;
+  readonly startIndex: number;
+  readonly feedbackContext: string | null;
+  readonly expectedStep: string | null;
+  readonly expectedAt: number;
+  readonly targetThreadId?: string | null;
+  readonly traceId?: string;
+}
+
 export interface WorkflowEngineConfig {
   readonly db: WorkflowData;
   readonly store?: WorkflowStore;
 
   readonly executor?: WorkflowTurnExecutor;
   readonly spawnTurn?: SpawnTurnCapability;
+  readonly runAdvanceJob?: (req: WorkflowAdvanceRequest) => Promise<WorkflowRun | null>;
   readonly clock?: Clock;
   readonly onEvent?: (event: SseEvent) => void;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
@@ -154,12 +165,6 @@ export interface StartWorkflowRunParams {
   readonly template: WorkflowTemplate;
   readonly threadId?: string | null;
   readonly input?: string;
-}
-
-export interface WorkflowRecoveryReport {
-  readonly interruptedRunIds: readonly string[];
-  readonly canceledWaitingRunIds: readonly string[];
-  readonly preservedWaitingRunIds: readonly string[];
 }
 
 function isRejectionOption(
@@ -206,6 +211,7 @@ export class WorkflowEngine {
   private readonly db: WorkflowData;
   private readonly spawnTurn?: SpawnTurnCapability;
   private readonly executor?: WorkflowTurnExecutor;
+  private readonly runAdvanceJob?: (req: WorkflowAdvanceRequest) => Promise<WorkflowRun | null>;
   private readonly clock: Clock;
   private readonly onEvent?: (event: SseEvent) => void;
   private readonly verifyRunner: VerifyCommandRunner;
@@ -217,6 +223,7 @@ export class WorkflowEngine {
     this.store = config.store ?? this.db.store;
     this.clock = config.clock ?? systemClock;
     if (config.onEvent) this.onEvent = config.onEvent;
+    if (config.runAdvanceJob) this.runAdvanceJob = config.runAdvanceJob;
     this.scopes = createExecutionScopes(config.trackInFlight);
     this.verifyRunner = config.verifyRunner ?? createVerifyCommandRunner(this.clock);
     this.customVerifiers = config.verifiers ?? {};
@@ -259,7 +266,7 @@ export class WorkflowEngine {
       traceId: createTraceId(),
       templateName: params.template.name,
       template: params.template,
-      status: "pending",
+      status: this.runAdvanceJob ? "running" : "pending",
       currentStepId: params.template.steps[0]?.id ?? null,
       decisionId: null,
       steps: initialSteps,
@@ -270,6 +277,18 @@ export class WorkflowEngine {
     };
     const advance = { startIndex: 0, feedbackContext: params.input?.trim() || null };
     this.store.upsertRun(run, advance);
+    if (this.runAdvanceJob) {
+      const result = await this.runAdvanceJob({
+        workflowRunId: run.id,
+        startIndex: 0,
+        feedbackContext: advance.feedbackContext,
+        expectedStep: run.currentStepId,
+        expectedAt: now,
+        targetThreadId: run.threadId,
+        ...(run.traceId ? { traceId: run.traceId } : {}),
+      });
+      return result ?? this.store.getRun(run.id) ?? run;
+    }
     return this.advanceRun(run.id, advance);
   }
 
@@ -288,13 +307,14 @@ export class WorkflowEngine {
       }
 
       const now = this.clock.nowMs();
+      const canceled = this.store.upsertRun(
+        reduceWorkflow(existing, { kind: "stop", status: "canceled" }, now).run,
+      );
       if (existing.decisionId) {
         this.db.cancelDecision(existing.decisionId, "workflow_canceled", now);
       }
 
-      return this.store.upsertRun(
-        reduceWorkflow(existing, { kind: "stop", status: "canceled" }, now).run,
-      );
+      return canceled;
     });
   }
 
@@ -525,15 +545,34 @@ export class WorkflowEngine {
             (await approvedInput?.()) ??
             (typeof feedbackContext === "string" ? feedbackContext : null),
         });
-        return {
-          status: "completed",
-          outcome: {
-            workflowRunId,
-            status: result.status,
-            workflowRun: result,
-            ...(typeof routedTo === "string" ? { routedTo } : {}),
-          },
+        const outcome = {
+          workflowRunId,
+          status: result.status,
+          workflowRun: result,
+          ...(typeof routedTo === "string" ? { routedTo } : {}),
         };
+        if (result.status === "waiting_decision" && result.decisionId) {
+          return {
+            status: "waiting_decision",
+            decisionId: result.decisionId,
+            outcome,
+          };
+        }
+        if (result.status === "canceled") {
+          return {
+            status: "canceled",
+            ...(result.error ? { error: result.error } : {}),
+            outcome,
+          };
+        }
+        if (result.status === "failed") {
+          return {
+            status: "failed",
+            ...(result.error ? { error: result.error } : {}),
+            outcome,
+          };
+        }
+        return { status: "completed", outcome };
       } finally {
         signal.removeEventListener("abort", cancel);
       }
@@ -784,6 +823,7 @@ export class WorkflowEngine {
             status: string;
             decisionId: string | null;
             replyText: string | null;
+            failureCode?: string | null;
             error?: string | null;
           };
           try {
@@ -794,6 +834,7 @@ export class WorkflowEngine {
                 status: res.status,
                 decisionId: res.decisionId,
                 replyText: res.replyText,
+                failureCode: res.failureCode ?? null,
                 error: res.error ?? null,
               };
             } else if (this.executor) {
@@ -803,6 +844,7 @@ export class WorkflowEngine {
                 status: r.outcome.kind,
                 decisionId: r.outcome.kind === "waiting_decision" ? r.outcome.decisionId : null,
                 replyText: r.outcome.replyText ?? r.replyText ?? null,
+                failureCode: r.failureCode ?? null,
                 error:
                   r.outcome.kind === "failed"
                     ? (r.outcome.error ?? r.run.error ?? r.livenessReason ?? null)
@@ -812,6 +854,11 @@ export class WorkflowEngine {
               throw Error("WorkflowEngine requires spawnTurn or executor");
             }
           } catch (err) {
+            if (signal.aborted) {
+              return finalizeRun("canceled", this.clock.nowMs(), undefined, {
+                threadId: thread.id,
+              });
+            }
             return finalizeRun(
               "failed",
               this.clock.nowMs(),
@@ -842,7 +889,7 @@ export class WorkflowEngine {
           const stopped = failStep(
             endNow,
             turn.error || `Agent step "${step.id}" failed (${turn.status})`,
-            "error",
+            turn.failureCode ?? "error",
             refs,
           );
           if (stopped) return stopped;

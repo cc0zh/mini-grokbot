@@ -24,7 +24,7 @@ export function createCollaborationModule(
     ? createCollaborationTools((ctx) => {
         const callbacks = createCollaborationCallbacks({
           ...deps,
-          spawnTurn: deps.spawnTurn,
+          spawnTurn: ctx.spawnTurn ?? deps.spawnTurn,
         });
         const base = {
           ...(ctx.traceId ? { traceId: ctx.traceId } : {}),

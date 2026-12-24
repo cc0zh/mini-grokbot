@@ -66,13 +66,12 @@ function rowToWorkflowRun(row: Record<string, unknown>): WorkflowRun {
 }
 
 export type WorkflowStorageCap = ModuleStorageCapability<
-  "getTopic" | "getThread" | "upsertThread" | "getDecision" | "transaction" | "afterCommit"
+  "getTopic" | "getThread" | "upsertThread" | "transaction" | "afterCommit"
 >;
 
 export interface WorkflowGateOps {
   requestGate(input: DecisionRecord): DecisionRecord;
   cancelDecision(id: string, reason: string, now: number): void;
-  recoverStandalone?(now: number): void;
 }
 
 /**
@@ -199,9 +198,6 @@ export function workflowData(cap: WorkflowStorageCap, ops: WorkflowGateOps) {
     },
     cancelDecision(id: string, reason: string, now: number) {
       ops.cancelDecision(id, reason, now);
-    },
-    recoverStandalone(now: number) {
-      ops.recoverStandalone?.(now);
     },
   };
 }

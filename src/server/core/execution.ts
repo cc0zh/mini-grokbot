@@ -1,5 +1,5 @@
+import type { ExecutionFailureCode, RunPolicy } from "../../shared/core.js";
 import type { ExecutionJob } from "../../shared/jobs.js";
-import type { RunPolicy } from "../../shared/protocol.js";
 import type { KernelDb } from "../db.js";
 import { forwardAbortSignals } from "../infra/timers.js";
 import type { JobRunner } from "./jobs.js";
@@ -64,13 +64,13 @@ export interface SpawnScopedRequest extends SpawnBase {
   readonly takeCheckpoint?: boolean;
   readonly signal?: AbortSignal;
   readonly traceId?: string;
+  readonly parentRunId?: string;
   readonly parentSpanId?: string;
 }
 export interface SpawnDurableRequest extends SpawnBase {
   readonly mode: "durable";
   readonly idempotencyKey: string;
   readonly metadata?: Record<string, unknown>;
-  readonly inTx?: boolean;
 }
 export interface SpawnScopedResult {
   readonly jobId: string;
@@ -81,6 +81,7 @@ export interface SpawnScopedResult {
   readonly replyText: string | null;
   readonly effectivePolicy: RunPolicy;
   readonly changedFiles: string[];
+  readonly failureCode?: ExecutionFailureCode | null;
   readonly error?: string;
 }
 export interface SpawnDurableResult {
@@ -223,6 +224,7 @@ export function createSpawnTurn(opts: CreateSpawnTurnOptions): SpawnTurnCapabili
     const nextDepth = parentDepth + 1;
     if (nextDepth > cap) throw Error(`Maximum delegation depth (${cap}) exceeded`);
     const effectivePolicy = computeEffectivePolicy(callerPolicy, req.policy, opts.db, req.threadId);
+    const parentRunId = (req.mode === "scoped" ? req.parentRunId : undefined) ?? opts.parentRunId;
     const parentSpanId =
       req.mode === "scoped" ? (req.parentSpanId ?? opts.parentSpanId) : opts.parentSpanId;
     const basePayload = {
@@ -231,7 +233,7 @@ export function createSpawnTurn(opts: CreateSpawnTurnOptions): SpawnTurnCapabili
       policy: effectivePolicy,
       owner: badge,
       delegationDepth: nextDepth,
-      ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
+      ...(parentRunId ? { parentRunId } : {}),
       ...(parentSpanId ? { parentSpanId } : {}),
     };
 
@@ -268,6 +270,13 @@ export function createSpawnTurn(opts: CreateSpawnTurnOptions): SpawnTurnCapabili
           },
           forwarded.signal,
         );
+        const outcomeRecord = job.outcome?.outcome as
+          | { failureCode?: ExecutionFailureCode | null }
+          | undefined;
+        const failureCode =
+          (job.outcome?.failureCode as ExecutionFailureCode | null | undefined) ??
+          outcomeRecord?.failureCode ??
+          null;
         return {
           jobId: job.id,
           executionId: job.executionId,
@@ -280,6 +289,7 @@ export function createSpawnTurn(opts: CreateSpawnTurnOptions): SpawnTurnCapabili
           changedFiles: Array.isArray(job.outcome?.changedFiles)
             ? (job.outcome.changedFiles as string[])
             : [],
+          failureCode,
           ...(job.error ? { error: job.error } : {}),
         };
       } finally {

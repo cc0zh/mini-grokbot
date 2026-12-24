@@ -283,31 +283,35 @@ export function createToolRegistry<TContext extends KernelToolContext = KernelTo
         };
       }
 
+      let verdict: ApprovalVerdict = null;
+      for (const evaluator of approvalEvaluators) {
+        const candidate = await evaluator.evaluate({
+          tool: def.declaration,
+          args,
+          policy: ctx.policy,
+          toolCtx: ctx,
+        });
+        if (!candidate) continue;
+        if (candidate.action === "deny") {
+          verdict = candidate;
+          break;
+        }
+        if (verdict === null || (verdict.action === "allow" && candidate.action === "ask")) {
+          verdict = candidate;
+        }
+      }
+
+      if (verdict?.action === "deny") {
+        const code = verdict.code ?? "approval_denied";
+        ctx.onBlockedAttempt?.(toolName, code);
+        return {
+          content: `BLOCKED (${code}): ${verdict.reason}`,
+          isError: true,
+          blockedCode: code,
+        };
+      }
+
       if (!ctx.bypassApproval) {
-        let verdict: ApprovalVerdict = null;
-        for (const evaluator of approvalEvaluators) {
-          const candidate = await evaluator.evaluate({
-            tool: def.declaration,
-            args,
-            policy: ctx.policy,
-            toolCtx: ctx,
-          });
-          if (candidate !== null) {
-            verdict = candidate;
-            break;
-          }
-        }
-
-        if (verdict?.action === "deny") {
-          const code = verdict.code ?? "approval_denied";
-          ctx.onBlockedAttempt?.(toolName, code);
-          return {
-            content: `BLOCKED (${code}): ${verdict.reason}`,
-            isError: true,
-            blockedCode: code,
-          };
-        }
-
         const shouldAsk =
           verdict?.action === "ask" ||
           (verdict === null && toolRequiresApproval(def.declaration, ctx.policy));

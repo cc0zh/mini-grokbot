@@ -15,7 +15,6 @@ it("adds a review module with scoped work, approval, private storage, cancellati
   let calls = 0,
     review!: ReturnType<typeof reviewModule>;
   const open = () => {
-    let hostDbRef!: ReturnType<typeof createKernelApp>["db"];
     const instance = createKernelApp({
       dbPath: path.join(ws, "test.sqlite"),
       defaultWorkspacePath: ws,
@@ -35,34 +34,34 @@ it("adds a review module with scoped work, approval, private storage, cancellati
           tables: ["reviews"],
           threadId: "assigned",
           policy: { readOnly: true, network: false, allowDelegation: false },
-          bind(_db, spawnTurn) {
+          bind(db, spawnTurn) {
             review = reviewModule(spawnTurn, {
-              atomic: (fn) => hostDbRef.transaction(fn),
+              atomic: (fn) => db.transaction(fn),
               add: (id, job) =>
-                hostDbRef.raw.prepare("INSERT INTO reviews VALUES(?,?,'pending','')").run(id, job),
+                db.sql.prepare("INSERT INTO reviews VALUES(?,?,'pending','')").run(id, job),
               pending: () =>
-                hostDbRef
-                  ? hostDbRef.raw
-                      .prepare("SELECT job FROM reviews WHERE status='pending'")
-                      .all()
-                      .map((r) => String(r.job))
-                  : [],
+                db.sql
+                  .prepare("SELECT job FROM reviews WHERE status='pending'")
+                  .all()
+                  .map((r) => String(r.job)),
               finish: (job, status, summary) =>
-                hostDbRef.raw
+                db.sql
                   .prepare("UPDATE reviews SET status=?,summary=? WHERE job=?")
                   .run(status, summary, job),
             });
-            return review;
+            return {
+              ...review,
+              initDb() {
+                db.applyModuleSchema(
+                  `CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY,job TEXT UNIQUE,status TEXT,summary TEXT) STRICT`,
+                  ["reviews"],
+                );
+              },
+            };
           },
         },
       ],
     });
-    hostDbRef = instance.db;
-    hostDbRef.applyModuleSchema(
-      `CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY,job TEXT UNIQUE,status TEXT,summary TEXT) STRICT`,
-      ["reviews"],
-    );
-    review.start?.();
     onTestFinished(() => instance.close());
     return instance;
   };
