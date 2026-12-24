@@ -207,10 +207,19 @@ it.each(declarations)(
 it("bound storage capabilities match their declared surface at runtime", () => {
   const db = openAppDb(":memory:", {});
   onTestFinished(() => db.close());
-  for (const [id, port] of [
-    [
-      "schedules",
-      scheduleData(
+  const lookup = grant(db, "lookup", "getTopic");
+  const surfaces: Record<string, { db: object; ports: readonly string[] }> = {
+    attachments: { db: lookup, ports: [] },
+    collaboration: {
+      db: {
+        ...grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
+        trace: { record: db.trace.record },
+      },
+      ports: ["runVerifySandbox", "spawnTurn"],
+    },
+    memory: { db: lookup, ports: [] },
+    schedules: {
+      db: scheduleData(
         grantModuleStorage(
           db,
           "schedules",
@@ -222,10 +231,26 @@ it("bound storage capabilities match their declared surface at runtime", () => {
           "upsertThread",
         ),
       ),
-    ],
-    [
-      "workflow",
-      workflowData(
+      ports: ["spawnTurn"],
+    },
+    secretary: {
+      db: grant(
+        db,
+        "secretary",
+        "getThread",
+        "upsertThread",
+        "getTopic",
+        "listTopics",
+        "listThreads",
+        "getActiveRunForThread",
+        "listPendingDecisions",
+        "getDecision",
+      ),
+      ports: ["settleDecision", "spawnTurn"],
+    },
+    skills: { db: lookup, ports: [] },
+    workflow: {
+      db: workflowData(
         grantModuleStorage(
           db,
           "workflow",
@@ -238,14 +263,19 @@ it("bound storage capabilities match their declared surface at runtime", () => {
         ),
         { requestGate: (input) => openPendingDecision(db, input), cancelDecision: () => {} },
       ),
-    ],
-  ] as const) {
+      ports: ["createJobHandlers", "runAdvanceJob", "runVerifySandbox", "spawnTurn"],
+    },
+  };
+  expect(Object.keys(surfaces).sort()).toEqual(declarations.map((d) => d.id).sort());
+  expect(surfaces.workflow?.ports).toContain("runAdvanceJob");
+  for (const [id, surface] of Object.entries(surfaces)) {
     const declaration = JSON.parse(
       readFileSync(path.join(import.meta.dirname, id, "module.manifest.json"), "utf8"),
-    ) as { db: string[] };
-    expect(Object.keys(port).sort(), id).toEqual([...declaration.db].sort());
-    expect(port).not.toHaveProperty("raw");
-    expect(port).not.toHaveProperty("close");
+    ) as { db: string[]; ports: string[] };
+    expect(Object.keys(surface.db).sort(), `${id}.db`).toEqual([...declaration.db].sort());
+    expect([...surface.ports].sort(), `${id}.ports`).toEqual([...declaration.ports].sort());
+    expect(surface.db).not.toHaveProperty("raw");
+    expect(surface.db).not.toHaveProperty("close");
   }
 });
 

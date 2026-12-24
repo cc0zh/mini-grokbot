@@ -7,14 +7,15 @@ import { scan } from "./scan.mjs";
 function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), "fitness-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-  const add = (file, content) => {
-    const p = path.join(root, "src/server", file);
+  const addAt = (relFile, content) => {
+    const p = path.join(root, relFile);
     mkdirSync(path.dirname(p), { recursive: true });
     writeFileSync(p, content);
   };
-  const module = (id, tables = []) => {
+  const add = (file, content) => addAt(path.join("src/server", file), content);
+  const module = (id, tables = [], ports = []) => {
     add(`${id}/module.ts`, "export const name = 1");
-    add(`${id}/module.manifest.json`, JSON.stringify({ id, ports: [], db: [], tables }));
+    add(`${id}/module.manifest.json`, JSON.stringify({ id, ports, db: [], tables }));
   };
   writeFileSync(
     path.join(root, "tsconfig.json"),
@@ -22,7 +23,7 @@ function fixture() {
       compilerOptions: { module: "NodeNext", baseUrl: ".", paths: { "@/*": ["src/server/*"] } },
     }),
   );
-  return { module, add, read: () => scan(root) };
+  return { module, add, addAt, read: () => scan(root) };
 }
 
 it("includes an eighth directory before it is registered and does not misread local raw values", () => {
@@ -73,6 +74,109 @@ it("a store declaration does not authorize kernel lifecycle writes or code loadi
   const bad = read().violations;
   expect(bad.filter((v) => v.rule === "syscall")).toHaveLength(2);
   expect(bad.some((v) => v.rule === "dynamic")).toBe(true);
+});
+
+it("flags template-span SQL writes and interpolated table targets while allowing owned literal tables in store.ts", () => {
+  const { module, add, read } = fixture();
+  module("one", ["items"]);
+  add(
+    "one/store.ts",
+    [
+      "const col = 'title';",
+      "const prefix = '/* q */';",
+      "const target = 'items';",
+      "export const ok = `UPDATE items SET ${col} = 1`;",
+      "export const afterSpan = `${prefix} DELETE FROM foreign_table`;",
+      "export const dynamicDelete = `DELETE FROM ${target}`;",
+      "export const dynamicUpdate = `UPDATE ${target} SET title = 'x'`;",
+    ].join("\n"),
+  );
+  add("one/service.ts", "const p = ''; export const leak = `${p} INSERT INTO items VALUES (1)`;");
+  const writes = read().violations.filter((v) => v.rule === "write");
+  expect(writes).toHaveLength(4);
+  expect(writes.map((v) => v.message)).toEqual(
+    expect.arrayContaining(["one → foreign_table", "one → __expr__", "one → items"]),
+  );
+});
+
+it("enforces http, tools.ts, and core -> tools boundaries", () => {
+  const { module, add, read } = fixture();
+  module("one");
+  add("tools/prim.ts", "export const p = 1;");
+  add("tools.ts", `import { name } from './one/module.js'; export const t = name;`);
+  add("http/server.ts", `import { name } from '../one/module.js'; export const h = name;`);
+  add(
+    "core/engine.ts",
+    `import { p } from '../tools/prim.js'; import { t } from '../tools.js'; export const c = p + t;`,
+  );
+  const boundaries = read().violations.filter((v) => v.rule === "boundary");
+  expect(boundaries).toHaveLength(4);
+  expect(boundaries.map((v) => `${v.file}:${v.message}`)).toEqual(
+    expect.arrayContaining([
+      "src/server/tools.ts:tools.ts → src/server/one/module.ts",
+      "src/server/http/server.ts:http → src/server/one/module.ts",
+      "src/server/core/engine.ts:core → src/server/tools/prim.ts",
+      "src/server/core/engine.ts:core → src/server/tools.ts",
+    ]),
+  );
+});
+
+it("walks src/shared and src/web for cross-layer boundaries and cycles", () => {
+  const { add, addAt, read } = fixture();
+  add("core/x.ts", "export const x = 1;");
+  addAt("src/shared/a.ts", `import { x } from '../server/core/x.js'; export const a = x;`);
+  addAt("src/shared/b.ts", `import { w } from '../web/app.js'; export const b = w;`);
+  addAt(
+    "src/web/app.ts",
+    `import { x } from '../server/core/x.js'; import { p } from './peer.js'; export const w = x + p;`,
+  );
+  addAt("src/web/peer.ts", `import { w } from './app.js'; export const p = w;`);
+  const result = read();
+  const boundaries = result.violations.filter((v) => v.rule === "boundary");
+  expect(boundaries.map((v) => v.message)).toEqual(
+    expect.arrayContaining([
+      "shared → src/server/core/x.ts",
+      "shared → src/web/app.ts",
+      "web → src/server/core/x.ts",
+    ]),
+  );
+  expect(result.violations.some((v) => v.rule === "cycle" && v.message.includes("src/web/"))).toBe(
+    true,
+  );
+});
+
+it("validates grantModuleStorage() arguments and non-empty badge literals", () => {
+  const { add, read } = fixture();
+  add(
+    "app.ts",
+    [
+      "declare function grantModuleStorage(...args: unknown[]): unknown;",
+      "grantModuleStorage(db, 'mod');",
+      "grantModuleStorage(db, '   ', ['tbl']);",
+      "grantModuleStorage(db, 'mod', ['tbl'], 'getTopic');",
+    ].join("\n"),
+  );
+  const auth = read().violations.filter((v) => v.rule === "authority");
+  expect(auth).toHaveLength(2);
+});
+
+it("enforces runAdvanceJob port declarations", () => {
+  const { module, add, read } = fixture();
+  module("wf");
+  add(
+    "wf/module.ts",
+    "export function f(deps: { runAdvanceJob?: () => void }) { deps.runAdvanceJob?.(); }",
+  );
+  expect(
+    read().violations.some(
+      (v) => v.rule === "authority" && v.message.includes("ports.runAdvanceJob"),
+    ),
+  ).toBe(true);
+  add(
+    "wf/module.manifest.json",
+    JSON.stringify({ id: "wf", ports: ["runAdvanceJob"], db: [], tables: [] }),
+  );
+  expect(read().violations).toEqual([]);
 });
 
 it("covers the complete current server tree", () => {

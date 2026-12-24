@@ -1,6 +1,7 @@
 import { channel } from "node:diagnostics_channel";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
+// biome-ignore lint/style/noRestrictedImports: db.ts is the sole SQLite host boundary
 import { DatabaseSync } from "node:sqlite";
 import type {
   DecisionBlock,
