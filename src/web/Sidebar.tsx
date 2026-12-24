@@ -7,6 +7,7 @@ export interface SidebarProps {
   threads: Thread[];
   schedules: Schedule[];
   activeThreadId: string;
+  protectedThreadIds?: readonly string[];
   modelInfo: ModelInfo | null;
   pendingCountByThread: Record<string, number>;
   onSelectThread: (threadId: string) => void;
@@ -25,6 +26,7 @@ export function Sidebar({
   threads,
   schedules,
   activeThreadId,
+  protectedThreadIds,
   modelInfo,
   pendingCountByThread,
   onSelectThread,
@@ -44,6 +46,7 @@ export function Sidebar({
   const [editDraft, setEditDraft] = useState("");
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
+  const protectedThreadSet = new Set(protectedThreadIds ?? []);
   const globalThreads = threads.filter((t) => t.topicId === null && t.parentThreadId === null);
 
   const handleSubmitTopic = async (e: React.FormEvent) => {
@@ -76,7 +79,7 @@ export function Sidebar({
   const renderThreadRow = (th: Thread) => {
     const pending = pendingCountByThread[th.id] ?? 0;
     const key = `thread:${th.id}`;
-    const isGlobal = th.id === "global";
+    const isProtected = protectedThreadSet.has(th.id);
 
     if (editingKey === key) {
       return (
@@ -119,7 +122,7 @@ export function Sidebar({
           {th.defaultPolicy.readOnly ? <span className="badge">只读</span> : null}
           {pending > 0 ? <span className="badge pending">{pending}</span> : null}
         </button>
-        {!isGlobal ? (
+        {!isProtected ? (
           confirmDeleteKey === key ? (
             <div className="inline-confirm">
               <button

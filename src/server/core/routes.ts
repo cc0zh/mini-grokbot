@@ -5,6 +5,7 @@ import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type {
   CoreSseEvent,
+  Message,
   MessageAttachmentRef,
   ModelOverride,
   RewindMode,
@@ -139,6 +140,7 @@ export interface CoreRoutesDeps<TExtraEvent extends { readonly type: string } = 
   readonly engine: CoreRouteEngine;
   readonly clock: Clock;
   readonly defaultWorkspacePath: string;
+  readonly defaultThreadId?: string;
   readonly protectedThreadIds?: readonly string[];
   readonly listeners: Set<(event: CoreSseEvent | TExtraEvent) => void>;
   readonly emit: (event: CoreSseEvent) => void;
@@ -153,6 +155,7 @@ export interface CoreRoutesDeps<TExtraEvent extends { readonly type: string } = 
   readonly validateAttachments?: (params: {
     workspacePath: string;
     rawAttachments: readonly unknown[];
+    topicId?: string;
   }) =>
     | { readonly ok: true; readonly attachments: MessageAttachmentRef[] }
     | {
@@ -161,6 +164,10 @@ export interface CoreRoutesDeps<TExtraEvent extends { readonly type: string } = 
         readonly error: string;
         readonly message?: string;
       };
+  readonly resolveAttachmentUrl?: (params: {
+    readonly topicId: string;
+    readonly attachment: MessageAttachmentRef;
+  }) => string | undefined;
   readonly getExtraState?: () => Record<string, unknown>;
 }
 
@@ -208,11 +215,19 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
       .map((th) => deps.db.getActiveRunForThread(th.id))
       .filter((r): r is NonNullable<typeof r> => r !== null);
     const decisions = deps.db.listPendingDecisions(deps.clock.nowMs());
+    const protectedThreadIds = [...protectedThreads];
+    const defaultThreadId =
+      deps.defaultThreadId ??
+      threads.find((th) => protectedThreads.has(th.id))?.id ??
+      threads[0]?.id ??
+      null;
     return c.json({
       topics,
       threads,
       activeRuns,
       decisions,
+      defaultThreadId,
+      protectedThreadIds,
       ...(deps.getExtraState ? deps.getExtraState() : {}),
     });
   });
@@ -414,11 +429,52 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     return c.json({ ok: true });
   });
 
+  const hydrateMessageAttachments = (messages: Message[], topicId: string | null): Message[] => {
+    const resolveUrl = deps.resolveAttachmentUrl;
+    if (!topicId || !resolveUrl) return messages;
+    const hydrateRef = (att: MessageAttachmentRef): MessageAttachmentRef => {
+      if (att.url) return att;
+      const url = resolveUrl({ topicId, attachment: att });
+      return url ? { ...att, url } : att;
+    };
+    return messages.map((msg) => {
+      const hasAttachments =
+        Array.isArray(msg.content.attachments) && msg.content.attachments.some((att) => !att.url);
+      const hasImageParts =
+        Array.isArray(msg.content.parts) &&
+        msg.content.parts.some((part) => part.type === "image" && !part.attachment.url);
+      if (!hasAttachments && !hasImageParts) return msg;
+      return {
+        ...msg,
+        content: {
+          ...msg.content,
+          ...(hasAttachments && msg.content.attachments
+            ? { attachments: msg.content.attachments.map(hydrateRef) }
+            : {}),
+          ...(hasImageParts && msg.content.parts
+            ? {
+                parts: msg.content.parts.map((part) =>
+                  part.type === "image"
+                    ? { ...part, attachment: hydrateRef(part.attachment) }
+                    : part,
+                ),
+              }
+            : {}),
+        },
+      };
+    });
+  };
+
   // Messages & turns
   routes.get("/threads/:id/messages", (c) => {
     const threadId = c.req.param("id");
+    const thread = deps.db.getThread(threadId);
+    const messages = hydrateMessageAttachments(
+      deps.db.listActiveMessages(threadId),
+      thread?.topicId ?? null,
+    );
     return c.json({
-      messages: deps.db.listActiveMessages(threadId),
+      messages,
       runs: deps.db.listRunsForThread(threadId),
     });
   });
@@ -452,6 +508,7 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
       const checked = deps.validateAttachments({
         workspacePath: topic?.workspacePath ?? workspacePath,
         rawAttachments,
+        ...(thread.topicId ? { topicId: thread.topicId } : {}),
       });
       if (!checked.ok) {
         return c.json(

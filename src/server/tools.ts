@@ -1,4 +1,4 @@
-import type { RunPolicy } from "../shared/protocol.js";
+import type { RunPolicy } from "../shared/core.js";
 import { corePrimitiveTools, coreToolRegistry } from "./tools/registry.js";
 import type {
   DecisionResolveContext,

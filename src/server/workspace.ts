@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { RewindMode } from "../shared/protocol.js";
+import type { RewindMode } from "../shared/core.js";
 import { matchesWritableGlobs, normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import type { KernelDb } from "./db.js";
 import { resolveExecArgv, spawnSafeChild } from "./infra/exec-argv.js";

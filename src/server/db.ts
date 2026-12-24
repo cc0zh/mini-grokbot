@@ -4,12 +4,6 @@ import path from "node:path";
 // biome-ignore lint/style/noRestrictedImports: db.ts is the sole SQLite host boundary
 import { DatabaseSync } from "node:sqlite";
 import type {
-  DecisionBlock,
-  DecisionCard,
-  DecisionOption,
-  DecisionRecord,
-  DecisionRecordStatus,
-  DecisionResolution,
   Message,
   MessageContent,
   MessageRole,
@@ -20,7 +14,15 @@ import type {
   Thread,
   TodoItem,
   Topic,
-} from "../shared/protocol.js";
+} from "../shared/core.js";
+import type {
+  DecisionBlock,
+  DecisionCard,
+  DecisionOption,
+  DecisionRecord,
+  DecisionRecordStatus,
+  DecisionResolution,
+} from "../shared/decisions.js";
 
 export type ModuleSql = Pick<DatabaseSync, "exec" | "prepare">;
 

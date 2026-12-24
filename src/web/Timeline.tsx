@@ -26,32 +26,31 @@ export interface TimelineProps {
     runId: string,
     payload: { optionId?: string; text?: string },
   ) => Promise<void>;
+  fetchImpl?: typeof fetch;
 }
 
 function AttachmentImage({
-  topicId,
   token,
   attachment,
   onPreview,
+  fetchImpl = fetch,
 }: {
   topicId: string | null;
   token: string;
   attachment: MessageAttachmentRef;
   onPreview: (url: string, name: string) => void;
+  fetchImpl?: typeof fetch;
 }) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [error, setError] = useState(false);
-  const fileName = attachment.relPath.split("/").pop() ?? "";
+  const attachmentUrl = attachment.url;
 
   useEffect(() => {
-    if (!topicId || !token || !fileName) return;
+    if (!attachmentUrl || !token) return;
     let active = true;
     let createdUrl: string | null = null;
     setError(false);
-    fetch(
-      `/api/topics/${encodeURIComponent(topicId)}/attachments/${encodeURIComponent(fileName)}`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    )
+    fetchImpl(attachmentUrl, { headers: { Authorization: `Bearer ${token}` } })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.blob();
@@ -74,9 +73,9 @@ function AttachmentImage({
         }
       }
     };
-  }, [topicId, token, fileName]);
+  }, [attachmentUrl, token, fetchImpl]);
 
-  if (error || !topicId) {
+  if (error || !attachmentUrl) {
     return (
       <div className="badge" data-testid="attachment-image-fallback">
         图片：{attachment.name}
@@ -106,6 +105,7 @@ function renderMessagePart(
   topicId: string | null,
   token: string,
   onPreview: (url: string, name: string) => void,
+  fetchImpl?: typeof fetch,
 ) {
   if (part.type === "text") {
     return <MarkdownBlock key={`t-${idx}`} text={part.text} />;
@@ -164,6 +164,7 @@ function renderMessagePart(
         token={token}
         attachment={part.attachment}
         onPreview={onPreview}
+        {...(fetchImpl ? { fetchImpl } : {})}
       />
     );
   }
@@ -175,17 +176,19 @@ function MessageContent({
   topicId,
   token,
   onPreview,
+  fetchImpl,
 }: {
   msg: Message;
   topicId: string | null;
   token: string;
   onPreview: (url: string, name: string) => void;
+  fetchImpl?: typeof fetch;
 }) {
   if (Array.isArray(msg.content.parts) && msg.content.parts.length > 0) {
     return (
       <div className="msg-parts">
         {msg.content.parts.map((part, idx) =>
-          renderMessagePart(part, idx, topicId, token, onPreview),
+          renderMessagePart(part, idx, topicId, token, onPreview, fetchImpl),
         )}
       </div>
     );
@@ -208,6 +211,7 @@ export function Timeline({
   onRewind,
   onRetry,
   onResolveDecision,
+  fetchImpl,
 }: TimelineProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -461,6 +465,7 @@ export function Timeline({
                 topicId={topicId}
                 token={token}
                 onPreview={(url, name) => setPreviewImage({ url, name })}
+                {...(fetchImpl ? { fetchImpl } : {})}
               />
             </div>
           );

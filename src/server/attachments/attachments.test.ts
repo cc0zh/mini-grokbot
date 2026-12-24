@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
+import { createKernelApp } from "../app.js";
 import { openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { rmSafeSync } from "../workspace.js";
@@ -188,10 +189,11 @@ describe("attachments vertical module (validation, storage, data URLs, HTTP rout
     });
     expect(uploadRes.status).toBe(201);
     const { attachment } = (await uploadRes.json()) as {
-      attachment: { relPath: string; sha256: string; mimeType: string };
+      attachment: { relPath: string; sha256: string; mimeType: string; url?: string };
     };
     const fileName = path.basename(attachment.relPath);
     expect(attachment.mimeType).toBe("image/png");
+    expect(attachment.url).toBe(`/api/topics/top_att/attachments/${fileName}`);
 
     // GET serves bytes with image/png header
     const getRes = await app.request(`/api/topics/top_att/attachments/${fileName}`);
@@ -283,5 +285,86 @@ describe("attachments vertical module (validation, storage, data URLs, HTTP rout
 
     const getEscDesk = await app.request(`/api/topics/top_esc_desk/attachments/${fakeHashName}`);
     expect(getEscDesk.status).toBe(403);
+  });
+
+  it("populates url during validation and hydrates legacy persisted messages lacking url in GET /api/threads/:id/messages", async () => {
+    const tmp = makeTempDir("att-hydrate-");
+    const ws = path.join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    const kernel = createKernelApp({
+      dbPath: path.join(tmp, "kernel.sqlite"),
+      accessToken: "secret",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+    });
+    onTestFinished(() => kernel.close());
+
+    const headers = { Authorization: "Bearer secret" };
+    const topicRes = await kernel.app.request("/api/topics", {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Images", workspacePath: ws }),
+    });
+    expect(topicRes.status).toBe(201);
+    const { topic, thread } = (await topicRes.json()) as {
+      topic: { id: string };
+      thread: { id: string };
+    };
+
+    const stored = storeImageAttachment({ workspacePath: ws, name: "legacy.png", bytes: TINY_PNG });
+    expect(stored.url).toBeUndefined();
+
+    // validateStoredAttachments populates url when topicId is provided
+    const validated = validateStoredAttachments({
+      workspacePath: ws,
+      rawAttachments: [stored],
+      supportsVision: true,
+      modelName: "gpt-4o",
+      topicId: topic.id,
+    });
+    expect(validated.ok).toBe(true);
+    const expectedUrl = `/api/topics/${encodeURIComponent(topic.id)}/attachments/${encodeURIComponent(path.basename(stored.relPath))}`;
+    if (validated.ok) {
+      expect(validated.attachments[0]?.url).toBe(expectedUrl);
+    }
+
+    // Legacy persisted message without url gets hydrated when served via GET /api/threads/:id/messages
+    kernel.db.appendMessage({
+      threadId: thread.id,
+      role: "user",
+      content: {
+        text: "legacy image",
+        attachments: [stored],
+        parts: [
+          { type: "text", text: "legacy image" },
+          { type: "image", attachment: stored },
+        ],
+      },
+      createdAt: 1,
+    });
+
+    const msgRes = await kernel.app.request(`/api/threads/${thread.id}/messages`, { headers });
+    expect(msgRes.status).toBe(200);
+    const { messages } = (await msgRes.json()) as {
+      messages: Array<{
+        content: {
+          attachments?: Array<{ url?: string }>;
+          parts?: Array<{ type: string; attachment?: { url?: string } }>;
+        };
+      }>;
+    };
+    expect(messages[0]?.content.attachments?.[0]?.url).toBe(expectedUrl);
+    const imgPart = messages[0]?.content.parts?.find((p) => p.type === "image");
+    expect(imgPart?.attachment?.url).toBe(expectedUrl);
+
+    // GET /api/state exposes server-driven defaultThreadId and protectedThreadIds
+    const stateRes = await kernel.app.request("/api/state", { headers });
+    expect(stateRes.status).toBe(200);
+    const stateBody = (await stateRes.json()) as {
+      defaultThreadId: string | null;
+      protectedThreadIds: string[];
+    };
+    expect(stateBody.defaultThreadId).toBe("global");
+    expect(stateBody.protectedThreadIds).toContain("global");
   });
 });

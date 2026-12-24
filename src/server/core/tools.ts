@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { DecisionCard, DecisionRecord, Run, RunPolicy } from "../../shared/protocol.js";
+import type { Run, RunPolicy } from "../../shared/core.js";
+import type { DecisionCard, DecisionRecord } from "../../shared/decisions.js";
 import {
   type ApprovalEvaluator,
   type ApprovalVerdict,

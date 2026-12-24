@@ -5,6 +5,7 @@ import { Composer } from "./Composer.js";
 import { Inspector } from "./Inspector.js";
 import { Sidebar } from "./Sidebar.js";
 import { SchedulesModal } from "./schedules/SchedulesModal.js";
+import { resolveFallbackThreadId } from "./store.js";
 import { Timeline } from "./Timeline.js";
 import { useWorkbench } from "./useWorkbench.js";
 
@@ -86,6 +87,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
           threads={state.threads}
           schedules={state.schedules}
           activeThreadId={state.activeThreadId}
+          protectedThreadIds={state.protectedThreadIds}
           modelInfo={state.modelInfo}
           pendingCountByThread={pendingCountByThread}
           onSelectThread={(threadId) => setState((prev) => ({ ...prev, activeThreadId: threadId }))}
@@ -103,11 +105,15 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
             await api.deleteTopic(topicId);
             setState((prev) => {
               const activeTh = prev.threads.find((t) => t.id === prev.activeThreadId);
+              const remainingThreads = prev.threads.filter((th) => th.topicId !== topicId);
               return {
                 ...prev,
                 topics: prev.topics.filter((t) => t.id !== topicId),
-                threads: prev.threads.filter((th) => th.topicId !== topicId),
-                activeThreadId: activeTh?.topicId === topicId ? "global" : prev.activeThreadId,
+                threads: remainingThreads,
+                activeThreadId:
+                  activeTh?.topicId === topicId
+                    ? resolveFallbackThreadId(remainingThreads, prev.defaultThreadId)
+                    : prev.activeThreadId,
               };
             });
           }}
@@ -123,11 +129,17 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
           onDeleteThread={async (threadId) => {
             if (!api) return;
             await api.deleteThread(threadId);
-            setState((prev) => ({
-              ...prev,
-              threads: prev.threads.filter((th) => th.id !== threadId),
-              activeThreadId: prev.activeThreadId === threadId ? "global" : prev.activeThreadId,
-            }));
+            setState((prev) => {
+              const remainingThreads = prev.threads.filter((th) => th.id !== threadId);
+              return {
+                ...prev,
+                threads: remainingThreads,
+                activeThreadId:
+                  prev.activeThreadId === threadId
+                    ? resolveFallbackThreadId(remainingThreads, prev.defaultThreadId)
+                    : prev.activeThreadId,
+              };
+            });
           }}
           onOpenSchedules={() => {
             setShowSchedules(true);
@@ -180,6 +192,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
           runs={threadRuns}
           streamingTextByRun={state.streamingTextByRun}
           activeToolsByRun={state.activeToolsByRun}
+          {...(fetchImpl ? { fetchImpl } : {})}
           onReset={async () => {
             if (!api) return;
             await api.resetThread(state.activeThreadId);

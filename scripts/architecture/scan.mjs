@@ -252,12 +252,36 @@ export function scan(root = process.cwd()) {
         bad("boundary", node, `shared → ${dest}`);
         return;
       }
+      if (
+        (file === "src/shared/core.ts" || file === "src/shared/trace.ts") &&
+        ["src/shared/protocol.ts", "src/shared/schedule.ts", "src/shared/workflow.ts"].includes(
+          dest,
+        )
+      ) {
+        bad("boundary", node, `${file} → ${dest}`);
+        return;
+      }
       if (fileLayer === "web" && destLayer === "server") {
         bad("boundary", node, `web → ${dest}`);
         return;
       }
       if (fileLayer === "server" && destLayer === "web") {
         bad("boundary", node, `${name} → ${dest}`);
+        return;
+      }
+      if (
+        fileLayer === "server" &&
+        destLayer === "shared" &&
+        ["core", "db.ts", "workspace.ts", "tools.ts"].includes(name) &&
+        ["src/shared/protocol.ts", "src/shared/schedule.ts", "src/shared/workflow.ts"].includes(
+          dest,
+        )
+      ) {
+        bad(
+          "boundary",
+          node,
+          `${name} → ${dest} (kernel must import narrow shared/core.ts or shared/decisions.ts)`,
+        );
         return;
       }
       if (fileLayer !== "server" || destLayer !== "server") return;

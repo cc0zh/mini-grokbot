@@ -16,6 +16,8 @@ export interface WorkbenchState {
   activeToolsByRun: Record<string, ActiveToolInfo[]>;
   modelInfo: ModelInfo | null;
   activeThreadId: string;
+  defaultThreadId: string | null;
+  protectedThreadIds: string[];
 }
 
 export const INITIAL_STATE: WorkbenchState = {
@@ -27,8 +29,20 @@ export const INITIAL_STATE: WorkbenchState = {
   streamingTextByRun: {},
   activeToolsByRun: {},
   modelInfo: null,
-  activeThreadId: "global",
+  activeThreadId: "",
+  defaultThreadId: null,
+  protectedThreadIds: [],
 };
+
+export function resolveFallbackThreadId(
+  threads: readonly Thread[],
+  defaultThreadId: string | null,
+): string {
+  if (defaultThreadId && threads.some((t) => t.id === defaultThreadId)) {
+    return defaultThreadId;
+  }
+  return threads[0]?.id ?? defaultThreadId ?? "";
+}
 
 function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
@@ -52,17 +66,24 @@ export function reduceSseEvent(state: WorkbenchState, event: SseEvent): Workbenc
         ...state,
         topics: state.topics.filter((t) => t.id !== event.topicId),
         threads: remainingThreads,
-        activeThreadId: activeStillExists ? state.activeThreadId : "global",
+        activeThreadId: activeStillExists
+          ? state.activeThreadId
+          : resolveFallbackThreadId(remainingThreads, state.defaultThreadId),
       };
     }
     case "thread.upsert":
       return { ...state, threads: upsertById(state.threads, event.thread) };
-    case "thread.deleted":
+    case "thread.deleted": {
+      const remainingThreads = state.threads.filter((th) => th.id !== event.threadId);
       return {
         ...state,
-        threads: state.threads.filter((th) => th.id !== event.threadId),
-        activeThreadId: state.activeThreadId === event.threadId ? "global" : state.activeThreadId,
+        threads: remainingThreads,
+        activeThreadId:
+          state.activeThreadId === event.threadId
+            ? resolveFallbackThreadId(remainingThreads, state.defaultThreadId)
+            : state.activeThreadId,
       };
+    }
     case "run.upsert": {
       const nextStreaming = { ...state.streamingTextByRun };
       const nextTools = { ...state.activeToolsByRun };
@@ -190,6 +211,12 @@ export function reconcileBootstrapState(
     }
   }
 
+  const nextDefaultThreadId =
+    snapshot.defaultThreadId !== undefined
+      ? snapshot.defaultThreadId
+      : (prev.defaultThreadId ?? snapshot.threads[0]?.id ?? null);
+  const nextProtectedThreadIds = snapshot.protectedThreadIds ?? prev.protectedThreadIds;
+
   return {
     ...prev,
     topics: snapshot.topics,
@@ -200,9 +227,11 @@ export function reconcileBootstrapState(
     messagesByThread: nextMessagesByThread,
     streamingTextByRun: nextStreaming,
     activeToolsByRun: nextTools,
+    defaultThreadId: nextDefaultThreadId,
+    protectedThreadIds: nextProtectedThreadIds,
     activeThreadId: validThreadIds.has(prev.activeThreadId)
       ? prev.activeThreadId
-      : (snapshot.threads[0]?.id ?? "global"),
+      : resolveFallbackThreadId(snapshot.threads, nextDefaultThreadId),
   };
 }
 

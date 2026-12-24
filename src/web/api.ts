@@ -56,6 +56,8 @@ export interface BootstrapState {
   activeRuns: Run[];
   globalMemory: MemoryResponse;
   modelInfo?: ModelInfo;
+  defaultThreadId?: string | null;
+  protectedThreadIds?: string[];
 }
 
 export interface SkillEntry {

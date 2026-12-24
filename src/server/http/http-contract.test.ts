@@ -154,6 +154,7 @@ const attachmentRefContractSchema = z.object({
   height: z.number(),
   bytes: z.number(),
   relPath: z.string(),
+  url: z.string().optional(),
 });
 
 const messagePartContractSchema = z.discriminatedUnion("type", [

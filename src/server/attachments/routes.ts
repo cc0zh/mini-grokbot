@@ -29,6 +29,7 @@ export function createAttachmentsRoutes(deps: { readonly db: TopicLookupCapabili
         workspacePath: topic.workspacePath,
         name: file.name,
         bytes,
+        topicId: topic.id,
       });
       return c.json({ attachment: ref }, 201);
     } catch (err) {

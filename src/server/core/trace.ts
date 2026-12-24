@@ -85,6 +85,10 @@ export interface RecordExecutionEventInput {
   readonly createdAt?: number | undefined;
 }
 
+export interface CreateExecutionTraceStoreOptions {
+  readonly terminalEventStatuses?: Readonly<Record<string, string>> | undefined;
+}
+
 export interface ExecutionTraceStore {
   init(): void;
   insertEvent(event: ExecutionEvent): ExecutionEvent;
@@ -93,6 +97,7 @@ export interface ExecutionTraceStore {
   findTraceIdByRunId(runId: string): string | null;
   listEvents(filter?: ExecutionEventFilter): ExecutionEvent[];
   prune(opts?: TracePruneOptions): number;
+  registerTerminalEventStatuses?(mappings: Readonly<Record<string, string>>): void;
 }
 
 export interface CreateExecutionTraceRecorderOptions {
@@ -101,6 +106,7 @@ export interface CreateExecutionTraceRecorderOptions {
   readonly maxRows?: number | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly maxSummaryBytes?: number | undefined;
+  readonly terminalEventStatuses?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface ExecutionTraceRecorder {
@@ -109,6 +115,7 @@ export interface ExecutionTraceRecorder {
   findTraceIdByRunId(runId: string): string | null;
   listEvents(filter?: ExecutionEventFilter): ExecutionEvent[];
   prune(opts?: TracePruneOptions): number;
+  registerTerminalEventStatuses(mappings: Readonly<Record<string, string>>): void;
 }
 
 const DEFAULT_MAX_SUMMARY_BYTES = 1024;
@@ -134,9 +141,6 @@ const EVENT_TYPE_TERMINAL_STATUS: Readonly<Record<string, string>> = {
   "job.completed": "completed",
   "job.failed": "failed",
   "job.canceled": "canceled",
-  "step.completed": "completed",
-  "step.failed": "failed",
-  "step.waiting_decision": "waiting_decision",
 };
 
 export function createTraceId(): string {
@@ -371,7 +375,10 @@ function rowToExecutionEvent(row: Record<string, unknown>): ExecutionEvent {
   };
 }
 
-function deriveTerminalStatus(events: readonly ExecutionEvent[]): string | null {
+function deriveTerminalStatus(
+  events: readonly ExecutionEvent[],
+  registeredTerminalStatuses?: ReadonlyMap<string, string>,
+): string | null {
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i];
     if (!evt) continue;
@@ -379,7 +386,8 @@ function deriveTerminalStatus(events: readonly ExecutionEvent[]): string | null 
       if (evt.status && TERMINAL_STATUSES.has(evt.status)) {
         return evt.status;
       }
-      const mapped = EVENT_TYPE_TERMINAL_STATUS[evt.eventType];
+      const mapped =
+        EVENT_TYPE_TERMINAL_STATUS[evt.eventType] ?? registeredTerminalStatuses?.get(evt.eventType);
       if (mapped) return mapped;
       return null;
     }
@@ -390,7 +398,8 @@ function deriveTerminalStatus(events: readonly ExecutionEvent[]): string | null 
     if (evt.status && TERMINAL_STATUSES.has(evt.status)) {
       return evt.status;
     }
-    const mapped = EVENT_TYPE_TERMINAL_STATUS[evt.eventType];
+    const mapped =
+      EVENT_TYPE_TERMINAL_STATUS[evt.eventType] ?? registeredTerminalStatuses?.get(evt.eventType);
     if (mapped) return mapped;
   }
   return null;
@@ -399,8 +408,20 @@ function deriveTerminalStatus(events: readonly ExecutionEvent[]): string | null 
 export function createExecutionTraceStore(
   rawDb: TraceSqliteDatabase,
   clock: Clock = systemClock,
+  options?: CreateExecutionTraceStoreOptions,
 ): ExecutionTraceStore {
   let initialized = false;
+  const registeredTerminalStatuses = new Map<string, string>();
+  const registerMappings = (mappings: Readonly<Record<string, string>>) => {
+    for (const [eventType, status] of Object.entries(mappings)) {
+      if (eventType && status) {
+        registeredTerminalStatuses.set(eventType, status);
+      }
+    }
+  };
+  if (options?.terminalEventStatuses) {
+    registerMappings(options.terminalEventStatuses);
+  }
   const ensureInit = () => {
     if (initialized) return;
     rawDb.exec(EXECUTION_EVENTS_SCHEMA_SQL);
@@ -410,6 +431,10 @@ export function createExecutionTraceStore(
   return {
     init() {
       ensureInit();
+    },
+
+    registerTerminalEventStatuses(mappings: Readonly<Record<string, string>>) {
+      registerMappings(mappings);
     },
 
     insertEvent(event: ExecutionEvent): ExecutionEvent {
@@ -489,7 +514,7 @@ export function createExecutionTraceStore(
         startedAt,
         endedAt,
         totalDurationMs: Math.max(0, endedAt - startedAt),
-        terminalStatus: deriveTerminalStatus(events),
+        terminalStatus: deriveTerminalStatus(events, registeredTerminalStatuses),
         events,
       };
     },
@@ -594,8 +619,14 @@ export function createExecutionTraceRecorder(
   const clock = options.clock ?? systemClock;
   const maxSummaryBytes = options.maxSummaryBytes ?? DEFAULT_MAX_SUMMARY_BYTES;
   const lastSeqByTrace = new Map<string, number>();
+  if (options.terminalEventStatuses) {
+    store.registerTerminalEventStatuses?.(options.terminalEventStatuses);
+  }
 
   return {
+    registerTerminalEventStatuses(mappings: Readonly<Record<string, string>>) {
+      store.registerTerminalEventStatuses?.(mappings);
+    },
     record(input: RecordExecutionEventInput): ExecutionEvent {
       const dbMaxSeq = store.getMaxSeq(input.traceId);
       const cachedSeq = lastSeqByTrace.get(input.traceId) ?? 0;

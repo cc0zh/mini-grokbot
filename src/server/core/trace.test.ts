@@ -374,6 +374,35 @@ describe("ExecutionTraceStore & ExecutionTraceRecorder", () => {
     expect(recorder.getTrace(traceId)?.terminalStatus).toBe("completed");
   });
 
+  it("derives terminalStatus from event.status or caller-registered terminal event mappings without hardcoded step.* entries", () => {
+    const raw = openTempSqlite(":memory:");
+    const clock = createDeterministicVirtualClock(1_760_000_000_000);
+    const store = createExecutionTraceStore(raw, clock);
+    const recorder = createExecutionTraceRecorder({ store, clock });
+
+    // Custom event with explicit terminal status resolves cleanly
+    const tWithStatus = createTraceId();
+    recorder.record({
+      traceId: tWithStatus,
+      eventType: "custom.finished",
+      status: "completed",
+    });
+    expect(recorder.getTrace(tWithStatus)?.terminalStatus).toBe("completed");
+
+    // Unregistered custom event without status has null terminalStatus
+    const tUnregistered = createTraceId();
+    recorder.record({
+      traceId: tUnregistered,
+      eventType: "custom.halted",
+      status: null,
+    });
+    expect(recorder.getTrace(tUnregistered)?.terminalStatus).toBeNull();
+
+    // Registering terminal event mapping dynamically enables resolution
+    recorder.registerTerminalEventStatuses({ "custom.halted": "waiting_decision" });
+    expect(recorder.getTrace(tUnregistered)?.terminalStatus).toBe("waiting_decision");
+  });
+
   it("AC-16: src/server/core/trace.ts contains zero forbidden business-word references", () => {
     const traceFile = path.resolve(import.meta.dirname, "trace.ts");
     const content = readFileSync(traceFile, "utf8");

@@ -26,7 +26,13 @@ export interface AttachmentValidationParams {
   readonly rawAttachments: readonly unknown[];
   readonly supportsVision: boolean;
   readonly modelName: string;
+  readonly topicId?: string;
 }
+
+export type AttachmentUrlResolver = (params: {
+  readonly topicId: string;
+  readonly attachment: MessageAttachmentRef;
+}) => string | undefined;
 
 export type AttachmentValidationResult =
   | { readonly ok: true; readonly attachments: MessageAttachmentRef[] }
@@ -49,6 +55,7 @@ export type AttachmentValidator = (
 // biome-ignore lint/suspicious/noExplicitAny: heterogeneous module tool contexts are composed by the root
 export interface BusinessModule<TContext extends KernelToolContext = any> {
   readonly id: string;
+  readonly defaultThreadId?: string;
   readonly protectedThreadIds?: readonly string[];
   initDb?(): void;
   start?(): void;
@@ -66,6 +73,7 @@ export interface BusinessModule<TContext extends KernelToolContext = any> {
   createCompactionStrategy?(): CompactionStrategy | null;
   validateAttachments?: AttachmentValidator;
   loadAttachmentDataUrl?: AttachmentDataUrlLoader;
+  resolveAttachmentUrl?: AttachmentUrlResolver;
   createRoutes?(): Hono;
   getExtraState?(): Record<string, unknown>;
   close?(): Promise<void> | void;
