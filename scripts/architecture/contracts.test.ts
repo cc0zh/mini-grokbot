@@ -10,14 +10,14 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
-function collectProtocolTests(dirAbs: string, relPrefix = ""): string[] {
+function collectSuiteFiles(dirAbs: string, pattern: RegExp, relPrefix = ""): string[] {
   const found: string[] = [];
   for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
     const full = path.join(dirAbs, entry.name);
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      found.push(...collectProtocolTests(full, rel));
-    } else if (entry.isFile() && /\.protocol\.test\.[cm]?[jt]sx?$/.test(entry.name)) {
+      found.push(...collectSuiteFiles(full, pattern, rel));
+    } else if (entry.isFile() && pattern.test(entry.name)) {
       found.push(rel);
     }
   }
@@ -25,10 +25,20 @@ function collectProtocolTests(dirAbs: string, relPrefix = ""): string[] {
 }
 
 describe("architecture contract manifest and exact path matching", () => {
-  it("includes every *.protocol.test.* suite in the repository", () => {
-    const protocolSuites = collectProtocolTests(path.join(REPO_ROOT, "src"), "src");
-    expect(protocolSuites).toHaveLength(9);
-    for (const suite of protocolSuites) {
+  it("includes every *.protocol.test.* and *.contract.test.* suite in the repository", () => {
+    const protocolSuites = collectSuiteFiles(
+      path.join(REPO_ROOT, "src"),
+      /\.protocol\.test\.[cm]?[jt]sx?$/,
+      "src",
+    );
+    const contractSuites = collectSuiteFiles(
+      path.join(REPO_ROOT, "src"),
+      /\.contract\.test\.[cm]?[jt]sx?$/,
+      "src",
+    );
+    expect(protocolSuites).toHaveLength(7);
+    expect(contractSuites).toHaveLength(6);
+    for (const suite of [...protocolSuites, ...contractSuites]) {
       expect(CONTRACT_TEST_FILES).toContain(suite);
     }
     expect(new Set(CONTRACT_TEST_FILES).size).toBe(CONTRACT_TEST_FILES.length);

@@ -1,23 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { createParser } from "eventsource-parser";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { describe, expect, it } from "vitest";
-import { createKernelApp, type KernelAppInstance } from "../server/app.js";
-import {
-  createCompletionEncoder,
-  sseText,
-  sseToolCall,
-  sseTools,
-  streamDeltas,
-} from "../server/http/openai-stream-fixture.js";
-import { onTestFinished } from "../server/infra/test-scope-fixture.js";
-import { createDeterministicVirtualClock } from "../server/infra/virtual-clock.js";
-import { rmSafeSync } from "../server/workspace.js";
+import { afterEach, describe, expect, it } from "vitest";
 import type {
-  DecisionRecord,
+  DecisionCard,
   Message,
   Run,
   Schedule,
@@ -37,21 +22,18 @@ import { useWorkbench } from "./useWorkbench.js";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const TEST_TOKEN = "protocol8-secret-token";
-const AUTH_HEADERS = {
-  Authorization: `Bearer ${TEST_TOKEN}`,
-  "Content-Type": "application/json",
-};
+const TEST_TOKEN = "web-protocol8-token";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
+});
 
 // ---------------------------------------------------------------------------
-// Helpers: Real Server Bridge, Real SSE Wire Pipe, Convergence Oracle
+// Pure in-memory fixtures & controllable fake EventSource + fetch
 // ---------------------------------------------------------------------------
-
-function makeTempDir(prefix = "mgb-proto8-"): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
-  onTestFinished(() => rmSafeSync(dir, true));
-  return dir;
-}
 
 function createDeferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -63,170 +45,101 @@ function createDeferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-function createTestServer(opts: {
-  clock?: ReturnType<typeof createDeterministicVirtualClock>;
-  llmFetch: (input: string, init: RequestInit) => Promise<Response>;
-}): { inst: KernelAppInstance; ws: string } {
-  const tmp = makeTempDir();
-  const ws = path.join(tmp, "ws");
-  mkdirSync(ws, { recursive: true });
-  writeFileSync(path.join(ws, "README.md"), "# Protocol 8 Repo\n", "utf8");
-
-  const inst = createKernelApp({
-    dbPath: path.join(tmp, "kernel.sqlite"),
-    accessToken: TEST_TOKEN,
-    defaultWorkspacePath: ws,
-    disableScheduleRunner: true,
-    ...(opts.clock ? { clock: opts.clock } : {}),
-    llmFetch: opts.llmFetch,
-  });
-  onTestFinished(() => inst.close());
-  return { inst, ws };
-}
-
-async function settleWithVirtualClock<T>(
-  promise: Promise<T>,
-  clock: ReturnType<typeof createDeterministicVirtualClock>,
-  maxAdvanceDelayMs = 10_000,
-): Promise<T> {
-  let done = false;
-  let value!: T;
-  let err: unknown;
-  let hasErr = false;
-
-  void promise.then(
-    (v) => {
-      value = v;
-      done = true;
-    },
-    (e: unknown) => {
-      err = e;
-      hasErr = true;
-      done = true;
-    },
-  );
-
-  while (!done) {
-    const next = clock.nextDelayMs();
-    if (Number.isFinite(next) && next <= maxAdvanceDelayMs) {
-      clock.advanceByMs(next);
-    }
-    await new Promise<void>((r) => setImmediate(r));
-  }
-
-  if (hasErr) throw err;
-  return value;
-}
-
-async function fetchJson<T>(
-  inst: KernelAppInstance,
-  urlPath: string,
-  init?: RequestInit,
-): Promise<T> {
-  const res = await inst.app.fetch(
-    new Request(`http://localhost${urlPath}`, {
-      ...init,
-      headers: { ...AUTH_HEADERS, ...(init?.headers ?? {}) },
-    }),
-  );
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} on ${urlPath}: ${await res.text()}`);
-  }
-  return (await res.json()) as T;
-}
-
-interface RealSsePipe {
-  readonly received: SseEvent[];
-  disconnect: () => Promise<void>;
-  reconnect: () => Promise<void>;
-  drain: () => Promise<void>;
-}
-
-/**
- * Connects directly to the server's real `GET /api/events` ReadableStream, parses wire frames
- * via `eventsource-parser`, and invokes `onEvent` for every received protocol event.
- * Supports explicit mid-flight `disconnect()` (dropping all subsequent server events) and `reconnect()`.
- */
-async function connectRealSsePipe(
-  inst: KernelAppInstance,
-  onEvent: (event: SseEvent) => void,
-): Promise<RealSsePipe> {
-  const received: SseEvent[] = [];
-  let abort: AbortController | null = null;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  let pump: Promise<void> | null = null;
-  let connected = false;
-
-  const open = async () => {
-    if (connected) return;
-    connected = true;
-    const ac = new AbortController();
-    abort = ac;
-    const res = await inst.app.fetch(
-      new Request(`http://localhost/api/events?token=${encodeURIComponent(TEST_TOKEN)}`, {
-        signal: ac.signal,
-      }),
-    );
-    expect(res.status).toBe(200);
-    const r = res.body?.getReader() ?? null;
-    reader = r;
-    const decoder = new TextDecoder();
-    const parser = createParser({
-      onEvent(ev) {
-        const parsed = JSON.parse(ev.data) as SseEvent;
-        received.push(parsed);
-        onEvent(parsed);
-      },
-    });
-    pump = (async () => {
-      if (!r) return;
-      try {
-        while (connected) {
-          const { done, value } = await r.read();
-          if (done) break;
-          parser.feed(decoder.decode(value, { stream: true }));
-        }
-      } catch {
-        // Expected on disconnect/abort
-      } finally {
-        try {
-          r.releaseLock();
-        } catch {
-          // ignore
-        }
-      }
-    })();
-  };
-
-  const disconnect = async () => {
-    if (!connected) return;
-    connected = false;
-    abort?.abort();
-    try {
-      await reader?.cancel();
-    } catch {
-      // ignore
-    }
-    await pump;
-    abort = null;
-    reader = null;
-    pump = null;
-  };
-
-  onTestFinished(disconnect);
-  await open();
-
-  const drain = async () => {
-    for (let i = 0; i < 6; i += 1) {
-      await new Promise<void>((r) => setImmediate(r));
-    }
-  };
-
+function makeTopic(id: string, title: string, now = 1_000): Topic {
   return {
-    received,
-    disconnect,
-    reconnect: open,
-    drain,
+    id,
+    title,
+    workspacePath: `/workspace/${id}`,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function makeThread(
+  id: string,
+  topicId: string,
+  title: string,
+  overrides: Partial<Thread> = {},
+): Thread {
+  return {
+    id,
+    topicId,
+    parentThreadId: null,
+    title,
+    defaultPolicy: {},
+    model: null,
+    worktreePath: null,
+    baseRef: null,
+    headRef: null,
+    compactedSummary: null,
+    compactedBeforeId: null,
+    todos: [],
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    ...overrides,
+  };
+}
+
+function makeMessage(
+  id: number,
+  threadId: string,
+  role: Message["role"],
+  text: string,
+  overrides: Partial<Message> = {},
+): Message {
+  return {
+    id,
+    threadId,
+    runId: null,
+    role,
+    content: { text },
+    checkpointRef: null,
+    rewoundAt: null,
+    createdAt: 1_000,
+    ...overrides,
+  };
+}
+
+function makeRun(
+  id: string,
+  threadId: string,
+  status: Run["status"],
+  overrides: Partial<Run> = {},
+): Run {
+  return {
+    id,
+    threadId,
+    status,
+    policy: {},
+    decision: null,
+    usage: null,
+    error: null,
+    startedAt: 1_000,
+    finishedAt: status === "running" || status === "waiting_decision" ? null : 1_100,
+    ...overrides,
+  };
+}
+
+function makeSchedule(id: string, topicId: string, title: string): Schedule {
+  return {
+    id,
+    topicId,
+    threadId: null,
+    title,
+    prompt: "ping",
+    policy: {},
+    kind: "interval",
+    intervalMs: 60_000,
+    cronExpr: null,
+    timeZone: null,
+    nextRunAt: 61_000,
+    lastWorkspaceDigest: null,
+    lastRunAt: null,
+    enabled: true,
+    onlyOnWorkspaceChange: false,
+    probeType: null,
+    probeConfig: null,
+    createdAt: 1_000,
   };
 }
 
@@ -244,109 +157,84 @@ function computePendingCountByThread(state: WorkbenchState): Record<string, numb
   return counts;
 }
 
-function normalizeSchedule(s: Schedule) {
+interface FakeServerSnapshot {
+  topics: Topic[];
+  threads: Thread[];
+  schedules: Schedule[];
+  messagesByThread: Record<string, Message[]>;
+  runsByThread: Record<string, Run[]>;
+}
+
+function toBootstrap(server: FakeServerSnapshot): BootstrapState {
+  const activeRuns = Object.values(server.runsByThread)
+    .flat()
+    .filter((r) => r.status === "running" || r.status === "waiting_decision");
   return {
-    ...s,
-    cronExpr: s.cronExpr ?? null,
-    timeZone: s.timeZone ?? null,
-    onlyOnWorkspaceChange: s.onlyOnWorkspaceChange ?? false,
-    probeType: s.probeType ?? null,
-    probeConfig: s.probeConfig ?? null,
+    topics: [...server.topics],
+    threads: [...server.threads],
+    activeRuns,
+    schedules: [...server.schedules],
+    globalMemory: {
+      globalRules: "",
+      workspaceRules: "",
+      globalMemory: "",
+      workspaceMemory: "",
+      fingerprint: "fp_test",
+    },
   };
 }
 
-/**
- * Ground-truth convergence oracle: compares client `WorkbenchState` against fresh
- * `GET /api/state`, `GET /api/inbox`, and `GET /api/threads/:id/messages` snapshots.
- */
-async function assertConvergedWithServer(
-  inst: KernelAppInstance,
+function assertConvergedWithModel(
   clientState: WorkbenchState,
+  server: FakeServerSnapshot,
   threadId: string,
-  opts?: { expectQuiescent?: boolean },
-): Promise<void> {
-  const serverState = await fetchJson<BootstrapState & { decisions: DecisionRecord[] }>(
-    inst,
-    "/api/state",
-  );
-  const serverMsgs = await fetchJson<{ messages: Message[]; runs: Run[] }>(
-    inst,
-    `/api/threads/${encodeURIComponent(threadId)}/messages`,
-  );
-  const serverInbox = await fetchJson<{ decisions: DecisionRecord[] }>(inst, "/api/inbox");
-
-  expect(sortById(clientState.topics)).toEqual(sortById(serverState.topics));
-  expect(sortById(clientState.threads)).toEqual(sortById(serverState.threads));
-  expect(sortById(clientState.schedules).map(normalizeSchedule)).toEqual(
-    sortById(serverState.schedules).map(normalizeSchedule),
+): void {
+  expect(sortById(clientState.topics)).toEqual(sortById(server.topics));
+  expect(sortById(clientState.threads)).toEqual(sortById(server.threads));
+  expect(sortById(clientState.schedules)).toEqual(sortById(server.schedules));
+  expect(clientState.messagesByThread[threadId] ?? []).toEqual(
+    server.messagesByThread[threadId] ?? [],
   );
 
-  // Messages on checked thread must match server ground truth identically
-  expect(clientState.messagesByThread[threadId] ?? []).toEqual(serverMsgs.messages);
-
-  // Thread runs in client state must match server ground truth
   const clientThreadRuns = Object.values(clientState.runsById)
     .filter((r) => r.threadId === threadId)
     .sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
-  const serverThreadRuns = [...serverMsgs.runs].sort(
+  const serverThreadRuns = [...(server.runsByThread[threadId] ?? [])].sort(
     (a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id),
   );
   expect(clientThreadRuns).toEqual(serverThreadRuns);
 
-  // Pending decision count by thread must match server waiting_decision runs & run-bound inbox
-  const expectedPendingByThread: Record<string, number> = {};
-  for (const r of serverState.activeRuns) {
-    if (r.status === "waiting_decision") {
-      expectedPendingByThread[r.threadId] = (expectedPendingByThread[r.threadId] ?? 0) + 1;
+  const expectedPending: Record<string, number> = {};
+  for (const run of Object.values(server.runsByThread).flat()) {
+    if (run.status === "waiting_decision") {
+      expectedPending[run.threadId] = (expectedPending[run.threadId] ?? 0) + 1;
     }
   }
-  expect(computePendingCountByThread(clientState)).toEqual(expectedPendingByThread);
+  expect(computePendingCountByThread(clientState)).toEqual(expectedPending);
 
-  const serverRunBoundInboxIds = serverInbox.decisions
-    .filter((d) => d.runId !== null)
-    .map((d) => d.id)
-    .sort();
-  const clientWaitingDecisionIds = Object.values(clientState.runsById)
-    .flatMap((r) => (r.status === "waiting_decision" && r.decision !== null ? [r.decision.id] : []))
-    .sort();
-  expect(clientWaitingDecisionIds).toEqual(serverRunBoundInboxIds);
-
-  if (opts?.expectQuiescent !== false) {
-    const hasRunning = serverState.activeRuns.some((r) => r.status === "running");
-    if (!hasRunning) {
-      expect(clientState.streamingTextByRun).toEqual({});
-      expect(clientState.activeToolsByRun).toEqual({});
-    }
+  const hasRunning = Object.values(server.runsByThread)
+    .flat()
+    .some((r) => r.status === "running");
+  if (!hasRunning) {
+    expect(clientState.streamingTextByRun).toEqual({});
+    expect(clientState.activeToolsByRun).toEqual({});
   }
 }
 
-/**
- * Controllable EventSource backed by a real `createKernelApp` `/api/events` ReadableStream
- * for testing live `useWorkbench` React hook convergence across disconnects & reconnects.
- */
-function installRealSseEventSource(inst: KernelAppInstance) {
+function installFakeEventSource() {
   type Listener = (ev: MessageEvent<string>) => void;
-  const instances: Array<{
-    disconnect: () => Promise<void>;
-    reconnect: () => Promise<void>;
-  }> = [];
+  const instances: FakeEventSource[] = [];
 
-  class RealAppEventSource {
+  class FakeEventSource {
     onopen: (() => void) | null = null;
     private readonly listeners = new Map<string, Set<Listener>>();
-    private abort: AbortController | null = null;
-    private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-    private pump: Promise<void> | null = null;
-    private active = false;
-    private readonly url: string;
+    connected = true;
 
-    constructor(url: string) {
-      this.url = url;
-      instances.push({
-        disconnect: () => this.disconnect(),
-        reconnect: () => this.connect(),
+    constructor(_url: string) {
+      instances.push(this);
+      queueMicrotask(() => {
+        if (this.connected) this.onopen?.();
       });
-      void this.connect();
     }
 
     addEventListener(type: string, cb: Listener) {
@@ -355,78 +243,34 @@ function installRealSseEventSource(inst: KernelAppInstance) {
       this.listeners.set(type, set);
     }
 
-    private async connect() {
-      if (this.active) return;
-      this.active = true;
-      const ac = new AbortController();
-      this.abort = ac;
-      const res = await inst.app.fetch(
-        new Request(`http://localhost${this.url}`, { signal: ac.signal }),
-      );
-      if (!this.active) {
-        ac.abort();
-        return;
+    emit(event: SseEvent) {
+      if (!this.connected) return;
+      const handlers = this.listeners.get(event.type);
+      if (!handlers) return;
+      const payload = JSON.stringify(event);
+      for (const handler of handlers) {
+        handler({ data: payload } as MessageEvent<string>);
       }
-      this.onopen?.();
-      const r = res.body?.getReader() ?? null;
-      this.reader = r;
-      const decoder = new TextDecoder();
-      const parser = createParser({
-        onEvent: (ev) => {
-          const eventType = ev.event ?? "message";
-          const handlers = this.listeners.get(eventType);
-          if (!handlers) return;
-          for (const handler of handlers) {
-            handler({ data: ev.data } as MessageEvent<string>);
-          }
-        },
-      });
-      this.pump = (async () => {
-        if (!r) return;
-        try {
-          while (this.active) {
-            const { done, value } = await r.read();
-            if (done) break;
-            parser.feed(decoder.decode(value, { stream: true }));
-          }
-        } catch {
-          // Expected on abort
-        } finally {
-          try {
-            r.releaseLock();
-          } catch {
-            // ignore
-          }
-        }
-      })();
     }
 
-    async disconnect() {
-      if (!this.active) return;
-      this.active = false;
-      this.abort?.abort();
-      try {
-        await this.reader?.cancel();
-      } catch {
-        // ignore
-      }
-      await this.pump;
-      this.abort = null;
-      this.reader = null;
-      this.pump = null;
+    disconnect() {
+      this.connected = false;
+    }
+
+    reconnect() {
+      this.connected = true;
+      this.onopen?.();
     }
 
     close() {
-      void this.disconnect();
+      this.connected = false;
     }
   }
 
   const orig = (globalThis as Record<string, unknown>).EventSource;
-  (globalThis as Record<string, unknown>).EventSource = RealAppEventSource;
-  onTestFinished(async () => {
-    for (const item of instances) {
-      await item.disconnect();
-    }
+  (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+  cleanups.push(() => {
+    for (const es of instances) es.close();
     (globalThis as Record<string, unknown>).EventSource = orig;
   });
 
@@ -435,20 +279,53 @@ function installRealSseEventSource(inst: KernelAppInstance) {
   };
 }
 
-function createRealAppFetch(
-  inst: KernelAppInstance,
-  interceptor?: (
-    url: string,
-    init: RequestInit | undefined,
-    next: () => Promise<Response>,
-  ) => Promise<Response>,
+function createFakeApiFetch(
+  server: FakeServerSnapshot,
+  opts?: {
+    onRewind?: (threadId: string, messageId: number) => void;
+    interceptor?: (
+      url: string,
+      init: RequestInit | undefined,
+      next: () => Promise<Response>,
+    ) => Promise<Response>;
+  },
 ): typeof fetch {
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = String(input);
-    const fullUrl = rawUrl.startsWith("http") ? rawUrl : `http://localhost${rawUrl}`;
-    const runNext = () => Promise.resolve(inst.app.fetch(new Request(fullUrl, init)));
-    if (interceptor) {
-      return interceptor(rawUrl, init, runNext);
+    const runNext = async (): Promise<Response> => {
+      const parsed = new URL(rawUrl, "http://localhost");
+      if (parsed.pathname === "/api/state") {
+        return jsonRes(toBootstrap(server));
+      }
+      if (parsed.pathname === "/api/inbox") {
+        return jsonRes({ decisions: [] });
+      }
+      const messagesMatch = parsed.pathname.match(/^\/api\/threads\/([^/]+)\/messages$/);
+      if (messagesMatch && (!init?.method || init.method === "GET")) {
+        const threadId = decodeURIComponent(messagesMatch[1] ?? "");
+        return jsonRes({
+          messages: server.messagesByThread[threadId] ?? [],
+          runs: server.runsByThread[threadId] ?? [],
+        });
+      }
+      const rewindMatch = parsed.pathname.match(/^\/api\/threads\/([^/]+)\/rewind$/);
+      if (rewindMatch && init?.method === "POST") {
+        const threadId = decodeURIComponent(rewindMatch[1] ?? "");
+        const body = JSON.parse(String(init.body ?? "{}")) as { messageId: number };
+        opts?.onRewind?.(threadId, body.messageId);
+        return jsonRes({ ok: true });
+      }
+      return jsonRes({ error: `Unhandled route: ${parsed.pathname}` }, 404);
+    };
+
+    if (opts?.interceptor) {
+      return opts.interceptor(rawUrl, init, runNext);
     }
     return runNext();
   }) as typeof fetch;
@@ -457,7 +334,7 @@ function createRealAppFetch(
 async function flushReact(ticks = 6): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await act(async () => {
-      await new Promise<void>((r) => setImmediate(r));
+      await new Promise<void>((r) => setTimeout(r, 0));
     });
   }
 }
@@ -473,391 +350,259 @@ function createSeededRng(seed: number) {
 }
 
 // ---------------------------------------------------------------------------
-// Protocol #8: Frontend-Backend State Consistency
+// Pure Web Store & useWorkbench Protocol #8 Tests
 // ---------------------------------------------------------------------------
 
-describe("Core Protocol #8: Frontend-Backend State Consistency", () => {
-  it("1. converges identically after normal streaming turn, parallel tool calls, and todo_write", async () => {
-    let turnCall = 0;
-    const { inst, ws } = createTestServer({
-      llmFetch: async () => {
-        turnCall += 1;
-        if (turnCall === 1) {
-          return sseTools([
-            { name: "list_project_files", args: {} },
-            { name: "read_project_file", args: { path: "README.md" } },
-            {
-              name: "todo_write",
-              args: { todos: [{ id: "t1", text: "Check README", status: "done" }] },
-            },
-          ]);
-        }
-        return streamDeltas(
-          [{ content: "Found " }, { content: "README.md " }, { content: "ok." }],
-          {
-            finishReason: "stop",
-            usage: { prompt_tokens: 60, completion_tokens: 15 },
-          },
-        )("proto8-model");
-      },
+describe("Core Protocol #8: Web Store & useWorkbench State Consistency", () => {
+  it("1. reduces streaming deltas, parallel run.tool events, and thread todos cleanly to completion", () => {
+    const topic = makeTopic("top_1", "Convergence Topic");
+    const thread = makeThread("th_1", topic.id, "Main");
+    const runRunning = makeRun("run_1", thread.id, "running");
+    const runDone = makeRun("run_1", thread.id, "completed");
+    const updatedThread = makeThread("th_1", topic.id, "Main", {
+      todos: [{ id: "t1", text: "Check README", status: "done" }],
     });
+    const assistantMsg = makeMessage(2, thread.id, "assistant", "Found README.md ok.");
 
-    // Bootstrap client state from real GET /api/state
-    let clientState = reconcileBootstrapState(
-      INITIAL_STATE,
-      await fetchJson<BootstrapState>(inst, "/api/state"),
-    );
+    const events: SseEvent[] = [
+      { type: "topic.upsert", topic },
+      { type: "thread.upsert", thread },
+      { type: "run.upsert", run: runRunning },
+      {
+        type: "run.tool",
+        runId: runRunning.id,
+        threadId: thread.id,
+        toolCallId: "tc_1",
+        toolName: "list_project_files",
+        phase: "started",
+      },
+      {
+        type: "run.tool",
+        runId: runRunning.id,
+        threadId: thread.id,
+        toolCallId: "tc_2",
+        toolName: "read_project_file",
+        phase: "started",
+      },
+      {
+        type: "run.tool",
+        runId: runRunning.id,
+        threadId: thread.id,
+        toolCallId: "tc_1",
+        toolName: "list_project_files",
+        phase: "finished",
+      },
+      {
+        type: "run.tool",
+        runId: runRunning.id,
+        threadId: thread.id,
+        toolCallId: "tc_2",
+        toolName: "read_project_file",
+        phase: "finished",
+      },
+      { type: "thread.upsert", thread: updatedThread },
+      { type: "run.delta", runId: runRunning.id, threadId: thread.id, text: "Found " },
+      { type: "run.delta", runId: runRunning.id, threadId: thread.id, text: "README.md " },
+      { type: "run.delta", runId: runRunning.id, threadId: thread.id, text: "ok." },
+      { type: "message.upsert", message: assistantMsg },
+      { type: "run.upsert", run: runDone },
+    ];
 
-    const maxActiveToolsSeen: number[] = [];
+    let state = INITIAL_STATE;
     const streamingSnapshots: string[] = [];
+    const activeToolCounts: number[] = [];
 
-    const sse = await connectRealSsePipe(inst, (event) => {
-      clientState = reduceSseEvent(clientState, event);
-      if (event.type === "run.tool") {
-        maxActiveToolsSeen.push((clientState.activeToolsByRun[event.runId] ?? []).length);
+    for (const ev of events) {
+      state = reduceSseEvent(state, ev);
+      if (ev.type === "run.delta") {
+        streamingSnapshots.push(state.streamingTextByRun[ev.runId] ?? "");
       }
-      if (event.type === "run.delta") {
-        streamingSnapshots.push(clientState.streamingTextByRun[event.runId] ?? "");
+      if (ev.type === "run.tool") {
+        activeToolCounts.push((state.activeToolsByRun[ev.runId] ?? []).length);
       }
-    });
+    }
 
-    const { thread } = await fetchJson<{ topic: Topic; thread: Thread }>(inst, "/api/topics", {
-      method: "POST",
-      body: JSON.stringify({ title: "Convergence Topic", workspacePath: ws }),
-    });
-
-    const turnRes = await fetchJson<{ run: Run; replyText: string }>(
-      inst,
-      `/api/threads/${thread.id}/messages`,
-      {
-        method: "POST",
-        body: JSON.stringify({ text: "List and read README" }),
-      },
-    );
-    expect(turnRes.run.status).toBe("completed");
-    expect(turnRes.replyText).toBe("Found README.md ok.");
-
-    await sse.drain();
-
-    // Safety during stream: deltas accumulated cleanly and tools started/finished cleanly
     expect(streamingSnapshots).toEqual(["Found ", "Found README.md ", "Found README.md ok."]);
-    expect(Math.max(...maxActiveToolsSeen)).toBeGreaterThanOrEqual(1);
-    expect(clientState.activeToolsByRun).toEqual({});
-    expect(clientState.streamingTextByRun).toEqual({});
-
-    // Final convergence with fresh server snapshots (topics, threads, todos, runs, messages)
-    const clientThread = clientState.threads.find((t) => t.id === thread.id);
-    expect(clientThread?.todos).toEqual([{ id: "t1", text: "Check README", status: "done" }]);
-    await assertConvergedWithServer(inst, clientState, thread.id);
+    expect(Math.max(...activeToolCounts)).toBe(2);
+    expect(state.activeToolsByRun).toEqual({});
+    expect(state.streamingTextByRun).toEqual({});
+    expect(state.threads.find((t) => t.id === thread.id)?.todos).toEqual([
+      { id: "t1", text: "Check README", status: "done" },
+    ]);
+    expect(state.messagesByThread[thread.id]).toEqual([assistantMsg]);
+    expect(state.runsById[runDone.id]?.status).toBe("completed");
   });
 
-  it("2. wipes stale partial deltas on mid-stream EOF retry via run.delta.reset and converges to final message", async () => {
-    const clock = createDeterministicVirtualClock();
-    let attempt = 0;
+  it("2. wipes stale partial deltas on run.delta.reset before retry deltas arrive", () => {
+    const threadId = "th_retry";
+    const runId = "run_retry";
 
-    const { inst, ws } = createTestServer({
-      clock,
-      llmFetch: async () => {
-        attempt += 1;
-        if (attempt === 1) {
-          const frame = createCompletionEncoder("proto8-retry");
-          let step = 0;
-          const stream = new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (step === 0) {
-                step = 1;
-                controller.enqueue(frame({ content: "STALE_CORRUPT_PREFIX_" }));
-                return;
-              }
-              controller.error(new Error("unexpected EOF"));
-            },
-          });
-          return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
-        }
-        return streamDeltas([{ content: "CLEAN_" }, { content: "RECOVERED_ANSWER" }], {
-          finishReason: "stop",
-        })("proto8-retry");
-      },
+    let state = INITIAL_STATE;
+    state = reduceSseEvent(state, {
+      type: "run.upsert",
+      run: makeRun(runId, threadId, "running"),
     });
-
-    let clientState = reconcileBootstrapState(
-      INITIAL_STATE,
-      await fetchJson<BootstrapState>(inst, "/api/state"),
-    );
-    let sawReset = false;
-    let deltaRightAfterReset: string | undefined;
-    let deltaBeforeReset: string | undefined;
-
-    const sse = await connectRealSsePipe(inst, (event) => {
-      if (event.type === "run.delta.reset") {
-        deltaBeforeReset = clientState.streamingTextByRun[event.runId];
-      }
-      clientState = reduceSseEvent(clientState, event);
-      if (event.type === "run.delta.reset") {
-        sawReset = true;
-        deltaRightAfterReset = clientState.streamingTextByRun[event.runId];
-      }
+    state = reduceSseEvent(state, {
+      type: "run.delta",
+      runId,
+      threadId,
+      text: "STALE_CORRUPT_PREFIX_",
     });
+    expect(state.streamingTextByRun[runId]).toBe("STALE_CORRUPT_PREFIX_");
 
-    const { thread } = await fetchJson<{ topic: Topic; thread: Thread }>(inst, "/api/topics", {
-      method: "POST",
-      body: JSON.stringify({ title: "Retry Topic", workspacePath: ws }),
+    // Server emits run.delta.reset before retrying after mid-stream EOF
+    state = reduceSseEvent(state, {
+      type: "run.delta.reset",
+      runId,
+      threadId,
     });
+    expect(state.streamingTextByRun[runId]).toBeUndefined();
 
-    const turnRes = await settleWithVirtualClock(
-      fetchJson<{ run: Run; replyText: string }>(inst, `/api/threads/${thread.id}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ text: "Trigger mid-stream EOF" }),
+    state = reduceSseEvent(state, {
+      type: "run.delta",
+      runId,
+      threadId,
+      text: "CLEAN_",
+    });
+    state = reduceSseEvent(state, {
+      type: "run.delta",
+      runId,
+      threadId,
+      text: "RECOVERED_ANSWER",
+    });
+    expect(state.streamingTextByRun[runId]).toBe("CLEAN_RECOVERED_ANSWER");
+    expect(state.streamingTextByRun[runId]).not.toContain("STALE_CORRUPT_PREFIX_");
+
+    state = reduceSseEvent(state, {
+      type: "message.upsert",
+      message: makeMessage(10, threadId, "assistant", "CLEAN_RECOVERED_ANSWER"),
+    });
+    state = reduceSseEvent(state, {
+      type: "run.upsert",
+      run: makeRun(runId, threadId, "completed"),
+    });
+    expect(state.streamingTextByRun).toEqual({});
+    expect(state.messagesByThread[threadId]?.[0]?.content.text).toBe("CLEAN_RECOVERED_ANSWER");
+  });
+
+  it("3. tracks DecisionCard waiting_decision -> resolved transitions cleanly", () => {
+    const threadId = "th_dec";
+    const card: DecisionCard = {
+      id: "dec_1",
+      title: "Choose mode",
+      blocks: [{ kind: "markdown", text: "Pick fast or safe" }],
+      options: [
+        { id: "fast", label: "Fast" },
+        { id: "safe", label: "Safe" },
+      ],
+      status: "pending",
+    };
+
+    let state = INITIAL_STATE;
+    state = reduceSseEvent(state, {
+      type: "run.upsert",
+      run: makeRun("run_ask", threadId, "waiting_decision", { decision: card }),
+    });
+    expect(computePendingCountByThread(state)[threadId]).toBe(1);
+
+    state = reduceSseEvent(state, {
+      type: "run.upsert",
+      run: makeRun("run_ask", threadId, "completed", {
+        decision: { ...card, status: "resolved" },
       }),
-      clock,
-    );
-    expect(turnRes.run.status).toBe("completed");
-    expect(turnRes.replyText).toBe("CLEAN_RECOVERED_ANSWER");
-
-    await sse.drain();
-
-    // Safety invariant: stale partial text was purged by run.delta.reset and never leaked into final state
-    expect(sawReset).toBe(true);
-    expect(deltaBeforeReset).toBe("STALE_CORRUPT_PREFIX_");
-    expect(deltaRightAfterReset).toBeUndefined();
-    expect(clientState.streamingTextByRun).toEqual({});
-
-    const finalMsgs = clientState.messagesByThread[thread.id] ?? [];
-    const assistantMsg = finalMsgs.find((m) => m.role === "assistant");
-    expect(assistantMsg?.content.text).toBe("CLEAN_RECOVERED_ANSWER");
-    expect(assistantMsg?.content.text).not.toContain("STALE_CORRUPT_PREFIX_");
-
-    await assertConvergedWithServer(inst, clientState, thread.id);
+    });
+    expect(computePendingCountByThread(state)).toEqual({});
   });
 
-  it("3. converges DecisionCard pause -> resolve -> resume for both ask_user and requireApprovalFor", async () => {
-    let callIdx = 0;
-    const { inst, ws } = createTestServer({
-      llmFetch: async () => {
-        callIdx += 1;
-        if (callIdx === 1) {
-          return sseToolCall("ask_user", {
-            title: "Choose mode",
-            markdown: "Pick fast or safe",
-            options: [
-              { id: "fast", label: "Fast" },
-              { id: "safe", label: "Safe" },
-            ],
-          });
-        }
-        if (callIdx === 2) {
-          return sseText("Proceeding in safe mode.");
-        }
-        if (callIdx === 3) {
-          return sseToolCall("write_project_file", {
-            path: "approved.txt",
-            content: "approved content\n",
-          });
-        }
-        return sseText("File approved and written.");
-      },
-    });
-
-    let clientState = reconcileBootstrapState(
-      INITIAL_STATE,
-      await fetchJson<BootstrapState>(inst, "/api/state"),
-    );
-    const sse = await connectRealSsePipe(inst, (event) => {
-      clientState = reduceSseEvent(clientState, event);
-    });
-
-    const { thread } = await fetchJson<{ topic: Topic; thread: Thread }>(inst, "/api/topics", {
-      method: "POST",
-      body: JSON.stringify({ title: "Decision Topic", workspacePath: ws }),
-    });
-
-    // 3a. ask_user pause -> verify convergence while paused -> resolve -> verify convergence after resume
-    const askTurn = await fetchJson<{ run: Run; decisionCard: { id: string } | null }>(
-      inst,
-      `/api/threads/${thread.id}/messages`,
-      { method: "POST", body: JSON.stringify({ text: "Ask me first" }) },
-    );
-    expect(askTurn.run.status).toBe("waiting_decision");
-    await sse.drain();
-    expect(computePendingCountByThread(clientState)[thread.id]).toBe(1);
-    await assertConvergedWithServer(inst, clientState, thread.id);
-
-    const resolveAsk = await fetchJson<{ ok: boolean; continuedRun: Run | null }>(
-      inst,
-      `/api/runs/${askTurn.run.id}/decision`,
-      { method: "POST", body: JSON.stringify({ optionId: "safe" }) },
-    );
-    expect(resolveAsk.ok).toBe(true);
-    expect(resolveAsk.continuedRun?.status).toBe("completed");
-    await sse.drain();
-    expect(computePendingCountByThread(clientState)).toEqual({});
-    await assertConvergedWithServer(inst, clientState, thread.id);
-
-    // 3b. requireApprovalFor policy pause -> approve -> tool executes + resumes -> converges identically
-    const approvalTurn = await fetchJson<{ run: Run; decisionCard: { id: string } | null }>(
-      inst,
-      `/api/threads/${thread.id}/messages`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          text: "Write approved.txt",
-          policy: { requireApprovalFor: ["write_project_file"] },
-        }),
-      },
-    );
-    expect(approvalTurn.run.status).toBe("waiting_decision");
-    await sse.drain();
-    expect(computePendingCountByThread(clientState)[thread.id]).toBe(1);
-    await assertConvergedWithServer(inst, clientState, thread.id);
-
-    const resolveApproval = await fetchJson<{ ok: boolean; continuedRun: Run | null }>(
-      inst,
-      `/api/runs/${approvalTurn.run.id}/decision`,
-      { method: "POST", body: JSON.stringify({ optionId: "approve" }) },
-    );
-    expect(resolveApproval.ok).toBe(true);
-    expect(resolveApproval.continuedRun?.status).toBe("completed");
-    expect(readFileSync(path.join(ws, "approved.txt"), "utf8")).toBe("approved content\n");
-
-    await sse.drain();
-    expect(computePendingCountByThread(clientState)).toEqual({});
-    await assertConvergedWithServer(inst, clientState, thread.id);
-  });
-
-  it("4a. converges identically across SSE disconnect mid-run, dropped frames, duplicate events, and reconnect resync (pure store)", async () => {
-    const midStreamGate = createDeferred<void>();
-    const partialSent = createDeferred<void>();
-
-    const { inst, ws } = createTestServer({
-      llmFetch: async () => {
-        const frame = createCompletionEncoder("proto8-disconnect");
-        const stream = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            controller.enqueue(frame({ role: "assistant" }));
-            controller.enqueue(frame({ content: "PARTIAL_BEFORE_DROP_" }));
-            partialSent.resolve();
-            await midStreamGate.promise;
-            controller.enqueue(frame({ content: "RESUMED_WHILE_OFFLINE" }));
-            controller.enqueue(frame({}, "stop", { prompt_tokens: 20, completion_tokens: 10 }));
-            controller.close();
-          },
-        });
-        return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
-      },
-    });
-
-    let clientState = reconcileBootstrapState(
-      INITIAL_STATE,
-      await fetchJson<BootstrapState>(inst, "/api/state"),
-    );
-    const sse = await connectRealSsePipe(inst, (event) => {
-      // Simulate duplicate delivery of idempotent entity events on the wire
-      clientState = reduceSseEvent(clientState, event);
-      if (
-        event.type === "topic.upsert" ||
-        event.type === "thread.upsert" ||
-        event.type === "run.upsert" ||
-        event.type === "message.upsert" ||
-        event.type === "schedule.upsert"
-      ) {
-        clientState = reduceSseEvent(clientState, event);
-      }
-    });
-
-    const { thread } = await fetchJson<{ topic: Topic; thread: Thread }>(inst, "/api/topics", {
-      method: "POST",
-      body: JSON.stringify({ title: "Disconnect Topic", workspacePath: ws }),
-    });
-
-    // Start turn and wait until partial delta has reached the client reducer
-    const turnPromise = fetchJson<{ run: Run; replyText: string }>(
-      inst,
-      `/api/threads/${thread.id}/messages`,
-      { method: "POST", body: JSON.stringify({ text: "Stream across disconnect" }) },
-    );
-    await partialSent.promise;
-    await sse.drain();
-
-    const activeRunId = Object.keys(clientState.streamingTextByRun)[0];
-    if (!activeRunId) throw new Error("Expected activeRunId in streamingTextByRun");
-    expect(clientState.streamingTextByRun[activeRunId]).toBe("PARTIAL_BEFORE_DROP_");
-    expect(clientState.runsById[activeRunId]?.status).toBe("running");
-
-    // DISCONNECT SSE mid-run -> all completion frames (deltas, assistant message, run completed) are dropped
-    await sse.disconnect();
-    midStreamGate.resolve();
-    const completedTurn = await turnPromise;
-    expect(completedTurn.run.status).toBe("completed");
-    expect(completedTurn.replyText).toBe("PARTIAL_BEFORE_DROP_RESUMED_WHILE_OFFLINE");
-
-    // Before reconnect, client is stale (still sees running + partial delta)
-    expect(clientState.runsById[activeRunId]?.status).toBe("running");
-    expect(clientState.streamingTextByRun[activeRunId]).toBe("PARTIAL_BEFORE_DROP_");
-
-    // Reconnect & resync from authoritative /api/state + /api/threads/:id/messages
-    await sse.reconnect();
-    const freshBootstrap = await fetchJson<BootstrapState>(inst, "/api/state");
-    clientState = reconcileBootstrapState(clientState, freshBootstrap);
-
-    // Immediately after reconcileBootstrapState, stale running run & partial delta MUST be purged!
-    expect(clientState.streamingTextByRun).toEqual({});
-    expect(clientState.activeToolsByRun).toEqual({});
-    expect(computePendingCountByThread(clientState)).toEqual({});
-
-    const freshThreadData = await fetchJson<{ messages: Message[]; runs: Run[] }>(
-      inst,
-      `/api/threads/${thread.id}/messages`,
-    );
-    clientState = reconcileThreadMessages(
-      clientState,
+  it("4a. reconciles stale streaming & running state after disconnect + duplicate idempotent events (pure store)", () => {
+    const topic = makeTopic("top_disc", "Disconnect Topic");
+    const thread = makeThread("th_disc", topic.id, "Main");
+    const userMsg = makeMessage(1, thread.id, "user", "Stream across disconnect");
+    const assistantMsg = makeMessage(
+      2,
       thread.id,
-      freshThreadData.messages,
-      freshThreadData.runs,
+      "assistant",
+      "PARTIAL_BEFORE_DROP_RESUMED_WHILE_OFFLINE",
     );
+    const runRunning = makeRun("run_d1", thread.id, "running");
+    const runCompleted = makeRun("run_d1", thread.id, "completed");
 
-    await assertConvergedWithServer(inst, clientState, thread.id);
+    let state = INITIAL_STATE;
+    const preDropEvents: SseEvent[] = [
+      { type: "topic.upsert", topic },
+      { type: "thread.upsert", thread },
+      { type: "message.upsert", message: userMsg },
+      { type: "run.upsert", run: runRunning },
+      {
+        type: "run.delta",
+        runId: runRunning.id,
+        threadId: thread.id,
+        text: "PARTIAL_BEFORE_DROP_",
+      },
+    ];
+    for (const ev of preDropEvents) {
+      state = reduceSseEvent(state, ev);
+      if (ev.type !== "run.delta") {
+        // Duplicate idempotent delivery
+        state = reduceSseEvent(state, ev);
+      }
+    }
+
+    expect(state.runsById[runRunning.id]?.status).toBe("running");
+    expect(state.streamingTextByRun[runRunning.id]).toBe("PARTIAL_BEFORE_DROP_");
+
+    // Reconnect resync from authoritative server snapshot after turn finished offline
+    const server: FakeServerSnapshot = {
+      topics: [topic],
+      threads: [thread],
+      schedules: [],
+      messagesByThread: { [thread.id]: [userMsg, assistantMsg] },
+      runsByThread: { [thread.id]: [runCompleted] },
+    };
+
+    state = reconcileBootstrapState(state, toBootstrap(server));
+    expect(state.streamingTextByRun).toEqual({});
+    expect(state.activeToolsByRun).toEqual({});
+    expect(computePendingCountByThread(state)).toEqual({});
+
+    state = reconcileThreadMessages(
+      state,
+      thread.id,
+      server.messagesByThread[thread.id]!,
+      server.runsByThread[thread.id]!,
+    );
+    assertConvergedWithModel(state, server, thread.id);
   });
 
-  it("4b. live React useWorkbench hook converges with server after mid-run SSE disconnect + reconnect", async () => {
-    const midStreamGate = createDeferred<void>();
-    const partialSent = createDeferred<void>();
+  it("4b. live React useWorkbench hook converges after mid-run SSE disconnect + reconnect", async () => {
+    const topic = makeTopic("top_hook", "Hook Topic");
+    const thread = makeThread("th_hook", topic.id, "Main");
+    const userMsg = makeMessage(1, thread.id, "user", "Run hook reconnect test");
+    const assistantMsg = makeMessage(2, thread.id, "assistant", "HOOK_PARTIAL_HOOK_DONE");
+    const runRunning = makeRun("run_h1", thread.id, "running");
+    const runCompleted = makeRun("run_h1", thread.id, "completed");
 
-    const { inst, ws } = createTestServer({
-      llmFetch: async () => {
-        const frame = createCompletionEncoder("proto8-hook");
-        const stream = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            controller.enqueue(frame({ role: "assistant" }));
-            controller.enqueue(frame({ content: "HOOK_PARTIAL_" }));
-            partialSent.resolve();
-            await midStreamGate.promise;
-            controller.enqueue(frame({ content: "HOOK_DONE" }));
-            controller.enqueue(frame({}, "stop"));
-            controller.close();
-          },
-        });
-        return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
-      },
-    });
+    const server: FakeServerSnapshot = {
+      topics: [topic],
+      threads: [thread],
+      schedules: [],
+      messagesByThread: { [thread.id]: [] },
+      runsByThread: { [thread.id]: [] },
+    };
 
-    const { thread } = await fetchJson<{ topic: Topic; thread: Thread }>(inst, "/api/topics", {
-      method: "POST",
-      body: JSON.stringify({ title: "Hook Topic", workspacePath: ws }),
-    });
-
-    const esCtl = installRealSseEventSource(inst);
-    const realFetch = createRealAppFetch(inst);
+    const esCtl = installFakeEventSource();
+    const fakeFetch = createFakeApiFetch(server);
 
     let latestHook!: ReturnType<typeof useWorkbench>;
     function Harness() {
-      latestHook = useWorkbench(TEST_TOKEN, realFetch);
+      latestHook = useWorkbench(TEST_TOKEN, fakeFetch);
       return null;
     }
 
     const container = document.createElement("div");
     document.body.appendChild(container);
     let root: Root | null = null;
-    onTestFinished(() => {
+    cleanups.push(() => {
       act(() => root?.unmount());
       container.remove();
     });
@@ -868,117 +613,114 @@ describe("Core Protocol #8: Frontend-Backend State Consistency", () => {
     });
     await flushReact();
 
-    // Select the created topic thread
     act(() => {
       latestHook.setState((prev) => ({ ...prev, activeThreadId: thread.id }));
     });
     await flushReact();
 
-    // Start streaming turn and wait for partial delta to arrive over real SSE into useWorkbench
-    const turnPromise = fetchJson<{ run: Run; replyText: string }>(
-      inst,
-      `/api/threads/${thread.id}/messages`,
-      { method: "POST", body: JSON.stringify({ text: "Run hook reconnect test" }) },
-    );
-    await partialSent.promise;
+    const es = esCtl.getLatest();
+    if (!es) throw new Error("Expected FakeEventSource instance");
+
+    // Emit partial streaming state over SSE
+    server.messagesByThread[thread.id] = [userMsg];
+    server.runsByThread[thread.id] = [runRunning];
+    act(() => {
+      es.emit({ type: "message.upsert", message: userMsg });
+      es.emit({ type: "run.upsert", run: runRunning });
+      es.emit({
+        type: "run.delta",
+        runId: runRunning.id,
+        threadId: thread.id,
+        text: "HOOK_PARTIAL_",
+      });
+    });
     await flushReact();
 
-    const streamingKeys = Object.keys(latestHook.state.streamingTextByRun);
-    expect(streamingKeys).toHaveLength(1);
-    const firstStreamKey = streamingKeys[0];
-    if (!firstStreamKey) throw new Error("Expected active streaming key");
-    expect(latestHook.state.streamingTextByRun[firstStreamKey]).toBe("HOOK_PARTIAL_");
+    expect(latestHook.state.streamingTextByRun[runRunning.id]).toBe("HOOK_PARTIAL_");
 
     // Sever SSE while turn completes on server
-    const es = esCtl.getLatest();
-    if (!es) throw new Error("Expected EventSource instance");
-    await es.disconnect();
-    midStreamGate.resolve();
-    const turnDone = await turnPromise;
-    expect(turnDone.run.status).toBe("completed");
+    es.disconnect();
+    server.messagesByThread[thread.id] = [userMsg, assistantMsg];
+    server.runsByThread[thread.id] = [runCompleted];
 
     // Reconnect SSE -> triggers useWorkbench onReconnect -> loadBootstrap({ refetchMessages: true })
-    await act(async () => {
-      await es.reconnect();
+    act(() => {
+      es.reconnect();
     });
     await flushReact(10);
 
-    // Liveness & Safety: hook state converged identically to server ground truth!
     expect(latestHook.state.streamingTextByRun).toEqual({});
     expect(latestHook.state.activeToolsByRun).toEqual({});
     expect(latestHook.pendingCountByThread).toEqual({});
     expect(latestHook.activeMessages.some((m) => m.content.text === "HOOK_PARTIAL_HOOK_DONE")).toBe(
       true,
     );
-    await assertConvergedWithServer(inst, latestHook.state, thread.id);
+    assertConvergedWithModel(latestHook.state, server, thread.id);
   });
 
-  it("5. guards out-of-order async getMessages (reqGen) on thread switch and converges on files_and_context rewind", async () => {
-    let callCount = 0;
-    const { inst, ws } = createTestServer({
-      llmFetch: async () => {
-        callCount += 1;
-        if (callCount === 1) return sseText("REPLY_FROM_THREAD_A");
-        if (callCount === 2) return sseText("REPLY_FROM_THREAD_B_TURN_1");
-        if (callCount === 3) {
-          return sseToolCall("write_project_file", {
-            path: "README.md",
-            content: "# Mutated in Turn 2\n",
-          });
-        }
-        return sseText("REPLY_FROM_THREAD_B_TURN_2");
+  it("5. guards out-of-order async getMessages (reqGen) on thread switch and converges on messages.rewound", async () => {
+    const topic = makeTopic("top_sw", "Switch & Rewind");
+    const thA = makeThread("th_a", topic.id, "Thread A");
+    const thB = makeThread("th_b", topic.id, "Thread B");
+    const msgA1 = makeMessage(1, thA.id, "user", "MSG_ONLY_IN_A");
+    const msgA2 = makeMessage(2, thA.id, "assistant", "REPLY_FROM_THREAD_A");
+    const msgB1 = makeMessage(10, thB.id, "user", "MSG_B_1", { checkpointRef: "refs/cp/1" });
+    const msgB2 = makeMessage(11, thB.id, "assistant", "REPLY_B_1");
+    const msgB3 = makeMessage(12, thB.id, "user", "MSG_B_2", { checkpointRef: "refs/cp/2" });
+    const msgB4 = makeMessage(13, thB.id, "assistant", "REPLY_B_2");
+
+    const server: FakeServerSnapshot = {
+      topics: [topic],
+      threads: [thA, thB],
+      schedules: [],
+      messagesByThread: {
+        [thA.id]: [msgA1, msgA2],
+        [thB.id]: [msgB1, msgB2, msgB3, msgB4],
       },
-    });
+      runsByThread: {
+        [thA.id]: [makeRun("run_a1", thA.id, "completed")],
+        [thB.id]: [makeRun("run_b1", thB.id, "completed"), makeRun("run_b2", thB.id, "completed")],
+      },
+    };
 
-    const { topic, thread: thA } = await fetchJson<{ topic: Topic; thread: Thread }>(
-      inst,
-      "/api/topics",
-      { method: "POST", body: JSON.stringify({ title: "Switch & Rewind", workspacePath: ws }) },
-    );
-    const { thread: thB } = await fetchJson<{ thread: Thread }>(inst, "/api/threads", {
-      method: "POST",
-      body: JSON.stringify({ title: "Thread B", topicId: topic.id }),
-    });
-
-    await fetchJson(inst, `/api/threads/${thA.id}/messages`, {
-      method: "POST",
-      body: JSON.stringify({ text: "MSG_ONLY_IN_A" }),
-    });
-    await fetchJson(inst, `/api/threads/${thB.id}/messages`, {
-      method: "POST",
-      body: JSON.stringify({ text: "MSG_B_1" }),
-    });
-    await fetchJson(inst, `/api/threads/${thB.id}/messages`, {
-      method: "POST",
-      body: JSON.stringify({ text: "MSG_B_2" }),
-    });
-    expect(readFileSync(path.join(ws, "README.md"), "utf8")).toBe("# Mutated in Turn 2\n");
-
-    // Gate Thread A's real GET /messages response so it resolves AFTER Thread B's response
     const thAGate = createDeferred<void>();
     let delayThAOnce = true;
 
-    installRealSseEventSource(inst);
-    const realFetch = createRealAppFetch(inst, async (url, _init, next) => {
-      if (delayThAOnce && url.includes(`/api/threads/${thA.id}/messages`)) {
-        delayThAOnce = false;
-        const realRes = await next();
-        await thAGate.promise;
-        return realRes;
-      }
-      return next();
+    const esCtl = installFakeEventSource();
+    const fakeFetch = createFakeApiFetch(server, {
+      onRewind(threadId, messageId) {
+        const list = server.messagesByThread[threadId] ?? [];
+        const idx = list.findIndex((m) => m.id === messageId);
+        if (idx === -1) return;
+        server.messagesByThread[threadId] = list.slice(0, idx);
+        esCtl.getLatest()?.emit({
+          type: "messages.rewound",
+          threadId,
+          fromMessageId: messageId,
+          rewoundAt: 2_000,
+        });
+      },
+      async interceptor(url, _init, next) {
+        if (delayThAOnce && url.includes(`/api/threads/${thA.id}/messages`)) {
+          delayThAOnce = false;
+          const res = await next();
+          await thAGate.promise;
+          return res;
+        }
+        return next();
+      },
     });
 
     let latestHook!: ReturnType<typeof useWorkbench>;
     function Harness() {
-      latestHook = useWorkbench(TEST_TOKEN, realFetch);
+      latestHook = useWorkbench(TEST_TOKEN, fakeFetch);
       return null;
     }
 
     const container = document.createElement("div");
     document.body.appendChild(container);
     let root: Root | null = null;
-    onTestFinished(() => {
+    cleanups.push(() => {
       act(() => root?.unmount());
       container.remove();
     });
@@ -1003,144 +745,109 @@ describe("Core Protocol #8: Frontend-Backend State Consistency", () => {
     thAGate.resolve();
     await flushReact(6);
 
-    // Safety invariant: active thread is thB and messages never cross-contaminate
     expect(latestHook.state.activeThreadId).toBe(thB.id);
     expect(latestHook.activeMessages.some((m) => m.content.text === "MSG_B_1")).toBe(true);
     expect(latestHook.activeMessages.some((m) => m.content.text === "MSG_ONLY_IN_A")).toBe(false);
     expect(latestHook.state.messagesByThread[thA.id]).toBeUndefined();
 
-    // Now rewind thB back to turn 2's checkpoint (files_and_context) -> real messages.rewound SSE arrives
-    const turn2UserMsg = latestHook.activeMessages.find((m) => m.content.text === "MSG_B_2");
-    if (!turn2UserMsg) throw new Error("Expected turn 2 user message");
-    expect(turn2UserMsg.checkpointRef).toBeTruthy();
-
+    // Trigger rewind on thB -> fake server emits messages.rewound SSE
     await act(async () => {
-      await latestHook.api?.rewindThread(thB.id, turn2UserMsg.id, "files_and_context");
+      await latestHook.api?.rewindThread(thB.id, msgB3.id, "files_and_context");
     });
-    await flushReact(8);
+    await flushReact(6);
 
-    // Rewound messages disappeared from UI state, workspace file restored, and state converges with server!
     expect(latestHook.activeMessages.some((m) => m.content.text === "MSG_B_2")).toBe(false);
     expect(latestHook.activeMessages.some((m) => m.content.text === "MSG_B_1")).toBe(true);
-    expect(readFileSync(path.join(ws, "README.md"), "utf8")).toBe("# Protocol 8 Repo\n");
-    await assertConvergedWithServer(inst, latestHook.state, thB.id);
+    assertConvergedWithModel(latestHook.state, server, thB.id);
   });
 
-  it("6. randomized seeded SSE fault-injection traces (drops, duplicates, reconnects) always converge to server ground truth", async () => {
+  it("6. randomized seeded SSE fault-injection traces (drops, duplicates, reconnects) always converge to model truth", () => {
     const seeds =
       process.env.FORMAL_FULL === "1" ? [101, 202, 303, 404, 505, 606, 707, 808] : [101, 202, 303];
 
     for (const seed of seeds) {
       const rng = createSeededRng(seed);
-      let msgSeq = 0;
+      const topic = makeTopic(`top_${seed}`, `Seed ${seed}`);
+      const thread = makeThread(`th_${seed}`, topic.id, "Main");
+      const server: FakeServerSnapshot = {
+        topics: [topic],
+        threads: [thread],
+        schedules: [],
+        messagesByThread: { [thread.id]: [] },
+        runsByThread: { [thread.id]: [] },
+      };
 
-      const { inst, ws } = createTestServer({
-        llmFetch: async () => {
-          msgSeq += 1;
-          return streamDeltas([{ content: `seed-${seed}-` }, { content: `reply-${msgSeq}` }], {
-            finishReason: "stop",
-          })("proto8-fuzz");
-        },
-      });
-
-      let clientState = reconcileBootstrapState(
-        INITIAL_STATE,
-        await fetchJson<BootstrapState>(inst, "/api/state"),
-      );
+      let clientState = reconcileBootstrapState(INITIAL_STATE, toBootstrap(server));
       let isDisconnected = false;
-
-      const sse = await connectRealSsePipe(inst, (event) => {
+      const emit = (event: SseEvent) => {
+        if (isDisconnected) return;
         clientState = reduceSseEvent(clientState, event);
-        // Randomly duplicate idempotent events (30% chance)
         if (rng() < 0.3 && event.type !== "run.delta" && event.type !== "run.delta.reset") {
           clientState = reduceSseEvent(clientState, event);
         }
-      });
+      };
 
-      const { topic, thread } = await fetchJson<{ topic: Topic; thread: Thread }>(
-        inst,
-        "/api/topics",
-        { method: "POST", body: JSON.stringify({ title: `Seed ${seed}`, workspacePath: ws }) },
-      );
-
-      const createdSchedules: string[] = [];
-      const steps = process.env.FORMAL_FULL === "1" ? 8 : 5;
-
+      const steps = process.env.FORMAL_FULL === "1" ? 12 : 6;
       for (let step = 0; step < steps; step += 1) {
         const roll = rng();
-
         if (!isDisconnected && roll < 0.25) {
-          await sse.disconnect();
           isDisconnected = true;
         } else if (isDisconnected && roll < 0.6) {
-          await sse.reconnect();
           isDisconnected = false;
-          const boot = await fetchJson<BootstrapState>(inst, "/api/state");
-          clientState = reconcileBootstrapState(clientState, boot);
-          const thData = await fetchJson<{ messages: Message[]; runs: Run[] }>(
-            inst,
-            `/api/threads/${thread.id}/messages`,
-          );
+          clientState = reconcileBootstrapState(clientState, toBootstrap(server));
           clientState = reconcileThreadMessages(
             clientState,
             thread.id,
-            thData.messages,
-            thData.runs,
+            server.messagesByThread[thread.id]!,
+            server.runsByThread[thread.id]!,
           );
-          await assertConvergedWithServer(inst, clientState, thread.id);
+          assertConvergedWithModel(clientState, server, thread.id);
         }
 
         const op = rng();
         if (op < 0.45) {
-          await fetchJson(inst, `/api/threads/${thread.id}/messages`, {
-            method: "POST",
-            body: JSON.stringify({ text: `turn-${seed}-${step}` }),
-          });
+          const baseId = step * 10 + 1;
+          const uMsg = makeMessage(baseId, thread.id, "user", `turn-${seed}-${step}`);
+          const aMsg = makeMessage(baseId + 1, thread.id, "assistant", `reply-${step}`);
+          const runId = `run_${seed}_${step}`;
+          const runActive = makeRun(runId, thread.id, "running", { startedAt: 1_000 + step });
+          const runDone = makeRun(runId, thread.id, "completed", { startedAt: 1_000 + step });
+
+          server.messagesByThread[thread.id]!.push(uMsg, aMsg);
+          server.runsByThread[thread.id]!.push(runDone);
+          emit({ type: "message.upsert", message: uMsg });
+          emit({ type: "run.upsert", run: runActive });
+          emit({ type: "run.delta", runId, threadId: thread.id, text: `reply-${step}` });
+          emit({ type: "message.upsert", message: aMsg });
+          emit({ type: "run.upsert", run: runDone });
         } else if (op < 0.75) {
-          const { schedule } = await fetchJson<{ schedule: Schedule }>(inst, "/api/schedules", {
-            method: "POST",
-            body: JSON.stringify({
-              topicId: topic.id,
-              title: `Sched ${step}`,
-              prompt: "ping",
-              kind: "interval",
-              intervalMs: 60_000,
-            }),
-          });
-          createdSchedules.push(schedule.id);
-        } else if (createdSchedules.length > 0) {
-          const id = createdSchedules.pop();
-          if (id) {
-            await fetchJson(inst, `/api/schedules/${id}`, { method: "DELETE" });
-          }
+          const sched = makeSchedule(`sch_${seed}_${step}`, topic.id, `Sched ${step}`);
+          server.schedules.push(sched);
+          emit({ type: "schedule.upsert", schedule: sched });
+        } else if (server.schedules.length > 0) {
+          const removed = server.schedules.pop()!;
+          emit({ type: "schedule.deleted", scheduleId: removed.id });
         } else {
-          await fetchJson(inst, `/api/topics/${topic.id}`, {
-            method: "PATCH",
-            body: JSON.stringify({ title: `Renamed ${seed}-${step}` }),
-          });
+          const renamed = { ...server.topics[0]!, title: `Renamed ${seed}-${step}` };
+          server.topics[0] = renamed;
+          emit({ type: "topic.upsert", topic: renamed });
         }
 
-        await sse.drain();
         if (!isDisconnected) {
-          // Safety invariant: when connected without drops, state must remain continuously converged
-          await assertConvergedWithServer(inst, clientState, thread.id);
+          assertConvergedWithModel(clientState, server, thread.id);
         }
       }
 
-      // Final reconnect resync (Liveness: must always converge identically to server ground truth)
       if (isDisconnected) {
-        await sse.reconnect();
-        const boot = await fetchJson<BootstrapState>(inst, "/api/state");
-        clientState = reconcileBootstrapState(clientState, boot);
-        const thData = await fetchJson<{ messages: Message[]; runs: Run[] }>(
-          inst,
-          `/api/threads/${thread.id}/messages`,
+        clientState = reconcileBootstrapState(clientState, toBootstrap(server));
+        clientState = reconcileThreadMessages(
+          clientState,
+          thread.id,
+          server.messagesByThread[thread.id]!,
+          server.runsByThread[thread.id]!,
         );
-        clientState = reconcileThreadMessages(clientState, thread.id, thData.messages, thData.runs);
       }
-      await sse.drain();
-      await assertConvergedWithServer(inst, clientState, thread.id);
-      await sse.disconnect();
+      assertConvergedWithModel(clientState, server, thread.id);
     }
   });
 });

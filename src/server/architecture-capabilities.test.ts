@@ -2,9 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { createKernelApp, type ModuleRegistration } from "./app.js";
-import { createAttachmentsModule } from "./attachments/module.js";
-import { createCollaborationModule } from "./collaboration/module.js";
+import { type BuiltinModuleId, createKernelApp, type ModuleRegistration } from "./app.js";
 import {
   deriveCapability,
   getCapabilityBadge,
@@ -15,21 +13,27 @@ import {
 import { createScopedDecisionGatePort, openPendingDecision } from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import { createScopedJobPort } from "./core/jobs.js";
-import { type BusinessModule, collectJobHandlers } from "./core/module.js";
-import { createKernelRuntime, type KernelRuntime } from "./core/runtime.js";
-import { IncompatibleDatabaseError } from "./db.js";
+import { IncompatibleDatabaseError, type KernelDb } from "./db.js";
 import { sseText, sseToolCall } from "./http/openai-stream-fixture.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
-import { createMemoryModule } from "./memory/module.js";
 import { openAppDb } from "./module-storage.js";
 import { createSchedulesModule } from "./schedules/module.js";
 import { SCHEDULE_TABLES, scheduleData } from "./schedules/store.js";
-import { createSecretaryModule } from "./secretary/module.js";
-import { SessionEngine } from "./session.js";
-import { createSkillsModule } from "./skills/module.js";
-import { createWorkflowModule } from "./workflow/module.js";
 import { WORKFLOW_TABLES, workflowData } from "./workflow/store.js";
 import { rmSafeSync } from "./workspace.js";
+
+function grantBuiltinStorage(db: KernelDb, mod: "schedules" | "workflow") {
+  return grantModuleStorage(
+    db,
+    mod,
+    mod === "schedules" ? SCHEDULE_TABLES : WORKFLOW_TABLES,
+    "getTopic",
+    "getThread",
+    "upsertThread",
+    "transaction",
+    "afterCommit",
+  );
+}
 
 function workspace() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fitness-"));
@@ -43,8 +47,7 @@ const declarations = readdirSync(import.meta.dirname).flatMap((id) => {
     : [];
 });
 
-// Exercise real module factories with a one-at-a-time omission in the session
-// registry. HTTP routing and attachment loader wiring are separate in app.ts.
+// Exercise real createKernelApp host wiring with one-at-a-time built-in module omission.
 it.each(declarations)(
   "ordinary session works with $id absent from the registry",
   async ({ id }) => {
@@ -83,135 +86,17 @@ it.each(declarations)(
     } finally {
       await original.close();
     }
-    const db = openAppDb(file, {});
-    let runtime: KernelRuntime | undefined;
-    const getJobs = () => {
-      if (!runtime) throw Error("Unexpected early lookup");
-      return runtime.jobs;
-    };
-    const lookup = grant(db, "lookup", "getTopic");
-    const emit = () => {};
-    const wfCap = () =>
-      workflowData(
-        grantModuleStorage(
-          db,
-          "workflow",
-          WORKFLOW_TABLES,
-          "getTopic",
-          "getThread",
-          "upsertThread",
-          "transaction",
-          "afterCommit",
-        ),
-        {
-          requestGate: (input) => openPendingDecision(db, input),
-          cancelDecision: (id, reason) => runtime?.cancelDecision(id, reason),
-        },
-      );
-    const schedCap = () =>
-      scheduleData(
-        grantModuleStorage(
-          db,
-          "schedules",
-          SCHEDULE_TABLES,
-          "transaction",
-          "afterCommit",
-          "getTopic",
-          "getThread",
-          "upsertThread",
-        ),
-      );
-    const factories: Record<string, () => BusinessModule> = {
-      memory: () => createMemoryModule({ db: lookup, globalDataDir: ws, defaultWorkspacePath: ws }),
-      skills: () =>
-        createSkillsModule({
-          db: lookup,
-          defaultWorkspacePath: ws,
-          builtinSkillsDir: ws,
-          globalSkillsDir: ws,
-        }),
-      attachments: () => createAttachmentsModule({ db: lookup }),
-      workflow: () =>
-        createWorkflowModule({
-          db: wfCap(),
-          defaultWorkspacePath: ws,
-          spawnTurn: createSpawnTurn({ badge: "workflow", getJobs, db }),
-          emit,
-          trackInFlight: (p) => p,
-        }),
-      secretary: () =>
-        createSecretaryModule({
-          db: grant(
-            db,
-            "secretary",
-            "getTopic",
-            "upsertThread",
-            "getThread",
-            "listTopics",
-            "listThreads",
-            "getActiveRunForThread",
-            "listPendingDecisions",
-            "getDecision",
-          ),
-          spawnTurn: createSpawnTurn({ badge: "secretary", getJobs, db }),
-          settleDecision: (q) => runtime!.decisionService.settle(q),
-          emit,
-        }),
-      collaboration: () =>
-        createCollaborationModule({
-          db: deriveCapability(
-            grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
-            { trace: Object.freeze({ record: db.trace.record }) },
-          ),
-          spawnTurn: createSpawnTurn({ badge: "collaboration", getJobs, db }),
-          emit,
-        }),
-      schedules: () =>
-        createSchedulesModule({
-          db: schedCap(),
-          spawnTurn: createSpawnTurn({ badge: "schedules", getJobs, db }),
-          emit,
-          trackInFlight: (p) => p,
-          autoStart: false,
-        }),
-    };
-    const modules: BusinessModule[] = [];
+    const without = createKernelApp({ ...host, omitModules: [id as BuiltinModuleId] });
     try {
-      expect(Object.keys(factories).sort()).toEqual(declarations.map((m) => m.id).sort());
-      for (const [name, create] of Object.entries(factories)) {
-        if (name === id) continue;
-        const mod = create();
-        modules.push(mod);
-        expect(mod.id).toBe(name);
-        mod.initDb?.();
-      }
-      const engine = new SessionEngine({
-        db,
-        modules,
-        baseUrl: "https://model.invalid",
-        apiKey: "test",
-        model: "fixture",
-        llmFetch: host.llmFetch,
+      const msgRes = await without.app.request("/api/threads/t/messages", {
+        method: "POST",
+        headers: { authorization: "Bearer test", "content-type": "application/json" },
+        body: JSON.stringify({ text: "hello" }),
       });
-      runtime = createKernelRuntime({
-        db,
-        engine,
-        defaultWorkspacePath: ws,
-        canContinueTurn: true,
-        commandHandlers: collectJobHandlers(modules),
-        continuationHandlers: modules.flatMap(
-          (m) => m.createDecisionContinuationHandlers?.() ?? [],
-        ),
-      });
-      runtime.recover();
-      for (const mod of modules) mod.start?.();
-      expect(
-        (await runtime.execute({ threadId: "t", workspacePath: ws, inputText: "hello" })).replyText,
-      ).toBe("ok");
+      expect(msgRes.status).toBe(200);
+      expect(((await msgRes.json()) as { replyText: string }).replyText).toBe("ok");
     } finally {
-      for (const mod of modules.reverse()) await mod.close?.();
-      await runtime?.close();
-      db.close();
+      await without.close();
     }
     const restored = createKernelApp(host);
     try {
@@ -308,18 +193,7 @@ it("bound storage capabilities match their declared surface at runtime", () => {
     },
     memory: { db: lookup, ports: [], badge: "lookup" },
     schedules: {
-      db: scheduleData(
-        grantModuleStorage(
-          db,
-          "schedules",
-          SCHEDULE_TABLES,
-          "transaction",
-          "afterCommit",
-          "getTopic",
-          "getThread",
-          "upsertThread",
-        ),
-      ),
+      db: scheduleData(grantBuiltinStorage(db, "schedules")),
       ports: ["spawnTurn"],
       badge: "schedules",
     },
@@ -341,19 +215,10 @@ it("bound storage capabilities match their declared surface at runtime", () => {
     },
     skills: { db: lookup, ports: [], badge: "lookup" },
     workflow: {
-      db: workflowData(
-        grantModuleStorage(
-          db,
-          "workflow",
-          WORKFLOW_TABLES,
-          "getTopic",
-          "getThread",
-          "upsertThread",
-          "transaction",
-          "afterCommit",
-        ),
-        { requestGate: (input) => openPendingDecision(db, input), cancelDecision: () => {} },
-      ),
+      db: workflowData(grantBuiltinStorage(db, "workflow"), {
+        requestGate: (input) => openPendingDecision(db, input),
+        cancelDecision: () => {},
+      }),
       ports: ["createJobHandlers", "runAdvanceJob", "runVerifySandbox", "spawnTurn"],
       badge: "workflow",
     },
@@ -438,50 +303,12 @@ it("storage declarations agree with the trusted adapters and schedule writes sta
   expect(schema).toEqual({ schedules: SCHEDULE_TABLES, workflow: [...WORKFLOW_TABLES].sort() });
   const db = openAppDb(":memory:", {});
   onTestFinished(() => db.close());
-  const store = scheduleData(
-    grantModuleStorage(
-      db,
-      "schedules",
-      SCHEDULE_TABLES,
-      "transaction",
-      "afterCommit",
-      "getTopic",
-      "getThread",
-      "upsertThread",
-    ),
-  );
-  workflowData(
-    grantModuleStorage(
-      db,
-      "workflow",
-      WORKFLOW_TABLES,
-      "getTopic",
-      "getThread",
-      "upsertThread",
-      "getDecision",
-      "transaction",
-      "afterCommit",
-    ),
-    { requestGate: (input) => openPendingDecision(db, input), cancelDecision: () => {} },
-  ).store.init();
+  const store = scheduleData(grantBuiltinStorage(db, "schedules"));
+  workflowData(grantBuiltinStorage(db, "workflow"), {
+    requestGate: (input) => openPendingDecision(db, input),
+    cancelDecision: () => {},
+  }).store.init();
   db.upsertTopic({ id: "p", title: "p", workspacePath: workspace() });
-  db.raw.exec("CREATE TEMP TABLE writes_log (target TEXT)");
-  for (const table of [
-    "topics",
-    "threads",
-    "messages",
-    "decisions",
-    "runs",
-    "workflow_runs",
-    "execution_jobs",
-    "execution_events",
-    "schedules",
-  ]) {
-    for (const action of ["INSERT", "UPDATE", "DELETE"])
-      db.raw.exec(
-        `CREATE TEMP TRIGGER observe_${table}_${action} AFTER ${action} ON ${table} BEGIN INSERT INTO writes_log VALUES ('${table}'); END`,
-      );
-  }
   const manager = createSchedulesModule({
     db: store,
     emit: () => {},
@@ -495,12 +322,25 @@ it("storage declarations agree with the trusted adapters and schedule writes sta
     autoStart: false,
   }).manager;
   try {
-    const s = manager.create({ kind: "once", title: "x", prompt: "x", topicId: "p" });
-    manager.update(s.id, { enabled: false });
-    store.deleteSchedule(s.id);
-    expect(db.raw.prepare("SELECT DISTINCT target FROM writes_log").all()).toEqual([
-      { target: "schedules" },
-    ]);
+    const writtenTables = db.observeTableWrites(
+      [
+        "topics",
+        "threads",
+        "messages",
+        "decisions",
+        "runs",
+        "workflow_runs",
+        "execution_jobs",
+        "execution_events",
+        "schedules",
+      ],
+      () => {
+        const s = manager.create({ kind: "once", title: "x", prompt: "x", topicId: "p" });
+        manager.update(s.id, { enabled: false });
+        store.deleteSchedule(s.id);
+      },
+    );
+    expect(writtenTables).toEqual(["schedules"]);
   } finally {
     manager.close();
   }
@@ -572,23 +412,40 @@ it("a removed extension must retain a schema declaration to reopen its data", as
     threadId: "only",
     policy: { readOnly: true },
   };
+  let firstDb!: ModuleStorageCapability<"getTopic" | "getThread" | "transaction" | "afterCommit">;
   const first = createKernelApp({
     ...host,
-    extensions: [{ ...meta, bind: () => ({ id: meta.id }) }],
+    extensions: [
+      {
+        ...meta,
+        bind(modDb) {
+          firstDb = modDb;
+          return { id: meta.id };
+        },
+      },
+    ],
   });
-  first.db.applyModuleSchema(
-    "CREATE TABLE probe_records (id TEXT PRIMARY KEY) STRICT",
-    meta.tables,
-  );
-  first.db.raw.exec("INSERT INTO probe_records VALUES ('preserved')");
+  firstDb.applyModuleSchema("CREATE TABLE probe_records (id TEXT PRIMARY KEY) STRICT", meta.tables);
+  firstDb.sql.exec("INSERT INTO probe_records VALUES ('preserved')");
   await first.close();
   expect(() => createKernelApp(host)).toThrow(IncompatibleDatabaseError);
+  let retainedDb!: ModuleStorageCapability<
+    "getTopic" | "getThread" | "transaction" | "afterCommit"
+  >;
   const retained = createKernelApp({
     ...host,
-    extensions: [{ ...meta, bind: () => ({ id: meta.id }) }],
+    extensions: [
+      {
+        ...meta,
+        bind(modDb) {
+          retainedDb = modDb;
+          return { id: meta.id };
+        },
+      },
+    ],
   });
   try {
-    expect(retained.db.raw.prepare("SELECT id FROM probe_records").get()?.id).toBe("preserved");
+    expect(retainedDb.sql.prepare("SELECT id FROM probe_records").get()?.id).toBe("preserved");
   } finally {
     await retained.close();
   }
@@ -639,7 +496,7 @@ it("after removal, queued module commands fail but already committed generic tur
       threadId: "t",
       inputText: "read only",
     }).jobId!;
-    first.db.raw.prepare("VACUUM INTO ?").run(snapshot);
+    first.db.snapshotTo(snapshot);
   } finally {
     await first.close();
   }

@@ -16,8 +16,12 @@ import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import { createScopedJobPort, type JobRunner } from "./core/jobs.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
-import { createCoreRuntimeTracker, createKernelRuntime } from "./core/runtime.js";
-import type { KernelDb } from "./db.js";
+import {
+  createCoreRuntimeTracker,
+  createKernelRuntime,
+  type ExecuteApprovedToolWrapper,
+} from "./core/runtime.js";
+import type { KernelDb, KernelDbTestHooks } from "./db.js";
 import { createStaticWebUiHandler } from "./http/static-ui.js";
 import { readModelInfo } from "./infra/http-json.js";
 import { type Clock, systemClock } from "./infra/timers.js";
@@ -43,8 +47,23 @@ export interface ModuleRegistration {
   ): BusinessModule;
 }
 
+export type BuiltinModuleId =
+  | "memory"
+  | "skills"
+  | "attachments"
+  | "collaboration"
+  | "secretary"
+  | "schedules"
+  | "workflow";
+
+export interface KernelAppTestHooks extends KernelDbTestHooks {
+  readonly wrapExecuteApprovedTool?: ExecuteApprovedToolWrapper;
+}
+
 export interface CreateKernelAppOptions {
   readonly extensions?: readonly ModuleRegistration[];
+  readonly omitModules?: readonly BuiltinModuleId[];
+  readonly testHooks?: KernelAppTestHooks;
   readonly dbPath: string;
   readonly accessToken: string;
   readonly defaultWorkspacePath: string;
@@ -101,7 +120,15 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
     }
     tables[mod.id] = mod.tables;
   }
-  const db = openAppDb(opts.dbPath, { clock, trackLifecycle: false }, tables);
+  const db = openAppDb(
+    opts.dbPath,
+    {
+      clock,
+      trackLifecycle: false,
+      ...(opts.testHooks ? { testHooks: opts.testHooks } : {}),
+    },
+    tables,
+  );
   try {
     return composeApp(opts, extensions, clock, db);
   } catch (err) {
@@ -143,25 +170,111 @@ function composeApp(
       ...(extra?.callerPolicy ? { callerPolicy: extra.callerPolicy } : {}),
     });
 
-  const schedulesModule = createSchedulesModule({
-    spawnTurn: moduleSpawn("schedules"),
-    db: grantModuleStorage(
-      db,
-      "schedules",
-      SCHEDULE_TABLES,
-      "transaction",
-      "afterCommit",
-      "getTopic",
-      "getThread",
-      "upsertThread",
-    ),
-    clock,
-    emit,
-    autoStart: !opts.disableScheduleRunner,
-    trackInFlight,
-  });
+  const omitted = new Set<string>(opts.omitModules ?? []);
 
   const lookup = grant(db, "lookup", "getTopic");
+  const builtinModules: BusinessModule[] = [];
+  if (!omitted.has("memory")) {
+    builtinModules.push(
+      createMemoryModule({ db: lookup, defaultWorkspacePath: defaultWs, globalDataDir }),
+    );
+  }
+  if (!omitted.has("skills")) {
+    builtinModules.push(
+      createSkillsModule({
+        db: lookup,
+        defaultWorkspacePath: defaultWs,
+        globalSkillsDir,
+        builtinSkillsDir,
+      }),
+    );
+  }
+  if (!omitted.has("attachments")) {
+    builtinModules.push(createAttachmentsModule({ db: lookup }));
+  }
+  if (!omitted.has("collaboration")) {
+    builtinModules.push(
+      createCollaborationModule({
+        db: deriveCapability(
+          grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
+          { trace: Object.freeze({ record: db.trace.record }) },
+        ),
+        spawnTurn: moduleSpawn("collaboration"),
+        emit,
+      }),
+    );
+  }
+  if (!omitted.has("secretary")) {
+    builtinModules.push(
+      createSecretaryModule({
+        db: grant(
+          db,
+          "secretary",
+          "getThread",
+          "upsertThread",
+          "getTopic",
+          "listTopics",
+          "listThreads",
+          "getActiveRunForThread",
+          "listPendingDecisions",
+          "getDecision",
+        ),
+        spawnTurn: moduleSpawn("secretary", { callerPolicy: {} }),
+        settleDecision: (req) => decisionService.settle(req),
+        clock,
+        emit,
+      }),
+    );
+  }
+  if (!omitted.has("schedules")) {
+    builtinModules.push(
+      createSchedulesModule({
+        spawnTurn: moduleSpawn("schedules"),
+        db: grantModuleStorage(
+          db,
+          "schedules",
+          SCHEDULE_TABLES,
+          "transaction",
+          "afterCommit",
+          "getTopic",
+          "getThread",
+          "upsertThread",
+        ),
+        clock,
+        emit,
+        autoStart: !opts.disableScheduleRunner,
+        trackInFlight,
+      }),
+    );
+  }
+  if (!omitted.has("workflow")) {
+    builtinModules.push(
+      createWorkflowModule({
+        db: grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "transaction",
+          "afterCommit",
+        ),
+        decisionGate: createScopedDecisionGatePort({
+          ownerKind: "workflow",
+          db,
+          cancelDecision: (id, reason) => kernelRuntime.cancelDecision(id, reason),
+        }),
+        jobPort: createScopedJobPort("workflow", () => kernelRuntime.jobs),
+        defaultWorkspacePath: defaultWs,
+        spawnTurn: moduleSpawn("workflow"),
+        clock,
+        emit,
+        trackInFlight,
+      }),
+    );
+  }
+
   const modules: readonly BusinessModule[] = [
     ...extensions.map((adapter) => {
       const module = adapter.bind(
@@ -182,64 +295,7 @@ function composeApp(
       if (module.id !== adapter.id) throw Error("Module identity mismatch");
       return module;
     }),
-    createMemoryModule({ db: lookup, defaultWorkspacePath: defaultWs, globalDataDir }),
-    createSkillsModule({
-      db: lookup,
-      defaultWorkspacePath: defaultWs,
-      globalSkillsDir,
-      builtinSkillsDir,
-    }),
-    createAttachmentsModule({ db: lookup }),
-    createCollaborationModule({
-      db: deriveCapability(
-        grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
-        { trace: Object.freeze({ record: db.trace.record }) },
-      ),
-      spawnTurn: moduleSpawn("collaboration"),
-      emit,
-    }),
-    createSecretaryModule({
-      db: grant(
-        db,
-        "secretary",
-        "getThread",
-        "upsertThread",
-        "getTopic",
-        "listTopics",
-        "listThreads",
-        "getActiveRunForThread",
-        "listPendingDecisions",
-        "getDecision",
-      ),
-      spawnTurn: moduleSpawn("secretary", { callerPolicy: {} }),
-      settleDecision: (req) => decisionService.settle(req),
-      clock,
-      emit,
-    }),
-    schedulesModule,
-    createWorkflowModule({
-      db: grantModuleStorage(
-        db,
-        "workflow",
-        WORKFLOW_TABLES,
-        "getTopic",
-        "getThread",
-        "upsertThread",
-        "transaction",
-        "afterCommit",
-      ),
-      decisionGate: createScopedDecisionGatePort({
-        ownerKind: "workflow",
-        db,
-        cancelDecision: (id, reason) => kernelRuntime.cancelDecision(id, reason),
-      }),
-      jobPort: createScopedJobPort("workflow", () => kernelRuntime.jobs),
-      defaultWorkspacePath: defaultWs,
-      spawnTurn: moduleSpawn("workflow"),
-      clock,
-      emit,
-      trackInFlight,
-    }),
+    ...builtinModules,
   ];
 
   for (const mod of modules) mod.initDb?.();
@@ -279,6 +335,9 @@ function composeApp(
     continuationHandlers: modules.flatMap(
       (mod) => mod.createDecisionContinuationHandlers?.() ?? [],
     ),
+    ...(opts.testHooks?.wrapExecuteApprovedTool
+      ? { wrapExecuteApprovedTool: opts.testHooks.wrapExecuteApprovedTool }
+      : {}),
   });
   decisionService = kernelRuntime.decisionService;
 

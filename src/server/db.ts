@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
@@ -340,11 +341,21 @@ function assertCompatibleExistingDb(
   }
 }
 
+export interface KernelDbTestHooks {
+  readonly beforeDecisionTransition?: (params: {
+    readonly id: string;
+    readonly status: DecisionRecordStatus;
+  }) => void;
+  readonly afterCommit?: (db: KernelDb) => void;
+}
+
 export interface OpenKernelDbOptions {
   readonly moduleTables?: readonly string[];
   readonly clock?: Clock;
   /** Set false when lifecycle is managed by a parent service (e.g. createKernelApp). */
   readonly trackLifecycle?: boolean;
+  /** Opt-in test/diagnostic hooks. Production callers omit this field. */
+  readonly testHooks?: KernelDbTestHooks;
 }
 
 export interface OrphanRecoveryReport {
@@ -454,7 +465,11 @@ export interface KernelDb {
   rewindMessagesFrom(threadId: string, fromMessageId: number, rewoundAt: number): number;
   searchMessages(query: string, opts?: { threadId?: string; limit?: number }): Message[];
 
-  // Introspection
+  // Introspection & diagnostics
+  isInTransaction(): boolean;
+  snapshotTo(targetPath: string): void;
+  listTableColumns(tableName: string): string[];
+  observeTableWrites(tables: readonly string[], fn: () => void): string[];
   listSchemaObjects(): { tables: string[]; virtualTables: string[] };
 }
 
@@ -728,6 +743,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       } finally {
         txDepth = depth;
         if (committed && depth === 0) {
+          opts?.testHooks?.afterCommit?.(db);
           for (const effect of effects.splice(0)) effect();
         }
       }
@@ -1117,6 +1133,7 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
       if (params.expectedStatuses.length === 0) {
         return null;
       }
+      opts?.testHooks?.beforeDecisionTransition?.({ id: params.id, status: params.status });
       const updatedAt = params.updatedAt ?? clock.nowMs();
       const resolutionJson =
         params.resolution !== undefined ? JSON.stringify(params.resolution) : null;
@@ -1296,6 +1313,55 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         )
         .all(safeMatch, limit) as Record<string, unknown>[];
       return rows.map(rowToMessage);
+    },
+
+    isInTransaction() {
+      return Boolean(raw.isTransaction);
+    },
+
+    snapshotTo(targetPath: string) {
+      raw.prepare("VACUUM INTO ?").run(targetPath);
+    },
+
+    listTableColumns(tableName: string) {
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tableName)) {
+        throw Error(`Invalid table name: ${tableName}`);
+      }
+      return (raw.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>).map(
+        (row) => String(row.name),
+      );
+    },
+
+    observeTableWrites(tables: readonly string[], fn: () => void) {
+      const validTables = tables.map((table) => {
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
+          throw Error(`Invalid table name: ${table}`);
+        }
+        return table;
+      });
+      const logTable = `temp_writes_log_${randomUUID().replaceAll("-", "")}`;
+      const triggerNames: string[] = [];
+      raw.exec(`CREATE TEMP TABLE ${logTable} (target TEXT)`);
+      try {
+        for (const table of validTables) {
+          for (const action of ["INSERT", "UPDATE", "DELETE"]) {
+            const trigger = `observe_${logTable}_${table}_${action}`;
+            triggerNames.push(trigger);
+            raw.exec(
+              `CREATE TEMP TRIGGER ${trigger} AFTER ${action} ON ${table} BEGIN INSERT INTO ${logTable} VALUES ('${table}'); END`,
+            );
+          }
+        }
+        fn();
+        return (
+          raw.prepare(`SELECT DISTINCT target FROM ${logTable}`).all() as Array<{ target: string }>
+        ).map((row) => String(row.target));
+      } finally {
+        for (const trigger of triggerNames) {
+          raw.exec(`DROP TRIGGER IF EXISTS temp.${trigger}`);
+        }
+        raw.exec(`DROP TABLE IF EXISTS temp.${logTable}`);
+      }
     },
 
     listSchemaObjects() {

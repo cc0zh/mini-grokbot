@@ -524,6 +524,11 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
 
   it("serializes concurrent HTTP /api/decisions/:id/resolve and Secretary answer_decision_on_behalf so strictly 1 wins and approved tool runs once", async () => {
     const ws = makeTempDir("fp-race-dec-");
+    // Hold the first entrant inside approved tool execution so both HTTP and Secretary truly overlap
+    const toolEntered = createDeterministicGate<void>();
+    const releaseTool = createDeterministicGate<void>();
+    let approvedToolExecCount = 0;
+
     let turnNum = 0;
     const inst = trackApp(
       createKernelApp({
@@ -531,6 +536,14 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
         accessToken: TOKEN,
         defaultWorkspacePath: ws,
         disableScheduleRunner: true,
+        testHooks: {
+          wrapExecuteApprovedTool: async (params, next) => {
+            approvedToolExecCount += 1;
+            toolEntered.resolve();
+            await releaseTool.promise;
+            return await next(params);
+          },
+        },
         llmFetch: async (_url, init) => {
           turnNum += 1;
           const body = String(init.body ?? "");
@@ -568,18 +581,6 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     expect(firstTurn.run.status).toBe("waiting_decision");
     const decisionId = firstTurn.decisionCard?.id;
     expect(decisionId).toBeTruthy();
-
-    // Hold the first entrant inside executeApprovedTool so both HTTP and Secretary truly overlap
-    const toolEntered = createDeterministicGate<void>();
-    const releaseTool = createDeterministicGate<void>();
-    let approvedToolExecCount = 0;
-    const origExec = inst.engine.executeApprovedTool.bind(inst.engine);
-    inst.engine.executeApprovedTool = async (params) => {
-      approvedToolExecCount += 1;
-      toolEntered.resolve();
-      await releaseTool.promise;
-      return await origExec(params);
-    };
 
     const httpPromise = inst.app.request(`/api/decisions/${decisionId}/resolve`, {
       method: "POST",

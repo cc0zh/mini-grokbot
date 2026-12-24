@@ -2,6 +2,8 @@ import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
 
 const web = "src/web/**/*.{test,spec}.{ts,tsx}";
+const formal = "src/**/*.protocol.test.{ts,tsx}";
+const contract = "src/**/*.contract.test.{ts,tsx}";
 const shared = {
   globals: false,
   setupFiles: ["./src/server/infra/vitest-setup.ts"],
@@ -22,21 +24,28 @@ export default defineConfig({
           name: "unit",
           environment: "node",
           include: ["src/**/*.{test,spec}.{ts,tsx}", "scripts/**/*.{test,spec}.{ts,mjs}"],
+          exclude: [web, formal, contract],
+        },
+      },
+      {
+        test: {
+          ...shared,
+          name: "formal",
+          environment: "node",
+          include: [formal],
           exclude: [web],
         },
       },
       {
-        // Node 22 omits "node:sqlite" from module.builtinModules; keep it external in client tests.
-        plugins: [
-          {
-            name: "externalize-node-sqlite",
-            enforce: "pre",
-            resolveId(id) {
-              if (id === "node:sqlite") return { id, external: true };
-            },
-          },
-        ],
-        resolve: { builtins: [/^node:/] },
+        test: {
+          ...shared,
+          name: "contract",
+          environment: "node",
+          include: [contract],
+          exclude: [web],
+        },
+      },
+      {
         test: {
           ...shared,
           name: "web",

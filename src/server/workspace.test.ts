@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openKernelDb } from "./db.js";
 import {
   applySnapshotToWorkspace,
+  computeWorkspaceTreeSha256,
   createConfinedRootFs,
   createHostWorkspaceFs,
   createIsolatedWorktree,
@@ -352,5 +353,15 @@ describe("git-native workspace engine", () => {
     const rootEsc = rootFs.readText("escape-dir/secret.txt");
     expect(rootEsc.ok).toBe(false);
     if (!rootEsc.ok) expect(rootEsc.code).toBe("symlink_escape");
+  });
+
+  it("handles concurrent computeWorkspaceTreeSha256 calls without racing on git-excludes", async () => {
+    const ws = makeTempDir("fp-ws-concurrent-hash-");
+    writeFileSync(path.join(ws, "a.txt"), "hello\n", "utf8");
+    const hashes = await Promise.all(
+      Array.from({ length: 16 }, () => computeWorkspaceTreeSha256(ws)),
+    );
+    expect(new Set(hashes).size).toBe(1);
+    expect(hashes[0]).toMatch(/^[0-9a-f]{64}$/);
   });
 });

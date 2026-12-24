@@ -959,7 +959,7 @@ it("replays only the unstarted step at a durable boundary after restart", async 
   const save = data.store.upsertRun;
   data.store.upsertRun = (run, next) => {
     const result = save(run, next);
-    if (next?.startIndex === 1) db.raw.prepare("VACUUM INTO ?").run(snapshot);
+    if (next?.startIndex === 1) db.snapshotTo(snapshot);
     return result;
   };
   const engine = new WorkflowEngine({
@@ -979,10 +979,7 @@ it("replays only the unstarted step at a durable boundary after restart", async 
   engine.close();
   expect(original.status).toBe("completed");
   const restored = trackDb(openKernelDb(snapshot, { moduleTables: WORKFLOW_TABLES }));
-  const cols = restored.raw
-    .prepare("PRAGMA table_info(workflow_runs)")
-    .all()
-    .map((r) => String(r.name));
+  const cols = restored.listTableColumns("workflow_runs");
   expect(cols).not.toContain("advance_json");
 });
 

@@ -259,7 +259,7 @@ describe("deriveCapability", () => {
     expect(() => deriveCapability({ clock: db.clock }, { ok: true })).toThrow(/unbadged/);
 
     const base = grant(db, "demo", "clock");
-    expect(() => deriveCapability(base, { raw: db.raw })).toThrow(/Forbidden capability method/);
+    expect(() => deriveCapability(base, { raw: {} })).toThrow(/Forbidden capability method/);
     expect(() => deriveCapability(base, { close: db.close })).toThrow(
       /Forbidden capability method/,
     );

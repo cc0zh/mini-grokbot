@@ -8,6 +8,7 @@ import { createDeterministicGate, flushMicrotasks } from "../infra/sim-harness.j
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
 import { rmSafeSync } from "../workspace.js";
+import { grantModuleStorage } from "./capabilities.js";
 import {
   createDecisionService,
   type DecisionContinuationHandler,
@@ -108,7 +109,7 @@ describe("DecisionService protocol invariants", () => {
       enqueueContinuationInTx: (params) => ({
         wait: async () => {
           expect(db.getDecision(params.decision.id)?.status).toBe("resolved");
-          expect(db.raw.isTransaction).toBe(false);
+          expect(db.isInTransaction()).toBe(false);
           toolExecCalls++;
           expect(params.run.id).toBe(run.id);
           expect(params.run.threadId).toBe(run.threadId);
@@ -257,7 +258,8 @@ describe("DecisionService protocol invariants", () => {
     const db = openKernelDb(":memory:", { clock });
     onTestFinished(() => db.close());
 
-    db.applyModuleSchema(
+    const contDb = grantModuleStorage(db, "test_cont", ["continuation_log"]);
+    contDb.applyModuleSchema(
       `CREATE TABLE IF NOT EXISTS continuation_log (
         id TEXT PRIMARY KEY,
         decision_id TEXT NOT NULL
@@ -276,7 +278,7 @@ describe("DecisionService protocol invariants", () => {
         return {
           claimed: true,
           prepareInTx() {
-            db.raw
+            contDb.sql
               .prepare("INSERT INTO continuation_log (id, decision_id) VALUES (?, ?)")
               .run(`log_${ctx.decision.id}`, ctx.decision.id);
             if (shouldFailPrepare) {
@@ -311,7 +313,7 @@ describe("DecisionService protocol invariants", () => {
     // Full rollback: decision still pending, run still waiting_decision, continuation_log empty, zero events
     const afterRollbackDec = db.getDecision(decision.id);
     const afterRollbackRun = db.getRun(run.id);
-    const logRows = db.raw.prepare("SELECT * FROM continuation_log").all();
+    const logRows = contDb.sql.prepare("SELECT * FROM continuation_log").all();
 
     expect(afterRollbackDec?.status).toBe("pending");
     expect(afterRollbackDec?.resolution).toBeUndefined();
@@ -331,7 +333,7 @@ describe("DecisionService protocol invariants", () => {
       expect(retry.run?.status).toBe("completed");
       expect(retry.continuationResult).toEqual({ resumed: true, decisionId: decision.id });
     }
-    expect(db.raw.prepare("SELECT * FROM continuation_log").all()).toHaveLength(1);
+    expect(contDb.sql.prepare("SELECT * FROM continuation_log").all()).toHaveLength(1);
     expect(afterCommitCalls).toBe(1);
     expect(events.map((e) => e.type)).toEqual(["decision.upsert", "run.upsert"]);
     expect(lifecycleEvents.map((e) => e.type)).toEqual(["decision.resolved"]);
@@ -342,7 +344,8 @@ describe("DecisionService protocol invariants", () => {
     const db = openKernelDb(":memory:", { clock });
     onTestFinished(() => db.close());
 
-    db.applyModuleSchema(
+    const queueDb = grantModuleStorage(db, "test_queue", ["queued_continuations"]);
+    queueDb.applyModuleSchema(
       `CREATE TABLE IF NOT EXISTS queued_continuations (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -369,7 +372,7 @@ describe("DecisionService protocol invariants", () => {
         inputText: "Resume via job queue",
       }),
       enqueueContinuationInTx: ({ decision, run, inputText }) => {
-        db.raw
+        queueDb.sql
           .prepare("INSERT INTO queued_continuations (id, run_id, input_text) VALUES (?, ?, ?)")
           .run(`job_${decision.id}`, run.id, inputText);
       },
@@ -381,7 +384,7 @@ describe("DecisionService protocol invariants", () => {
     });
     expect(res1.ok).toBe(true);
 
-    expect(db.raw.prepare("SELECT * FROM queued_continuations").all()).toEqual([
+    expect(queueDb.sql.prepare("SELECT * FROM queued_continuations").all()).toEqual([
       { id: "job_dec_enq", run_id: "run_enq", input_text: "Resume via job queue" },
     ]);
 
@@ -547,7 +550,7 @@ describe("DecisionService protocol invariants", () => {
     // Phase 1: Settle decision atomically committing decision=resolved + run=completed + queued job,
     // then simulate process crash BEFORE scheduleDrain() ever runs.
     const db1 = openKernelDb(dbPath, { clock, trackLifecycle: false });
-    const runner1 = createJobRunner({ rawDb: db1.raw, clock });
+    const runner1 = createJobRunner({ db: db1, clock });
     const { decision, run } = seedRunBoundDecision(db1, {
       decisionId: "dec_crash_b",
       runId: "run_crash_b",
@@ -615,7 +618,7 @@ describe("DecisionService protocol invariants", () => {
     clock.advanceByMs(5_000);
     const db2 = openKernelDb(dbPath, { clock, trackLifecycle: false });
     onTestFinished(() => db2.close());
-    const runner2 = createJobRunner({ rawDb: db2.raw, clock });
+    const runner2 = createJobRunner({ db: db2, clock });
     onTestFinished(() => runner2.close());
 
     let continuationExecCount = 0;

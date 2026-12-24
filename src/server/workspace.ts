@@ -722,7 +722,7 @@ async function openWorkspaceRepo(workTree: string): Promise<WorkspaceRepoInfo> {
   }
   const infoDir = path.join(shadowDir, "info");
   mkdirSync(infoDir, { recursive: true });
-  writeFileSync(path.join(infoDir, "exclude"), SHADOW_EXCLUDE_CONTENT, "utf8");
+  ensureFileContent(path.join(infoDir, "exclude"), SHADOW_EXCLUDE_CONTENT);
 
   return {
     mode: "shadow",
@@ -731,11 +731,32 @@ async function openWorkspaceRepo(workTree: string): Promise<WorkspaceRepoInfo> {
   };
 }
 
+function ensureFileContent(filePath: string, content: string): void {
+  try {
+    if (readFileSync(filePath, "utf8") === content) return;
+  } catch {
+    // File missing or unreadable; write atomically below.
+  }
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmpPath, content, "utf8");
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    try {
+      if (readFileSync(filePath, "utf8") === content) return;
+    } catch {
+      // Fall through and rethrow the original rename error.
+    }
+    throw err;
+  }
+}
+
 function ensureDeskExcludesFile(workspacePath: string): string {
   const deskDir = path.join(path.resolve(workspacePath), ".desk");
   mkdirSync(deskDir, { recursive: true });
   const excludesPath = path.join(deskDir, "git-excludes");
-  writeFileSync(excludesPath, SHADOW_EXCLUDE_CONTENT, "utf8");
+  ensureFileContent(excludesPath, SHADOW_EXCLUDE_CONTENT);
   return excludesPath;
 }
 

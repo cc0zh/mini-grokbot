@@ -577,7 +577,7 @@ describe("Execution JobRunner Protocol & Restart Durability", () => {
     ]);
   });
 
-  it("supports unsubscribe on onJobSettled, graceful close(), and KernelDb.raw compatibility", async () => {
+  it("supports unsubscribe on onJobSettled, graceful close(), and KernelDb compatibility", async () => {
     const tmp = makeTempDir("mgb-jobs-kdb-");
     const dbPath = path.join(tmp, "kernel.sqlite");
     const clock = createDeterministicVirtualClock();
@@ -589,8 +589,7 @@ describe("Execution JobRunner Protocol & Restart Durability", () => {
     onTestFinished(() => kdb.close());
     kdb.applyModuleSchema(EXECUTION_JOBS_SCHEMA_SQL, [EXECUTION_JOBS_TABLE]);
 
-    const store = createExecutionJobStore(kdb.raw, clock);
-    const runner = createJobRunner({ store, clock, maxConcurrency: 1 });
+    const runner = createJobRunner({ db: kdb, clock, maxConcurrency: 1 });
 
     const seenA: string[] = [];
     const seenB: string[] = [];

@@ -913,4 +913,113 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     }
     expect(sharedViolations).toEqual([]);
   });
+
+  it("AC-20: AST test boundary guardrails keep .raw in db.test.ts and separate server/web test layers", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const walkTestFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of readdirSync(dir)) {
+        const abs = path.join(dir, entry);
+        const st = statSync(abs);
+        if (st.isDirectory()) {
+          out.push(...walkTestFiles(abs));
+        } else if (/\.(?:test|spec)\.(?:ts|tsx)$/.test(entry)) {
+          out.push(abs);
+        }
+      }
+      return out;
+    };
+
+    const resolveRelPath = (fromAbs: string, specifier: string): string | null => {
+      if (!specifier.startsWith(".")) return null;
+      const base = path.resolve(path.dirname(fromAbs), specifier);
+      return path.relative(repoRoot, base).replaceAll("\\", "/");
+    };
+
+    const testFiles = walkTestFiles(path.join(repoRoot, "src"));
+    const rawViolations: string[] = [];
+    const serverImportsWebViolations: string[] = [];
+    const webImportsServerAppViolations: string[] = [];
+
+    for (const abs of testFiles) {
+      const rel = path.relative(repoRoot, abs).replaceAll("\\", "/");
+      const source = ts.createSourceFile(
+        abs,
+        readFileSync(abs, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const isDbTest = rel === "src/server/db.test.ts";
+      const isServerTest = rel.startsWith("src/server/");
+      const isWebTest = rel.startsWith("src/web/");
+
+      const checkImportSpecifier = (spec: ts.Expression | undefined, node: ts.Node) => {
+        if (!spec || !ts.isStringLiteralLike(spec)) return;
+        const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+        const resolved = resolveRelPath(abs, spec.text);
+
+        if (isServerTest && resolved && resolved.startsWith("src/web/")) {
+          serverImportsWebViolations.push(`${rel}:${line} -> ${spec.text}`);
+        }
+        if (isWebTest) {
+          if (spec.text === "node:sqlite") {
+            webImportsServerAppViolations.push(`${rel}:${line} -> ${spec.text}`);
+          } else if (
+            resolved &&
+            (resolved.startsWith("src/server/") || resolved === "src/server")
+          ) {
+            webImportsServerAppViolations.push(`${rel}:${line} -> ${spec.text}`);
+          }
+        }
+      };
+
+      const visit = (node: ts.Node) => {
+        // 1. Disallow `.raw` property/element access outside src/server/db.test.ts
+        if (!isDbTest) {
+          if (ts.isPropertyAccessExpression(node) && node.name.text === "raw") {
+            const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+            rawViolations.push(`${rel}:${line} accesses .raw`);
+          } else if (
+            ts.isElementAccessExpression(node) &&
+            ts.isStringLiteralLike(node.argumentExpression) &&
+            node.argumentExpression.text === "raw"
+          ) {
+            const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+            rawViolations.push(`${rel}:${line} accesses ['raw']`);
+          }
+        }
+
+        // 2. Disallow cross-layer imports
+        if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+          checkImportSpecifier(node.moduleSpecifier, node);
+        } else if (
+          ts.isImportEqualsDeclaration(node) &&
+          ts.isExternalModuleReference(node.moduleReference)
+        ) {
+          checkImportSpecifier(node.moduleReference.expression, node);
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+          checkImportSpecifier(node.argument.literal, node);
+        } else if (
+          ts.isCallExpression(node) &&
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+        ) {
+          checkImportSpecifier(node.arguments[0], node);
+        }
+
+        // 3. Disallow createKernelApp identifier in web tests
+        if (isWebTest && ts.isIdentifier(node) && node.text === "createKernelApp") {
+          const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+          webImportsServerAppViolations.push(`${rel}:${line} references createKernelApp`);
+        }
+
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+
+    expect(rawViolations).toEqual([]);
+    expect(serverImportsWebViolations).toEqual([]);
+    expect(webImportsServerAppViolations).toEqual([]);
+  });
 });

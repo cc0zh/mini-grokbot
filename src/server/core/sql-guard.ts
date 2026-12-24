@@ -580,7 +580,7 @@ function validateSelectArm(
   }
 
   // Find top-level FROM inside [start + 1, end)
-  let pos = start + 1;
+  const pos = start + 1;
   let fromIdx = -1;
   let depth = 0;
   for (let i = pos; i < end; i++) {
