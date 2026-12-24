@@ -232,7 +232,6 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       | { readonly kind: "cancel_run" };
 
     interface BmcState {
-      readonly tmpDir: string;
       readonly dbPath: string;
       readonly ws: string;
       readonly clock: ReturnType<typeof createDeterministicVirtualClock>;
@@ -313,6 +312,10 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
 
     const maxVerifyFailsVariants = resolveFormalBounds([0, 2, 3], [0, 1, 2, 3]);
     const loopbackVariants = resolveFormalBounds([false, true], [false, true]);
+    const testTmpRoot = makeTempDir("mgb-wf-bmc-");
+    const sharedWs = path.join(testTmpRoot, "ws");
+    mkdirSync(sharedWs, { recursive: true });
+    let replaySeq = 0;
 
     const res = await exploreBoundedModel<BmcState, BmcAction>({
       name: "workflow-state-machine-bmc",
@@ -320,23 +323,19 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       bounds: { maxDepth: 5, maxStates: 90, strategy: "bfs" },
       fullBounds: { maxDepth: 6, maxStates: 180, strategy: "bfs" },
       initialState() {
-        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-wf-bmc-"));
-        const ws = path.join(tmpDir, "ws");
-        mkdirSync(ws, { recursive: true });
-        const dbPath = path.join(tmpDir, "wf.sqlite");
+        const dbPath = path.join(testTmpRoot, `wf-${replaySeq++}.sqlite`);
         const clock = createDeterministicVirtualClock(10_000, Date.UTC(2026, 6, 1, 0, 0, 0));
         const db = openKernelDb(dbPath, { clock });
         db.upsertTopic({
           id: "t_wf",
           title: "Workflow BMC",
-          workspacePath: ws,
+          workspacePath: sharedWs,
           defaultPolicy: { network: false, writableGlobs: ["src/**"] },
         });
         const ref = { current: null as unknown as BmcState };
         const state: BmcState = {
-          tmpDir,
           dbPath,
-          ws,
+          ws: sharedWs,
           clock,
           db,
           engine: null as unknown as WorkflowEngine,
@@ -483,7 +482,6 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       teardown(s) {
         s.engine.close();
         s.db.close();
-        rmSafeSync(s.tmpDir, true);
       },
       invariants: [
         {
@@ -526,7 +524,6 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
 
   it("property traces: randomized retry caps, gate rejections, cancellations, and DB restarts converge cleanly", async () => {
     interface TraceState {
-      readonly tmpDir: string;
       readonly dbPath: string;
       readonly ws: string;
       readonly clock: ReturnType<typeof createDeterministicVirtualClock>;
@@ -611,22 +608,24 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
         },
       });
 
+    const propTmpRoot = makeTempDir("mgb-wf-prop-");
+    const propSharedWs = path.join(propTmpRoot, "ws");
+    mkdirSync(propSharedWs, { recursive: true });
+    let propRunSeq = 0;
+
     const traceRes = await runPropertyTraces<TraceState, TraceAction>({
       name: "workflow-randomized-protocol-traces",
       baseSeed: "wf-protocol-v1",
       bounds: { runs: 20, maxSteps: 10 },
       fullBounds: { runs: 60, maxSteps: 18 },
       async setup(rng) {
-        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-wf-prop-"));
-        const ws = path.join(tmpDir, "ws");
-        mkdirSync(ws, { recursive: true });
-        const dbPath = path.join(tmpDir, "prop.sqlite");
+        const dbPath = path.join(propTmpRoot, `prop-${propRunSeq++}.sqlite`);
         const clock = createDeterministicVirtualClock(10_000, Date.UTC(2026, 6, 1, 0, 0, 0));
         const db = openKernelDb(dbPath, { clock });
         db.upsertTopic({
           id: "t_prop",
           title: "Prop WF",
-          workspacePath: ws,
+          workspacePath: propSharedWs,
           defaultPolicy: { writableGlobs: ["src/**"] },
         });
 
@@ -672,9 +671,8 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
 
         const ref = { current: null as unknown as TraceState };
         const state: TraceState = {
-          tmpDir,
           dbPath,
-          ws,
+          ws: propSharedWs,
           clock,
           template,
           db,
@@ -747,7 +745,6 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       teardown(s) {
         s.engine.close();
         s.db.close();
-        rmSafeSync(s.tmpDir, true);
       },
       invariants: [
         {
