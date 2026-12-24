@@ -1,13 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type {
-  DecisionCard,
-  DecisionRecord,
-  Run,
-  RunPolicy,
-  Thread,
-} from "../../shared/protocol.js";
-import type { ThreadTools } from "./capabilities.js";
-import type { SpawnTurnCapability } from "./execution.js";
+import type { DecisionCard, DecisionRecord, Run, RunPolicy } from "../../shared/protocol.js";
 import {
   type ApprovalEvaluator,
   type ApprovalVerdict,
@@ -18,37 +10,13 @@ import {
   toolRequiresApproval,
   type WritePathExtractor,
 } from "./policy.js";
+import type { KernelToolContext, ToolCallResult } from "./types.js";
 
-export type { ApprovalEvaluator, ApprovalVerdict };
+export type { ApprovalEvaluator, ApprovalVerdict, KernelToolContext, ToolCallResult };
 
 export interface ToolDeclaration extends PolicyToolDeclaration {
   readonly description: string;
   readonly parameters: Record<string, unknown>;
-}
-
-export interface KernelToolContext {
-  readonly delegationDepth?: number;
-  readonly db: ThreadTools;
-  readonly threadId: string;
-  readonly runId: string;
-  readonly workspacePath: string;
-  readonly policy: RunPolicy;
-  readonly signal: AbortSignal;
-  readonly traceId?: string;
-  readonly spanId?: string;
-  readonly bypassApproval?: boolean;
-  readonly spawnTurn?: SpawnTurnCapability;
-  readonly onFileChanged?: (relPath: string) => void;
-  readonly onDecisionRequested?: (card: DecisionCard) => void;
-  readonly onThreadUpdated?: (thread: Thread) => void;
-  readonly onBlockedAttempt?: (toolName: string, code: string) => void;
-}
-
-export interface ToolCallResult {
-  readonly content: string;
-  readonly isError: boolean;
-  readonly blockedCode?: string;
-  readonly decisionCard?: DecisionCard;
 }
 
 export interface DecisionResolveContext {

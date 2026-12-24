@@ -1,6 +1,12 @@
 import path from "node:path";
 import type { ToolDefinition } from "../tools/types.js";
-import { isRulesFilePath, readMemorySnapshot, writeMemoryFileForAgent } from "./memory.js";
+import { WorkspacePathConfinementError } from "../workspace.js";
+import {
+  isRulesFilePath,
+  RulesWriteForbiddenError,
+  readMemorySnapshot,
+  writeMemoryFileForAgent,
+} from "./memory.js";
 
 export interface MemoryToolsDeps {
   readonly globalDataDir?: string | null;
@@ -69,7 +75,13 @@ export function createMemoryTools(deps?: MemoryToolsDeps): readonly ToolDefiniti
           isError: false,
         };
       } catch (err) {
-        return fail(err instanceof Error ? err.message : String(err), "rules_write_forbidden");
+        const code =
+          err instanceof RulesWriteForbiddenError
+            ? err.code
+            : err instanceof WorkspacePathConfinementError
+              ? err.code
+              : "rules_write_forbidden";
+        return fail(err instanceof Error ? err.message : String(err), code);
       }
     },
   };

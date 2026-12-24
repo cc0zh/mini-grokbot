@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -984,4 +984,63 @@ it("replays only the unstarted step at a durable boundary after restart", async 
     .all()
     .map((r) => String(r.name));
   expect(cols).not.toContain("advance_json");
+});
+
+it("rejects symlinked .desk, .desk/workflows, and workflow YAML files escaping workspace root", () => {
+  const outside = makeTempDir("wf-outside-");
+  const validYaml = [
+    "name: outside-wf",
+    "steps:",
+    "  - id: s1",
+    "    title: Step 1",
+    "    kind: agent",
+    "    prompt: Do something",
+    "",
+  ].join("\n");
+  writeFileSync(path.join(outside, "outside.yaml"), validYaml, "utf8");
+
+  // Case 1: .desk/workflows is a symlink/junction pointing outside workspace
+  const wsLinkWf = makeTempDir("wf-sym-dir-");
+  mkdirSync(path.join(wsLinkWf, ".desk"), { recursive: true });
+  symlinkSync(
+    outside,
+    path.join(wsLinkWf, ".desk", "workflows"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const resDir = loadWorkflowTemplates(wsLinkWf);
+  expect(resDir.templates).toEqual([]);
+  expect(resDir.errors.length).toBeGreaterThan(0);
+  expect(findWorkflowTemplate(wsLinkWf, "outside-wf")).toBeNull();
+
+  // Case 2: .desk itself is a symlink/junction pointing outside workspace
+  const wsLinkDesk = makeTempDir("wf-sym-desk-");
+  const outsideDesk = makeTempDir("wf-outside-desk-");
+  mkdirSync(path.join(outsideDesk, "workflows"), { recursive: true });
+  writeFileSync(path.join(outsideDesk, "workflows", "outside.yaml"), validYaml, "utf8");
+  symlinkSync(
+    outsideDesk,
+    path.join(wsLinkDesk, ".desk"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const resDesk = loadWorkflowTemplates(wsLinkDesk);
+  expect(resDesk.templates).toEqual([]);
+  expect(resDesk.errors.length).toBeGreaterThan(0);
+
+  // Case 3: .desk/workflows/evil.yaml is a file symlink pointing outside workspace
+  const wsLinkFile = makeTempDir("wf-sym-file-");
+  mkdirSync(path.join(wsLinkFile, ".desk", "workflows"), { recursive: true });
+  try {
+    symlinkSync(
+      path.join(outside, "outside.yaml"),
+      path.join(wsLinkFile, ".desk", "workflows", "evil.yaml"),
+      "file",
+    );
+    const resFile = loadWorkflowTemplates(wsLinkFile);
+    expect(resFile.templates).toEqual([]);
+    expect(resFile.errors.length).toBeGreaterThan(0);
+  } catch (err) {
+    if (!(process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM")) {
+      throw err;
+    }
+  }
 });

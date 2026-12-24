@@ -1,11 +1,10 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import type { DecisionOption } from "../../shared/decisions.js";
 import type { WorkflowStep, WorkflowStepOnFail, WorkflowTemplate } from "../../shared/workflow.js";
 import { resolveExecArgv } from "../infra/exec-argv.js";
 import { runPolicySchema } from "../infra/http-json.js";
+import { createHostWorkspaceFs } from "../workspace.js";
 
 const DEFAULT_WORKFLOW_VERIFIER = "command_exit_zero";
 
@@ -186,52 +185,47 @@ export interface LoadedWorkflowTemplates {
 }
 
 export function loadWorkflowTemplates(workspacePath: string): LoadedWorkflowTemplates {
-  const dir = path.join(path.resolve(workspacePath), WORKFLOWS_REL_DIR);
-  if (!existsSync(dir)) {
-    return { templates: [], errors: [] };
-  }
-  let entries: string[];
-  try {
-    entries = readdirSync(dir)
-      .filter((name) => /\.(?:yaml|yml)$/i.test(name))
-      .sort((a, b) => a.localeCompare(b));
-  } catch (err) {
+  const hostFs = createHostWorkspaceFs(workspacePath, { allowDeskMeta: true });
+  const listed = hostFs.listDir(WORKFLOWS_REL_DIR);
+  if (!listed.ok) {
+    if (listed.code === "not_found") {
+      return { templates: [], errors: [] };
+    }
     return {
       templates: [],
-      errors: [
-        { file: WORKFLOWS_REL_DIR, error: err instanceof Error ? err.message : String(err) },
-      ],
+      errors: [{ file: WORKFLOWS_REL_DIR, error: listed.reason }],
     };
   }
+  const entries = listed.entries
+    .filter((name) => /\.(?:yaml|yml)$/i.test(name))
+    .sort((a, b) => a.localeCompare(b));
 
   const templates: WorkflowTemplate[] = [];
   const errors: Array<{ readonly file: string; readonly error: string }> = [];
   const seenNames = new Set<string>();
 
   for (const name of entries) {
-    const abs = path.join(dir, name);
     const relPath = `${WORKFLOWS_REL_DIR}/${name}`;
-    try {
-      const st = statSync(abs);
-      if (!st.isFile()) continue;
-      const content = readFileSync(abs, "utf8");
-      const result = parseWorkflowTemplateYaml(content, relPath);
-      if (!result.ok) {
-        errors.push({ file: relPath, error: result.error });
-        continue;
-      }
-      if (seenNames.has(result.template.name)) {
-        errors.push({
-          file: relPath,
-          error: `Duplicate workflow template name "${result.template.name}"`,
-        });
-        continue;
-      }
-      seenNames.add(result.template.name);
-      templates.push(result.template);
-    } catch (err) {
-      errors.push({ file: relPath, error: err instanceof Error ? err.message : String(err) });
+    const readRes = hostFs.readText(relPath);
+    if (!readRes.ok) {
+      if (readRes.code === "not_a_file") continue;
+      errors.push({ file: relPath, error: readRes.reason });
+      continue;
     }
+    const result = parseWorkflowTemplateYaml(readRes.content, relPath);
+    if (!result.ok) {
+      errors.push({ file: relPath, error: result.error });
+      continue;
+    }
+    if (seenNames.has(result.template.name)) {
+      errors.push({
+        file: relPath,
+        error: `Duplicate workflow template name "${result.template.name}"`,
+      });
+      continue;
+    }
+    seenNames.add(result.template.name);
+    templates.push(result.template);
   }
 
   return { templates, errors };

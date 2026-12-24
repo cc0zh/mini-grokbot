@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import type { DecisionOption } from "../../shared/decisions.js";
 import type { SseEvent, Thread } from "../../shared/protocol.js";
 import type {
@@ -20,7 +19,7 @@ import { intersectRunPolicy } from "../core/policy.js";
 import { formatDecisionAnswerText } from "../core/tools.js";
 import { createSpanId, createTraceId } from "../core/trace.js";
 import { type Clock, systemClock } from "../infra/timers.js";
-import { resolveWorkspacePathChecked, runVerifySandbox } from "../workspace.js";
+import { createHostWorkspaceFs, runVerifySandbox } from "../workspace.js";
 import type { WorkflowData, WorkflowStore } from "./store.js";
 import { type Advance, reduceWorkflow, retryTarget } from "./transitions.js";
 
@@ -108,10 +107,8 @@ const builtinVerifiers: Readonly<Record<string, WorkflowVerifierFn>> = {
       const summary = 'Verifier "file_exists" requires non-empty verifierConfig.paths.';
       return { ok: false, exitCode: 1, stdout: "", stderr: summary, summary, timedOut: false };
     }
-    const missing = paths.filter((rel) => {
-      const c = resolveWorkspacePathChecked(ctx.workspacePath, rel);
-      return !c.ok || !existsSync(c.absPath);
-    });
+    const hostFs = createHostWorkspaceFs(ctx.workspacePath);
+    const missing = paths.filter((rel) => !hostFs.exists(rel));
     const ok = missing.length === 0;
     const summary = ok
       ? `Verifier "file_exists" passed (${paths.length} path${paths.length === 1 ? "" : "s"} verified).`

@@ -7,7 +7,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -70,10 +72,22 @@ function isProtectedRelPath(rawRelPath: string): boolean {
   );
 }
 
-function resolveRealPathWithExistingAncestor(absCandidate: string): string {
+const MAX_SYMLINK_HOPS = 40;
+
+function resolveRealPathWithExistingAncestor(absCandidate: string, depth = 0): string {
+  if (depth > MAX_SYMLINK_HOPS) {
+    return path.resolve(absCandidate);
+  }
   const missingSegments: string[] = [];
   let cursor = path.resolve(absCandidate);
   while (!existsSync(cursor)) {
+    const lst = lstatSync(cursor, { throwIfNoEntry: false });
+    if (lst?.isSymbolicLink()) {
+      const linkTarget = readlinkSync(cursor);
+      const resolvedLink = path.resolve(path.dirname(cursor), linkTarget);
+      const realLink = resolveRealPathWithExistingAncestor(resolvedLink, depth + 1);
+      return missingSegments.length > 0 ? path.join(realLink, ...missingSegments) : realLink;
+    }
     const parent = path.dirname(cursor);
     if (parent === cursor) {
       return path.resolve(absCandidate);
@@ -96,19 +110,59 @@ export type ResolveWorkspacePathResult =
   | { readonly ok: true; readonly absPath: string; readonly relPath: string }
   | { readonly ok: false; readonly code: string; readonly reason: string };
 
-export function resolveWorkspacePathChecked(
+const DRIVE_PREFIX = /^[a-zA-Z]:/;
+
+function normalizeHostRelPath(
+  input: string,
+  opts: { readonly allowDeskMeta: boolean; readonly forbidGitMeta: boolean },
+):
+  | { readonly ok: true; readonly relPath: string }
+  | {
+      readonly ok: false;
+      readonly code: "invalid_path" | "desk_meta_forbidden" | "git_meta_forbidden";
+    } {
+  if (!opts.allowDeskMeta && opts.forbidGitMeta) {
+    return normalizeWorkspaceRelPath(input);
+  }
+  if (typeof input !== "string" || input.includes("\0")) {
+    return { ok: false, code: "invalid_path" };
+  }
+  const normalized = input.trim().replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!normalized || normalized.startsWith("/") || DRIVE_PREFIX.test(normalized)) {
+    return { ok: false, code: "invalid_path" };
+  }
+  const segments = normalized.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    return { ok: false, code: "invalid_path" };
+  }
+  if (opts.forbidGitMeta && segments.some((seg) => seg.toLowerCase() === ".git")) {
+    return { ok: false, code: "git_meta_forbidden" };
+  }
+  if (
+    !opts.allowDeskMeta &&
+    (segments[0]?.toLowerCase() === ".desk" ||
+      segments.some((seg) => seg.toLowerCase().endsWith(".traces")))
+  ) {
+    return { ok: false, code: "desk_meta_forbidden" };
+  }
+  return { ok: true, relPath: segments.join("/") };
+}
+
+function resolveWorkspacePathInternal(
   workspacePath: string,
   relPath: string,
-  opts?: ResolveWorkspacePathOptions,
+  opts: ResolveWorkspacePathOptions | undefined,
+  allowHostDeskMeta: boolean,
 ): ResolveWorkspacePathResult {
-  const rootReal = existsSync(workspacePath)
-    ? realpathSync.native(workspacePath)
-    : path.resolve(workspacePath);
+  const rootReal = resolveRealPathWithExistingAncestor(workspacePath);
   const trimmed = relPath.trim();
   if (opts?.allowRoot && (trimmed === "" || trimmed === "." || trimmed === "./")) {
     return { ok: true, absPath: rootReal, relPath: "." };
   }
-  const norm = normalizeWorkspaceRelPath(trimmed);
+  const norm = normalizeHostRelPath(trimmed, {
+    allowDeskMeta: allowHostDeskMeta,
+    forbidGitMeta: true,
+  });
   if (!norm.ok) {
     return {
       ok: false,
@@ -126,7 +180,10 @@ export function resolveWorkspacePathChecked(
       };
     }
   }
-  if (cleanRel.toLowerCase().startsWith(".desk/") || cleanRel.toLowerCase() === ".desk") {
+  if (
+    !allowHostDeskMeta &&
+    (cleanRel.toLowerCase().startsWith(".desk/") || cleanRel.toLowerCase() === ".desk")
+  ) {
     return {
       ok: false,
       code: "desk_meta_forbidden",
@@ -164,7 +221,7 @@ export function resolveWorkspacePathChecked(
         reason: `Invalid workspace path "${relPath}": git_meta_forbidden`,
       };
     }
-    if (segs[0]?.toLowerCase() === ".desk") {
+    if (!allowHostDeskMeta && segs[0]?.toLowerCase() === ".desk") {
       return {
         ok: false,
         code: "desk_meta_forbidden",
@@ -184,6 +241,14 @@ export function resolveWorkspacePathChecked(
   return { ok: true, absPath: targetReal, relPath: cleanRel };
 }
 
+export function resolveWorkspacePathChecked(
+  workspacePath: string,
+  relPath: string,
+  opts?: ResolveWorkspacePathOptions,
+): ResolveWorkspacePathResult {
+  return resolveWorkspacePathInternal(workspacePath, relPath, opts, false);
+}
+
 export function resolveSafeWorkspacePath(
   workspacePath: string,
   relPath: string,
@@ -194,6 +259,235 @@ export function resolveSafeWorkspacePath(
     throw new Error(checked.reason);
   }
   return checked.absPath;
+}
+
+export class WorkspacePathConfinementError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+    this.name = "WorkspacePathConfinementError";
+  }
+}
+
+export type ConfinedFsListResult =
+  | { readonly ok: true; readonly entries: string[] }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+export type ConfinedFsReadTextResult =
+  | { readonly ok: true; readonly content: string; readonly absPath: string }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+export type ConfinedFsReadBufferResult =
+  | { readonly ok: true; readonly bytes: Buffer; readonly absPath: string }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+export type ConfinedFsWriteResult =
+  | { readonly ok: true; readonly absPath: string; readonly created?: boolean }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+export interface ConfinedFs {
+  readonly rootPath: string;
+  resolve(
+    relPath: string,
+    opts?: { readonly allowRoot?: boolean; readonly forWrite?: boolean },
+  ): ResolveWorkspacePathResult;
+  exists(relPath: string): boolean;
+  isDirectory(relPath: string): boolean;
+  isFile(relPath: string): boolean;
+  listDir(relPath?: string): ConfinedFsListResult;
+  readText(relPath: string): ConfinedFsReadTextResult;
+  readBuffer(relPath: string): ConfinedFsReadBufferResult;
+  writeBufferIfAbsent(relPath: string, bytes: Uint8Array): ConfinedFsWriteResult;
+  writeTextAtomic(relPath: string, content: string): ConfinedFsWriteResult;
+}
+
+function buildConfinedFs(
+  rootPath: string,
+  resolveFn: (
+    relPath: string,
+    opts?: { readonly allowRoot?: boolean; readonly forWrite?: boolean },
+  ) => ResolveWorkspacePathResult,
+): ConfinedFs {
+  return {
+    rootPath,
+    resolve: resolveFn,
+    exists(relPath: string): boolean {
+      const checked = resolveFn(relPath);
+      return checked.ok && existsSync(checked.absPath);
+    },
+    isDirectory(relPath: string): boolean {
+      const checked = resolveFn(relPath, { allowRoot: true });
+      if (!checked.ok) return false;
+      const st = statSync(checked.absPath, { throwIfNoEntry: false });
+      return Boolean(st?.isDirectory());
+    },
+    isFile(relPath: string): boolean {
+      const checked = resolveFn(relPath);
+      if (!checked.ok) return false;
+      const st = statSync(checked.absPath, { throwIfNoEntry: false });
+      return Boolean(st?.isFile());
+    },
+    listDir(relPath = "."): ConfinedFsListResult {
+      const checked = resolveFn(relPath, { allowRoot: true });
+      if (!checked.ok) return checked;
+      if (!existsSync(checked.absPath)) {
+        return { ok: false, code: "not_found", reason: `Directory not found: ${relPath}` };
+      }
+      const st = statSync(checked.absPath, { throwIfNoEntry: false });
+      if (!st?.isDirectory()) {
+        return {
+          ok: false,
+          code: "not_a_directory",
+          reason: `Path is not a directory: ${relPath}`,
+        };
+      }
+      try {
+        return { ok: true, entries: readdirSync(checked.absPath) };
+      } catch (err) {
+        return {
+          ok: false,
+          code: "io_error",
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    readText(relPath: string): ConfinedFsReadTextResult {
+      const checked = resolveFn(relPath);
+      if (!checked.ok) return checked;
+      if (!existsSync(checked.absPath)) {
+        return { ok: false, code: "not_found", reason: `File not found: ${relPath}` };
+      }
+      const st = statSync(checked.absPath, { throwIfNoEntry: false });
+      if (!st?.isFile()) {
+        return { ok: false, code: "not_a_file", reason: `Path is not a file: ${relPath}` };
+      }
+      try {
+        return {
+          ok: true,
+          content: readFileSync(checked.absPath, "utf8"),
+          absPath: checked.absPath,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          code: "io_error",
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    readBuffer(relPath: string): ConfinedFsReadBufferResult {
+      const checked = resolveFn(relPath);
+      if (!checked.ok) return checked;
+      if (!existsSync(checked.absPath)) {
+        return { ok: false, code: "not_found", reason: `File not found: ${relPath}` };
+      }
+      const st = statSync(checked.absPath, { throwIfNoEntry: false });
+      if (!st?.isFile()) {
+        return { ok: false, code: "not_a_file", reason: `Path is not a file: ${relPath}` };
+      }
+      try {
+        return { ok: true, bytes: readFileSync(checked.absPath), absPath: checked.absPath };
+      } catch (err) {
+        return {
+          ok: false,
+          code: "io_error",
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    writeBufferIfAbsent(relPath: string, bytes: Uint8Array): ConfinedFsWriteResult {
+      const checked = resolveFn(relPath, { forWrite: true });
+      if (!checked.ok) return checked;
+      const dir = path.dirname(checked.absPath);
+      mkdirSync(dir, { recursive: true });
+      const rechecked = resolveFn(relPath, { forWrite: true });
+      if (!rechecked.ok) return rechecked;
+      if (existsSync(rechecked.absPath)) {
+        return { ok: true, absPath: rechecked.absPath, created: false };
+      }
+      writeFileSync(rechecked.absPath, bytes);
+      return { ok: true, absPath: rechecked.absPath, created: true };
+    },
+    writeTextAtomic(relPath: string, content: string): ConfinedFsWriteResult {
+      const checked = resolveFn(relPath, { forWrite: true });
+      if (!checked.ok) return checked;
+      const dir = path.dirname(checked.absPath);
+      mkdirSync(dir, { recursive: true });
+      const rechecked = resolveFn(relPath, { forWrite: true });
+      if (!rechecked.ok) return rechecked;
+      const finalPath = rechecked.absPath;
+      const finalDir = path.dirname(finalPath);
+      const tmpPath = path.join(
+        finalDir,
+        `.${path.basename(finalPath)}.${process.pid}.${randomUUID()}.tmp`,
+      );
+      try {
+        writeFileSync(tmpPath, content, "utf8");
+        renameSync(tmpPath, finalPath);
+        return { ok: true, absPath: finalPath };
+      } catch (err) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore temp cleanup error
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+/**
+ * Host-confined workspace filesystem helper backed by `resolveWorkspacePathChecked` confinement.
+ * `.desk` subdirectories are accessible only when `allowDeskMeta: true` is explicitly passed by host modules.
+ */
+export function createHostWorkspaceFs(
+  workspacePath: string,
+  opts?: { readonly allowDeskMeta?: boolean },
+): ConfinedFs {
+  const allowDeskMeta = opts?.allowDeskMeta === true;
+  return buildConfinedFs(workspacePath, (relPath, resolveOpts) =>
+    resolveWorkspacePathInternal(workspacePath, relPath, resolveOpts, allowDeskMeta),
+  );
+}
+
+/**
+ * Confined root filesystem helper for host-managed non-workspace directories
+ * (e.g. `globalDataDir`, `globalSkillsDir`, `builtinSkillsDir`).
+ */
+export function createConfinedRootFs(rootPath: string): ConfinedFs {
+  const resolveRootPath = (
+    relPath: string,
+    opts?: { readonly allowRoot?: boolean; readonly forWrite?: boolean },
+  ): ResolveWorkspacePathResult => {
+    const rootReal = resolveRealPathWithExistingAncestor(rootPath);
+    const trimmed = relPath.trim();
+    if (opts?.allowRoot && (trimmed === "" || trimmed === "." || trimmed === "./")) {
+      return { ok: true, absPath: rootReal, relPath: "." };
+    }
+    const norm = normalizeHostRelPath(trimmed, { allowDeskMeta: true, forbidGitMeta: false });
+    if (!norm.ok) {
+      return {
+        ok: false,
+        code: norm.code,
+        reason: `Invalid confined path "${relPath}": ${norm.code}`,
+      };
+    }
+    const cleanRel = norm.relPath;
+    const absPath = path.resolve(rootReal, cleanRel);
+    const relCheck = path.relative(rootReal, absPath);
+    if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+      return { ok: false, code: "path_escape", reason: `Path escapes root: ${relPath}` };
+    }
+    const targetReal = resolveRealPathWithExistingAncestor(absPath);
+    const realRel = path.relative(rootReal, targetReal);
+    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      return { ok: false, code: "symlink_escape", reason: `Symlink escapes root: ${relPath}` };
+    }
+    return { ok: true, absPath: targetReal, relPath: cleanRel };
+  };
+  return buildConfinedFs(rootPath, resolveRootPath);
 }
 
 export function listWorkspaceRelativeFiles(

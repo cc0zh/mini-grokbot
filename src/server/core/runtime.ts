@@ -16,12 +16,7 @@ import {
   type DecisionService,
   type ExecuteApprovedToolParams,
 } from "./decisions.js";
-import {
-  type CreateSpawnTurnOptions,
-  createSpawnTurn,
-  executeTrackedTurn,
-  type SpawnTurnCapability,
-} from "./execution.js";
+import { type CreateSpawnTurnOptions, createSpawnTurn, executeTrackedTurn } from "./execution.js";
 import {
   createJobRunner,
   type JobHandler,
@@ -30,24 +25,16 @@ import {
   type JobRecoveryReport,
   type JobRunner,
 } from "./jobs.js";
-import type { CoreRunTurnRequest, CoreRunTurnResult } from "./session.js";
+import type { DecisionResolveContext, DecisionResolveOutcome, DecisionResolver } from "./tools.js";
 import type {
-  DecisionResolveContext,
-  DecisionResolveOutcome,
-  DecisionResolver,
+  CoreRunTurnRequest,
+  CoreRunTurnResult,
+  CoreRuntimeTracker,
+  SpawnTurnCapability,
   ToolCallResult,
-} from "./tools.js";
+} from "./types.js";
 
-export interface CoreRuntimeTracker<TExtraEvent extends { readonly type: string } = never> {
-  readonly listeners: Set<(event: CoreSseEvent | TExtraEvent) => void>;
-  readonly emit: (event: CoreSseEvent | TExtraEvent) => void;
-  readonly registerThreadAbort: (threadId: string, controller: AbortController) => void;
-  readonly unregisterThreadAbort: (threadId: string, controller: AbortController) => void;
-  readonly abortThreadRuns: (threadId: string, reason: string) => number;
-  readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
-  readonly abortAll: (reason?: string) => void;
-  readonly drain: () => Promise<void>;
-}
+export type { CoreRuntimeTracker };
 
 /**
  * Manages SSE listener fan-out, per-thread abort controllers, and in-flight task draining

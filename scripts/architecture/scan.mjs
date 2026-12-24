@@ -219,12 +219,15 @@ export function scan(root = process.cwd()) {
       }
       const target = spec.text;
       if (
-        target === "node:fs" ||
-        target === "node:fs/promises" ||
-        target === "fs" ||
-        target === "fs/promises"
-      )
-        mod?.nodes.add(target);
+        mod &&
+        (target === "node:fs" ||
+          target === "node:fs/promises" ||
+          target === "fs" ||
+          target === "fs/promises")
+      ) {
+        mod.nodes.add(target);
+        bad("host", node, `${target} must be routed through workspace host helpers`);
+      }
       if (mod && /^(?:node:)?(?:sqlite|child_process)$/.test(target)) bad("host", node, target);
       const resolved = ts.resolveModuleName(target, abs, options, ts.sys, cache).resolvedModule;
       if (!resolved) {
@@ -381,14 +384,12 @@ export function scan(root = process.cwd()) {
   for (const component of hard) report("cycle", component[0], component.join(", "));
   for (const component of cycles(graph))
     if (!hard.some((c) => c.every((f) => component.includes(f))))
-      signals.push("含类型依赖的环 (type-only edge) · " + component.join(", "));
+      report("cycle", component[0], `type-only cycle: ${component.join(", ")}`);
   const rows = [...modules.values()].map((m) => {
     const unused = ["db", "ports"]
       .flatMap((k) => m[k].map((p) => `${k}.${p}`))
       .filter((p) => !m.uses.has(p));
     if (unused.length) signals.push(`${m.id}: no direct reference to ${unused.join(", ")}`);
-    if (m.nodes.size)
-      signals.push(`${m.id} 直接引用 ${unique(m.nodes).join(", ")}，检查路径是否由宿主限定`);
     return { ...m, uses: unique(m.uses), imports: unique(m.imports), nodes: unique(m.nodes) };
   });
   return { files: code.length, modules: rows, edges, violations, signals };

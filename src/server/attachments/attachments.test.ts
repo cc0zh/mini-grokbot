@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -205,5 +205,83 @@ describe("attachments vertical module (validation, storage, data URLs, HTTP rout
     expect(badGet.status).toBe(400);
     const notFoundGet = await app.request(`/api/topics/top_att/attachments/${"0".repeat(64)}.png`);
     expect(notFoundGet.status).toBe(404);
+  });
+
+  it("rejects symlinked .desk and .desk/attachments escaping the workspace root across store, validate, dataUrl, and routes", async () => {
+    const outside = makeTempDir("att-outside-");
+    const fakeHashName = `${"b".repeat(64)}.png`;
+    writeFileSync(path.join(outside, fakeHashName), TINY_PNG);
+
+    // Case 1: .desk/attachments is a symlink/junction pointing outside workspace
+    const wsLinkAttach = makeTempDir("att-sym-attach-");
+    mkdirSync(path.join(wsLinkAttach, ".desk"), { recursive: true });
+    symlinkSync(
+      outside,
+      path.join(wsLinkAttach, ".desk", "attachments"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    expect(() =>
+      storeImageAttachment({ workspacePath: wsLinkAttach, name: "escape.png", bytes: TINY_PNG }),
+    ).toThrow(AttachmentValidationError);
+
+    const valRes = validateStoredAttachments({
+      workspacePath: wsLinkAttach,
+      rawAttachments: [{ relPath: `.desk/attachments/${fakeHashName}`, name: "escape.png" }],
+      supportsVision: true,
+      modelName: "gpt-4o",
+    });
+    expect(valRes.ok).toBe(false);
+    if (!valRes.ok) {
+      expect(valRes.status).toBe(403);
+      expect(valRes.error).toBe("attachment_forbidden");
+    }
+
+    expect(
+      loadAttachmentDataUrl(wsLinkAttach, {
+        sha256: "b".repeat(64),
+        mimeType: "image/png",
+        name: "escape.png",
+        width: 1,
+        height: 1,
+        bytes: TINY_PNG.length,
+        relPath: `.desk/attachments/${fakeHashName}`,
+      }),
+    ).toBeNull();
+
+    // Case 2: .desk itself is a symlink/junction pointing outside workspace
+    const wsLinkDesk = makeTempDir("att-sym-desk-");
+    const outsideDesk = makeTempDir("att-outside-desk-");
+    mkdirSync(path.join(outsideDesk, "attachments"), { recursive: true });
+    writeFileSync(path.join(outsideDesk, "attachments", fakeHashName), TINY_PNG);
+    symlinkSync(
+      outsideDesk,
+      path.join(wsLinkDesk, ".desk"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const db = openKernelDb(":memory:");
+    onTestFinished(() => db.close());
+    db.upsertTopic({ id: "top_esc_attach", title: "Esc Attach", workspacePath: wsLinkAttach });
+    db.upsertTopic({ id: "top_esc_desk", title: "Esc Desk", workspacePath: wsLinkDesk });
+
+    const app = new Hono();
+    app.route("/api", createAttachmentsRoutes({ db }));
+
+    const uploadForm = new FormData();
+    uploadForm.append("file", new File([TINY_PNG], "pixel.png", { type: "image/png" }));
+    const postEscAttach = await app.request("/api/topics/top_esc_attach/attachments", {
+      method: "POST",
+      body: uploadForm,
+    });
+    expect(postEscAttach.status).toBe(403);
+
+    const getEscAttach = await app.request(
+      `/api/topics/top_esc_attach/attachments/${fakeHashName}`,
+    );
+    expect(getEscAttach.status).toBe(403);
+
+    const getEscDesk = await app.request(`/api/topics/top_esc_desk/attachments/${fakeHashName}`);
+    expect(getEscDesk.status).toBe(403);
   });
 });
