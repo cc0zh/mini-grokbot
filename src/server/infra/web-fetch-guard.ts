@@ -78,6 +78,7 @@ type GuardedWebFetchResult = {
   readonly finalUrl: string;
   readonly parsedFinalUrl: URL;
   readonly redirectCount: number;
+  readonly release: () => void;
 };
 
 function createIpv4BlockList(includeLoopback: boolean): BlockList {
@@ -346,6 +347,7 @@ export async function guardedWebFetch(
   for (let hop = 0; ; hop += 1) {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const forwarded = options.signal ? forwardAbortSignals(options.signal, timeoutSignal) : null;
+    const releaseHop = () => forwarded?.release();
     let response: Response;
     try {
       response = await fetchImpl(currentUrl, {
@@ -356,8 +358,9 @@ export async function guardedWebFetch(
         credentials: "omit",
         signal: forwarded?.signal ?? timeoutSignal,
       });
-    } finally {
-      forwarded?.release();
+    } catch (err) {
+      releaseHop();
+      throw err;
     }
 
     if (!REDIRECT_STATUSES.has(response.status)) {
@@ -367,6 +370,7 @@ export async function guardedWebFetch(
           currentUrl = parsedCurrent.toString();
         } catch (err) {
           await cancelResponseBodySafe(response);
+          releaseHop();
           throw err;
         }
       }
@@ -375,10 +379,12 @@ export async function guardedWebFetch(
         finalUrl: currentUrl,
         parsedFinalUrl: parsedCurrent,
         redirectCount: hop,
+        release: releaseHop,
       };
     }
 
     await cancelResponseBodySafe(response);
+    releaseHop();
     if (hop >= maxRedirects) {
       throw new WebFetchDeniedError(
         "too_many_redirects",

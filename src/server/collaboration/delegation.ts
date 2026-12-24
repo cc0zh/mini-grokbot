@@ -210,25 +210,54 @@ async function runChild(
         const res = await input.spawnTurn({ mode: "scoped", ...turnInput });
         const status = res.status as ExecutionOutcome["kind"];
         const failureCode =
-          status === "canceled"
-            ? "aborted"
-            : status === "failed"
-              ? res.error?.includes("timed out")
-                ? "timeout"
-                : "error"
-              : undefined;
+          res.failureCode ??
+          (status === "canceled" ? "aborted" : status === "failed" ? "error" : undefined);
+        const evidence = {
+          runId: res.runId ?? res.jobId,
+          threadId,
+          changedFiles: res.changedFiles,
+          blockedToolAttempts: [],
+          llmTurnCount: 0,
+          toolCallCount: 0,
+        };
+        const outcome: ExecutionOutcome =
+          status === "completed"
+            ? { kind: "completed", replyText: res.replyText, evidence }
+            : status === "waiting_decision" && res.decisionId
+              ? {
+                  kind: "waiting_decision",
+                  decisionId: res.decisionId,
+                  decision: {
+                    id: res.decisionId,
+                    title: "",
+                    blocks: [],
+                    options: [],
+                    status: "pending",
+                  },
+                  replyText: res.replyText,
+                  evidence,
+                }
+              : status === "canceled"
+                ? {
+                    kind: "canceled",
+                    reason: res.error ?? "aborted",
+                    replyText: res.replyText,
+                    evidence,
+                  }
+                : {
+                    kind: "failed",
+                    failureCode: failureCode ?? "error",
+                    error: res.error ?? failureCode ?? "error",
+                    retryable: failureCode === "timeout" || failureCode === "context_overflow",
+                    replyText: res.replyText,
+                    evidence,
+                  };
         turn = {
           runId: res.runId ?? res.jobId,
           replyText: res.replyText,
           changedFiles: res.changedFiles,
           ...(failureCode ? { failureCode } : {}),
-          outcome: {
-            kind: status,
-            ...(res.decisionId ? { decisionId: res.decisionId } : {}),
-            replyText: res.replyText,
-            ...(failureCode ? { failureCode } : {}),
-            evidence: { changedFiles: res.changedFiles },
-          } as ExecutionOutcome,
+          outcome,
         };
       } else {
         if (!input.engine) throw Error("Missing spawnTurn or engine");
@@ -654,8 +683,10 @@ export function createCollaborationCallbacks(deps: {
     ) => {
       const common = base(input);
       if (!common) return missingParent(input.parentThreadId);
-      const [cmdHead, ...cmdArgs] = input.verifyCommand ?? [];
-      const verifyCmd = cmdHead ? { command: cmdHead, args: cmdArgs } : undefined;
+      const verifyCmd =
+        input.verifyCommand && input.verifyCommand.length > 0
+          ? { command: input.verifyCommand[0]!, args: input.verifyCommand.slice(1) }
+          : undefined;
       const res = await compareCandidates({
         ...common,
         candidates: input.candidates,

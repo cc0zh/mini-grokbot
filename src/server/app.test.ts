@@ -980,4 +980,79 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     expect(slowTypes).toContain("job.started");
     expect(slowTypes).toContain("job.canceled");
   });
+
+  it("executes approved delegate_task with spawnTurn and still blocks RULES.md via executeApprovedTool", async () => {
+    const ws = makeTempDir("fp-approve-delegate-");
+    writeFileSync(path.join(ws, "RULES.md"), "immutable owner rule", "utf8");
+    let subtaskExecuted = false;
+    let step = 0;
+    const inst = trackApp(
+      createKernelApp({
+        dbPath: ":memory:",
+        accessToken: TOKEN,
+        defaultWorkspacePath: ws,
+        disableScheduleRunner: true,
+        llmFetch: async (_url, init) => {
+          const body = String(init.body ?? "");
+          if (body.includes("APPROVED_SUBTASK")) {
+            subtaskExecuted = true;
+            return sseTextResponse("subtask-succeeded");
+          }
+          step += 1;
+          if (step === 1) {
+            return sseToolCallResponse("tc_approve_del", "delegate_task", {
+              title: "Approved Child",
+              prompt: "APPROVED_SUBTASK",
+              readOnly: true,
+            });
+          }
+          return sseTextResponse("parent-finished");
+        },
+      }),
+    );
+
+    const topicRes = await inst.app.request("/api/topics", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "ApproveDelegate", workspacePath: ws }),
+    });
+    const { thread } = (await topicRes.json()) as { thread: { id: string } };
+    inst.db.upsertThread({
+      ...inst.db.getThread(thread.id)!,
+      defaultPolicy: { requireApprovalFor: ["delegate_task"] },
+    });
+
+    const msgRes = await inst.app.request(`/api/threads/${thread.id}/messages`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ text: "delegate please" }),
+    });
+    expect(msgRes.status).toBe(200);
+    const msgBody = (await msgRes.json()) as { decisionCard?: { id: string } };
+    expect(msgBody.decisionCard?.id).toBeTruthy();
+
+    const resolveRes = await inst.app.request(
+      `/api/decisions/${msgBody.decisionCard!.id}/resolve`,
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ optionId: "approve" }),
+      },
+    );
+    expect(resolveRes.status).toBe(200);
+    expect(subtaskExecuted).toBe(true);
+
+    // Direct executeApprovedTool MUST still block RULES.md writes
+    const rulesBlocked = await inst.engine.executeApprovedTool({
+      threadId: thread.id,
+      runId: "run_approve_rules",
+      workspacePath: ws,
+      policy: {},
+      toolName: "write_project_file",
+      args: { path: "RULES.md", content: "hacked" },
+    });
+    expect(rulesBlocked.isError).toBe(true);
+    expect(rulesBlocked.blockedCode).toBe("rules_write_forbidden");
+    expect(readFileSync(path.join(ws, "RULES.md"), "utf8")).toBe("immutable owner rule");
+  });
 });

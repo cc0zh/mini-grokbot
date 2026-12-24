@@ -82,7 +82,6 @@ it.each(declarations)(
           "getTopic",
           "getThread",
           "upsertThread",
-          "getDecision",
           "transaction",
           "afterCommit",
         ),
@@ -234,7 +233,6 @@ it("bound storage capabilities match their declared surface at runtime", () => {
           "getTopic",
           "getThread",
           "upsertThread",
-          "getDecision",
           "transaction",
           "afterCommit",
         ),
@@ -455,7 +453,6 @@ it("after removal, queued module commands fail but already committed generic tur
     command = first.jobs.submit({ kind: "optional.run", deferSchedule: true }).job.id;
     task = spawnTurn({
       mode: "durable",
-      inTx: true,
       idempotencyKey: "once",
       threadId: "t",
       inputText: "read only",

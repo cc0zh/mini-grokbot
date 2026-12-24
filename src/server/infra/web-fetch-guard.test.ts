@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { forwardAbortSignals } from "./timers.js";
 import { guardedWebFetch, isWebFetchDenied, validateWebFetchUrl } from "./web-fetch-guard.js";
 
 function ipv4ToHexPair(ip: string): { hi: string; lo: string } {
@@ -205,5 +206,46 @@ describe("web-fetch-guard", () => {
     await expect(guardedWebFetch(`${first}/loop`, transport)).rejects.toMatchObject({
       code: "redirect_loop",
     });
+  });
+
+  it("keeps abort and timeout signals active while streaming response body and cleans up forwardAbortSignals", async () => {
+    // 1. forwardAbortSignals cleans up earlier non-aborted signal listeners when a later signal is already aborted
+    const parent = new AbortController();
+    let added = 0;
+    let removed = 0;
+    const origAdd = parent.signal.addEventListener.bind(parent.signal);
+    const origRemove = parent.signal.removeEventListener.bind(parent.signal);
+    parent.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+      added += 1;
+      return origAdd(...args);
+    }) as typeof origAdd;
+    parent.signal.removeEventListener = ((...args: Parameters<typeof origRemove>) => {
+      removed += 1;
+      return origRemove(...args);
+    }) as typeof origRemove;
+    const preAborted = AbortSignal.abort(new Error("already_aborted"));
+    const combined = forwardAbortSignals(parent.signal, preAborted);
+    expect(combined.signal.aborted).toBe(true);
+    expect(added).toBe(1);
+    expect(removed).toBe(1);
+
+    // 2. guardedWebFetch preserves signal during response body reading until release()
+    const caller = new AbortController();
+    let capturedSignal: AbortSignal | null = null;
+    const fetched = await guardedWebFetch("https://example.com/slow-body", {
+      signal: caller.signal,
+      timeoutMs: 10_000,
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async (_input, init) => {
+        capturedSignal = init?.signal ?? null;
+        return new Response("hello body", { status: 200 });
+      },
+    });
+    expect(capturedSignal).not.toBeNull();
+    expect(capturedSignal!.aborted).toBe(false);
+    // Caller abort AFTER headers arrive MUST still propagate to the in-flight body signal
+    caller.abort(new Error("user_stopped"));
+    expect(capturedSignal!.aborted).toBe(true);
+    fetched.release();
   });
 });

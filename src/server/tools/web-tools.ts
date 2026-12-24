@@ -153,7 +153,12 @@ export const webSearchTool: ToolDefinition = {
         ...(ctx.webFetchImpl ? { fetchImpl: ctx.webFetchImpl } : {}),
         ...(ctx.webLookupImpl ? { lookupImpl: ctx.webLookupImpl } : {}),
       });
-      const { text } = await readBoundedResponseText(res.response);
+      let text: string;
+      try {
+        ({ text } = await readBoundedResponseText(res.response));
+      } finally {
+        res.release();
+      }
       if (!res.response.ok) {
         return fail(
           `web_search upstream returned HTTP ${res.response.status}`,
@@ -197,7 +202,13 @@ export const webFetchTool: ToolDefinition = {
         ...(ctx.webFetchImpl ? { fetchImpl: ctx.webFetchImpl } : {}),
         ...(ctx.webLookupImpl ? { lookupImpl: ctx.webLookupImpl } : {}),
       });
-      const { text, truncated } = await readBoundedResponseText(res.response);
+      let text: string;
+      let truncated: boolean;
+      try {
+        ({ text, truncated } = await readBoundedResponseText(res.response));
+      } finally {
+        res.release();
+      }
       const finalBody = truncated ? `${text}\n[truncated at 512 KiB]` : text;
       return {
         content: JSON.stringify({

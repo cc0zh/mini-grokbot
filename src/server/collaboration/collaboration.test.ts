@@ -354,6 +354,7 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     const dbDir = makeTempDir("m5-db-");
 
     let calls = 0;
+    let subtaskRan = false;
     const inst = createKernelApp({
       dbPath: path.join(dbDir, "k.sqlite"),
       accessToken: "tok-m5",
@@ -366,6 +367,7 @@ describe("Collaboration vertical business module (delegation, candidates, policy
         };
         const lastUser = [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
         if (lastUser.includes("SUBTASK_PROMPT")) {
+          subtaskRan = true;
           return sseText("subtask-ok");
         }
         if (lastUser.includes("CAND_ONE")) {
@@ -430,6 +432,8 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     });
     expect(r1.run.status).toBe("completed");
     expect(r1.replyText).toBe("delegated-done");
+    expect(subtaskRan).toBe(true);
+    expect(r1.blockedToolAttempts).toEqual([]);
 
     const r2 = await inst.engine.runTurn({
       threadId: th.id,
@@ -502,5 +506,98 @@ describe("Collaboration vertical business module (delegation, candidates, policy
       .map((b) => b.text)
       .join("\n");
     expect(markdownBlocks).toContain("Verification command blocked");
+  });
+
+  it("enforces MAX_DELEGATION_DEPTH across nested derive_candidate and reports timeout on spawnTurn compare_candidates", async () => {
+    const ws = makeTempDir("fp-depth-timeout-");
+    execFileSync("git", ["init"], { cwd: ws, stdio: "ignore" });
+    writeFileSync(path.join(ws, "a.txt"), "base\n", "utf8");
+    const baseSnap = await createSnapshot(ws, "seed", "seed-base");
+    const dbDir = makeTempDir("fp-depth-timeout-db-");
+
+    let depthAttempts = 0;
+    const inst = createKernelApp({
+      dbPath: path.join(dbDir, "k.sqlite"),
+      accessToken: "tok-depth",
+      defaultWorkspacePath: ws,
+      disableScheduleRunner: true,
+      llmFetch: async (_url, init) => {
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          messages: Array<{ role: string; content: string }>;
+        };
+        const lastUser = [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        const hasToolResult = body.messages.some((m) => m.role === "tool");
+        if (lastUser.includes("SLOW_CAND")) {
+          return new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => reject(new Error("aborted_by_timeout")), {
+              once: true,
+            });
+          });
+        }
+        if (lastUser.includes("FAST_CAND")) {
+          return sseText("fast-done");
+        }
+        if (lastUser.includes("RECURSE_DERIVE") && !hasToolResult) {
+          depthAttempts += 1;
+          return sseTools([
+            {
+              name: "derive_candidate",
+              args: {
+                snapshotRef: baseSnap.commitSha,
+                title: `Recurse ${depthAttempts}`,
+                prompt: "RECURSE_DERIVE",
+                readOnly: true,
+                isolatedWorktree: false,
+              },
+            },
+          ]);
+        }
+        if (lastUser.includes("RUN_TIMEOUT_CMP") && !hasToolResult) {
+          return sseTools([
+            {
+              name: "compare_candidates",
+              args: {
+                title: "Timeout compare",
+                timeoutMs: 60,
+                candidates: [
+                  { id: "fast", label: "Fast", prompt: "FAST_CAND" },
+                  { id: "slow", label: "Slow", prompt: "SLOW_CAND" },
+                ],
+              },
+            },
+          ]);
+        }
+        return sseText("done");
+      },
+    });
+    onTestFinished(() => inst.close());
+
+    const th = inst.db.upsertThread({ id: "th-depth", title: "Depth", defaultPolicy: {} });
+    const recRes = await inst.engine.runTurn({
+      threadId: th.id,
+      workspacePath: ws,
+      inputText: "RECURSE_DERIVE",
+    });
+    expect(recRes.run.status).toBe("completed");
+    // Depth 0 -> depth 1 -> depth 2 (blocked at depth 2, never recurses infinitely)
+    expect(depthAttempts).toBe(3);
+    const depths = inst.db.trace
+      .listEvents()
+      .filter((e) => e.eventType === "run.started")
+      .map((e) => e.summary.delegationDepth);
+    expect(Math.max(...depths.map(Number))).toBe(2);
+
+    const thCmp = inst.db.upsertThread({ id: "th-cmp-to", title: "TimeoutCmp", defaultPolicy: {} });
+    const cmpRes = await inst.engine.runTurn({
+      threadId: thCmp.id,
+      workspacePath: ws,
+      inputText: "RUN_TIMEOUT_CMP",
+    });
+    expect(cmpRes.run.status).toBe("waiting_decision");
+    const meta = cmpRes.decisionCard?.meta as {
+      candidates?: Array<{ optionId: string; timedOut: boolean }>;
+    };
+    expect(meta.candidates?.find((c) => c.optionId === "slow")?.timedOut).toBe(true);
+    expect(meta.candidates?.find((c) => c.optionId === "fast")?.timedOut).toBe(false);
   });
 });

@@ -220,5 +220,25 @@ describe("file-based memory (zero SQL tables)", () => {
     expect(readAllowed.isError).toBe(false);
     expect(readAllowed.content).toBe("owner rule");
     expect(readFileSync(path.join(ws, "RULES.md"), "utf8")).toBe("owner rule");
+
+    // Preceding "allow" or "ask" evaluator and bypassApproval: true MUST NOT bypass RULES.md deny
+    const multiEvalRegistry = createToolRegistry(
+      [...corePrimitiveTools, ...(mod.createTools?.() ?? [])],
+      [],
+      {
+        approvalEvaluators: [
+          { evaluate: () => ({ action: "allow" }) },
+          ...(mod.createApprovalEvaluators?.() ?? []),
+        ],
+      },
+    );
+    const bypassBlocked = await multiEvalRegistry.execute(
+      { ...ctx, bypassApproval: true },
+      "write_project_file",
+      { path: "RULES.md", content: "bypass-attempt" },
+    );
+    expect(bypassBlocked.isError).toBe(true);
+    expect(bypassBlocked.blockedCode).toBe("rules_write_forbidden");
+    expect(readFileSync(path.join(ws, "RULES.md"), "utf8")).toBe("owner rule");
   });
 });

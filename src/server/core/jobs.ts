@@ -486,7 +486,7 @@ export interface JobRunner {
   list(filter?: ExecutionJobListFilter): ExecutionJob[];
   cancel(id: string, reason?: string): ExecutionJob | null;
   waitingFor(decisionId: string): ExecutionJob | null;
-  settleWaiting(decisionId: string, status: "completed" | "canceled"): void;
+  settleWaiting(decisionId: string, status: "completed" | "canceled", reason?: string): void;
   recover(nowMs?: number): JobRecoveryReport;
   onJobSettled(listener: (job: ExecutionJob) => void): () => void;
   close(): Promise<void>;
@@ -568,9 +568,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         updatedAt: now,
         finishedAt: now,
       });
+      const settledIds = new Set<string>();
       let current = leaf;
       while (current) {
         const settled = current;
+        settledIds.add(settled.id);
         publish(() => {
           emitEvent(recovered ? "job.recovered" : `job.${status}`, settled);
           notifySettled(settled);
@@ -590,6 +592,32 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
           updatedAt: now,
           finishedAt: now,
         });
+      }
+      if (
+        leaf?.continuationOf &&
+        typeof leaf.payload.decisionId === "string" &&
+        leaf.payload.decisionId
+      ) {
+        for (const sibling of store.list({
+          status: "waiting_decision",
+          decisionId: leaf.payload.decisionId,
+        })) {
+          if (settledIds.has(sibling.id)) continue;
+          const settledSibling = store.transitionStatus(sibling.id, ["waiting_decision"], {
+            status,
+            error: result.error ?? null,
+            outcome: result.outcome ?? null,
+            updatedAt: now,
+            finishedAt: now,
+          });
+          if (settledSibling) {
+            settledIds.add(settledSibling.id);
+            publish(() => {
+              emitEvent(recovered ? "job.recovered" : `job.${status}`, settledSibling);
+              notifySettled(settledSibling);
+            });
+          }
+        }
       }
       return leaf;
     });
@@ -799,9 +827,25 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     },
 
     waitingFor,
-    settleWaiting(decisionId, status) {
-      const job = waitingFor(decisionId);
-      if (job) finish(job.id, "waiting_decision", { status, outcome: job.outcome });
+    settleWaiting(decisionId, status, reason) {
+      const now = Math.trunc(clock.nowMs());
+      atomic(() => {
+        for (const job of store.list({ status: "waiting_decision", decisionId })) {
+          const out = finish(
+            job.id,
+            "waiting_decision",
+            {
+              status,
+              outcome: job.outcome,
+              ...(status === "canceled" && reason !== undefined ? { error: reason } : {}),
+            },
+            now,
+          );
+          if (out && status === "canceled") {
+            notifyLifecycle("onCanceledInTx", out, now, reason ?? "canceled");
+          }
+        }
+      });
     },
     cancel(id, reason) {
       return atomic(() => {

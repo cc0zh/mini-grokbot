@@ -33,6 +33,9 @@ const forbidden = new Set([
   "recoverOrphanRuns",
   "getEngine",
   "cancelPendingDecision",
+  "captureProcess",
+  "runProcess",
+  "spawnSafeChild",
 ]);
 const writers = new Set([
   "insertRun",
@@ -263,11 +266,26 @@ export function scan(root = process.cwd()) {
         if (key && (forbidden.has(key) || (writers.has(key) && !permittedWriter)))
           bad("syscall", n, key);
         if (
-          ts.isPropertyAccessExpression(n) &&
-          n.name.text === "raw" &&
-          /(?:^|\.)(?:db|cap|conn|host|kdb)$/i.test(n.expression.getText(ast))
+          ((ts.isPropertyAccessExpression(n) && n.name.text === "raw") ||
+            (ts.isElementAccessExpression(n) &&
+              ts.isStringLiteralLike(n.argumentExpression) &&
+              n.argumentExpression.text === "raw")) &&
+          /(?:^|\.)(?:db|cap|conn|host|kdb|storage|store)$/i.test(n.expression.getText(ast))
         )
           bad("syscall", n, "raw database access is forbidden in modules");
+        if (
+          ts.isBindingElement(n) &&
+          ((n.propertyName && ts.isIdentifier(n.propertyName) && n.propertyName.text === "raw") ||
+            (!n.propertyName && ts.isIdentifier(n.name) && n.name.text === "raw")) &&
+          n.parent &&
+          ts.isObjectBindingPattern(n.parent) &&
+          ts.isVariableDeclaration(n.parent.parent) &&
+          n.parent.parent.initializer &&
+          /(?:^|\.)(?:db|cap|conn|host|kdb|storage|store)$/i.test(
+            n.parent.parent.initializer.getText(ast),
+          )
+        )
+          bad("syscall", n, "raw database destructuring is forbidden in modules");
         if (store && ts.isParameter(n) && n.type && /\bKernelDb\b/.test(n.type.getText(ast)))
           bad("authority", n, "store functions must not accept raw KernelDb parameter");
         if (

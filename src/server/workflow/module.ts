@@ -1,4 +1,5 @@
 import type { SseEvent } from "../../shared/protocol.js";
+import type { WorkflowRun } from "../../shared/workflow.js";
 import type { SpawnTurnCapability } from "../core/execution.js";
 import type { BusinessModule } from "../core/module.js";
 
@@ -6,6 +7,7 @@ import type { Clock } from "../infra/timers.js";
 import {
   ADVANCE_COMMAND,
   type VerifyCommandRunner,
+  type WorkflowAdvanceRequest,
   WorkflowEngine,
   type WorkflowTurnExecutor,
 } from "./engine.js";
@@ -18,6 +20,7 @@ export interface CreateWorkflowModuleDeps {
 
   readonly engine?: WorkflowTurnExecutor;
   readonly spawnTurn?: SpawnTurnCapability;
+  readonly runAdvanceJob?: (req: WorkflowAdvanceRequest) => Promise<WorkflowRun | null>;
   readonly clock?: Clock;
   readonly emit?: (event: SseEvent) => void;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
@@ -43,6 +46,7 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     store,
     ...(deps.engine ? { executor: deps.engine } : {}),
     ...(deps.spawnTurn ? { spawnTurn: deps.spawnTurn } : {}),
+    ...(deps.runAdvanceJob ? { runAdvanceJob: deps.runAdvanceJob } : {}),
     ...(deps.clock ? { clock: deps.clock } : {}),
     ...(deps.emit ? { onEvent: deps.emit } : {}),
     ...(deps.trackInFlight ? { trackInFlight: deps.trackInFlight } : {}),
