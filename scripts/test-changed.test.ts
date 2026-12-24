@@ -52,6 +52,10 @@ describe("test-changed native vitest related routing & diff collectors", () => {
       "src/alpha/mod.ts",
       "src/alpha/mod.test.ts",
       "src/alpha/types.d.ts",
+      "src/server/memory/module.manifest.json",
+      "scripts/architecture/cli.mjs",
+      "scripts/architecture/contracts.mjs",
+      ".github/workflows/ci.yml",
       "scripts/verify/fixtures/memory-v0-benchmark.json",
     ]);
     const fileExists = (rel: string) => live.has(rel);
@@ -94,10 +98,38 @@ describe("test-changed native vitest related routing & diff collectors", () => {
     expect(mixed).toMatchObject({
       vitestMode: "related",
       fullSuiteReason: null,
+      archContractsReason: null,
       relatedFiles: ["src/alpha/mod.test.ts", "src/alpha/mod.ts"],
     });
     expect(planAffectedVerification(["README.md"], { fileExists })).toMatchObject({
       vitestMode: "none",
+      archContractsReason: null,
+    });
+
+    for (const trigger of [
+      "module.manifest.json",
+      "src/server/memory/module.manifest.json",
+      "scripts/architecture/cli.mjs",
+      "scripts/architecture/contracts.mjs",
+      ".github/workflows/ci.yml",
+    ]) {
+      expect(planAffectedVerification([trigger], { fileExists })).toMatchObject({
+        vitestMode: "contracts",
+        fullSuiteReason: null,
+        archContractsReason: trigger,
+        relatedFiles: [],
+      });
+    }
+
+    expect(
+      planAffectedVerification(["src/server/memory/module.manifest.json", "src/alpha/mod.ts"], {
+        fileExists,
+      }),
+    ).toMatchObject({
+      vitestMode: "related",
+      fullSuiteReason: null,
+      archContractsReason: "src/server/memory/module.manifest.json",
+      relatedFiles: ["src/alpha/mod.ts"],
     });
   });
 
@@ -129,8 +161,28 @@ describe("test-changed native vitest related routing & diff collectors", () => {
 
     it("falls back to the feature branch diff for a clean checkout", () => {
       const repo = checkout();
-      expect(collectGitChangedFiles(undefined, repo).files).toEqual(["src/a.ts"]);
+      const result = collectGitChangedFiles(undefined, repo);
+      expect(result.label).toMatch(/^main \(/);
+      expect(result.files).toEqual(["src/a.ts"]);
       expectDryBase(repo, "HEAD (merge-base ");
+    });
+
+    it("prefers @{upstream} before origin/main and main when configured", () => {
+      const remote = makeDir();
+      execFileSync("git", ["init", "--bare", remote], { stdio: "pipe" });
+
+      const repo = checkout();
+      const git = (...args: string[]) =>
+        execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
+      git("remote", "add", "origin", remote);
+      git("push", "-u", "origin", "feat/x");
+      writeFileSync(path.join(repo, "src", "upstream-only.ts"), "export const u = 1;\n");
+      git("add", ".");
+      git("commit", "-m", "ahead of upstream");
+
+      const result = collectGitChangedFiles(undefined, repo);
+      expect(result.label).toMatch(/^@\{upstream\} \(/);
+      expect(result.files).toEqual(["src/upstream-only.ts"]);
     });
 
     it("keeps non-ASCII staged and untracked paths intact with --base", () => {

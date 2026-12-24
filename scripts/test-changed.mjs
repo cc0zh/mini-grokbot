@@ -9,6 +9,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const FULL_SUITE_RE =
   /^(?:package\.json|pnpm-lock\.yaml|tsconfig(?:[^/]*)\.json|biome\.json|vitest\.config\.ts)$/;
+const ARCH_CONTRACTS_RE =
+  /^(?:(?:.+\/)?module\.manifest\.json|scripts\/architecture\/.+|\.github\/workflows\/[^/]+\.ya?ml)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const AMBIENT_DTS_RE = /\.d\.[cm]?ts$/;
 const IGNORED = new Set([
@@ -117,7 +119,7 @@ export function collectGitChangedFiles(explicitBase, rootDir = ROOT) {
     };
   }
   const resolveBranchFallback = (extra = []) => {
-    for (const ref of ["origin/main", "main", "HEAD~1"]) {
+    for (const ref of ["@{upstream}", "origin/main", "main", "HEAD~1"]) {
       try {
         const sha =
           ref === "HEAD~1"
@@ -171,10 +173,14 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     return {
       normalizedChanged,
       fullSuiteReason: configTrigger,
+      archContractsReason: null,
       vitestMode: "all",
       relatedFiles: [],
     };
   }
+
+  const archContractsTrigger =
+    normalizedChanged.find((file) => ARCH_CONTRACTS_RE.test(file)) ?? null;
 
   const relatedFiles = [];
   for (const file of normalizedChanged) {
@@ -184,18 +190,22 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       return {
         normalizedChanged,
         fullSuiteReason: `deleted:${file}`,
+        archContractsReason: null,
         vitestMode: "all",
         relatedFiles: [],
       };
     }
+    if (file.startsWith("scripts/architecture/")) continue;
     relatedFiles.push(file);
   }
 
+  const uniqueRelated = [...new Set(relatedFiles)];
   return {
     normalizedChanged,
     fullSuiteReason: null,
-    vitestMode: relatedFiles.length > 0 ? "related" : "none",
-    relatedFiles: [...new Set(relatedFiles)],
+    archContractsReason: archContractsTrigger,
+    vitestMode: uniqueRelated.length > 0 ? "related" : archContractsTrigger ? "contracts" : "none",
+    relatedFiles: uniqueRelated,
   };
 }
 
@@ -250,7 +260,12 @@ async function runCli() {
 
   if (plan.vitestMode === "all") {
     console.log(`[test:changed] 触发全量 Vitest 验证（原因：${plan.fullSuiteReason}）`);
+  } else if (plan.vitestMode === "contracts") {
+    console.log(`[test:changed] 触发架构与契约验证（原因：${plan.archContractsReason}）`);
   } else if (plan.vitestMode === "related") {
+    if (plan.archContractsReason) {
+      console.log(`[test:changed] 附加架构与契约验证（原因：${plan.archContractsReason}）`);
+    }
     console.log(
       `[test:changed] 委托 vitest related 执行关联测试（存活变更源码/测试：${plan.relatedFiles.length} 个文件）`,
     );
@@ -264,6 +279,7 @@ async function runCli() {
         planned: plan.vitestMode,
         relatedFileCount: plan.relatedFiles.length,
         fullSuiteReason: plan.fullSuiteReason,
+        archContractsReason: plan.archContractsReason,
       }),
     );
     return;
@@ -274,12 +290,38 @@ async function runCli() {
     return;
   }
 
+  let contractFiles = [];
+  if (plan.archContractsReason) {
+    const scanPath = path.join(ROOT, "scripts", "architecture", "scan.mjs");
+    if (existsSync(scanPath)) {
+      const { scan } = await import("./architecture/scan.mjs");
+      const audit = scan(ROOT);
+      if (audit.violations.length > 0) {
+        for (const v of audit.violations) {
+          console.error(`[arch:check] ${v.rule} ${v.file}:${v.line} ${v.message}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+    }
+    const contractsPath = path.join(ROOT, "scripts", "architecture", "contracts.mjs");
+    if (existsSync(contractsPath)) {
+      const { CONTRACT_TEST_FILES } = await import("./architecture/contracts.mjs");
+      contractFiles = [...CONTRACT_TEST_FILES];
+    }
+  }
+
   // A successful related run can have zero matches or only skipped tests.
   const { startVitest } = await import("vitest/node");
-  const vitest = await startVitest([], {
+  const cliFilters = plan.vitestMode === "contracts" ? contractFiles : [];
+  const relatedTargets =
+    plan.vitestMode === "related"
+      ? [...new Set([...plan.relatedFiles, ...contractFiles])]
+      : undefined;
+  const vitest = await startVitest(cliFilters, {
     root: ROOT,
     watch: false,
-    ...(plan.vitestMode === "related" && { related: plan.relatedFiles, passWithNoTests: true }),
+    ...(relatedTargets && { related: relatedTargets, passWithNoTests: true }),
   });
   try {
     if (process.exitCode) return;
