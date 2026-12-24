@@ -65,6 +65,8 @@ describe("kernel db (STRICT business tables + FTS5 schema invariants)", () => {
     try {
       const mode = db.raw.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
       expect(mode.journal_mode.toLowerCase()).toBe("wal");
+      const sync = db.raw.prepare("PRAGMA synchronous").get() as { synchronous: number };
+      expect(sync.synchronous).toBe(1);
       const fk = db.raw.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
       expect(fk.foreign_keys).toBe(1);
       expect(db.listSchemaObjects().tables.length).toBeGreaterThan(0);

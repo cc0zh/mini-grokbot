@@ -474,15 +474,19 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
     );
   }
 
+  let inInitTx = false;
   try {
     if (existingNonEmpty) {
       assertCompatibleExistingDb(raw, dbPath, opts?.moduleTables);
     }
     if (dbPath !== ":memory:") {
       raw.exec("PRAGMA journal_mode = WAL;");
+      raw.exec("PRAGMA synchronous = NORMAL;");
     }
     raw.exec("PRAGMA busy_timeout = 5000;");
     raw.exec("PRAGMA foreign_keys = ON;");
+    raw.exec("BEGIN IMMEDIATE;");
+    inInitTx = true;
     raw.exec(SCHEMA_SQL);
     raw.exec(EXECUTION_EVENTS_SCHEMA_SQL);
     raw.exec(EXECUTION_JOBS_SCHEMA_SQL);
@@ -553,8 +557,22 @@ export function openKernelDb(dbPath: string, opts?: OpenKernelDbOptions): Kernel
         }
       }
     }
-    raw.exec(`PRAGMA user_version = ${KERNEL_SCHEMA_VERSION};`);
+    const currentVersionRow = raw.prepare("PRAGMA user_version").get() as
+      | { user_version?: number }
+      | undefined;
+    if (Number(currentVersionRow?.user_version ?? 0) !== KERNEL_SCHEMA_VERSION) {
+      raw.exec(`PRAGMA user_version = ${KERNEL_SCHEMA_VERSION};`);
+    }
+    raw.exec("COMMIT;");
+    inInitTx = false;
   } catch (err) {
+    if (inInitTx) {
+      try {
+        raw.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error on rejected db
+      }
+    }
     try {
       raw.close();
     } catch {

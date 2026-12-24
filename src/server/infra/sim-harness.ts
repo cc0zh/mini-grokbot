@@ -664,6 +664,7 @@ export async function exploreBoundedModel<S, A>(
 
       const currentState = await replay(node.actions);
       let enabled: readonly A[];
+      let reuseCurrentForFirst = false;
       try {
         enabled = await spec.actions(currentState);
         const quiescent = spec.isQuiescent
@@ -672,18 +673,37 @@ export async function exploreBoundedModel<S, A>(
         if (quiescent) {
           await checkQuiescentLiveness(currentState, node.actions);
         }
-      } finally {
+        reuseCurrentForFirst =
+          node.depth < maxDepth && enabled.length > 0 && !(quiescent && Boolean(spec.quiesce));
+      } catch (err) {
         await spec.teardown?.(currentState);
+        throw err;
       }
 
       if (node.depth >= maxDepth) {
+        await spec.teardown?.(currentState);
         if (enabled.length > 0) truncated = true;
         continue;
       }
 
-      for (const action of enabled) {
+      if (!reuseCurrentForFirst) {
+        await spec.teardown?.(currentState);
+      }
+
+      for (let i = 0; i < enabled.length; i++) {
+        const action = enabled[i] as A;
         const nextActions = [...node.actions, action];
-        const nextState = await replay(nextActions);
+        let nextState: S;
+        if (i === 0 && reuseCurrentForFirst) {
+          try {
+            nextState = await spec.apply(currentState, action);
+          } catch (err) {
+            await spec.teardown?.(currentState);
+            throw err;
+          }
+        } else {
+          nextState = await replay(nextActions);
+        }
         try {
           transitionsExplored += 1;
           const safetyErr = await checkProperties("invariant", spec.invariants, nextState);
