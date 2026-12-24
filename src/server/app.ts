@@ -9,7 +9,12 @@ import {
   validateStoredAttachments,
 } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
-import { grant, grantModuleStorage, type ModuleStorageCapability } from "./core/capabilities.js";
+import {
+  deriveCapability,
+  grant,
+  grantModuleStorage,
+  type ModuleStorageCapability,
+} from "./core/capabilities.js";
 import { type DecisionService, openPendingDecision } from "./core/decisions.js";
 import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import type { JobRunner } from "./core/jobs.js";
@@ -197,10 +202,10 @@ function composeApp(
     }),
     createAttachmentsModule({ db: lookup }),
     createCollaborationModule({
-      db: {
-        ...grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
-        trace: { record: db.trace.record },
-      },
+      db: deriveCapability(
+        grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
+        { trace: Object.freeze({ record: db.trace.record }) },
+      ),
       spawnTurn: moduleSpawn("collaboration"),
       emit,
     }),

@@ -1,4 +1,5 @@
 import type { KernelDb, ModuleSql } from "../db.js";
+import { validateModuleSchemaSql, validateModuleSql } from "./sql-guard.js";
 
 export const CAPABILITY_BADGE = Symbol.for("mini-grokbot.capability.badge");
 const FORBIDDEN = new Set([
@@ -36,6 +37,42 @@ function defineBadge<T extends object>(target: T, tag: string): Readonly<T> {
   return Object.freeze(target);
 }
 
+/**
+ * Derives a frozen, badged capability from an existing badged capability.
+ * Verifies the source carries `CAPABILITY_BADGE`, omits any excluded keys,
+ * attaches additional frozen properties, re-applies the same non-enumerable
+ * `CAPABILITY_BADGE`, and freezes the result.
+ */
+export function deriveCapability<
+  Base extends object,
+  Ext extends object,
+  OmitKeys extends keyof Base = never,
+>(
+  base: Base,
+  extension: Ext,
+  options?: { readonly omit?: readonly OmitKeys[] },
+): Readonly<Omit<Base, OmitKeys> & Ext> {
+  const tag = getCapabilityBadge(base);
+  if (!tag) {
+    throw Error("Cannot derive capability from an unbadged object");
+  }
+  const omitted = new Set<PropertyKey>(options?.omit ?? []);
+  const out: Record<PropertyKey, unknown> = {};
+  for (const key of Object.keys(base)) {
+    if (!omitted.has(key)) {
+      out[key] = (base as Record<string, unknown>)[key];
+    }
+  }
+  const extRecord = extension as Record<string, unknown>;
+  for (const key of Object.keys(extRecord)) {
+    if (FORBIDDEN.has(key)) {
+      throw Error(`Forbidden capability method "${key}" for badge "${tag}"`);
+    }
+    out[key] = extRecord[key];
+  }
+  return defineBadge(out as Omit<Base, OmitKeys> & Ext, tag);
+}
+
 // Materialize only requested methods with a non-enumerable audit badge and freeze.
 export function grant<K extends keyof KernelDb>(
   db: KernelDb,
@@ -64,8 +101,14 @@ export function grantModuleStorage<K extends keyof KernelDb>(
   const tag = badge.trim();
   const ownedTables = new Set(tables.map((t) => t.toLowerCase()));
   const sql: ModuleSql = Object.freeze({
-    exec: (s: string) => db.raw.exec(s),
-    prepare: (s: string) => db.raw.prepare(s),
+    exec: (s: string) => {
+      validateModuleSql(s, ownedTables, tag, { allowMultiStatement: true });
+      return db.raw.exec(s);
+    },
+    prepare: (s: string) => {
+      validateModuleSql(s, ownedTables, tag, { allowMultiStatement: false });
+      return db.raw.prepare(s);
+    },
   });
   return defineBadge(
     {
@@ -77,6 +120,7 @@ export function grantModuleStorage<K extends keyof KernelDb>(
             throw Error(`Module "${tag}" cannot apply schema for unowned table "${name}"`);
           }
         }
+        validateModuleSchemaSql(schemaSql, ownedTables, tag);
         db.applyModuleSchema(schemaSql, tableNames);
       },
       trace: Object.freeze({ record: db.trace.record }),

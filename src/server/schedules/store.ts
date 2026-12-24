@@ -1,5 +1,5 @@
 import type { RunPolicy, Schedule, ScheduleKind } from "../../shared/protocol.js";
-import type { ModuleStorageCapability } from "../core/capabilities.js";
+import { deriveCapability, type ModuleStorageCapability } from "../core/capabilities.js";
 import type { ModuleSql } from "../db.js";
 export const SCHEDULE_TABLES = ["schedules"] as const;
 export interface ScheduleStore {
@@ -11,8 +11,7 @@ export interface ScheduleStore {
   activeOccurrence(id: string): string | null;
   bindOccurrence(id: string, jobId: string | null): void;
 }
-export function initScheduleStore(raw: ModuleSql) {
-  raw.exec(`CREATE TABLE IF NOT EXISTS schedules (
+const SCHEDULE_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY,
   topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
   thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
@@ -32,27 +31,35 @@ export function initScheduleStore(raw: ModuleSql) {
   last_run_at INTEGER,
   created_at INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);`);
-  const scheduleCols = raw.prepare("PRAGMA table_info(schedules)").all() as { name: string }[];
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);`;
+
+export function initScheduleStore(cap: Pick<ScheduleStorageCap, "sql" | "applyModuleSchema">) {
+  cap.applyModuleSchema(SCHEDULE_SCHEMA_SQL, SCHEDULE_TABLES);
+  const scheduleCols = cap.sql.prepare("PRAGMA table_info(schedules)").all() as { name: string }[];
+  const migrations: string[] = [];
   if (!scheduleCols.some((col) => col.name === "only_on_workspace_change")) {
-    raw.exec(
+    migrations.push(
       "ALTER TABLE schedules ADD COLUMN only_on_workspace_change INTEGER NOT NULL DEFAULT 0;",
     );
   }
   if (!scheduleCols.some((col) => col.name === "cron_expr")) {
-    raw.exec("ALTER TABLE schedules ADD COLUMN cron_expr TEXT;");
+    migrations.push("ALTER TABLE schedules ADD COLUMN cron_expr TEXT;");
   }
   if (!scheduleCols.some((col) => col.name === "time_zone")) {
-    raw.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT;");
+    migrations.push("ALTER TABLE schedules ADD COLUMN time_zone TEXT;");
   }
   if (!scheduleCols.some((col) => col.name === "probe_type")) {
-    raw.exec("ALTER TABLE schedules ADD COLUMN probe_type TEXT;");
+    migrations.push("ALTER TABLE schedules ADD COLUMN probe_type TEXT;");
   }
   if (!scheduleCols.some((col) => col.name === "probe_config_json")) {
-    raw.exec("ALTER TABLE schedules ADD COLUMN probe_config_json TEXT;");
+    migrations.push("ALTER TABLE schedules ADD COLUMN probe_config_json TEXT;");
   }
-  if (!scheduleCols.some((c) => c.name === "active_job_id"))
-    raw.exec("ALTER TABLE schedules ADD COLUMN active_job_id TEXT");
+  if (!scheduleCols.some((c) => c.name === "active_job_id")) {
+    migrations.push("ALTER TABLE schedules ADD COLUMN active_job_id TEXT;");
+  }
+  if (migrations.length > 0) {
+    cap.applyModuleSchema(migrations.join("\n"), SCHEDULE_TABLES);
+  }
 }
 function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -185,11 +192,9 @@ export type ScheduleStorageCap = ModuleStorageCapability<
   "transaction" | "afterCommit" | "getTopic" | "getThread" | "upsertThread"
 >;
 export function scheduleData(cap: ScheduleStorageCap) {
-  const { sql, applyModuleSchema: _schema, trace: _trace, ...data } = cap;
-  data.transaction(() => initScheduleStore(sql));
-  return {
-    ...data,
-    ...createScheduleStore(sql),
-  };
+  cap.transaction(() => initScheduleStore(cap));
+  return deriveCapability(cap, createScheduleStore(cap.sql), {
+    omit: ["sql", "applyModuleSchema", "trace"],
+  });
 }
 export type ScheduleData = ReturnType<typeof scheduleData>;
