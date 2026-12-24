@@ -6,11 +6,13 @@ import { describe, expect, it } from "vitest";
 import type { ExecutionJob, ExecutionTraceSummary } from "../shared/protocol.js";
 import { normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import { createKernelApp, type KernelAppInstance } from "./app.js";
-import { compareCandidates, delegateTask } from "./collaboration/delegation.js";
+import { compareCandidates } from "./collaboration/delegation.js";
+import { createSpawnTurn } from "./core/execution.js";
 import { createDeterministicGate, flushMicrotasks } from "./infra/sim-harness.js";
 import { onTestFinished } from "./infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "./infra/virtual-clock.js";
 import { GLOBAL_THREAD_ID } from "./secretary/module.js";
+import { subtaskTools } from "./tools/subtask-tools.js";
 import { createSnapshot, rmSafeSync } from "./workspace.js";
 
 function makeTempDir(prefix = "fp-app-test-"): string {
@@ -213,15 +215,27 @@ describe("M2.1 HTTP app, delegation, compare_candidates, and schedules", () => {
     if (!parent) return;
 
     // Parent is readOnly -> delegate cannot escalate write
-    const delRes = await delegateTask({
-      db: inst.db,
-      engine: inst.engine,
-      parentThread: parent,
-      workspacePath: ws,
-      title: "Readonly check",
-      prompt: "try write",
-      policy: { readOnly: false },
-    });
+    const delegateTool = subtaskTools[0]!;
+    const delToolRes = await delegateTool.execute(
+      { title: "Readonly check", prompt: "try write", readOnly: false },
+      {
+        db: inst.db,
+        threadId: parent.id,
+        runId: "run_test_ro",
+        workspacePath: ws,
+        policy: parent.defaultPolicy,
+        signal: new AbortController().signal,
+        delegationDepth: 0,
+        spawnTurn: createSpawnTurn({
+          badge: "subtask",
+          db: inst.db,
+          getJobs: () => inst.jobs,
+          callerPolicy: parent.defaultPolicy,
+        }),
+      },
+      { fail: (content, code) => ({ content, isError: true, errorCode: code }) },
+    );
+    const delRes = JSON.parse(delToolRes.content) as { changedFiles: string[] };
     expect(delRes.changedFiles).toEqual([]);
     expect(readFileSync(path.join(ws, "calc.js"), "utf8")).toBe("export const v = 0;\n");
 

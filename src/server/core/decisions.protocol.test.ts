@@ -106,7 +106,7 @@ describe("DecisionService protocol invariants", () => {
       emit: (e) => events.push(e),
       onDecisionEvent: (e) => lifecycleEvents.push(e),
       enqueueContinuationInTx: (params) => ({
-        afterCommit: async () => {
+        wait: async () => {
           expect(db.getDecision(params.decision.id)?.status).toBe("resolved");
           expect(db.raw.isTransaction).toBe(false);
           toolExecCalls++;
@@ -283,7 +283,7 @@ describe("DecisionService protocol invariants", () => {
               throw new Error("prepare_tx_boom");
             }
           },
-          afterCommit() {
+          result() {
             afterCommitCalls += 1;
             return { resumed: true, decisionId: ctx.decision.id };
           },

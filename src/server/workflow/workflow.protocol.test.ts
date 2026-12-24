@@ -11,6 +11,8 @@ import type {
 } from "../../shared/protocol.js";
 import type { WorkflowRun, WorkflowTemplate } from "../../shared/workflow.js";
 import { createKernelApp } from "../app.js";
+import { grantModuleStorage } from "../core/capabilities.js";
+import { openPendingDecision } from "../core/decisions.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { type KernelDb, openKernelDb } from "../db.js";
 import { sseText, sseTools } from "../http/openai-stream-fixture.js";
@@ -250,7 +252,30 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       stateRef: { current: BmcState },
     ): WorkflowEngine =>
       new WorkflowEngine({
-        db: workflowData(db),
+        db: workflowData(
+          grantModuleStorage(
+            db,
+            "workflow",
+            WORKFLOW_TABLES,
+            "getTopic",
+            "getThread",
+            "upsertThread",
+            "getDecision",
+            "transaction",
+            "afterCommit",
+          ),
+          {
+            requestGate: (input) => openPendingDecision(db, input),
+            cancelDecision: (id, _reason, now) => {
+              db.transitionDecisionStatus({
+                id,
+                expectedStatuses: ["pending"],
+                status: "canceled",
+                updatedAt: now,
+              });
+            },
+          },
+        ),
         clock,
         executor: {
           async runTurn(req) {
@@ -526,7 +551,30 @@ describe("Workflow State Machine & Crash-Resume Protocol (#2b)", () => {
       ref: { current: TraceState },
     ): WorkflowEngine =>
       new WorkflowEngine({
-        db: workflowData(db),
+        db: workflowData(
+          grantModuleStorage(
+            db,
+            "workflow",
+            WORKFLOW_TABLES,
+            "getTopic",
+            "getThread",
+            "upsertThread",
+            "getDecision",
+            "transaction",
+            "afterCommit",
+          ),
+          {
+            requestGate: (input) => openPendingDecision(db, input),
+            cancelDecision: (id, _reason, now) => {
+              db.transitionDecisionStatus({
+                id,
+                expectedStatuses: ["pending"],
+                status: "canceled",
+                updatedAt: now,
+              });
+            },
+          },
+        ),
         clock,
         executor: {
           async runTurn(req) {
@@ -906,7 +954,30 @@ steps:
 
     const stepStarted = createDeterministicGate<void>();
     const engine = new WorkflowEngine({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       clock,
       executor: {
         async runTurn(req) {
@@ -978,7 +1049,30 @@ steps:
     };
 
     const engine = new WorkflowEngine({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       clock,
       executor: {
         async runTurn(req) {
@@ -1347,8 +1441,11 @@ steps:
       "job.submitted",
       "job.started",
       "step.started",
+      "job.submitted",
+      "job.started",
       "run.started",
       "run.completed",
+      "job.completed",
       "step.completed",
       "job.completed",
     ]);
@@ -1476,6 +1573,22 @@ steps:
           now,
           now,
         );
+      app1.db.raw
+        .prepare(
+          `INSERT INTO execution_jobs (
+             id, trace_id, parent_job_id, idempotency_key, kind, target_thread_id,
+             payload_json, status, run_id, decision_id, outcome_json, error,
+             created_at, updated_at, finished_at
+           ) VALUES (?, ?, NULL, ?, 'workflow.advance', NULL, ?, 'running', NULL, NULL, NULL, NULL, ?, ?, NULL)`,
+        )
+        .run(
+          "job_wf_orphan_running",
+          "tr_orphan_wf",
+          "wf_orphan_running:0",
+          JSON.stringify({ workflowRunId: "wf_orphan_running", startIndex: 0 }),
+          now,
+          now,
+        );
 
       // Seed a waiting_decision workflow whose decision expires before restart
       app1.db.upsertDecision({
@@ -1525,6 +1638,22 @@ steps:
               finishedAt: null,
             },
           ]),
+          now,
+          now,
+        );
+      app1.db.raw
+        .prepare(
+          `INSERT INTO execution_jobs (
+             id, trace_id, parent_job_id, idempotency_key, kind, target_thread_id,
+             payload_json, status, run_id, decision_id, outcome_json, error,
+             created_at, updated_at, finished_at
+           ) VALUES (?, ?, NULL, ?, 'workflow.advance', NULL, ?, 'waiting_decision', NULL, 'dec_wf_expired', NULL, NULL, ?, ?, NULL)`,
+        )
+        .run(
+          "job_wf_waiting_expired",
+          "tr_expired_wf",
+          "wf_waiting_expired:0",
+          JSON.stringify({ workflowRunId: "wf_waiting_expired", startIndex: 0 }),
           now,
           now,
         );

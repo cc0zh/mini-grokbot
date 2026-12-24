@@ -30,6 +30,8 @@ import type {
   TurnLifecycleHook,
   TurnToolObserver,
 } from "./context.js";
+import type { ExecuteApprovedToolParams } from "./decisions.js";
+import { createTurnNursery, type SpawnTurnCapability, type SpawnTurnNursery } from "./execution.js";
 import { intersectRunPolicy } from "./policy.js";
 import {
   createToolRegistry,
@@ -106,6 +108,15 @@ export interface CoreRunTurnRequest {
   readonly observers?: readonly TurnToolObserver[];
   readonly lifecycleHooks?: readonly TurnLifecycleHook[];
   readonly enhanceToolContext?: ToolContextEnhancer<KernelToolContext>;
+  readonly mintSpawnTurn?: (opts: {
+    readonly callerPolicy: RunPolicy;
+    readonly parentRunId: string;
+    readonly parentSpanId: string;
+    readonly traceId: string;
+    readonly parentDepth: number;
+    readonly parentSignal: AbortSignal;
+    readonly nursery: SpawnTurnNursery;
+  }) => SpawnTurnCapability;
 }
 
 export interface SideQueryRequest {
@@ -251,11 +262,6 @@ function truncateOversizedContent(text: string): string {
   return `${head}\n... [message truncated: ${text.length} chars]`;
 }
 
-/**
- * Slides a candidate compaction cutoff index so that the retained tail NEVER starts
- * with an orphaned `tool` message and the compacted prefix never leaves a dangling
- * `assistant(tool_calls)` without its matching `tool` results.
- */
 export function findSafeCompactionCutoff(
   messages: readonly Pick<Message, "role" | "content">[],
   targetCutoff: number,
@@ -402,10 +408,6 @@ function dbMessagesToOpenAi(
   return out;
 }
 
-/**
- * Business-agnostic execution kernel for Thread + Run + Message + Decision + Policy + Workspace.
- * Knows nothing about concrete business modules.
- */
 export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolContext> {
   private readonly clock: Clock;
   private readonly threadMutex = createKeyedAsyncMutex();
@@ -441,10 +443,6 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     return this.activeRuns.has(threadId);
   }
 
-  /**
-   * Queues a steering user message for an active run on `threadId`.
-   * Drained, persisted, and emitted at the start of the next LLM turn (or before early exit).
-   */
   injectMessage(threadId: string, text: string): boolean {
     const trimmed = text.trim();
     if (!trimmed || !this.activeRuns.has(threadId)) return false;
@@ -454,19 +452,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     return true;
   }
 
-  /**
-   * Executes a tool that was previously paused by the policy-driven approval gate,
-   * bypassing the approval pause once approved while still enforcing all hard policy gates.
-   */
-  async executeApprovedTool(params: {
-    readonly threadId: string;
-    readonly runId: string;
-    readonly workspacePath: string;
-    readonly policy: RunPolicy;
-    readonly toolName: string;
-    readonly args: Record<string, unknown>;
-    readonly signal?: AbortSignal;
-  }): Promise<ToolCallResult> {
+  async executeApprovedTool(params: ExecuteApprovedToolParams): Promise<ToolCallResult> {
     const signal = params.signal ?? new AbortController().signal;
     const baseCtx: KernelToolContext = {
       db: threadTools(this.cfg.db, params.threadId),
@@ -570,11 +556,6 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
     return null;
   }
 
-  /**
-   * Executes a lock-free, read-only side query against the configured LLM endpoint.
-   * Never acquires `threadMutex`, never creates a `Run`, never mutates thread state,
-   * and never persists messages to SQLite.
-   */
   async invokeLlmSideQuery(req: SideQueryRequest): Promise<SideQueryResult> {
     let thread: Thread | null = null;
     if (req.threadId !== undefined) {
@@ -982,6 +963,20 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
       const traceId = req.traceId ?? createTraceId();
       const parentSpanId = req.parentSpanId ?? null;
       const runSpanId = createSpanId();
+      const recordTrace = (
+        event: Omit<
+          Parameters<ExecutionTraceRecorder["record"]>[0],
+          "traceId" | "threadId" | "runId" | "spanId" | "parentSpanId"
+        > & { spanId?: string; parentSpanId?: string | null },
+      ) =>
+        this.trace.record({
+          traceId,
+          spanId: event.spanId ?? runSpanId,
+          parentSpanId: event.parentSpanId === undefined ? parentSpanId : event.parentSpanId,
+          threadId: req.threadId,
+          runId,
+          ...event,
+        });
 
       let releaseSlot: (() => void) | null = null;
       if (currentDepth === 0) {
@@ -1003,12 +998,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           };
           this.cfg.db.insertRun(canceledRun);
           this.cfg.onEvent?.({ type: "run.upsert", run: canceledRun });
-          this.trace.record({
-            traceId,
-            spanId: runSpanId,
-            parentSpanId,
-            threadId: req.threadId,
-            runId,
+          recordTrace({
             eventType: "run.canceled",
             status: "canceled",
             durationMs: 0,
@@ -1058,6 +1048,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         effectivePolicy.timeoutMs,
         req.signal,
       );
+      const nursery = createTurnNursery();
 
       let run: Run = {
         id: runId,
@@ -1074,12 +1065,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
       this.activeRuns.set(req.threadId, runId);
       this.cfg.db.insertRun(run);
       this.cfg.onEvent?.({ type: "run.upsert", run });
-      this.trace.record({
-        traceId,
-        spanId: runSpanId,
-        parentSpanId,
-        threadId: req.threadId,
-        runId,
+      recordTrace({
         eventType: "run.started",
         status: "running",
         summary: {
@@ -1136,8 +1122,8 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         status: Run["status"],
         opts: {
           replyText: string | null;
-          failureCode: CoreRunTurnResult["failureCode"];
-          stopReason: CoreRunTurnResult["stopReason"];
+          failureCode?: CoreRunTurnResult["failureCode"];
+          stopReason?: CoreRunTurnResult["stopReason"];
           livenessReason?: string | null;
           error?: string | null;
         },
@@ -1146,10 +1132,12 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
         const effectiveStatus: Run["status"] = invalidWaitingDecision ? "failed" : status;
         const effectiveFailureCode: ExecutionFailureCode | null = invalidWaitingDecision
           ? "error"
-          : opts.failureCode;
+          : (opts.failureCode ??
+            (status === "canceled" ? "aborted" : status === "failed" ? "error" : null));
         const effectiveStopReason: CoreRunTurnResult["stopReason"] = invalidWaitingDecision
           ? "error"
-          : opts.stopReason;
+          : (opts.stopReason ??
+            (status === "canceled" ? "aborted" : status === "failed" ? "error" : "stop"));
         const effectiveError: string | null = invalidWaitingDecision
           ? (opts.error ?? "Missing decision card for waiting_decision status")
           : (opts.error ?? null);
@@ -1168,7 +1156,10 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           });
           if (updated) {
             run = updated;
-            this.cfg.onEvent?.({ type: "run.upsert", run });
+            const committedRun = run;
+            this.cfg.db.afterCommit(() =>
+              this.cfg.onEvent?.({ type: "run.upsert", run: committedRun }),
+            );
           }
         } else {
           const latest = this.cfg.db.getRun(runId);
@@ -1186,12 +1177,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 : "run.failed";
         const terminalStatus = staleWriteback ? "canceled" : effectiveStatus;
         const terminalErrorCode = staleWriteback ? "stale_run_superseded" : effectiveFailureCode;
-        this.trace.record({
-          traceId,
-          spanId: runSpanId,
-          parentSpanId,
-          threadId: req.threadId,
-          runId,
+        recordTrace({
           ...(decisionCard ? { decisionId: decisionCard.id } : {}),
           eventType: terminalEventType,
           status: terminalStatus,
@@ -1338,6 +1324,15 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           createdAt: this.clock.nowMs(),
         });
         this.cfg.onEvent?.({ type: "message.upsert", message: userMsg });
+
+        const finishAborted = (replyText: string | null) =>
+          finishWith(didTimeout() ? "failed" : "canceled", {
+            replyText,
+            failureCode: didTimeout() ? "timeout" : "aborted",
+            stopReason: "aborted",
+            ...(didTimeout() ? { livenessReason: "policy_timeout" } : {}),
+            error: didTimeout() ? "policy_timeout" : "aborted",
+          });
 
         const drainInjectedMessages = (): number => {
           if (isStaleWriteback()) return 0;
@@ -1531,31 +1526,12 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               return finishWith("failed", {
                 replyText: null,
                 failureCode: "context_overflow",
-                stopReason: "error",
                 error: streamResult.message,
               });
             }
-            if (streamResult?.code === "aborted") {
-              if (didTimeout()) {
-                return finishWith("failed", {
-                  replyText: null,
-                  failureCode: "timeout",
-                  stopReason: "aborted",
-                  livenessReason: "policy_timeout",
-                  error: "policy_timeout",
-                });
-              }
-              return finishWith("canceled", {
-                replyText: null,
-                failureCode: "aborted",
-                stopReason: "aborted",
-                error: "aborted",
-              });
-            }
+            if (streamResult?.code === "aborted") return finishAborted(null);
             return finishWith("failed", {
               replyText: null,
-              failureCode: "error",
-              stopReason: "error",
               error: streamResult?.message ?? "Unknown LLM error",
             });
           }
@@ -1589,12 +1565,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
           });
 
           if (isStaleWriteback()) {
-            return finishWith("canceled", {
-              replyText: null,
-              failureCode: "aborted",
-              stopReason: "aborted",
-              error: "stale_run_superseded",
-            });
+            return finishWith("canceled", { replyText: null, error: "stale_run_superseded" });
           }
 
           const assistantParts = [
@@ -1618,40 +1589,17 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               continue;
             }
             finalReply = cleanText;
-            return finishWith("completed", {
-              replyText: finalReply,
-              failureCode: null,
-              stopReason: "stop",
-            });
+            return finishWith("completed", { replyText: finalReply });
           }
 
           for (const call of parsedToolCalls) {
-            if (signal.aborted) {
-              if (didTimeout()) {
-                return finishWith("failed", {
-                  replyText: cleanText || null,
-                  failureCode: "timeout",
-                  stopReason: "aborted",
-                  livenessReason: "policy_timeout",
-                  error: "policy_timeout",
-                });
-              }
-              return finishWith("canceled", {
-                replyText: cleanText || null,
-                failureCode: "aborted",
-                stopReason: "aborted",
-                error: "aborted",
-              });
-            }
+            if (signal.aborted) return finishAborted(cleanText || null);
             toolCallCount += 1;
             const toolSpanId = createSpanId();
             const toolStartedAt = this.clock.nowMs();
-            this.trace.record({
-              traceId,
+            recordTrace({
               spanId: toolSpanId,
               parentSpanId: runSpanId,
-              threadId: req.threadId,
-              runId,
               eventType: "tool.started",
               status: "running",
               summary: {
@@ -1719,6 +1667,15 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
               }
 
               const currentDepth = req.delegationDepth ?? 0;
+              const spawnTurn = req.mintSpawnTurn?.({
+                callerPolicy: effectivePolicy,
+                parentRunId: runId,
+                parentSpanId: toolSpanId,
+                traceId,
+                parentDepth: currentDepth,
+                parentSignal: signal,
+                nursery,
+              });
               const baseCtx: KernelToolContext = {
                 db: threadTools(this.cfg.db, req.threadId),
                 threadId: req.threadId,
@@ -1729,6 +1686,7 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 signal,
                 traceId,
                 spanId: toolSpanId,
+                ...(spawnTurn ? { spawnTurn } : {}),
                 onThreadUpdated: (updatedThread) => {
                   this.cfg.onEvent?.({ type: "thread.upsert", thread: updatedThread });
                 },
@@ -1804,12 +1762,9 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 : "tool.completed";
             const toolStatus = res.blockedCode ? "blocked" : res.isError ? "failed" : "completed";
             const toolErrorCode = res.blockedCode ?? (res.isError ? "tool_error" : null);
-            this.trace.record({
-              traceId,
+            recordTrace({
               spanId: toolSpanId,
               parentSpanId: runSpanId,
-              threadId: req.threadId,
-              runId,
               ...(res.decisionCard ? { decisionId: res.decisionCard.id } : {}),
               eventType: toolEventType,
               status: toolStatus,
@@ -1827,12 +1782,12 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
             if (isStaleWriteback()) {
               return finishWith("canceled", {
                 replyText: cleanText || null,
-                failureCode: "aborted",
-                stopReason: "aborted",
                 error: "stale_run_superseded",
               });
             }
 
+            let decisionRecord: DecisionRecord | null = null;
+            let decisionNow = 0;
             if (res.decisionCard) {
               const decisionMeta: Record<string, unknown> = {
                 ...(res.decisionCard.meta ?? {}),
@@ -1846,8 +1801,8 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 meta: decisionMeta,
               };
               decisionCard = enrichedCard;
-              const decisionNow = this.clock.nowMs();
-              const decisionRecord: DecisionRecord = {
+              decisionNow = this.clock.nowMs();
+              decisionRecord = {
                 id: enrichedCard.id,
                 runId,
                 threadId: req.threadId,
@@ -1869,106 +1824,102 @@ export class CoreSessionEngine<TContext extends KernelToolContext = KernelToolCo
                 createdAt: decisionNow,
                 updatedAt: decisionNow,
               };
-              const persistedDecision = this.cfg.db.upsertDecision(decisionRecord);
-              this.cfg.onEvent?.({ type: "decision.upsert", decision: persistedDecision });
-              this.trace.record({
-                traceId,
-                parentSpanId: toolSpanId,
+            }
+            const persistToolResult = () => {
+              if (res.decisionCard && decisionRecord) {
+                const persistedDecision = this.cfg.db.upsertDecision(decisionRecord);
+                const emittedDecision = persistedDecision;
+                this.cfg.db.afterCommit(() =>
+                  this.cfg.onEvent?.({ type: "decision.upsert", decision: emittedDecision }),
+                );
+                recordTrace({
+                  parentSpanId: toolSpanId,
+                  decisionId: persistedDecision.id,
+                  eventType: "decision.created",
+                  status: persistedDecision.status,
+                  summary: {
+                    ownerKind: persistedDecision.owner.kind,
+                    title: persistedDecision.title,
+                  },
+                  createdAt: decisionNow,
+                });
+              }
+
+              const toolParts: MessagePart[] = [
+                {
+                  type: "tool_result",
+                  toolCallId: call.id,
+                  name: call.name,
+                  content: res.content,
+                  isError: res.isError,
+                },
+                ...(res.decisionCard
+                  ? [
+                      {
+                        type: "decision_ref" as const,
+                        decisionId: res.decisionCard.id,
+                        title: res.decisionCard.title,
+                        status: res.decisionCard.status,
+                      },
+                    ]
+                  : []),
+              ];
+
+              const toolMsg = this.cfg.db.appendMessage({
                 threadId: req.threadId,
                 runId,
-                decisionId: persistedDecision.id,
-                eventType: "decision.created",
-                status: persistedDecision.status,
-                summary: {
-                  ownerKind: persistedDecision.owner.kind,
-                  title: persistedDecision.title,
+                role: "tool",
+                content: {
+                  parts: toolParts,
                 },
-                createdAt: decisionNow,
+                createdAt: this.clock.nowMs(),
               });
-            }
-
-            const toolParts: MessagePart[] = [
-              {
-                type: "tool_result",
-                toolCallId: call.id,
-                name: call.name,
-                content: res.content,
-                isError: res.isError,
-              },
-              ...(res.decisionCard
-                ? [
-                    {
-                      type: "decision_ref" as const,
-                      decisionId: res.decisionCard.id,
-                      title: res.decisionCard.title,
-                      status: res.decisionCard.status,
-                    },
-                  ]
-                : []),
-            ];
-
-            const toolMsg = this.cfg.db.appendMessage({
-              threadId: req.threadId,
-              runId,
-              role: "tool",
-              content: {
-                parts: toolParts,
-              },
-              createdAt: this.clock.nowMs(),
-            });
-            this.cfg.onEvent?.({ type: "message.upsert", message: toolMsg });
-            this.cfg.onEvent?.({
-              type: "run.tool",
-              runId,
-              threadId: req.threadId,
-              phase: "finished",
-              toolCallId: call.id,
-              toolName: call.name,
-              isError: res.isError,
-            });
-
-            if (res.decisionCard) {
-              return finishWith("waiting_decision", {
-                replyText: cleanText || null,
-                failureCode: null,
-                stopReason: "stop",
+              this.cfg.db.afterCommit(() => {
+                this.cfg.onEvent?.({ type: "message.upsert", message: toolMsg });
+                this.cfg.onEvent?.({
+                  type: "run.tool",
+                  runId,
+                  threadId: req.threadId,
+                  phase: "finished",
+                  toolCallId: call.id,
+                  toolName: call.name,
+                  isError: res.isError,
+                });
               });
-            }
+
+              if (res.decisionCard) {
+                return finishWith("waiting_decision", { replyText: cleanText || null });
+              }
+              return null;
+            };
+            const parkedResult = res.decisionCard
+              ? this.cfg.db.transaction(persistToolResult)
+              : persistToolResult();
+            if (parkedResult) return parkedResult;
           }
         }
 
         return finishWith("failed", {
           replyText: finalReply,
           failureCode: "max_turns",
-          stopReason: "error",
           error: `Exceeded maxTurns (${maxTurns})`,
         });
       } catch (err) {
-        if (signal.aborted) {
-          if (didTimeout()) {
-            return finishWith("failed", {
-              replyText: finalReply,
-              failureCode: "timeout",
-              stopReason: "aborted",
-              livenessReason: "policy_timeout",
-              error: "policy_timeout",
-            });
-          }
-          return finishWith("canceled", {
-            replyText: finalReply,
-            failureCode: "aborted",
-            stopReason: "aborted",
-            error: "aborted",
-          });
-        }
-        const message = err instanceof Error ? err.message : String(err);
+        if (signal.aborted)
+          return didTimeout()
+            ? finishWith("failed", {
+                replyText: finalReply,
+                failureCode: "timeout",
+                error: "Timed out",
+              })
+            : finishWith("canceled", { replyText: finalReply, error: "aborted" });
         return finishWith("failed", {
           replyText: finalReply,
-          failureCode: "error",
-          stopReason: "error",
-          error: message,
+          error: err instanceof Error ? err.message : String(err),
         });
       } finally {
+        nursery.abortAll();
+        await nursery.settleAll();
         if (this.activeRuns.get(req.threadId) === runId) {
           this.activeRuns.delete(req.threadId);
           this.injectedQueues.delete(req.threadId);

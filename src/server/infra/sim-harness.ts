@@ -1,8 +1,3 @@
-/**
- * Zero-dependency deterministic simulation, async interleaving, fault injection,
- * and bounded model checking harness for Core Protocol Layer verification.
- */
-
 export function isFormalFull(): boolean {
   return process.env.FORMAL_FULL === "1";
 }
@@ -102,9 +97,6 @@ export interface SeededRng {
   nextId(prefix?: string): string;
 }
 
-/**
- * Mulberry32 deterministic PRNG. Fast, zero-dependency, identical across platforms.
- */
 export function createSeededRng(seed: number | string = 1): SeededRng {
   const normalizedSeed = hashSeed(seed);
   let state = normalizedSeed;
@@ -211,10 +203,6 @@ export interface DeterministicGate<T = void> {
   reject(reason: unknown): void;
 }
 
-/**
- * Deferred rendezvous gate for pinning exact async races (stream chunks, tool calls,
- * aborts, decision resolutions) without wall-clock sleeps.
- */
 export function createDeterministicGate<T = void>(): DeterministicGate<T> {
   let resolveFn!: (value: T) => void;
   let rejectFn!: (reason: unknown) => void;
@@ -309,11 +297,6 @@ function matchesSelector(label: string, selector: string | RegExp): boolean {
   return typeof selector === "string" ? label === selector : selector.test(label);
 }
 
-/**
- * Controlled async interleaving scheduler. Tasks pause at named checkpoints and
- * execute only when explicitly stepped (FIFO, by label/regex, randomly via SeededRng,
- * or fault-injected), making concurrent race reproduction 100% deterministic.
- */
 export function createInterleavingScheduler(
   opts?: InterleavingSchedulerOptions,
 ): InterleavingScheduler {
@@ -461,10 +444,6 @@ export interface FaultInjector {
   readonly scheduler: InterleavingScheduler;
 }
 
-/**
- * Deterministic fault injection controller for named execution points
- * (e.g. `llm.chunk`, `tool.execute`, `db.updateRun`, `decision.resolve`).
- */
 export function createFaultInjector(opts: {
   readonly rules: readonly FaultPlanEntry[];
   readonly scheduler?: InterleavingScheduler;
@@ -589,11 +568,6 @@ export interface BoundedModelSpec<S, A> {
   readonly liveness?: readonly LivenessProperty<S>[];
   readonly bounds?: BoundedModelBounds;
   readonly fullBounds?: BoundedModelBounds;
-  /**
-   * When true, reconstructs each frontier state by replaying its action prefix from a fresh
-   * `initialState()` and calls `teardown(state)` after every check (ideal for mutable SUTs
-   * such as SQLite `KernelDb` or `CoreSessionEngine`).
-   */
   readonly replayFromInitial?: boolean;
   teardown?(state: S): void | Promise<void>;
 }
@@ -607,10 +581,6 @@ export interface BoundedModelResult {
   readonly formalFull: boolean;
 }
 
-/**
- * Explicit-state Bounded Model Checker (BFS by default for shortest counterexample traces).
- * Checks all Safety invariants after every step and all Liveness properties at quiescent states.
- */
 export async function exploreBoundedModel<S, A>(
   spec: BoundedModelSpec<S, A>,
 ): Promise<BoundedModelResult> {
@@ -860,11 +830,6 @@ function resolveTraceSeeds<S, A>(spec: PropertyTraceSpec<S, A>, runs: number): n
   return out;
 }
 
-/**
- * Seeded deterministic simulation / property-based trace runner.
- * Supports `FORMAL_FULL=1` bound scaling, `SIM_SEED=<seed>` single-seed reproduction,
- * per-step Safety invariant checks, quiescence Liveness checks, and minimal trace shrinking.
- */
 export async function runPropertyTraces<S, A>(
   spec: PropertyTraceSpec<S, A>,
 ): Promise<PropertyTraceResult> {

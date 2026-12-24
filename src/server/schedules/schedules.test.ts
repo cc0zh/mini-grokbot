@@ -4,6 +4,7 @@ import path from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { createKernelApp } from "../app.js";
+import { grantModuleStorage } from "../core/capabilities.js";
 import { openKernelDb } from "../db.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { SessionEngine } from "../session.js";
@@ -12,7 +13,7 @@ import { nextCronTimeMs, parseCronExpression } from "./cron.js";
 import { createSchedulesRoutes } from "./routes.js";
 import { testManager } from "./schedule-fixture.js";
 import { registerScheduleProbe, unregisterScheduleProbe } from "./schedules.js";
-import { scheduleData } from "./store.js";
+import { SCHEDULE_TABLES, scheduleData } from "./store.js";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -317,7 +318,22 @@ describe("schedules vertical module & 5-field cron parser", () => {
     const app = new Hono();
     app.route(
       "/api",
-      createSchedulesRoutes({ db: scheduleData(db), schedules, trackInFlight: (p) => p }),
+      createSchedulesRoutes({
+        db: scheduleData(
+          grantModuleStorage(
+            db,
+            "schedules",
+            SCHEDULE_TABLES,
+            "transaction",
+            "afterCommit",
+            "getTopic",
+            "getThread",
+            "upsertThread",
+          ),
+        ),
+        schedules,
+        trackInFlight: (p) => p,
+      }),
     );
 
     const createRes = await app.request("/api/schedules", {

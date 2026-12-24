@@ -46,6 +46,10 @@ function walkWorkspaceFiles(
   startSubPath: string | undefined,
   maxDepth: number,
   onFile: (absPath: string, relPath: string, size: number, mtimeMs: number) => boolean,
+  opts?: {
+    requireDir?: boolean;
+    onDir?: (relPath: string, name: string, mtimeMs: number) => boolean;
+  },
 ): { ok: true } | { ok: false; code: string; reason: string } {
   if (!existsSync(workspacePath) || !statSync(workspacePath).isDirectory()) {
     return { ok: false, code: "workspace_not_found", reason: "Workspace directory not found." };
@@ -57,8 +61,9 @@ function walkWorkspaceFiles(
   });
   if (!resolved.ok) return resolved;
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-  if (!st) {
-    return { ok: false, code: "file_not_found", reason: `Path not found: ${resolved.relPath}` };
+  if (!st || (opts?.requireDir && !st.isDirectory())) {
+    const label = opts?.requireDir ? "Directory" : "Path";
+    return { ok: false, code: "file_not_found", reason: `${label} not found: ${resolved.relPath}` };
   }
   if (st.isFile()) {
     const fileRel =
@@ -100,10 +105,15 @@ function walkWorkspaceFiles(
       if (!entrySt) continue;
       const isDir = entrySt.isDirectory();
       if (isIgnored(relPath, isDir)) continue;
+      const mtimeMs = Math.round(entrySt.mtimeMs);
       if (isDir) {
+        if (opts?.onDir) {
+          keepWalking = opts.onDir(relPath, dirent.name, mtimeMs);
+          if (!keepWalking) break;
+        }
         walk(fullAbs, relPath, depth + 1);
       } else if (entrySt.isFile()) {
-        keepWalking = onFile(fullAbs, relPath, entrySt.size, Math.round(entrySt.mtimeMs));
+        keepWalking = onFile(fullAbs, relPath, entrySt.size, mtimeMs);
       }
     }
   };
@@ -135,76 +145,41 @@ export const listProjectFilesTool: ToolDefinition = {
     },
   },
   async execute(args, ctx, { fail }) {
-    if (!existsSync(ctx.workspacePath) || !statSync(ctx.workspacePath).isDirectory()) {
-      return fail("Workspace directory not found.", "workspace_not_found");
-    }
-    const rootReal = realpathSync.native(ctx.workspacePath);
-    const subPath = typeof args.path === "string" ? args.path : "";
-    const resolved = resolveWorkspacePathChecked(rootReal, subPath, {
-      allowRoot: true,
-      forWrite: false,
-    });
-    if (!resolved.ok) return fail(resolved.reason, resolved.code);
-    const targetSt = statSync(resolved.absPath, { throwIfNoEntry: false });
-    if (!targetSt || !targetSt.isDirectory()) {
-      return fail(`Directory not found: ${resolved.relPath}`, "file_not_found");
-    }
-
-    const isIgnored = createWorkspaceEntryFilter(rootReal);
-    const relPrefixStart =
-      resolved.relPath === "."
-        ? ""
-        : path.relative(rootReal, resolved.absPath).replaceAll("\\", "/");
     const entries: WorkspaceTreeEntry[] = [];
     let truncated = false;
-
-    const walk = (dirAbs: string, relPrefix: string, depth: number) => {
-      if (depth > MAX_TREE_DEPTH) return;
+    const pushEntry = (
+      relPath: string,
+      name: string,
+      kind: "dir" | "file",
+      size: number,
+      mtimeMs: number,
+    ): boolean => {
       if (entries.length >= MAX_TREE_ENTRIES) {
         truncated = true;
-        return;
+        return false;
       }
-      let dirEntries: Dirent[];
-      try {
-        dirEntries = readdirSync(dirAbs, { withFileTypes: true, encoding: "utf8" }).sort((a, b) =>
-          a.isDirectory() !== b.isDirectory()
-            ? a.isDirectory()
-              ? -1
-              : 1
-            : a.name.localeCompare(b.name),
-        );
-      } catch {
-        return;
-      }
-      for (const dirent of dirEntries) {
-        const fullAbs = path.join(dirAbs, dirent.name);
-        const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
-        if (isMandatoryWorkspaceIgnored(dirent.name)) continue;
-        if (dirent.isSymbolicLink() && !isSafeWorkspaceLink(rootReal, fullAbs)) continue;
-        const st = statSync(fullAbs, { throwIfNoEntry: false });
-        if (!st) continue;
-        const isDir = st.isDirectory();
-        if (isIgnored(relPath, isDir)) continue;
-        if (entries.length >= MAX_TREE_ENTRIES) {
-          truncated = true;
-          return;
-        }
-        const kind = isDir ? "dir" : "file";
-        entries.push({
-          path: relPath,
-          name: dirent.name,
-          kind,
-          size: kind === "file" ? st.size : 0,
-          mtimeMs: Math.round(st.mtimeMs),
-          ext: kind === "file" ? path.extname(dirent.name).toLowerCase() : "",
-        });
-        if (kind === "dir") {
-          walk(fullAbs, relPath, depth + 1);
-        }
-      }
+      entries.push({
+        path: relPath,
+        name,
+        kind,
+        size,
+        mtimeMs,
+        ext: kind === "file" ? path.extname(name).toLowerCase() : "",
+      });
+      return true;
     };
-
-    walk(resolved.absPath, relPrefixStart, 0);
+    const walked = walkWorkspaceFiles(
+      ctx.workspacePath,
+      typeof args.path === "string" ? args.path : "",
+      MAX_TREE_DEPTH,
+      (_abs, relPath, size, mtimeMs) =>
+        pushEntry(relPath, path.posix.basename(relPath), "file", size, mtimeMs),
+      {
+        requireDir: true,
+        onDir: (relPath, name, mtimeMs) => pushEntry(relPath, name, "dir", 0, mtimeMs),
+      },
+    );
+    if (!walked.ok) return fail(walked.reason, walked.code);
     return {
       content: JSON.stringify({ ok: true, entries, ...(truncated ? { truncated: true } : {}) }),
       isError: false,

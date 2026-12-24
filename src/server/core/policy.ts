@@ -23,10 +23,6 @@ export type PolicyGateHook = (
 
 export type WritePathExtractor = (args: Record<string, unknown>) => string[];
 
-/**
- * Parameter-aware approval verdict returned by an `ApprovalEvaluator`.
- * Returning `null` defers to subsequent evaluators or the default policy check.
- */
 export type ApprovalVerdict =
   | { action: "allow" }
   | { action: "deny"; code?: string; reason: string }
@@ -40,9 +36,6 @@ export type ApprovalVerdict =
     }
   | null;
 
-/**
- * Pluggable parameter-aware approval evaluator run after the static policy gate.
- */
 export interface ApprovalEvaluator<TContext = unknown> {
   evaluate(ctx: {
     tool: PolicyToolDeclaration;
@@ -52,18 +45,6 @@ export interface ApprovalEvaluator<TContext = unknown> {
   }): Promise<ApprovalVerdict> | ApprovalVerdict;
 }
 
-/**
- * Single authoritative monotonic policy intersection algorithm across the entire system.
- * Guarantees that `restrict` can ONLY tighten `base` and NEVER widen capabilities:
- * - readOnly: OR (once true, always true)
- * - network: AND (once false, always false)
- * - allowDelegation: AND (once false, always false)
- * - allowedTools: strict intersection (empty array stays [], never widens to undefined)
- * - deniedTools: union
- * - writableGlobs: monotonic intersection (disjoint patterns prune to [])
- * - maxTurns / timeoutMs: Math.min
- * - orchestrator: never escalates from falsy to true; stripped to false when `stripOrchestrator` is set
- */
 export function intersectRunPolicy(
   base: RunPolicy,
   restrict?: RunPolicy,
@@ -146,10 +127,6 @@ export function intersectRunPolicy(
   };
 }
 
-/**
- * Single-point enforcement of `RunPolicy` across direct calls, delegated/nested calls,
- * network tools, delegation tools, and `writableGlobs`.
- */
 export function evaluateToolPolicyGate(
   tool: PolicyToolDeclaration,
   policy: RunPolicy,
@@ -218,18 +195,10 @@ export function evaluateToolPolicyGate(
   return { allowed: true };
 }
 
-/**
- * Determines whether invoking `tool` under `policy` must pause for explicit human approval
- * via a universal `DecisionCard` before executing.
- */
 export function toolRequiresApproval(tool: PolicyToolDeclaration, policy: RunPolicy): boolean {
   return Boolean(tool.requiresApproval || policy.requireApprovalFor?.includes(tool.name));
 }
 
-/**
- * Filters tool declarations against static policy constraints (typically a thread's stable `defaultPolicy`)
- * so restricted roles do not even see forbidden tools in their model-visible schema list.
- */
 export function filterToolDeclarationsForPolicy<T extends PolicyToolDeclaration>(
   declarations: readonly T[],
   policy?: RunPolicy,

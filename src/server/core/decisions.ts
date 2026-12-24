@@ -2,12 +2,7 @@ import type { CoreSseEvent, Run, RunPolicy, Thread } from "../../shared/core.js"
 import type { DecisionCard, DecisionRecord, DecisionResolution } from "../../shared/decisions.js";
 import type { KernelDb } from "../db.js";
 import { type Clock, createKeyedAsyncMutex, systemClock } from "../infra/timers.js";
-import type {
-  DecisionResolveContext,
-  DecisionResolveOutcome,
-  DecisionResolver,
-  ToolCallResult,
-} from "./tools.js";
+import type { DecisionResolveContext, DecisionResolveOutcome, DecisionResolver } from "./tools.js";
 import { createSpanId, createTraceId, type ExecutionTraceRecorder } from "./trace.js";
 
 export interface DecisionContinuationClaimContext {
@@ -26,10 +21,7 @@ export interface DecisionContinuationClaim {
   readonly command?: () => ContinuationCommand | null;
   readonly claimed: true;
   readonly prepareInTx?: () => void;
-  readonly afterCommit?: () =>
-    | Promise<Record<string, unknown> | void>
-    | Record<string, unknown>
-    | void;
+  readonly result?: () => Record<string, unknown>;
 }
 
 export interface DecisionContinuationHandler {
@@ -67,7 +59,7 @@ export interface DecisionEnqueueContinuationParams {
 
 export interface DecisionEnqueuedContinuation {
   readonly jobId?: string;
-  readonly afterCommit?: () =>
+  readonly wait?: () =>
     | Promise<DecisionContinueTurnResult | null>
     | DecisionContinueTurnResult
     | null;
@@ -171,37 +163,6 @@ export function openPendingDecision(
 
 export function expirePendingDecisions(db: KernelDb, now: number): number {
   return db.expireDecisions(now);
-}
-
-export function cancelPendingDecision(
-  db: KernelDb,
-  id: string,
-  reason: string,
-  now: number,
-  emit?: (event: CoreSseEvent) => void,
-) {
-  return db.transaction(() => {
-    const decision = db.transitionDecisionStatus({
-      id,
-      expectedStatuses: ["pending"],
-      status: "canceled",
-      updatedAt: now,
-    });
-    if (!decision) return null;
-    const run = decision.runId
-      ? db.updateRun(decision.runId, {
-          status: "canceled",
-          error: reason,
-          finishedAt: now,
-          expectedStatuses: ["waiting_decision"],
-        })
-      : null;
-    db.afterCommit(() => {
-      emit?.({ type: "decision.upsert", decision });
-      if (run) emit?.({ type: "run.upsert", run });
-    });
-    return decision;
-  });
 }
 class DecisionAlreadySettledError extends Error {
   constructor() {
@@ -511,13 +472,10 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
 
     if (committed.awaitCommand) {
       continuationResult = await committed.awaitCommand();
-    } else if (claim) {
-      const afterRes = await claim.afterCommit?.();
-      if (afterRes && typeof afterRes === "object") {
-        continuationResult = afterRes;
-      }
-    } else if (committed.enqueuedContinuation?.afterCommit) {
-      const contRes = await committed.enqueuedContinuation.afterCommit();
+    } else if (claim?.result) {
+      continuationResult = claim.result();
+    } else if (committed.enqueuedContinuation?.wait) {
+      const contRes = await committed.enqueuedContinuation.wait();
       if (contRes) {
         if (contRes.applyResult) continuationResult = contRes.applyResult;
         continuedRun = contRes.run;
@@ -536,6 +494,20 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
     };
   };
 
+  const settleRecord = (
+    record: DecisionRecord,
+    run: Run | null,
+    req: { optionId?: string; text?: string; answeredBy?: string; signal?: AbortSignal },
+  ) =>
+    settleLocked({
+      record,
+      run,
+      ...(req.optionId !== undefined ? { optionId: req.optionId } : {}),
+      ...(req.text !== undefined ? { text: req.text } : {}),
+      ...(req.answeredBy !== undefined ? { answeredBy: req.answeredBy } : {}),
+      ...(req.signal !== undefined ? { signal: req.signal } : {}),
+    });
+
   return {
     async settle(req) {
       const initial = deps.db.getDecision(req.decisionId);
@@ -545,39 +517,17 @@ export function createDecisionService(deps: DecisionServiceDeps): DecisionServic
       const lockKey = initial.runId ?? initial.id;
       return mutex.withLock(lockKey, async () => {
         const record = deps.db.getDecision(req.decisionId);
-        if (!record) {
-          return { ok: false, status: 404, error: "decision_not_found" };
-        }
-        const run = record.runId ? deps.db.getRun(record.runId) : null;
-        return settleLocked({
-          record,
-          run,
-          ...(req.optionId !== undefined ? { optionId: req.optionId } : {}),
-          ...(req.text !== undefined ? { text: req.text } : {}),
-          ...(req.answeredBy !== undefined ? { answeredBy: req.answeredBy } : {}),
-          ...(req.signal !== undefined ? { signal: req.signal } : {}),
-        });
+        if (!record) return { ok: false, status: 404, error: "decision_not_found" };
+        return settleRecord(record, record.runId ? deps.db.getRun(record.runId) : null, req);
       });
     },
 
     async settleByRunId(req) {
       return mutex.withLock(req.runId, async () => {
         const run = deps.db.getRun(req.runId);
-        if (!run?.decision) {
-          return { ok: false, status: 404, error: "decision_not_found" };
-        }
-        const existingRecord = deps.db.getDecision(run.decision.id);
-        if (!existingRecord) {
-          return { ok: false, status: 404, error: "decision_not_found" };
-        }
-        return settleLocked({
-          record: existingRecord,
-          run,
-          ...(req.optionId !== undefined ? { optionId: req.optionId } : {}),
-          ...(req.text !== undefined ? { text: req.text } : {}),
-          ...(req.answeredBy !== undefined ? { answeredBy: req.answeredBy } : {}),
-          ...(req.signal !== undefined ? { signal: req.signal } : {}),
-        });
+        const record = run?.decision ? deps.db.getDecision(run.decision.id) : null;
+        if (!run || !record) return { ok: false, status: 404, error: "decision_not_found" };
+        return settleRecord(record, run, req);
       });
     },
   };

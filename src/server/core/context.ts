@@ -1,9 +1,6 @@
 import type { Message, ModelOverride, RunPolicy, RunUsage } from "../../shared/protocol.js";
 import type { KernelToolContext, ToolCallResult } from "./tools.js";
 
-/**
- * Business-agnostic context contribution frozen into a thread's system prompt prefix.
- */
 export interface SystemPromptFragment {
   readonly content: string;
   readonly fingerprint: string;
@@ -15,9 +12,6 @@ export interface ContextContributor {
   formatChangedNotice?(): string;
 }
 
-/**
- * Business-agnostic per-turn input augmenter (e.g. slash-command expansion).
- */
 export interface TurnInputAugmenter {
   augment(ctx: {
     readonly threadId: string;
@@ -27,9 +21,6 @@ export interface TurnInputAugmenter {
   }): string[];
 }
 
-/**
- * Business-agnostic hook invoked around each tool execution in a run.
- */
 export interface TurnToolObserver {
   beforeTool?(ctx: {
     readonly toolName: string;
@@ -47,19 +38,11 @@ export interface TurnToolObserver {
   }): Promise<void> | void;
 }
 
-/**
- * Decision returned by `TurnLifecycleHook.beforeTool` to allow, rewrite arguments,
- * or block a tool invocation, optionally injecting ephemeral tail reminders.
- */
 export type BeforeToolHookDecision =
   | { action: "allow"; injectReminders?: string[] }
   | { action: "rewrite"; args: Record<string, unknown>; injectReminders?: string[] }
   | { action: "block"; reason: string; code?: string; injectReminders?: string[] };
 
-/**
- * Business-agnostic intercepting lifecycle hook invoked around LLM steps,
- * tool executions, and turn completion.
- */
 export interface TurnLifecycleHook {
   beforeLlmStep?(ctx: {
     threadId: string;
@@ -105,10 +88,6 @@ export interface TurnLifecycleHook {
   }): Promise<void> | void;
 }
 
-/**
- * Provider of transient per-step reminders appended to the tail of the prompt
- * without mutating the byte-frozen system prompt prefix.
- */
 export interface EphemeralReminderProvider {
   readonly id: string;
   collectReminders(ctx: {
@@ -120,10 +99,6 @@ export interface EphemeralReminderProvider {
   }): Promise<readonly string[]> | readonly string[];
 }
 
-/**
- * Snapshot passed to a `CompactionStrategy` to decide whether and how to compact
- * thread history.
- */
 export interface CompactionContext {
   threadId: string;
   workspacePath: string;
@@ -135,9 +110,6 @@ export interface CompactionContext {
   estimatedChars: number;
 }
 
-/**
- * Pluggable history compaction policy and prompt builder.
- */
 export interface CompactionStrategy {
   shouldCompact(ctx: CompactionContext): boolean;
   buildPrompt?(ctx: CompactionContext & { messagesToCompact: readonly Message[] }): string;
@@ -145,10 +117,6 @@ export interface CompactionStrategy {
   modelOverride?: ModelOverride;
 }
 
-/**
- * Allows the composition layer to attach extra domain context to `KernelToolContext`
- * without leaking business concepts into `src/server/core/`.
- */
 export type ToolContextEnhancer<TContext extends KernelToolContext = KernelToolContext> = (
   base: KernelToolContext,
   meta: {

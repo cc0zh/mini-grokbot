@@ -14,6 +14,6 @@
     "upsertSchedule",
     "upsertThread"
   ],
-  "ports": ["turns"],
+  "ports": ["spawnTurn"],
   "tables": ["schedules"]
 }

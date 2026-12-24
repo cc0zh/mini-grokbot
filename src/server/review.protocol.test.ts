@@ -15,6 +15,7 @@ it("adds a review module with scoped work, approval, private storage, cancellati
   let calls = 0,
     review!: ReturnType<typeof reviewModule>;
   const open = () => {
+    let hostDbRef!: ReturnType<typeof createKernelApp>["db"];
     const instance = createKernelApp({
       dbPath: path.join(ws, "test.sqlite"),
       defaultWorkspacePath: ws,
@@ -34,22 +35,20 @@ it("adds a review module with scoped work, approval, private storage, cancellati
           tables: ["reviews"],
           threadId: "assigned",
           policy: { readOnly: true, network: false, allowDelegation: false },
-          bind(db, turns) {
-            db.applyModuleSchema(
-              `CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY,job TEXT UNIQUE,status TEXT,summary TEXT) STRICT`,
-              ["reviews"],
-            );
-            review = reviewModule(turns, {
-              atomic: db.transaction,
+          bind(_db, spawnTurn) {
+            review = reviewModule(spawnTurn, {
+              atomic: (fn) => hostDbRef.transaction(fn),
               add: (id, job) =>
-                db.raw.prepare("INSERT INTO reviews VALUES(?,?,'pending','')").run(id, job),
+                hostDbRef.raw.prepare("INSERT INTO reviews VALUES(?,?,'pending','')").run(id, job),
               pending: () =>
-                db.raw
-                  .prepare("SELECT job FROM reviews WHERE status='pending'")
-                  .all()
-                  .map((r) => String(r.job)),
+                hostDbRef
+                  ? hostDbRef.raw
+                      .prepare("SELECT job FROM reviews WHERE status='pending'")
+                      .all()
+                      .map((r) => String(r.job))
+                  : [],
               finish: (job, status, summary) =>
-                db.raw
+                hostDbRef.raw
                   .prepare("UPDATE reviews SET status=?,summary=? WHERE job=?")
                   .run(status, summary, job),
             });
@@ -58,6 +57,12 @@ it("adds a review module with scoped work, approval, private storage, cancellati
         },
       ],
     });
+    hostDbRef = instance.db;
+    hostDbRef.applyModuleSchema(
+      `CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY,job TEXT UNIQUE,status TEXT,summary TEXT) STRICT`,
+      ["reviews"],
+    );
+    review.start?.();
     onTestFinished(() => instance.close());
     return instance;
   };

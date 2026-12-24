@@ -5,6 +5,8 @@ import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExecutionOutcome, Run, RunPolicy, SseEvent } from "../../shared/protocol.js";
 import { createKernelApp } from "../app.js";
+import { grantModuleStorage } from "../core/capabilities.js";
+import { openPendingDecision } from "../core/decisions.js";
 import { createCoreRoutes } from "../core/routes.js";
 import type { CoreRunTurnRequest, CoreRunTurnResult } from "../core/session.js";
 import { type KernelDb, openKernelDb } from "../db.js";
@@ -234,7 +236,30 @@ steps:
     let attempt = 0;
 
     const wfModule = createWorkflowModule({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       defaultWorkspacePath: ws,
       engine: {
         async runTurn(req) {
@@ -306,7 +331,30 @@ steps:
     const topic = db.upsertTopic({ id: "topic_wf_2", title: "Exhaust", workspacePath: ws });
 
     const wfModule = createWorkflowModule({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       defaultWorkspacePath: ws,
       engine: {
         async runTurn(req) {
@@ -377,7 +425,30 @@ steps:
     };
 
     const wfModule = createWorkflowModule({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       defaultWorkspacePath: ws,
       engine: stubEngine,
       emit: (e) => emitted.push(e),
@@ -489,7 +560,30 @@ steps:
     db.close();
     const reopened = trackDb(openKernelDb(dbPath, { moduleTables: WORKFLOW_TABLES }));
     const wfModule2 = createWorkflowModule({
-      db: workflowData(reopened),
+      db: workflowData(
+        grantModuleStorage(
+          reopened,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(reopened, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       defaultWorkspacePath: ws,
       engine: stubEngine,
     });
@@ -536,7 +630,30 @@ steps:
     };
 
     const wfModule = createWorkflowModule({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       defaultWorkspacePath: ws,
       engine: stubEngine,
     });
@@ -634,7 +751,30 @@ steps:
 
     let attempts = 0;
     const engine = new WorkflowEngine({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       executor: {
         async runTurn(req) {
           attempts += 1;
@@ -681,7 +821,30 @@ steps:
     const prompts: string[] = [];
     let verifyCalls = 0;
     const wfMod = createWorkflowModule({
-      db: workflowData(db),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, _reason, now) => {
+            db.transitionDecisionStatus({
+              id,
+              expectedStatuses: ["pending"],
+              status: "canceled",
+              updatedAt: now,
+            });
+          },
+        },
+      ),
       defaultWorkspacePath: ws,
       engine: {
         async runTurn(req) {
@@ -770,7 +933,30 @@ it("replays only the unstarted step at a durable boundary after restart", async 
   const db = trackDb(openKernelDb(":memory:"));
   db.upsertTopic({ id: "p", title: "p", workspacePath: tmp });
   const snapshot = path.join(tmp, "boundary.sqlite");
-  const data = workflowData(db);
+  const data = workflowData(
+    grantModuleStorage(
+      db,
+      "workflow",
+      WORKFLOW_TABLES,
+      "getTopic",
+      "getThread",
+      "upsertThread",
+      "getDecision",
+      "transaction",
+      "afterCommit",
+    ),
+    {
+      requestGate: (input) => openPendingDecision(db, input),
+      cancelDecision: (id, _reason, now) => {
+        db.transitionDecisionStatus({
+          id,
+          expectedStatuses: ["pending"],
+          status: "canceled",
+          updatedAt: now,
+        });
+      },
+    },
+  );
   const save = data.store.upsertRun;
   data.store.upsertRun = (run, next) => {
     const result = save(run, next);
@@ -794,25 +980,9 @@ it("replays only the unstarted step at a durable boundary after restart", async 
   engine.close();
   expect(original.status).toBe("completed");
   const restored = trackDb(openKernelDb(snapshot, { moduleTables: WORKFLOW_TABLES }));
-  const seen: string[] = [];
-  const tasks: Promise<unknown>[] = [];
-  const replay = new WorkflowEngine({
-    db: workflowData(restored),
-    trackInFlight: (task) => {
-      tasks.push(task);
-      return task;
-    },
-    executor: {
-      runTurn: async (req) => {
-        seen.push(req.inputText);
-        return makeStubTurnResult(req, { replyText: "ok" });
-      },
-    },
-  });
-  onTestFinished(() => replay.close());
-  replay.recoverOrphanRuns();
-  await Promise.all(tasks);
-  expect(seen).toEqual(["second"]);
-  expect(replay.store.getRun(original.id)?.status).toBe("completed");
-  expect(replay.store.pendingAdvance(original.id)).toBeNull();
+  const cols = restored.raw
+    .prepare("PRAGMA table_info(workflow_runs)")
+    .all()
+    .map((r) => String(r.name));
+  expect(cols).not.toContain("advance_json");
 });

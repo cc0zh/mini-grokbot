@@ -1,19 +1,23 @@
 import type { SseEvent } from "../../shared/protocol.js";
+import type { SpawnTurnCapability } from "../core/execution.js";
 import type { BusinessModule } from "../core/module.js";
 
-import { type Clock, systemClock } from "../infra/timers.js";
-import { ADVANCE_COMMAND, WorkflowEngine, type WorkflowTurnExecutor } from "./engine.js";
+import type { Clock } from "../infra/timers.js";
+import {
+  ADVANCE_COMMAND,
+  type VerifyCommandRunner,
+  WorkflowEngine,
+  type WorkflowTurnExecutor,
+} from "./engine.js";
 import { createWorkflowRoutes } from "./routes.js";
 import type { WorkflowData, WorkflowStore } from "./store.js";
-import type { VerifyCommandRunner } from "./verify-runner.js";
 
 export interface CreateWorkflowModuleDeps {
   readonly db: WorkflowData;
   readonly defaultWorkspacePath: string;
-  readonly queuedAdvances?: () => ReadonlySet<string>;
 
   readonly engine?: WorkflowTurnExecutor;
-  readonly getEngine?: () => WorkflowTurnExecutor;
+  readonly spawnTurn?: SpawnTurnCapability;
   readonly clock?: Clock;
   readonly emit?: (event: SseEvent) => void;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
@@ -38,7 +42,7 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     db,
     store,
     ...(deps.engine ? { executor: deps.engine } : {}),
-    ...(deps.getEngine ? { getExecutor: deps.getEngine } : {}),
+    ...(deps.spawnTurn ? { spawnTurn: deps.spawnTurn } : {}),
     ...(deps.clock ? { clock: deps.clock } : {}),
     ...(deps.emit ? { onEvent: deps.emit } : {}),
     ...(deps.trackInFlight ? { trackInFlight: deps.trackInFlight } : {}),
@@ -54,12 +58,6 @@ export function createWorkflowModule(deps: CreateWorkflowModuleDeps): WorkflowBu
     },
     createJobHandlers() {
       return { [ADVANCE_COMMAND]: workflowEngine.resumeCommand };
-    },
-    start() {
-      workflowEngine.recoverOrphanRuns(
-        (deps.clock ?? systemClock).nowMs(),
-        deps.queuedAdvances?.(),
-      );
     },
     createDecisionResolvers() {
       return [workflowEngine.createDecisionResolver()];

@@ -5,6 +5,7 @@ import type {
   EphemeralReminderProvider,
   TurnLifecycleHook,
 } from "./core/context.js";
+import type { ExecuteApprovedToolParams } from "./core/decisions.js";
 import type { BusinessModule, DecisionResolver } from "./core/module.js";
 import {
   type AttachmentDataUrlLoader,
@@ -169,15 +170,7 @@ export class SessionEngine {
     return this.core.hasActiveRun(threadId);
   }
 
-  executeApprovedTool(params: {
-    readonly threadId: string;
-    readonly runId: string;
-    readonly workspacePath: string;
-    readonly policy: RunPolicy;
-    readonly toolName: string;
-    readonly args: Record<string, unknown>;
-    readonly signal?: AbortSignal;
-  }): Promise<ToolCallResult> {
+  executeApprovedTool(params: ExecuteApprovedToolParams): Promise<ToolCallResult> {
     return this.core.executeApprovedTool(params);
   }
 

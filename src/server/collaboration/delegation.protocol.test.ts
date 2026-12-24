@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import type { DecisionCard, ExecutionOutcome, Run, RunPolicy } from "../../shared/protocol.js";
 import { matchesWritableGlobs } from "../../shared/workspace-path.js";
 import { createKernelApp } from "../app.js";
+import type { SpawnTurnCapability } from "../core/execution.js";
 import {
   evaluateToolPolicyGate,
   intersectRunPolicy,
@@ -34,15 +35,101 @@ import {
 } from "../infra/sim-harness.js";
 import { onTestFinished } from "../infra/test-scope-fixture.js";
 import { createDeterministicVirtualClock } from "../infra/virtual-clock.js";
+import { subtaskTools } from "../tools/subtask-tools.js";
 import { createSnapshot, ensureWorkspaceRepo, rmSafeSync } from "../workspace.js";
 import {
   compareCandidates,
   createCollaborationCallbacks,
-  delegateTask,
   deriveCandidate,
   mergeChildPolicy,
   resolveCompareDecision,
 } from "./delegation.js";
+
+/** Test-only shim exercising the real base tool `src/server/tools/subtask-tools.ts` (`delegate_task`). */
+async function delegateTask(input: {
+  readonly db: import("../db.js").KernelDb;
+  readonly engine: {
+    runTurn(
+      req: import("../core/session.js").CoreRunTurnRequest,
+    ): Promise<import("../core/session.js").CoreRunTurnResult>;
+  };
+  readonly parentThread: import("../../shared/protocol.js").Thread;
+  readonly workspacePath: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly isolated?: boolean;
+  readonly policy?: import("../../shared/protocol.js").RunPolicy;
+  readonly signal?: AbortSignal;
+  readonly clock?: import("../infra/timers.js").Clock;
+}) {
+  let captured!: import("../core/session.js").CoreRunTurnResult;
+  const spawnTurn = (async (req: import("../core/execution.js").SpawnScopedRequest) => {
+    captured = await input.engine.runTurn({
+      threadId: req.threadId,
+      workspacePath: req.workspacePath ?? input.workspacePath,
+      inputText: req.inputText,
+      ...(req.policy ? { policy: req.policy } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
+      ...(req.traceId ? { traceId: req.traceId } : {}),
+      ...(req.parentSpanId ? { parentSpanId: req.parentSpanId } : {}),
+    });
+    return {
+      jobId: "job_test",
+      executionId: "exec_test",
+      runId: captured.run.id,
+      status: captured.outcome.kind,
+      decisionId: captured.outcome.kind === "waiting_decision" ? captured.outcome.decisionId : null,
+      replyText: captured.replyText,
+      effectivePolicy: req.policy ?? {},
+      changedFiles: captured.changedFiles,
+    };
+  }) as unknown as SpawnTurnCapability;
+  const clock = input.clock ?? input.db.clock;
+  const toolDb = { ...input.db, clock };
+  const raw = await subtaskTools[0]!.execute(
+    {
+      title: input.title,
+      prompt: input.prompt,
+      isolatedWorktree: Boolean(input.isolated),
+      ...(typeof input.policy?.readOnly === "boolean" ? { readOnly: input.policy.readOnly } : {}),
+      ...(typeof input.policy?.timeoutMs === "number" ? { timeoutMs: input.policy.timeoutMs } : {}),
+    },
+    {
+      db: toolDb,
+      threadId: input.parentThread.id,
+      runId: "run_parent_test",
+      workspacePath: input.workspacePath,
+      policy: input.parentThread.defaultPolicy,
+      signal: input.signal ?? new AbortController().signal,
+      delegationDepth: 0,
+      spawnTurn,
+    },
+    { fail: (content, code) => ({ content, isError: true, errorCode: code }) },
+  );
+  const parsed = JSON.parse(raw.content) as {
+    threadId: string;
+    status: string;
+    decisionId: string | null;
+    snapshotRef: string | null;
+    replyText: string | null;
+    changedFiles: string[];
+    diff: string;
+    stats: { files: number; insertions: number; deletions: number };
+  };
+  const thread = input.db.getThread(parsed.threadId)!;
+  const outcome =
+    parsed.snapshotRef && captured?.outcome
+      ? {
+          ...captured.outcome,
+          evidence: {
+            ...captured.outcome.evidence,
+            changedFiles: parsed.changedFiles,
+            snapshotRef: parsed.snapshotRef,
+          },
+        }
+      : captured.outcome;
+  return { ...parsed, thread, outcome };
+}
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1355,35 +1442,6 @@ describe("Parent-Child Collaboration (#3) & Worktree Resource Reclamation (#7)",
       // 3. Temporary isolated worktree MUST be destroyed immediately & main workspace untouched
       assertZeroLeakedWorktrees(ws, observedWorktrees);
       expect(readFileSync(path.join(ws, "feature.txt"), "utf8")).toBe("base\n");
-
-      // 4. createCollaborationCallbacks().onDelegateTask exposes waitingDecision, decisionId, snapshotRef
-      const callbacks = createCollaborationCallbacks({
-        db,
-        getEngine: () => stubEngine,
-        emit: () => {},
-        clock,
-      });
-      const cbRes = await callbacks.onDelegateTask({
-        parentThreadId: parentThread.id,
-        parentPolicy: {},
-        workspacePath: ws,
-        title: "Callback Waiting",
-        prompt: "Prepare migration",
-        isolatedWorktree: true,
-        signal: new AbortController().signal,
-      });
-      expect(cbRes.isError).toBe(false);
-      const payload = JSON.parse(cbRes.content) as {
-        status: string;
-        waitingDecision: boolean;
-        decisionId: string | null;
-        snapshotRef: string | null;
-      };
-      expect(payload.status).toBe("waiting_decision");
-      expect(payload.waitingDecision).toBe(true);
-      expect(payload.decisionId).toBe(childDecision.id);
-      expect(payload.snapshotRef).toMatch(/^[0-9a-f]{40}$/);
-      assertZeroLeakedWorktrees(ws, observedWorktrees);
     });
   });
 });

@@ -1,6 +1,5 @@
 import type { SseEvent } from "../../shared/protocol.js";
-import type { DurableTurns } from "../core/durable-turns.js";
-
+import type { SpawnTurnCapability } from "../core/execution.js";
 import type { BusinessModule } from "../core/module.js";
 
 import type { Clock } from "../infra/timers.js";
@@ -9,8 +8,8 @@ import { ScheduleManager } from "./schedules.js";
 import type { ScheduleData } from "./store.js";
 
 export type SchedulesModuleDeps = (
-  | { readonly turns: DurableTurns; schedules?: never }
-  | { readonly schedules: ScheduleManager; turns?: never }
+  | { readonly spawnTurn: SpawnTurnCapability; schedules?: never }
+  | { readonly schedules: ScheduleManager; spawnTurn?: never }
 ) & {
   readonly db: ScheduleData;
   readonly clock?: Clock;
@@ -28,7 +27,7 @@ export function createSchedulesModule(deps: SchedulesModuleDeps): SchedulesBusin
     deps.schedules ??
     new ScheduleManager({
       db: deps.db,
-      turns: deps.turns,
+      spawnTurn: deps.spawnTurn,
       trackInFlight: deps.trackInFlight,
       ...(deps.clock ? { clock: deps.clock } : {}),
       ...(deps.emit ? { onEvent: deps.emit } : {}),

@@ -1,5 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
+import { forwardAbortSignals } from "./timers.js";
 export async function cancelResponseBodySafe(response: Response | null | undefined): Promise<void> {
   if (!response?.body) return;
   try {
@@ -344,17 +345,20 @@ export async function guardedWebFetch(
 
   for (let hop = 0; ; hop += 1) {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = options.signal
-      ? AbortSignal.any([options.signal, timeoutSignal])
-      : timeoutSignal;
-    const response = await fetchImpl(currentUrl, {
-      method: currentMethod,
-      headers: materializeHeaders(headerStore),
-      ...(currentBody !== undefined ? { body: currentBody } : {}),
-      redirect: "manual",
-      credentials: "omit",
-      signal,
-    });
+    const forwarded = options.signal ? forwardAbortSignals(options.signal, timeoutSignal) : null;
+    let response: Response;
+    try {
+      response = await fetchImpl(currentUrl, {
+        method: currentMethod,
+        headers: materializeHeaders(headerStore),
+        ...(currentBody !== undefined ? { body: currentBody } : {}),
+        redirect: "manual",
+        credentials: "omit",
+        signal: forwarded?.signal ?? timeoutSignal,
+      });
+    } finally {
+      forwarded?.release();
+    }
 
     if (!REDIRECT_STATUSES.has(response.status)) {
       if (response.url && response.url !== currentUrl) {

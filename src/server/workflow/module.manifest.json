@@ -13,6 +13,6 @@
     "transaction",
     "upsertThread"
   ],
-  "ports": ["captureProcess", "createJobHandlers", "executeTurn"],
+  "ports": ["createJobHandlers", "runVerifySandbox", "spawnTurn"],
   "tables": ["workflow_runs"]
 }

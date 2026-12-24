@@ -1,17 +1,11 @@
-import type { SseEvent } from "../../shared/protocol.js";
+import type { DecisionRecord } from "../../shared/decisions.js";
 import type {
   WorkflowRun,
   WorkflowRunStatus,
   WorkflowStepState,
   WorkflowTemplate,
 } from "../../shared/workflow.js";
-import { grant } from "../core/capabilities.js";
-import {
-  cancelPendingDecision,
-  expirePendingDecisions,
-  openPendingDecision,
-} from "../core/decisions.js";
-import type { KernelDb } from "../db.js";
+import type { ModuleStorageCapability } from "../core/capabilities.js";
 
 import type { Advance } from "./transitions.js";
 export const WORKFLOW_RUNS_TABLE = "workflow_runs";
@@ -71,23 +65,30 @@ function rowToWorkflowRun(row: Record<string, unknown>): WorkflowRun {
   };
 }
 
+export type WorkflowStorageCap = ModuleStorageCapability<
+  "getTopic" | "getThread" | "upsertThread" | "getDecision" | "transaction" | "afterCommit"
+>;
+
+export interface WorkflowGateOps {
+  requestGate(input: DecisionRecord): DecisionRecord;
+  cancelDecision(id: string, reason: string, now: number): void;
+  recoverStandalone?(now: number): void;
+}
+
 /**
- * Registers and initializes the workflow module's SQLite schema on the shared KernelDb.
+ * Registers and initializes the workflow module's SQLite schema using its badged storage capability.
  */
-export function initWorkflowDb(db: KernelDb): void {
-  db.applyModuleSchema(WORKFLOW_SCHEMA_SQL, [WORKFLOW_RUNS_TABLE]);
-  const cols = db.raw.prepare("PRAGMA table_info(workflow_runs)").all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === "advance_json"))
-    db.raw.exec("ALTER TABLE workflow_runs ADD COLUMN advance_json TEXT");
+export function initWorkflowDb(cap: WorkflowStorageCap): void {
+  cap.applyModuleSchema(WORKFLOW_SCHEMA_SQL, [WORKFLOW_RUNS_TABLE]);
+  const cols = cap.sql.prepare("PRAGMA table_info(workflow_runs)").all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === "trace_id")) {
-    db.raw.exec("ALTER TABLE workflow_runs ADD COLUMN trace_id TEXT;");
+    cap.sql.exec("ALTER TABLE workflow_runs ADD COLUMN trace_id TEXT;");
   }
 }
 
 export interface WorkflowStore {
   init(): void;
   upsertRun(run: WorkflowRun, next?: Advance): WorkflowRun;
-  pendingAdvance(id: string): Advance | null;
   getRun(id: string): WorkflowRun | null;
   listRuns(filter?: { topicId?: string; status?: WorkflowRunStatus }): WorkflowRun[];
   deleteRun(id: string): void;
@@ -97,11 +98,11 @@ export interface WorkflowStore {
  * Persistence adapter for `workflow_runs`. Links to kernel `threadId` and `decisionId`
  * without duplicating thread/message/decision state.
  */
-export function createWorkflowStore(db: KernelDb): WorkflowStore {
+export function createWorkflowStore(cap: WorkflowStorageCap): WorkflowStore {
   let initialized = false;
   const ensureInit = () => {
     if (initialized) return;
-    db.transaction(() => initWorkflowDb(db));
+    cap.transaction(() => initWorkflowDb(cap));
     initialized = true;
   };
 
@@ -110,22 +111,15 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
       ensureInit();
     },
 
-    pendingAdvance(id) {
+    upsertRun(run: WorkflowRun): WorkflowRun {
       ensureInit();
-      const value = db.raw
-        .prepare("SELECT advance_json FROM workflow_runs WHERE id=?")
-        .get(id)?.advance_json;
-      return typeof value === "string" ? parseJson<Advance | null>(value, null) : null;
-    },
-    upsertRun(run: WorkflowRun, next?: Advance): WorkflowRun {
-      ensureInit();
-      db.raw
+      cap.sql
         .prepare(
           `INSERT INTO workflow_runs (
              id, topic_id, thread_id, trace_id, template_name, template_json,
              status, current_step_id, decision_id, steps_json, error,
-             created_at, updated_at, finished_at,advance_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             created_at, updated_at, finished_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              topic_id = excluded.topic_id,
              thread_id = excluded.thread_id,
@@ -138,7 +132,7 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
              steps_json = excluded.steps_json,
              error = excluded.error,
              updated_at = excluded.updated_at,
-             advance_json=excluded.advance_json, finished_at = excluded.finished_at`,
+             finished_at = excluded.finished_at`,
         )
         .run(
           run.id,
@@ -155,14 +149,13 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
           run.createdAt,
           run.updatedAt,
           run.finishedAt,
-          next ? JSON.stringify(next) : null,
         );
       return run;
     },
 
     getRun(id: string): WorkflowRun | null {
       ensureInit();
-      const row = db.raw.prepare("SELECT * FROM workflow_runs WHERE id = ?").get(id) as
+      const row = cap.sql.prepare("SELECT * FROM workflow_runs WHERE id = ?").get(id) as
         | Record<string, unknown>
         | undefined;
       return row ? rowToWorkflowRun(row) : null;
@@ -181,7 +174,7 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
         params.push(filter.status);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      const rows = db.raw
+      const rows = cap.sql
         .prepare(`SELECT * FROM workflow_runs ${where} ORDER BY created_at DESC`)
         .all(...params) as Record<string, unknown>[];
       return rows.map(rowToWorkflowRun);
@@ -189,40 +182,26 @@ export function createWorkflowStore(db: KernelDb): WorkflowStore {
 
     deleteRun(id: string): void {
       ensureInit();
-      db.raw.prepare("DELETE FROM workflow_runs WHERE id = ?").run(id);
+      cap.sql.prepare("DELETE FROM workflow_runs WHERE id = ?").run(id);
     },
   };
 }
-// Only the storage adapter sees the host connection. Business code receives
-// the repository and operations required to drive its own gates.
-export function workflowData(
-  db: KernelDb,
-  cancel?: (id: string, reason: string) => void,
-  emit?: (event: SseEvent) => void,
-) {
+// Only receives the badged ModuleStorageCapability and gate ops minted by app.ts.
+export function workflowData(cap: WorkflowStorageCap, ops: WorkflowGateOps) {
+  const { sql: _sql, applyModuleSchema: _schema, ...data } = cap;
   return {
-    ...grant(
-      db,
-      "getTopic",
-      "getThread",
-      "upsertThread",
-      "getDecision",
-      "transaction",
-      "afterCommit",
-    ),
-    trace: { record: db.trace.record },
-    store: createWorkflowStore(db),
-    requestGate(input: Parameters<KernelDb["upsertDecision"]>[0]) {
+    ...data,
+    store: createWorkflowStore(cap),
+    requestGate(input: DecisionRecord) {
       if (input.owner.kind !== "workflow" || input.status !== "pending" || input.runId !== null)
         throw Error("Invalid new gate");
-      return openPendingDecision(db, input);
+      return ops.requestGate(input);
     },
     cancelDecision(id: string, reason: string, now: number) {
-      if (cancel) cancel(id, reason);
-      else cancelPendingDecision(db, id, reason, now, emit);
+      ops.cancelDecision(id, reason, now);
     },
     recoverStandalone(now: number) {
-      if (!cancel) expirePendingDecisions(db, now);
+      ops.recoverStandalone?.(now);
     },
   };
 }

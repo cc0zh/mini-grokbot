@@ -1,18 +1,14 @@
 import type { SseEvent } from "../../shared/protocol.js";
-import { childExecutor } from "../core/execution.js";
+import type { SpawnTurnCapability } from "../core/execution.js";
 import type { BusinessModule } from "../core/module.js";
 
 import type { ToolExecutionContext } from "../tools/types.js";
-import {
-  type CollaborationData,
-  createCollaborationCallbacks,
-  type DelegationTurnExecutor,
-} from "./delegation.js";
+import { type CollaborationData, createCollaborationCallbacks } from "./delegation.js";
 import { collaborationTools, createCollaborationTools } from "./tools.js";
 
 export interface CollaborationModuleDeps {
   readonly db: CollaborationData;
-  readonly getEngine: () => DelegationTurnExecutor;
+  readonly spawnTurn: SpawnTurnCapability;
   readonly emit: (event: SseEvent) => void;
 }
 
@@ -28,41 +24,20 @@ export function createCollaborationModule(
     ? createCollaborationTools((ctx) => {
         const callbacks = createCollaborationCallbacks({
           ...deps,
-          getEngine: () => childExecutor(ctx, deps.getEngine()),
+          spawnTurn: deps.spawnTurn,
         });
-        const traceMeta = {
+        const base = {
           ...(ctx.traceId ? { traceId: ctx.traceId } : {}),
           ...(ctx.spanId ? { parentSpanId: ctx.spanId } : {}),
           parentRunId: ctx.runId,
+          parentThreadId: ctx.threadId,
+          parentPolicy: ctx.policy,
+          workspacePath: ctx.workspacePath,
+          signal: ctx.signal,
         };
         return {
-          onDelegateTask: (input) =>
-            callbacks.onDelegateTask({
-              ...input,
-              ...traceMeta,
-              parentThreadId: ctx.threadId,
-              parentPolicy: ctx.policy,
-              workspacePath: ctx.workspacePath,
-              signal: ctx.signal,
-            }),
-          onCompareCandidates: (input) =>
-            callbacks.onCompareCandidates({
-              ...input,
-              ...traceMeta,
-              parentThreadId: ctx.threadId,
-              parentPolicy: ctx.policy,
-              workspacePath: ctx.workspacePath,
-              signal: ctx.signal,
-            }),
-          onDeriveCandidate: (input) =>
-            callbacks.onDeriveCandidate({
-              ...input,
-              ...traceMeta,
-              parentThreadId: ctx.threadId,
-              parentPolicy: ctx.policy,
-              workspacePath: ctx.workspacePath,
-              signal: ctx.signal,
-            }),
+          onCompareCandidates: (input) => callbacks.onCompareCandidates({ ...input, ...base }),
+          onDeriveCandidate: (input) => callbacks.onDeriveCandidate({ ...input, ...base }),
         };
       })
     : collaborationTools;

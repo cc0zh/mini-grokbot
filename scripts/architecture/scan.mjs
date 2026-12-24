@@ -30,6 +30,9 @@ const forbidden = new Set([
   "CoreSessionEngine",
   "SessionEngine",
   "openKernelDb",
+  "recoverOrphanRuns",
+  "getEngine",
+  "cancelPendingDecision",
 ]);
 const writers = new Set([
   "insertRun",
@@ -39,15 +42,7 @@ const writers = new Set([
   "expireDecisions",
   "applyModuleSchema",
 ]);
-const ports = new Set([
-  "executeTurn",
-  "childExecutor",
-  "dispatch",
-  "settleDecision",
-  "captureProcess",
-  "createJobHandlers",
-  "turns",
-]);
+const ports = new Set(["spawnTurn", "settleDecision", "runVerifySandbox", "createJobHandlers"]);
 export const isSource = (file) =>
   /\.[cm]?[jt]sx?$/.test(file) &&
   !/(?:\.(?:test|spec)\.|(?:^|[-/])fixture\.|vitest-setup\.ts$|\.d\.ts$)/.test(file);
@@ -249,6 +244,14 @@ export function scan(root = process.cwd()) {
           n.expression.getText(ast) === "require")
       )
         link(n.arguments[0], n, false);
+      if (
+        ts.isCallExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === "grant" &&
+        (n.arguments.length < 2 ||
+          (ts.isStringLiteralLike(n.arguments[1]) && !n.arguments[1].text.trim()))
+      )
+        bad("authority", n, "grant() requires a non-empty badge");
       if (mod) {
         const access = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
         const key = ts.isIdentifier(n)
@@ -259,6 +262,14 @@ export function scan(root = process.cwd()) {
         const permittedWriter = store && key === "applyModuleSchema";
         if (key && (forbidden.has(key) || (writers.has(key) && !permittedWriter)))
           bad("syscall", n, key);
+        if (
+          ts.isPropertyAccessExpression(n) &&
+          n.name.text === "raw" &&
+          /(?:^|\.)(?:db|cap|conn|host|kdb)$/i.test(n.expression.getText(ast))
+        )
+          bad("syscall", n, "raw database access is forbidden in modules");
+        if (store && ts.isParameter(n) && n.type && /\bKernelDb\b/.test(n.type.getText(ast)))
+          bad("authority", n, "store functions must not accept raw KernelDb parameter");
         if (
           store &&
           access &&

@@ -1,8 +1,3 @@
-/**
- * Standalone SQLite-backed execution trace store and recorder.
- * Strictly business-agnostic and independent of vertical feature modules.
- */
-
 import { randomUUID } from "node:crypto";
 import type {
   ExecutionEvent,
@@ -54,10 +49,6 @@ export interface TraceSqlStatement {
   };
 }
 
-/**
- * Structural subset of Node's `DatabaseSync` so callers can pass `db.raw`
- * or a standalone SQLite handle without coupling to `node:sqlite` imports.
- */
 export interface TraceSqliteDatabase {
   exec(sql: string): void;
   prepare(sql: string): TraceSqlStatement;
@@ -308,10 +299,6 @@ function fitSummaryWithinBytes(
   return markerObj;
 }
 
-/**
- * Deeply redacts sensitive keys, caps long strings, and guarantees the serialized
- * UTF-8 JSON representation stays within `maxBytes` (default 1024).
- */
 export function sanitizeTraceSummary(
   raw: Record<string, unknown> | undefined,
   maxBytes = DEFAULT_MAX_SUMMARY_BYTES,

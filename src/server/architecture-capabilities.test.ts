@@ -5,9 +5,9 @@ import { expect, it } from "vitest";
 import { createKernelApp, type ModuleRegistration } from "./app.js";
 import { createAttachmentsModule } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
-import { grant } from "./core/capabilities.js";
-import { bindDispatch } from "./core/dispatch.js";
-import { type DurableTurns, durableTurns } from "./core/durable-turns.js";
+import { grant, grantModuleStorage } from "./core/capabilities.js";
+import { openPendingDecision } from "./core/decisions.js";
+import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createKernelRuntime, type KernelRuntime } from "./core/runtime.js";
 import { IncompatibleDatabaseError } from "./db.js";
@@ -71,9 +71,39 @@ it.each(declarations)(
       if (!runtime) throw Error("Unexpected early lookup");
       return runtime.jobs;
     };
-    const lookup = grant(db, "getTopic");
+    const lookup = grant(db, "lookup", "getTopic");
     const emit = () => {};
-    const getEngine = () => runtime!.execute;
+    const wfCap = () =>
+      workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, reason) => runtime?.cancelDecision(id, reason),
+        },
+      );
+    const schedCap = () =>
+      scheduleData(
+        grantModuleStorage(
+          db,
+          "schedules",
+          SCHEDULE_TABLES,
+          "transaction",
+          "afterCommit",
+          "getTopic",
+          "getThread",
+          "upsertThread",
+        ),
+      );
     const factories: Record<string, () => BusinessModule> = {
       memory: () => createMemoryModule({ db: lookup, globalDataDir: ws, defaultWorkspacePath: ws }),
       skills: () =>
@@ -86,9 +116,9 @@ it.each(declarations)(
       attachments: () => createAttachmentsModule({ db: lookup }),
       workflow: () =>
         createWorkflowModule({
-          db: workflowData(db),
+          db: wfCap(),
           defaultWorkspacePath: ws,
-          getEngine,
+          spawnTurn: createSpawnTurn({ badge: "workflow", getJobs, db }),
           emit,
           trackInFlight: (p) => p,
         }),
@@ -96,6 +126,7 @@ it.each(declarations)(
         createSecretaryModule({
           db: grant(
             db,
+            "secretary",
             "getTopic",
             "upsertThread",
             "getThread",
@@ -105,23 +136,23 @@ it.each(declarations)(
             "listPendingDecisions",
             "getDecision",
           ),
-          dispatch: bindDispatch(getJobs),
+          spawnTurn: createSpawnTurn({ badge: "secretary", getJobs, db }),
           settleDecision: (q) => runtime!.decisionService.settle(q),
           emit,
         }),
       collaboration: () =>
         createCollaborationModule({
           db: {
-            ...grant(db, "clock", "getThread", "upsertThread", "updateThreadRefs"),
+            ...grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
             trace: { record: db.trace.record },
           },
-          getEngine,
+          spawnTurn: createSpawnTurn({ badge: "collaboration", getJobs, db }),
           emit,
         }),
       schedules: () =>
         createSchedulesModule({
-          db: scheduleData(db),
-          turns: durableTurns("schedules", getJobs),
+          db: schedCap(),
+          spawnTurn: createSpawnTurn({ badge: "schedules", getJobs, db }),
           emit,
           trackInFlight: (p) => p,
           autoStart: false,
@@ -178,8 +209,38 @@ it("bound storage capabilities match their declared surface at runtime", () => {
   const db = openAppDb(":memory:", {});
   onTestFinished(() => db.close());
   for (const [id, port] of [
-    ["schedules", scheduleData(db)],
-    ["workflow", workflowData(db)],
+    [
+      "schedules",
+      scheduleData(
+        grantModuleStorage(
+          db,
+          "schedules",
+          SCHEDULE_TABLES,
+          "transaction",
+          "afterCommit",
+          "getTopic",
+          "getThread",
+          "upsertThread",
+        ),
+      ),
+    ],
+    [
+      "workflow",
+      workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
+        ),
+        { requestGate: (input) => openPendingDecision(db, input), cancelDecision: () => {} },
+      ),
+    ],
   ] as const) {
     const declaration = JSON.parse(
       readFileSync(path.join(import.meta.dirname, id, "module.manifest.json"), "utf8"),
@@ -197,8 +258,32 @@ it("storage declarations agree with the trusted adapters and schedule writes sta
   expect(schema).toEqual({ schedules: SCHEDULE_TABLES, workflow: [...WORKFLOW_TABLES].sort() });
   const db = openAppDb(":memory:", {});
   onTestFinished(() => db.close());
-  const store = scheduleData(db);
-  workflowData(db).store.init();
+  const store = scheduleData(
+    grantModuleStorage(
+      db,
+      "schedules",
+      SCHEDULE_TABLES,
+      "transaction",
+      "afterCommit",
+      "getTopic",
+      "getThread",
+      "upsertThread",
+    ),
+  );
+  workflowData(
+    grantModuleStorage(
+      db,
+      "workflow",
+      WORKFLOW_TABLES,
+      "getTopic",
+      "getThread",
+      "upsertThread",
+      "getDecision",
+      "transaction",
+      "afterCommit",
+    ),
+    { requestGate: (input) => openPendingDecision(db, input), cancelDecision: () => {} },
+  ).store.init();
   db.upsertTopic({ id: "p", title: "p", workspacePath: workspace() });
   db.raw.exec("CREATE TEMP TABLE writes_log (target TEXT)");
   for (const table of [
@@ -221,8 +306,11 @@ it("storage declarations agree with the trusted adapters and schedule writes sta
     db: store,
     emit: () => {},
     trackInFlight: (p) => p,
-    turns: durableTurns("schedules", () => {
-      throw Error("Unexpected execution");
+    spawnTurn: createSpawnTurn({
+      badge: "schedules",
+      getJobs: () => {
+        throw Error("Unexpected execution");
+      },
     }),
     autoStart: false,
   }).manager;
@@ -246,7 +334,7 @@ it.each([
   "a scoped producer cannot widen its authority to invoke %s",
   async (tool, args, expected) => {
     const ws = workspace();
-    let turns!: DurableTurns,
+    let spawnTurn!: SpawnTurnCapability,
       calls = 0,
       network = 0;
     const extension: ModuleRegistration = {
@@ -255,7 +343,7 @@ it.each([
       threadId: "only",
       policy: { readOnly: true, network: false, allowDelegation: false },
       bind(_db, port) {
-        turns = port;
+        spawnTurn = port;
         return { id: "limited" };
       },
     };
@@ -274,17 +362,15 @@ it.each([
     onTestFinished(() => app.close());
     app.db.upsertTopic({ id: "p", title: "P", workspacePath: ws });
     app.db.upsertThread({ id: "only", topicId: "p", title: "Only" });
-    const id = turns.submit(
-      "escape",
-      {
-        threadId: "only",
-        inputText: "try",
-        policy: { readOnly: false, network: true, allowDelegation: true, orchestrator: true },
-      },
-      {},
-    );
-    expect(id).toBeTruthy();
-    await turns.wait(id!);
+    const { jobId } = spawnTurn({
+      mode: "durable",
+      idempotencyKey: "escape",
+      threadId: "only",
+      inputText: "try",
+      policy: { readOnly: false, network: true, allowDelegation: true, orchestrator: true },
+    });
+    expect(jobId).toBeTruthy();
+    await spawnTurn.wait(jobId!);
     expect(app.db.trace.listEvents().map((e) => e.errorCode)).toContain(expected);
     expect(network).toBe(0);
     expect(existsSync(path.join(ws, "forbidden.txt"))).toBe(false);
@@ -308,20 +394,13 @@ it("a removed extension must retain a schema declaration to reopen its data", as
   };
   const first = createKernelApp({
     ...host,
-    extensions: [
-      {
-        ...meta,
-        bind(db) {
-          db.applyModuleSchema(
-            "CREATE TABLE probe_records (id TEXT PRIMARY KEY) STRICT",
-            meta.tables,
-          );
-          db.raw.exec("INSERT INTO probe_records VALUES ('preserved')");
-          return { id: meta.id };
-        },
-      },
-    ],
+    extensions: [{ ...meta, bind: () => ({ id: meta.id }) }],
   });
+  first.db.applyModuleSchema(
+    "CREATE TABLE probe_records (id TEXT PRIMARY KEY) STRICT",
+    meta.tables,
+  );
+  first.db.raw.exec("INSERT INTO probe_records VALUES ('preserved')");
   await first.close();
   expect(() => createKernelApp(host)).toThrow(IncompatibleDatabaseError);
   const retained = createKernelApp({
@@ -339,7 +418,7 @@ it("a removed extension must retain a schema declaration to reopen its data", as
 it("after removal, queued module commands fail but already committed generic turns still run", async () => {
   const dir = workspace();
   let calls = 0;
-  let turns!: DurableTurns;
+  let spawnTurn!: SpawnTurnCapability;
   const host = {
     dbPath: path.join(dir, "queue.sqlite"),
     defaultWorkspacePath: dir,
@@ -359,7 +438,7 @@ it("after removal, queued module commands fail but already committed generic tur
         policy: { readOnly: true },
         threadId: "t",
         bind(_db, port) {
-          turns = port;
+          spawnTurn = port;
           return {
             id: "optional",
             createJobHandlers: () => ({ "optional.run": () => ({ status: "completed" }) }),
@@ -374,7 +453,13 @@ it("after removal, queued module commands fail but already committed generic tur
     first.db.upsertTopic({ id: "p", title: "p", workspacePath: dir });
     first.db.upsertThread({ id: "t", topicId: "p", title: "t" });
     command = first.jobs.submit({ kind: "optional.run", deferSchedule: true }).job.id;
-    task = turns.submit("once", { threadId: "t", inputText: "read only" }, {})!;
+    task = spawnTurn({
+      mode: "durable",
+      inTx: true,
+      idempotencyKey: "once",
+      threadId: "t",
+      inputText: "read only",
+    }).jobId!;
     first.db.raw.prepare("VACUUM INTO ?").run(snapshot);
   } finally {
     await first.close();

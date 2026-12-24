@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type ExecutionJob, isTerminalExecutionJobStatus } from "../../shared/jobs.js";
 import type { RunPolicy, Schedule, ScheduleKind, SseEvent } from "../../shared/protocol.js";
-import type { DurableTurns } from "../core/durable-turns.js";
+import type { SpawnTurnCapability } from "../core/execution.js";
 import { type Clock, systemClock, type UnrefTimer } from "../infra/timers.js";
 import { computeWorkspaceTreeSha256, readGitRefRevision } from "../workspace.js";
 import { nextCronTimeMs } from "./cron.js";
@@ -52,7 +52,7 @@ export function listScheduleProbes(): string[] {
 
 export interface ScheduleRunnerOptions {
   readonly db: ScheduleData;
-  readonly turns: DurableTurns;
+  readonly spawnTurn: SpawnTurnCapability;
   readonly trackInFlight?: <T>(promise: Promise<T>) => Promise<T>;
 
   readonly clock?: Clock;
@@ -102,13 +102,13 @@ export class ScheduleManager {
   private unsubscribe: (() => void) | undefined;
   private closed = false;
   bindCompletions() {
-    const turns = this.opts.turns;
+    const spawnTurn = this.opts.spawnTurn;
     if (this.unsubscribe) return;
-    this.unsubscribe = turns.subscribe((job) => this.complete(job));
+    this.unsubscribe = spawnTurn.subscribe((job) => this.complete(job));
     // Crash after settlement but before the module consumed its result.
     for (const s of this.opts.db.listSchedules()) {
       const id = this.opts.db.activeOccurrence(s.id);
-      const job = id ? turns.inspect(id) : null;
+      const job = id ? spawnTurn.inspect(id) : null;
       if (job) this.complete(job);
     }
   }
@@ -287,7 +287,7 @@ export class ScheduleManager {
       schedule,
       config: schedule.probeConfig ?? {},
     });
-    const { db, turns } = this.opts;
+    const { db, spawnTurn } = this.opts;
     if (this.closed) return { scheduleId: id, triggered: false, skippedReason: "disabled" };
     // Probing may yield to PATCH, DELETE or another tick. Revalidate and reserve
     // the occurrence before creating a thread or publishing any update.
@@ -328,11 +328,14 @@ export class ScheduleManager {
       const key = options?.automatic
         ? `${id}:${current.nextRunAt}`
         : `${id}:manual:${randomUUID()}`;
-      const jobId = turns.submit(
-        key,
-        { threadId: thread.id, inputText: current.prompt, policy: current.policy },
-        { scheduleId: id, digest, due: current.nextRunAt },
-      );
+      const { jobId } = spawnTurn({
+        mode: "durable",
+        idempotencyKey: key,
+        threadId: thread.id,
+        inputText: current.prompt,
+        policy: current.policy,
+        metadata: { scheduleId: id, digest, due: current.nextRunAt },
+      });
       if (!jobId) return "already_submitted";
       db.upsertSchedule({ ...current, threadId: thread.id });
       db.bindOccurrence(id, jobId);
@@ -340,8 +343,8 @@ export class ScheduleManager {
     });
     if (typeof reservation === "string")
       return { scheduleId: id, triggered: false, skippedReason: reservation, digest };
-    await turns.wait(reservation.jobId);
-    const job = turns.inspect(reservation.jobId);
+    await spawnTurn.wait(reservation.jobId);
+    const job = spawnTurn.inspect(reservation.jobId);
     if (job) this.complete(job);
     return { scheduleId: id, triggered: true, digest };
   }

@@ -13,10 +13,6 @@ export class AttachmentValidationError extends Error {
   }
 }
 
-/**
- * Validates raster image bytes (PNG/JPEG/WebP/GIF magic bytes, byte size, pixel & dimension limits)
- * and persists content-addressed under `<workspace>/.desk/attachments/<sha256>.<ext>`.
- */
 export function storeImageAttachment(params: {
   workspacePath: string;
   name: string;
@@ -54,9 +50,6 @@ export type ValidateMessageAttachmentsResult =
       readonly message?: string;
     };
 
-/**
- * Re-validates stored raster image references submitted alongside a user message.
- */
 export function validateStoredAttachments(params: {
   workspacePath: string;
   rawAttachments: readonly unknown[];
@@ -113,10 +106,6 @@ export function validateStoredAttachments(params: {
   return { ok: true, attachments: validated };
 }
 
-/**
- * Loads a stored raster image attachment as a base64 data URL after realpath containment checks.
- * Injected into `CoreSessionEngine` so the execution kernel has zero `.desk/attachments` coupling.
- */
 export function loadAttachmentDataUrl(
   workspacePath: string | undefined,
   att: MessageAttachmentRef,

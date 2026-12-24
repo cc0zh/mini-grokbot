@@ -1,6 +1,6 @@
 {
   "id": "collaboration",
   "db": ["clock", "getThread", "trace", "updateThreadRefs", "upsertThread"],
-  "ports": ["captureProcess", "childExecutor", "executeTurn"],
+  "ports": ["runVerifySandbox", "spawnTurn"],
   "tables": []
 }

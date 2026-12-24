@@ -119,115 +119,81 @@ function inspectRasterImage(
   totalByteLength = bytes.byteLength,
   declared?: { mimeType?: string | undefined; dataBase64?: string | undefined },
 ): RasterImageInspection {
-  if (totalByteLength <= 0 || bytes.byteLength <= 0) {
-    return {
-      ok: false,
-      code: "unsupported_image_format",
-      matchedRasterHeader: false,
-      isSvgText: false,
-      bytes: Math.max(0, totalByteLength),
-      reason: "Empty image payload",
-    };
-  }
+  const reject = (
+    code: "unsupported_image_format" | "image_too_large" | "image_dimensions_exceeded",
+    reason: string,
+    extra: Partial<Extract<RasterImageInspection, { ok: false }>> = {},
+  ): RasterImageInspection => ({
+    ok: false,
+    code,
+    matchedRasterHeader: false,
+    isSvgText: false,
+    bytes: Math.max(0, totalByteLength),
+    reason,
+    ...extra,
+  });
+  if (totalByteLength <= 0 || bytes.byteLength <= 0)
+    return reject("unsupported_image_format", "Empty image payload");
   const svg = looksLikeSvgText(bytes);
   const header = svg ? null : parseRasterHeader(bytes);
   if (!header) {
-    if (totalByteLength > MAX_IMAGE_RAW_BYTES && !svg) {
-      return {
-        ok: false,
-        code: "image_too_large",
-        matchedRasterHeader: false,
-        isSvgText: false,
-        bytes: totalByteLength,
-        reason: `Image byte size ${totalByteLength} exceeds limit ${MAX_IMAGE_RAW_BYTES}`,
-      };
-    }
-    return {
-      ok: false,
-      code: "unsupported_image_format",
-      matchedRasterHeader: false,
-      isSvgText: svg,
-      bytes: totalByteLength,
-      reason: svg
+    if (totalByteLength > MAX_IMAGE_RAW_BYTES && !svg)
+      return reject(
+        "image_too_large",
+        `Image byte size ${totalByteLength} exceeds limit ${MAX_IMAGE_RAW_BYTES}`,
+      );
+    return reject(
+      "unsupported_image_format",
+      svg
         ? "SVG must be handled as UTF-8 text rather than raster image"
         : "Unsupported or forged raster image magic bytes (allowed: png, jpeg SOF0/1/2, webp, gif)",
-    };
+      { isSvgText: svg },
+    );
   }
   const { mimeType, width, height } = header;
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
-    return {
-      ok: false,
-      code: "unsupported_image_format",
-      matchedRasterHeader: false,
-      isSvgText: false,
-      bytes: totalByteLength,
-      reason: `Invalid raster dimensions ${width}x${height}`,
-    };
-  }
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1)
+    return reject("unsupported_image_format", `Invalid raster dimensions ${width}x${height}`);
   const embedded =
     declared?.dataBase64 && BASE64_DATA_URI.exec(declared.dataBase64.trimStart())?.[1];
-  if (
-    [declared?.mimeType, embedded].some((type) => type && type.trim().toLowerCase() !== mimeType)
-  ) {
-    return {
-      ok: false,
-      code: "unsupported_image_format",
-      matchedRasterHeader: false,
-      isSvgText: false,
-      bytes: totalByteLength,
-      reason: "Declared image MIME type does not match the raster header",
-    };
-  }
+  if ([declared?.mimeType, embedded].some((type) => type && type.trim().toLowerCase() !== mimeType))
+    return reject(
+      "unsupported_image_format",
+      "Declared image MIME type does not match the raster header",
+    );
   const pixels = width * height;
-  if (pixels > MAX_IMAGE_PIXELS || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
-    return {
-      ok: false,
-      code: "image_dimensions_exceeded",
-      matchedRasterHeader: true,
-      isSvgText: false,
-      mimeType,
-      width,
-      height,
-      pixels,
-      bytes: totalByteLength,
-      reason: `Image dimensions ${width}x${height} (${pixels} px) exceed max ${MAX_IMAGE_DIMENSION}x${MAX_IMAGE_DIMENSION} / ${MAX_IMAGE_PIXELS} px`,
-    };
-  }
-  if (totalByteLength > MAX_IMAGE_RAW_BYTES) {
-    return {
-      ok: false,
-      code: "image_too_large",
-      matchedRasterHeader: true,
-      isSvgText: false,
-      mimeType,
-      width,
-      height,
-      pixels,
-      bytes: totalByteLength,
-      reason: `Image byte size ${totalByteLength} exceeds max ${MAX_IMAGE_RAW_BYTES} bytes (${width}x${height})`,
-    };
-  }
-  return {
-    ok: true,
-    matchedRasterHeader: true,
+  const info = {
+    matchedRasterHeader: true as const,
     mimeType,
     width,
     height,
     pixels,
     bytes: totalByteLength,
   };
+  if (pixels > MAX_IMAGE_PIXELS || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION)
+    return reject(
+      "image_dimensions_exceeded",
+      `Image dimensions ${width}x${height} (${pixels} px) exceed max ${MAX_IMAGE_DIMENSION}x${MAX_IMAGE_DIMENSION} / ${MAX_IMAGE_PIXELS} px`,
+      info,
+    );
+  if (totalByteLength > MAX_IMAGE_RAW_BYTES)
+    return reject(
+      "image_too_large",
+      `Image byte size ${totalByteLength} exceeds max ${MAX_IMAGE_RAW_BYTES} bytes (${width}x${height})`,
+      info,
+    );
+  return { ok: true, ...info };
 }
 
-function mimeToExtension(mimeType: RasterImageMimeType): "png" | "jpg" | "webp" | "gif" {
-  if (mimeType === "image/png") return "png";
-  if (mimeType === "image/jpeg") return "jpg";
-  if (mimeType === "image/webp") return "webp";
-  return "gif";
-}
+const MIME_EXT: Record<RasterImageMimeType, "png" | "jpg" | "webp" | "gif"> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
 
 export const ImagePolicy = Object.freeze({
   parseRasterHeader,
   looksLikeSvgText,
   inspectRasterImage,
-  mimeToExtension,
+  mimeToExtension: (mimeType: RasterImageMimeType) => MIME_EXT[mimeType],
 });

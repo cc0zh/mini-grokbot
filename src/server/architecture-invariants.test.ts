@@ -449,7 +449,7 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
   it("grants physically omit unrelated resources and scope tool writes to the caller", () => {
     const db = openKernelDb(":memory:");
     onTestFinished(() => db.close());
-    const reader = grant(db, "getTopic");
+    const reader = grant(db, "test", "getTopic");
     expect(Object.keys(reader)).toEqual(["getTopic"]);
     expect(Object.isFrozen(reader)).toBe(true);
     const scoped = threadTools(db, "only");

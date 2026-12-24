@@ -2,17 +2,16 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { Hono } from "hono";
-import type { SseEvent } from "../shared/protocol.js";
+import type { RunPolicy, SseEvent } from "../shared/protocol.js";
 import {
   createAttachmentsModule,
   loadAttachmentDataUrl,
   validateStoredAttachments,
 } from "./attachments/module.js";
 import { createCollaborationModule } from "./collaboration/module.js";
-import { grant } from "./core/capabilities.js";
-import type { DecisionService } from "./core/decisions.js";
-import { bindDispatch } from "./core/dispatch.js";
-import { type DurableTurns, durableTurns } from "./core/durable-turns.js";
+import { type BadgedDbCapability, grant, grantModuleStorage } from "./core/capabilities.js";
+import { type DecisionService, openPendingDecision } from "./core/decisions.js";
+import { createSpawnTurn, type SpawnTurnCapability } from "./core/execution.js";
 import type { JobRunner } from "./core/jobs.js";
 import { type BusinessModule, collectJobHandlers } from "./core/module.js";
 import { createCoreRoutes } from "./core/routes.js";
@@ -26,22 +25,26 @@ import { createMemoryModule } from "./memory/module.js";
 import { openAppDb } from "./module-storage.js";
 import { createSchedulesModule } from "./schedules/module.js";
 import type { ScheduleManager } from "./schedules/schedules.js";
-import { scheduleData } from "./schedules/store.js";
+import { SCHEDULE_TABLES, scheduleData } from "./schedules/store.js";
 import { createSecretaryModule } from "./secretary/module.js";
 import { SessionEngine } from "./session.js";
 import { createSkillsModule } from "./skills/module.js";
 import type { WebSearchImpl } from "./tools/types.js";
 import { createWorkflowModule } from "./workflow/module.js";
-import { workflowData } from "./workflow/store.js";
+import { WORKFLOW_TABLES, workflowData } from "./workflow/store.js";
 
-/** Trusted host adapter. Bind repositories here, never pass db to a module. */
+/** Trusted host adapter. Receives only a badged narrow capability and scoped spawnTurn. */
 export interface ModuleRegistration {
   readonly id: string;
   readonly tables: readonly string[];
   readonly threadId: string;
-  readonly policy: import("../shared/protocol.js").RunPolicy;
-  bind(db: KernelDb, turns: DurableTurns): BusinessModule;
+  readonly policy: RunPolicy;
+  bind(
+    db: BadgedDbCapability<"getTopic" | "getThread">,
+    spawnTurn: SpawnTurnCapability,
+  ): BusinessModule;
 }
+
 export interface CreateKernelAppOptions {
   readonly extensions?: readonly ModuleRegistration[];
   readonly dbPath: string;
@@ -72,10 +75,20 @@ export interface KernelAppInstance {
 }
 
 const serviceCreatedChannel = channel("mini-grokbot.service.created");
+const RESERVED_MODULE_IDS = new Set([
+  "decision_continue",
+  "memory",
+  "skills",
+  "attachments",
+  "collaboration",
+  "secretary",
+  "schedules",
+  "workflow",
+]);
 
 /**
  * Thin HTTP composition root: wires the minimal execution kernel with vertically closed
- * business modules via the uniform `BusinessModule` self-registration contract.
+ * business modules via badged narrow capabilities and the single `spawnTurn` waist.
  */
 export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance {
   const clock = opts.clock ?? systemClock;
@@ -84,19 +97,11 @@ export function createKernelApp(opts: CreateKernelAppOptions): KernelAppInstance
   for (const mod of extensions) {
     if (
       !/^[a-z][a-z0-9_-]*$/.test(mod.id) ||
-      [
-        "decision_continue",
-        "memory",
-        "skills",
-        "attachments",
-        "collaboration",
-        "secretary",
-        "schedules",
-        "workflow",
-      ].includes(mod.id) ||
+      RESERVED_MODULE_IDS.has(mod.id) ||
       Object.hasOwn(tables, mod.id)
-    )
-      throw Error("Invalid or duplicate module: " + mod.id);
+    ) {
+      throw Error(`Invalid or duplicate module: ${mod.id}`);
+    }
     tables[mod.id] = mod.tables;
   }
   const db = openAppDb(opts.dbPath, { clock, trackLifecycle: false }, tables);
@@ -124,29 +129,51 @@ function composeApp(
 
   const runtime = createCoreRuntimeTracker<SseEvent>();
   const { emit, trackInFlight } = runtime;
-
   const modelInfo = readModelInfo(opts.model);
   let engine!: SessionEngine;
   let decisionService!: DecisionService;
-  const getEngine = () => kernelRuntime.execute;
+  let kernelRuntime!: ReturnType<typeof createKernelRuntime<SseEvent>>;
+
+  const moduleSpawn = (
+    badge: string,
+    extra?: { scopeThreadId?: string; callerPolicy?: RunPolicy },
+  ) =>
+    createSpawnTurn({
+      badge,
+      db,
+      getJobs: () => kernelRuntime.jobs,
+      ...(extra?.scopeThreadId ? { scopeThreadId: extra.scopeThreadId } : {}),
+      ...(extra?.callerPolicy ? { callerPolicy: extra.callerPolicy } : {}),
+    });
 
   const schedulesModule = createSchedulesModule({
-    turns: durableTurns("schedules", () => kernelRuntime.jobs),
-    db: scheduleData(db),
+    spawnTurn: moduleSpawn("schedules"),
+    db: scheduleData(
+      grantModuleStorage(
+        db,
+        "schedules",
+        SCHEDULE_TABLES,
+        "transaction",
+        "afterCommit",
+        "getTopic",
+        "getThread",
+        "upsertThread",
+      ),
+    ),
     clock,
     emit,
     autoStart: !opts.disableScheduleRunner,
     trackInFlight,
   });
 
-  const lookup = grant(db, "getTopic");
+  const lookup = grant(db, "lookup", "getTopic");
   const modules: readonly BusinessModule[] = [
     ...extensions.map((adapter) => {
       const module = adapter.bind(
-        db,
-        durableTurns(adapter.id, () => kernelRuntime.jobs, {
-          threadId: adapter.threadId,
-          policy: structuredClone(adapter.policy),
+        grant(db, adapter.id, "getTopic", "getThread"),
+        moduleSpawn(adapter.id, {
+          scopeThreadId: adapter.threadId,
+          callerPolicy: structuredClone(adapter.policy),
         }),
       );
       if (module.id !== adapter.id) throw Error("Module identity mismatch");
@@ -162,15 +189,16 @@ function composeApp(
     createAttachmentsModule({ db: lookup }),
     createCollaborationModule({
       db: {
-        ...grant(db, "clock", "getThread", "upsertThread", "updateThreadRefs"),
+        ...grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
         trace: { record: db.trace.record },
       },
-      getEngine,
+      spawnTurn: moduleSpawn("collaboration"),
       emit,
     }),
     createSecretaryModule({
       db: grant(
         db,
+        "secretary",
         "getThread",
         "upsertThread",
         "getTopic",
@@ -180,22 +208,32 @@ function composeApp(
         "listPendingDecisions",
         "getDecision",
       ),
-      dispatch: bindDispatch(() => kernelRuntime.jobs),
+      spawnTurn: moduleSpawn("secretary", { callerPolicy: {} }),
       settleDecision: (req) => decisionService.settle(req),
       clock,
       emit,
     }),
     schedulesModule,
     createWorkflowModule({
-      queuedAdvances: () =>
-        new Set(
-          kernelRuntime.jobs
-            .list({ status: "queued", kind: "workflow.advance" })
-            .map((j) => String(j.payload.workflowRunId)),
+      db: workflowData(
+        grantModuleStorage(
+          db,
+          "workflow",
+          WORKFLOW_TABLES,
+          "getTopic",
+          "getThread",
+          "upsertThread",
+          "getDecision",
+          "transaction",
+          "afterCommit",
         ),
-      db: workflowData(db, (id, reason) => kernelRuntime.cancelDecision(id, reason), emit),
+        {
+          requestGate: (input) => openPendingDecision(db, input),
+          cancelDecision: (id, reason) => kernelRuntime.cancelDecision(id, reason),
+        },
+      ),
       defaultWorkspacePath: defaultWs,
-      getEngine,
+      spawnTurn: moduleSpawn("workflow"),
       clock,
       emit,
       trackInFlight,
@@ -222,7 +260,7 @@ function composeApp(
     onEvent: emit,
   });
 
-  const kernelRuntime = createKernelRuntime({
+  kernelRuntime = createKernelRuntime({
     db,
     clock,
     defaultWorkspacePath: defaultWs,
@@ -264,23 +302,31 @@ function composeApp(
     await next();
   });
 
+  const routeEngine = Object.create(engine) as SessionEngine;
+  routeEngine.runTurn = (req) =>
+    engine.runTurn({
+      ...req,
+      mintSpawnTurn:
+        req.mintSpawnTurn ??
+        ((turnOpts) => kernelRuntime.mintSpawnTurn({ badge: "subtask", ...turnOpts })),
+    });
+
   app.route(
     "/api",
     createCoreRoutes({
       db,
-      engine,
+      engine: routeEngine,
       clock,
       defaultWorkspacePath: defaultWs,
       protectedThreadIds: modules.flatMap((mod) => mod.protectedThreadIds ?? []),
       listeners: runtime.listeners,
       emit,
-
       registerThreadAbort: runtime.registerThreadAbort,
       unregisterThreadAbort: runtime.unregisterThreadAbort,
       abortThreadRuns: runtime.abortThreadRuns,
       trackInFlight,
-
       decisionService,
+      cancelThreadPendingDecisions: kernelRuntime.cancelThreadPendingDecisions,
       jobs: kernelRuntime.jobs,
       validateAttachments: ({ workspacePath, rawAttachments }) =>
         validateStoredAttachments({

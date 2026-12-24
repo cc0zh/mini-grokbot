@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { matchesWritableGlobs } from "../../shared/workspace-path.js";
 import { createKernelApp } from "../app.js";
+import { createKernelRuntime } from "../core/runtime.js";
 import { CoreSessionEngine } from "../core/session.js";
 import { createToolRegistry } from "../core/tools.js";
 import { openKernelDb } from "../db.js";
@@ -39,11 +40,21 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     db.upsertThread({ id: "th_parent", topicId: "t1", title: "Parent" });
 
     let engine!: CoreSessionEngine<ToolExecutionContext>;
+    const runtime = createKernelRuntime({
+      db,
+      defaultWorkspacePath: ws,
+      canContinueTurn: true,
+      engine: {
+        runTurn: (req) => engine.runTurn(req),
+        resolveDecision: async () => ({ kind: "settled", decisionStatus: "resolved" }),
+      },
+    });
     const collabMod = createCollaborationModule({
       db,
-      getEngine: () => engine,
+      spawnTurn: runtime.mintSpawnTurn({ badge: "collaboration" }),
       emit: () => {},
     });
+    onTestFinished(() => runtime.close());
     const registry = createToolRegistry<ToolExecutionContext>([
       ...corePrimitiveTools,
       ...(collabMod.createTools?.() ?? []),
@@ -171,12 +182,13 @@ describe("Collaboration vertical business module (delegation, candidates, policy
     onTestFinished(() => db.close());
     const ws = makeTempDir("fp-policy-ws-");
 
-    const registry = createToolRegistry(
-      createCollaborationTools({
-        onDelegateTask: async () => ({ content: "should_not_run", isError: false }),
+    const { subtaskTools } = await import("../tools/subtask-tools.js");
+    const registry = createToolRegistry([
+      ...subtaskTools,
+      ...createCollaborationTools({
         onCompareCandidates: async () => ({ content: "should_not_run", isError: false }),
       }),
-    );
+    ]);
     const ctx = {
       db,
       threadId: "t1",
@@ -208,8 +220,7 @@ describe("Collaboration vertical business module (delegation, candidates, policy
       prompt: "safe readonly subtask",
       readOnly: true,
     });
-    expect(delAllowed.isError).toBe(false);
-    expect(delAllowed.content).toBe("should_not_run");
+    expect(delAllowed.blockedCode).toBe("tool_unavailable");
   });
 
   it("preserves candidate Git refs on 409 merge_conflict and succeeds on retry after conflict is cleared", async () => {

@@ -1,6 +1,6 @@
 import type { RunPolicy, Schedule, ScheduleKind } from "../../shared/protocol.js";
-import { grant } from "../core/capabilities.js";
-import type { KernelDb, ModuleSql } from "../db.js";
+import type { ModuleStorageCapability } from "../core/capabilities.js";
+import type { ModuleSql } from "../db.js";
 export const SCHEDULE_TABLES = ["schedules"] as const;
 export interface ScheduleStore {
   upsertSchedule(schedule: Schedule): Schedule;
@@ -181,11 +181,15 @@ export function createScheduleStore(raw: ModuleSql): ScheduleStore {
     },
   };
 }
-export function scheduleData(db: KernelDb) {
-  db.transaction(() => initScheduleStore(db.raw));
+export type ScheduleStorageCap = ModuleStorageCapability<
+  "transaction" | "afterCommit" | "getTopic" | "getThread" | "upsertThread"
+>;
+export function scheduleData(cap: ScheduleStorageCap) {
+  const { sql, applyModuleSchema: _schema, trace: _trace, ...data } = cap;
+  data.transaction(() => initScheduleStore(sql));
   return {
-    ...grant(db, "transaction", "afterCommit", "getTopic", "getThread", "upsertThread"),
-    ...createScheduleStore(db.raw),
+    ...data,
+    ...createScheduleStore(sql),
   };
 }
 export type ScheduleData = ReturnType<typeof scheduleData>;

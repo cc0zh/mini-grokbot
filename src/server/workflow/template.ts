@@ -6,7 +6,8 @@ import type { DecisionOption } from "../../shared/decisions.js";
 import type { WorkflowStep, WorkflowStepOnFail, WorkflowTemplate } from "../../shared/workflow.js";
 import { resolveExecArgv } from "../infra/exec-argv.js";
 import { runPolicySchema } from "../infra/http-json.js";
-import { DEFAULT_WORKFLOW_VERIFIER } from "./verify-runner.js";
+
+const DEFAULT_WORKFLOW_VERIFIER = "command_exit_zero";
 
 export const WORKFLOWS_REL_DIR = ".desk/workflows";
 const MAX_WORKFLOW_TEMPLATE_BYTES = 256 * 1024;
@@ -135,9 +136,6 @@ export type ParseWorkflowTemplateResult =
   | { readonly ok: true; readonly template: WorkflowTemplate }
   | { readonly ok: false; readonly error: string };
 
-/**
- * Validates a plain object (programmatic or already parsed from YAML) into a WorkflowTemplate.
- */
 export function validateWorkflowTemplate(
   raw: unknown,
   sourcePath?: string | null,
@@ -160,9 +158,6 @@ export function validateWorkflowTemplate(
   return { ok: true, template };
 }
 
-/**
- * Parses and validates a YAML workflow definition string.
- */
 export function parseWorkflowTemplateYaml(
   yamlText: string,
   sourcePath?: string | null,
@@ -190,9 +185,6 @@ export interface LoadedWorkflowTemplates {
   readonly errors: Array<{ readonly file: string; readonly error: string }>;
 }
 
-/**
- * Loads all valid `*.yaml` / `*.yml` workflow templates from `<workspacePath>/.desk/workflows/`.
- */
 export function loadWorkflowTemplates(workspacePath: string): LoadedWorkflowTemplates {
   const dir = path.join(path.resolve(workspacePath), WORKFLOWS_REL_DIR);
   if (!existsSync(dir)) {
@@ -245,9 +237,6 @@ export function loadWorkflowTemplates(workspacePath: string): LoadedWorkflowTemp
   return { templates, errors };
 }
 
-/**
- * Finds a workflow template by name from `<workspacePath>/.desk/workflows/`.
- */
 export function findWorkflowTemplate(
   workspacePath: string,
   templateName: string,

@@ -416,7 +416,21 @@ export interface JobHandlerResult {
   readonly error?: string | null;
 }
 
-export type JobHandler = (ctx: JobHandlerContext) => Promise<JobHandlerResult> | JobHandlerResult;
+export interface JobLifecycleContext {
+  readonly job: ExecutionJob;
+  readonly now: number;
+  readonly reason: string;
+}
+
+export type JobHandlerFn = (ctx: JobHandlerContext) => Promise<JobHandlerResult> | JobHandlerResult;
+
+export interface JobHandlerObject {
+  readonly run: JobHandlerFn;
+  readonly onInterruptedInTx?: (ctx: JobLifecycleContext) => void;
+  readonly onCanceledInTx?: (ctx: JobLifecycleContext) => void;
+}
+
+export type JobHandler = JobHandlerFn | JobHandlerObject;
 
 export interface SubmitJobRequest {
   readonly continuationOf?: string | null;
@@ -616,7 +630,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     };
 
     try {
-      const result = await handler({
+      const runFn = typeof handler === "function" ? handler : handler.run;
+      const result = await runFn({
         job: startedJob,
         signal: controller.signal,
         updateBinding,
@@ -694,6 +709,15 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     });
   };
 
+  const notifyLifecycle = (
+    hook: "onCanceledInTx" | "onInterruptedInTx",
+    job: ExecutionJob,
+    now: number,
+    why: string,
+  ) => {
+    const handler = handlers.get(job.kind);
+    if (handler && typeof handler !== "function") handler[hook]?.({ job, now, reason: why });
+  };
   return {
     registerHandler(kind, handler) {
       handlers.set(kind, handler);
@@ -783,11 +807,15 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       return atomic(() => {
         const current = store.get(id);
         if (!current || isTerminalExecutionJobStatus(current.status)) return current;
-        const result = finish(id, current.status, {
-          status: "canceled",
-          ...(reason !== undefined ? { error: reason } : {}),
-        });
+        const now = Math.trunc(clock.nowMs());
+        const result = finish(
+          id,
+          current.status,
+          { status: "canceled", ...(reason !== undefined ? { error: reason } : {}) },
+          now,
+        );
         if (!result) return store.get(id);
+        notifyLifecycle("onCanceledInTx", result, now, reason ?? "canceled");
         if (current.status === "running")
           publish(() => {
             activeRuns.get(id)?.controller.abort(reason ?? "canceled");
@@ -813,19 +841,13 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       const queuedReplayIds: string[] = [];
 
       for (const job of store.list({ status: "running" })) {
-        if (
-          finish(
-            job.id,
-            "running",
-            {
-              status: "failed",
-              error: job.payload.approval ? "effect_outcome_unknown" : "interrupted_by_restart",
-            },
-            now,
-            true,
-          )
-        )
-          interruptedRunningIds.push(job.id);
+        const reason = job.payload.approval ? "effect_outcome_unknown" : "interrupted_by_restart";
+        const settled = atomic(() => {
+          const out = finish(job.id, "running", { status: "failed", error: reason }, now, true);
+          if (out) notifyLifecycle("onInterruptedInTx", out, now, reason);
+          return out;
+        });
+        if (settled) interruptedRunningIds.push(job.id);
       }
       const waiting = store.list({ status: "waiting_decision" });
       for (const job of waiting) {
@@ -852,16 +874,18 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
             true,
           );
         } else {
-          finish(
-            job.id,
-            "waiting_decision",
-            {
-              status: decision === "canceled" ? "canceled" : "failed",
-              error: `decision_${decision ?? "missing"}`,
-            },
-            now,
-            true,
-          );
+          const reason = `decision_${decision ?? "missing"}`;
+          atomic(() => {
+            const out = finish(
+              job.id,
+              "waiting_decision",
+              { status: decision === "canceled" ? "canceled" : "failed", error: reason },
+              now,
+              true,
+            );
+            if (out) notifyLifecycle("onCanceledInTx", out, now, reason);
+            return out;
+          });
         }
       }
       for (const job of waiting) {

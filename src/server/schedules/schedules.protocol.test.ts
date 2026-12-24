@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { DecisionCard, ExecutionOutcome, Run, Schedule } from "../../shared/protocol.js";
+import { grantModuleStorage } from "../core/capabilities.js";
 import {
   type CoreRunTurnRequest,
   type CoreRunTurnResult,
@@ -26,7 +27,7 @@ import { nextCronTimeMs } from "./cron.js";
 import { createSchedulesModule } from "./module.js";
 import { scheduleFixture, testManager } from "./schedule-fixture.js";
 import type { ScheduleTickResult } from "./schedules.js";
-import { scheduleData } from "./store.js";
+import { SCHEDULE_TABLES, scheduleData } from "./store.js";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -863,7 +864,18 @@ describe("Agent Scheduling & Task Queues Protocol (#2a)", () => {
           });
 
           const mod = createSchedulesModule({
-            db: scheduleData(db),
+            db: scheduleData(
+              grantModuleStorage(
+                db,
+                "schedules",
+                SCHEDULE_TABLES,
+                "transaction",
+                "afterCommit",
+                "getTopic",
+                "getThread",
+                "upsertThread",
+              ),
+            ),
             schedules: manager,
             clock,
             autoStart: true,

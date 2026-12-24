@@ -83,10 +83,6 @@ function safeReadUtf8(filePath: string): string {
   }
 }
 
-/**
- * Returns true if the given path (relative or absolute) resolves to a RULES.md file
- * that agents are strictly forbidden from modifying.
- */
 export function isRulesFilePath(candidatePath: string): boolean {
   const normalized = candidatePath.replaceAll("\\", "/").trim();
   const base = path.posix.basename(normalized).toLowerCase();
@@ -100,9 +96,6 @@ function extractCandidateWritePaths(args: Record<string, unknown>): string[] {
   return paths;
 }
 
-/**
- * Checks raw and symlink-resolved workspace targets against the `RULES.md` write ban.
- */
 export function findForbiddenRulesWritePath(
   workspacePath: string,
   candidatePaths: readonly string[],
@@ -124,10 +117,6 @@ const RULES_GUARDED_WRITE_TOOLS = new Set([
   "memory_write",
 ]);
 
-/**
- * Memory-owned tool approval evaluator blocking mutating tools from overwriting `RULES.md`
- * (including via workspace symlinks).
- */
 export function createMemoryRulesApprovalEvaluator(): ApprovalEvaluator<ToolExecutionContext> {
   return {
     evaluate({ tool, args, toolCtx }) {
@@ -146,9 +135,6 @@ export function createMemoryRulesApprovalEvaluator(): ApprovalEvaluator<ToolExec
   };
 }
 
-/**
- * Memory-owned lifecycle hook enforcing the `RULES.md` write ban even when approval is bypassed.
- */
 export function createMemoryRulesLifecycleHook(): TurnLifecycleHook {
   return {
     beforeTool({ toolName, args, workspacePath }) {
@@ -192,10 +178,6 @@ export function readMemorySnapshot(workspacePath: string, globalDataDir?: string
   };
 }
 
-/**
- * Formats rules and memory into a deterministic markdown block capped at 16 KiB
- * so oversized notes cannot blow up the byte-frozen system prompt prefix.
- */
 export function formatMemoryBlock(snapshot: MemorySnapshot): string {
   const sections: string[] = [];
   if (snapshot.globalRules.trim()) {
@@ -219,9 +201,6 @@ export function formatMemoryBlock(snapshot: MemorySnapshot): string {
   return `${sliced}${TRUNCATION_NOTICE}`;
 }
 
-/**
- * Human-only API helper for atomically updating RULES.md. Never exposed as an agent tool.
- */
 export function writeRulesFileHumanOnly(params: {
   scope: MemoryScope;
   workspacePath: string;
@@ -233,10 +212,6 @@ export function writeRulesFileHumanOnly(params: {
   return filePath;
 }
 
-/**
- * Agent-safe helper for atomically updating MEMORY.md (`replace` or `append`).
- * Hard-blocks any attempt to touch RULES.md.
- */
 export function writeMemoryFileForAgent(params: {
   scope: MemoryScope;
   workspacePath: string;

@@ -4,7 +4,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DecisionRecord, RunPolicy, SseEvent } from "../../shared/protocol.js";
 import type { DecisionServiceDeps } from "../core/decisions.js";
-import { bindDispatch } from "../core/dispatch.js";
 import { createKernelRuntime } from "../core/runtime.js";
 import { CoreSessionEngine } from "../core/session.js";
 import { createToolRegistry } from "../core/tools.js";
@@ -47,7 +46,7 @@ function decisionFixture(
   if (emit) runtime.listeners.add(emit);
   onTestFinished(() => runtime.close());
   return {
-    dispatch: bindDispatch(() => runtime.jobs),
+    spawnTurn: runtime.mintSpawnTurn({ badge: "secretary" }),
     settleDecision: runtime.decisionService.settle,
   };
 }

@@ -8,7 +8,6 @@ import type {
   MessageAttachmentRef,
   ModelOverride,
   RewindMode,
-  RunPolicy,
   Thread,
   Topic,
 } from "../../shared/core.js";
@@ -31,7 +30,11 @@ import {
   rewindWorkspace,
   withTempSnapshotRef,
 } from "../workspace.js";
-import type { DecisionService, SettleDecisionResult } from "./decisions.js";
+import type {
+  DecisionService,
+  ExecuteApprovedToolParams,
+  SettleDecisionResult,
+} from "./decisions.js";
 import { executeTrackedTurn } from "./execution.js";
 import type { ExecutionJobListFilter, JobRunner } from "./jobs.js";
 
@@ -128,15 +131,7 @@ export interface CoreRouteEngine {
   resetThreadPrefix(threadId: string): void;
   injectMessage?(threadId: string, text: string): boolean;
   invokeLlmSideQuery?(req: SideQueryRequest): Promise<SideQueryResult>;
-  executeApprovedTool?(params: {
-    readonly threadId: string;
-    readonly runId: string;
-    readonly workspacePath: string;
-    readonly policy: RunPolicy;
-    readonly toolName: string;
-    readonly args: Record<string, unknown>;
-    readonly signal?: AbortSignal;
-  }): Promise<ToolCallResult>;
+  executeApprovedTool?(params: ExecuteApprovedToolParams): Promise<ToolCallResult>;
 }
 
 export interface CoreRoutesDeps<TExtraEvent extends { readonly type: string } = never> {
@@ -151,6 +146,7 @@ export interface CoreRoutesDeps<TExtraEvent extends { readonly type: string } = 
   readonly registerThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly unregisterThreadAbort: (threadId: string, controller: AbortController) => void;
   readonly abortThreadRuns: (threadId: string, reason: string) => number;
+  readonly cancelThreadPendingDecisions?: (threadId: string, reason: string) => number;
   readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
   readonly decisionService: DecisionService;
   readonly jobs?: JobRunner;
@@ -276,6 +272,27 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
 
   // Topics
   routes.get("/topics", (c) => c.json({ topics: deps.db.listTopics() }));
+  const createThreadRecord = (
+    fields: Pick<Thread, "topicId" | "parentThreadId" | "title" | "defaultPolicy" | "model">,
+  ): Thread => {
+    const now = deps.clock.nowMs();
+    const thread: Thread = {
+      id: `th_${randomUUID().slice(0, 8)}`,
+      ...fields,
+      worktreePath: null,
+      baseRef: null,
+      headRef: null,
+      compactedSummary: null,
+      compactedBeforeId: null,
+      todos: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    deps.db.upsertThread(thread);
+    deps.emit({ type: "thread.upsert", thread });
+    return thread;
+  };
+
   routes.post("/topics", async (c) => {
     const parsed = await readValidatedJson(c.req.raw, createTopicSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
@@ -296,24 +313,13 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     deps.db.upsertTopic(topic);
     deps.emit({ type: "topic.upsert", topic });
 
-    const mainThread: Thread = {
-      id: `th_${randomUUID().slice(0, 8)}`,
+    const mainThread = createThreadRecord({
       topicId: topic.id,
       parentThreadId: null,
       title: `${title} — Main`,
       defaultPolicy: {},
       model: null,
-      worktreePath: null,
-      baseRef: null,
-      headRef: null,
-      compactedSummary: null,
-      compactedBeforeId: null,
-      todos: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    deps.db.upsertThread(mainThread);
-    deps.emit({ type: "thread.upsert", thread: mainThread });
+    });
     return c.json({ topic, thread: mainThread }, 201);
   });
   routes.patch("/topics/:id", async (c) => {
@@ -363,25 +369,13 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
   routes.post("/threads", async (c) => {
     const parsed = await readValidatedJson(c.req.raw, createThreadSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    const now = deps.clock.nowMs();
-    const thread: Thread = {
-      id: `th_${randomUUID().slice(0, 8)}`,
+    const thread = createThreadRecord({
       topicId: parsed.data.topicId ?? null,
       parentThreadId: parsed.data.parentThreadId ?? null,
       title: (parsed.data.title ?? "").trim() || "New Thread",
       defaultPolicy: parsed.data.defaultPolicy ?? {},
       model: parsed.data.model ?? null,
-      worktreePath: null,
-      baseRef: null,
-      headRef: null,
-      compactedSummary: null,
-      compactedBeforeId: null,
-      todos: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    deps.db.upsertThread(thread);
-    deps.emit({ type: "thread.upsert", thread });
+    });
     return c.json({ thread }, 201);
   });
   routes.patch("/threads/:id", async (c) => {
@@ -429,10 +423,19 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     });
   });
 
+  const requireThread = (c: {
+    req: { param: (k: string) => string };
+    json: (b: unknown, s: 404) => Response;
+  }) => {
+    const thread = deps.db.getThread(c.req.param("id"));
+    return thread ? { thread } : { res: c.json({ error: "Thread not found" }, 404) };
+  };
+
   routes.post("/threads/:id/messages", async (c) => {
-    const threadId = c.req.param("id");
-    const thread = deps.db.getThread(threadId);
-    if (!thread) return c.json({ error: "Thread not found" }, 404);
+    const found = requireThread(c);
+    if ("res" in found) return found.res;
+    const { thread } = found;
+    const threadId = thread.id;
     const parsed = await readValidatedJson(c.req.raw, sendMessageSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
     const text = parsed.data.text.trim();
@@ -478,9 +481,9 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
   });
 
   routes.post("/threads/:id/side-query", async (c) => {
-    const threadId = c.req.param("id");
-    const thread = deps.db.getThread(threadId);
-    if (!thread) return c.json({ error: "Thread not found" }, 404);
+    const found = requireThread(c);
+    if ("res" in found) return found.res;
+    const threadId = found.thread.id;
     const parsed = await readValidatedJson(c.req.raw, sideQuerySchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
     const prompt = parsed.data.prompt.trim();
@@ -508,9 +511,9 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
   });
 
   routes.post("/threads/:id/inject", async (c) => {
-    const threadId = c.req.param("id");
-    const thread = deps.db.getThread(threadId);
-    if (!thread) return c.json({ error: "Thread not found" }, 404);
+    const found = requireThread(c);
+    if ("res" in found) return found.res;
+    const threadId = found.thread.id;
     const parsed = await readValidatedJson(c.req.raw, injectMessageSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
     const text = parsed.data.text.trim();
@@ -523,9 +526,10 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
   });
 
   routes.post("/threads/:id/fork", async (c) => {
-    const threadId = c.req.param("id");
-    const sourceThread = deps.db.getThread(threadId);
-    if (!sourceThread) return c.json({ error: "Thread not found" }, 404);
+    const found = requireThread(c);
+    if ("res" in found) return found.res;
+    const sourceThread = found.thread;
+    const threadId = sourceThread.id;
     const parsed = await readValidatedJson(c.req.raw, forkThreadSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
 
@@ -620,7 +624,13 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
   routes.post("/threads/:id/stop", (c) => {
     const threadId = c.req.param("id");
     const abortedCount = deps.abortThreadRuns(threadId, "user_stopped");
-    return c.json({ ok: true, aborted: abortedCount > 0, abortedCount });
+    const canceledDecisions = deps.cancelThreadPendingDecisions?.(threadId, "user_stopped") ?? 0;
+    return c.json({
+      ok: true,
+      aborted: abortedCount > 0 || canceledDecisions > 0,
+      abortedCount,
+      canceledDecisions,
+    });
   });
 
   routes.post("/threads/:id/reset", (c) => {
@@ -633,9 +643,10 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
   });
 
   routes.post("/threads/:id/rewind", async (c) => {
-    const threadId = c.req.param("id");
-    const thread = deps.db.getThread(threadId);
-    if (!thread) return c.json({ error: "Thread not found" }, 404);
+    const found = requireThread(c);
+    if (found.res) return found.res;
+    const thread = found.thread;
+    const threadId = thread.id;
     const parsed = await readValidatedJson(c.req.raw, rewindSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
 
@@ -648,6 +659,7 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     const workspacePath = thread.worktreePath ?? topic?.workspacePath ?? deps.defaultWorkspacePath;
 
     deps.abortThreadRuns(threadId, "user_rewound");
+    deps.cancelThreadPendingDecisions?.(threadId, "user_rewound");
     const now = deps.clock.nowMs();
     const res = await deps.trackInFlight(
       deps.engine.runWithThreadLock(threadId, async () => {
@@ -670,52 +682,51 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     return c.json({ ok: true, result: res });
   });
 
+  const settleFields = (data: {
+    optionId?: string | undefined;
+    text?: string | undefined;
+    answeredBy?: string | undefined;
+  }) => ({
+    ...(data.optionId !== undefined ? { optionId: data.optionId } : {}),
+    ...(data.text !== undefined ? { text: data.text } : {}),
+    ...(data.answeredBy !== undefined ? { answeredBy: data.answeredBy } : {}),
+  });
+
   // Universal DecisionCard resolution (by decision ID — supports both run-bound and standalone decisions)
   routes.post("/decisions/:id/resolve", async (c) => {
-    const decisionId = c.req.param("id");
     const parsed = await readValidatedJson(c.req.raw, resolveDecisionSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-
-    const res = await decisionService.settle({
-      decisionId,
-      ...(parsed.data.optionId !== undefined ? { optionId: parsed.data.optionId } : {}),
-      ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
-      ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
-    });
-    return formatSettleResponse(c, res);
+    return formatSettleResponse(
+      c,
+      await decisionService.settle({ decisionId: c.req.param("id"), ...settleFields(parsed.data) }),
+    );
   });
 
   // Universal DecisionCard resolution (by run ID — backwards-compatible endpoint)
   routes.post("/runs/:id/decision", async (c) => {
-    const runId = c.req.param("id");
     const parsed = await readValidatedJson(c.req.raw, resolveDecisionSchema);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-
-    const res = await decisionService.settleByRunId({
-      runId,
-      ...(parsed.data.optionId !== undefined ? { optionId: parsed.data.optionId } : {}),
-      ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
-      ...(parsed.data.answeredBy !== undefined ? { answeredBy: parsed.data.answeredBy } : {}),
-    });
-    return formatSettleResponse(c, res);
+    return formatSettleResponse(
+      c,
+      await decisionService.settleByRunId({
+        runId: c.req.param("id"),
+        ...settleFields(parsed.data),
+      }),
+    );
   });
 
   // Read-only execution trace diagnostics
-  routes.get("/traces/:traceId", (c) => {
-    const traceId = c.req.param("traceId");
-    const summary = deps.db.trace.getTrace(traceId);
-    if (!summary) return c.json({ error: "Trace not found" }, 404);
-    return c.json(summary);
-  });
-
-  routes.get("/runs/:id/trace", (c) => {
-    const runId = c.req.param("id");
-    const traceId = deps.db.trace.findTraceIdByRunId(runId);
-    if (!traceId) return c.json({ error: "Trace not found" }, 404);
-    const summary = deps.db.trace.getTrace(traceId);
-    if (!summary) return c.json({ error: "Trace not found" }, 404);
-    return c.json(summary);
-  });
+  const traceResponse = (
+    c: { json: (body: unknown, status?: 404) => Response },
+    traceId: string | null,
+  ) => {
+    const summary = traceId ? deps.db.trace.getTrace(traceId) : null;
+    return summary ? c.json(summary) : c.json({ error: "Trace not found" }, 404);
+  };
+  routes.get("/traces/:traceId", (c) => traceResponse(c, c.req.param("traceId")));
+  routes.get("/runs/:id/trace", (c) =>
+    traceResponse(c, deps.db.trace.findTraceIdByRunId(c.req.param("id"))),
+  );
 
   // Execution job inspection & cancellation endpoints
   const VALID_JOB_STATUSES = new Set<ExecutionJobStatus>([
@@ -780,21 +791,25 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     return c.json({ ok: true, job });
   });
 
+  const requireTopic = (c: Context) => {
+    const topic = deps.db.getTopic(c.req.param("id") ?? "");
+    return topic ? { topic } : { res: c.json({ error: "Topic not found" }, 404) };
+  };
+
   // Workspace inspector (uses single authoritative workspace traversal & path guard)
   routes.get("/topics/:id/files", (c) => {
-    const topic = deps.db.getTopic(c.req.param("id"));
-    if (!topic) return c.json({ error: "Topic not found" }, 404);
-    return c.json({ files: listWorkspaceRelativeFiles(topic.workspacePath) });
+    const found = requireTopic(c);
+    if (found.res) return found.res;
+    return c.json({ files: listWorkspaceRelativeFiles(found.topic.workspacePath) });
   });
   routes.get("/topics/:id/file", (c) => {
-    const topic = deps.db.getTopic(c.req.param("id"));
-    if (!topic) return c.json({ error: "Topic not found" }, 404);
+    const found = requireTopic(c);
+    if (found.res) return found.res;
     const relPath = c.req.query("path") ?? "";
     try {
-      const abs = resolveSafeWorkspacePath(topic.workspacePath, relPath);
-      if (!existsSync(abs)) return c.json({ error: "File not found or forbidden" }, 404);
-      const st = statSync(abs);
-      if (!st.isFile()) return c.json({ error: "File not found or forbidden" }, 404);
+      const abs = resolveSafeWorkspacePath(found.topic.workspacePath, relPath);
+      const st = statSync(abs, { throwIfNoEntry: false });
+      if (!st?.isFile()) return c.json({ error: "File not found or forbidden" }, 404);
       if (st.size > MAX_PREVIEW_BYTES) {
         return c.json({ path: relPath, tooLarge: true, sizeBytes: st.size, content: "" });
       }
@@ -808,14 +823,15 @@ export function createCoreRoutes<TExtraEvent extends { readonly type: string } =
     }
   });
   routes.get("/topics/:id/diff", async (c) => {
-    const topic = deps.db.getTopic(c.req.param("id"));
-    if (!topic) return c.json({ error: "Topic not found" }, 404);
+    const found = requireTopic(c);
+    if (found.res) return found.res;
     const baseRef = c.req.query("baseRef") || "HEAD";
     try {
-      const diffRes = await withTempSnapshotRef(topic.workspacePath, "inspector-diff", (snap) =>
-        diffRefs(topic.workspacePath, baseRef, snap.commitSha),
+      return c.json(
+        await withTempSnapshotRef(found.topic.workspacePath, "inspector-diff", (snap) =>
+          diffRefs(found.topic.workspacePath, baseRef, snap.commitSha),
+        ),
       );
-      return c.json(diffRes);
     } catch {
       return c.json({
         diff: "",

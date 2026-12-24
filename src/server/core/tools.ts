@@ -7,6 +7,7 @@ import type {
   Thread,
 } from "../../shared/protocol.js";
 import type { ThreadTools } from "./capabilities.js";
+import type { SpawnTurnCapability } from "./execution.js";
 import {
   type ApprovalEvaluator,
   type ApprovalVerdict,
@@ -36,6 +37,7 @@ export interface KernelToolContext {
   readonly traceId?: string;
   readonly spanId?: string;
   readonly bypassApproval?: boolean;
+  readonly spawnTurn?: SpawnTurnCapability;
   readonly onFileChanged?: (relPath: string) => void;
   readonly onDecisionRequested?: (card: DecisionCard) => void;
   readonly onThreadUpdated?: (thread: Thread) => void;
@@ -145,11 +147,6 @@ export interface ToolResolutionScope {
   readonly policy?: RunPolicy;
 }
 
-/**
- * Supplies runtime-resolved tool definitions for a given resolution scope.
- * Static definitions registered directly on the registry always take precedence
- * over dynamically provided definitions with the same tool name.
- */
 export interface DynamicToolProvider<TContext extends KernelToolContext = KernelToolContext> {
   readonly id: string;
   listTools(scope: ToolResolutionScope): readonly KernelToolDefinition<TContext>[];
@@ -177,13 +174,6 @@ export interface ToolRegistry<TContext extends KernelToolContext = KernelToolCon
   addToolProvider?(provider: DynamicToolProvider<TContext>): void;
 }
 
-/**
- * Creates a tool registry combining static definitions, optional dynamic tool providers,
- * decision resolvers, and parameter-aware approval evaluators.
- *
- * Precedence on tool name collisions is static-first: static definitions always win over
- * provider definitions, and earlier providers take precedence over later providers.
- */
 export function createToolRegistry<TContext extends KernelToolContext = KernelToolContext>(
   definitions: readonly KernelToolDefinition<TContext>[],
   decisionResolvers: readonly DecisionResolver[] = [],

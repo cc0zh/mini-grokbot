@@ -18,7 +18,8 @@ import path from "node:path";
 import type { RewindMode } from "../shared/protocol.js";
 import { matchesWritableGlobs, normalizeWorkspaceRelPath } from "../shared/workspace-path.js";
 import type { KernelDb } from "./db.js";
-import { spawnSafeChild } from "./infra/exec-argv.js";
+import { resolveExecArgv, spawnSafeChild } from "./infra/exec-argv.js";
+import { captureProcess } from "./infra/process.js";
 import { type Clock, systemClock } from "./infra/timers.js";
 import {
   createWorkspaceEntryFilter,
@@ -44,9 +45,6 @@ const GIT_IDENTITY_ENV: Readonly<Record<string, string>> = {
   GIT_TERMINAL_PROMPT: "0",
 };
 
-/**
- * Windows-safe recursive removal with retry backoff to absorb transient SQLite/Git EBUSY locks.
- */
 export function rmSafeSync(targetPath: string, recursive = true): void {
   if (!targetPath) return;
   try {
@@ -98,11 +96,6 @@ export type ResolveWorkspacePathResult =
   | { readonly ok: true; readonly absPath: string; readonly relPath: string }
   | { readonly ok: false; readonly code: string; readonly reason: string };
 
-/**
- * Single authoritative workspace path guard across HTTP routes, workspace tools, and exec tools.
- * Enforces traversal, `.git`/`.desk`/`.mgb-tmp`, ancestor symlink escape,
- * and dual requested-path + realpath `RunPolicy.writableGlobs` checks.
- */
 export function resolveWorkspacePathChecked(
   workspacePath: string,
   relPath: string,
@@ -191,9 +184,6 @@ export function resolveWorkspacePathChecked(
   return { ok: true, absPath: targetReal, relPath: cleanRel };
 }
 
-/**
- * Throwing convenience wrapper around `resolveWorkspacePathChecked`.
- */
 export function resolveSafeWorkspacePath(
   workspacePath: string,
   relPath: string,
@@ -206,10 +196,6 @@ export function resolveSafeWorkspacePath(
   return checked.absPath;
 }
 
-/**
- * Single authoritative workspace file listing respecting `.gitignore`, mandatory ignored trees
- * (`.git`, `.desk`, `node_modules`, `.mgb-tmp`), and safe symlink checks.
- */
 export function listWorkspaceRelativeFiles(
   workspacePath: string,
   opts?: { readonly maxFiles?: number; readonly maxDepth?: number },
@@ -400,12 +386,6 @@ function isSameFsPath(a: string, b: string): boolean {
 
 const openingRepos = new Map<string, Promise<WorkspaceRepoInfo>>();
 
-/**
- * Ensures the workspace is managed by either its own root Git repo (without touching HEAD/index)
- * or an isolated shadow bare repo at `<workspace>/.desk/shadow.git`.
- * Subdirectories inside a parent Git repo use an isolated shadow repo so `refs/desk/*` never
- * leak into or mutate the parent repository.
- */
 export async function ensureWorkspaceRepo(workspacePath: string): Promise<WorkspaceRepoInfo> {
   const workTree = path.resolve(workspacePath);
   mkdirSync(workTree, { recursive: true });
@@ -500,9 +480,6 @@ async function stageWorkspaceToTempIndex(
   }
 }
 
-/**
- * Takes a millisecond-level non-destructive snapshot without touching HEAD, branches, or .git/index.
- */
 export async function createSnapshot(
   workspacePath: string,
   threadId: string,
@@ -545,10 +522,6 @@ export async function createSnapshot(
   }
 }
 
-/**
- * Computes a deterministic SHA-256 of the current workspace tree (via temporary git index).
- * Used for verification reconciliation (e.g. detecting self-formatting scripts) and schedule digesting.
- */
 export async function computeWorkspaceTreeSha256(workspacePath: string): Promise<string> {
   const repo = await ensureWorkspaceRepo(workspacePath);
   const tmp = makeTempIndexEnv(repo);
@@ -568,10 +541,6 @@ export async function computeWorkspaceTreeSha256(workspacePath: string): Promise
   }
 }
 
-/**
- * Reads the resolved commit/object revision for a Git ref (e.g. `HEAD`, `refs/heads/main`)
- * without mutating the workspace. Returns `"missing"` if the ref does not exist.
- */
 export async function readGitRefRevision(workspacePath: string, ref = "HEAD"): Promise<string> {
   const repo = await ensureWorkspaceRepo(workspacePath);
   const res = await runGit(["rev-parse", "--verify", "--quiet", ref], {
@@ -639,10 +608,6 @@ export async function deleteGitRefsByPrefix(workspacePath: string, prefix: strin
   }
 }
 
-/**
- * Takes an ephemeral UUID-scoped snapshot ref, executes `fn`, and deletes the ref in `finally`
- * so temporary probe refs never leak or collide across concurrent requests.
- */
 export async function withTempSnapshotRef<T>(
   workspacePath: string,
   label: string,
@@ -661,11 +626,6 @@ export async function withTempSnapshotRef<T>(
   }
 }
 
-/**
- * Restores a directory cleanly to `targetRef` without removing ignored runtime entries
- * (`.desk/`, `.git/`, `node_modules/`, `.env`, `.mgb-tmp/`).
- * Rolls back to a pre-restore snapshot if `checkout-index` exits non-zero.
- */
 async function restoreDirectoryToRef(
   repo: WorkspaceRepoInfo,
   targetRef: string,
@@ -720,10 +680,6 @@ async function restoreDirectoryToRef(
   }
 }
 
-/**
- * Creates an isolated worktree directory populated from `baseRef`.
- * Symlinks `node_modules` from the main workspace so commands/tests can execute.
- */
 export async function createIsolatedWorktree(
   workspacePath: string,
   baseRef: string,
@@ -771,10 +727,6 @@ export async function createIsolatedWorktree(
   return worktreeDir;
 }
 
-/**
- * Snapshots the contents of an isolated worktree back into the main workspace's git object store
- * so diffs and winner application reuse the exact same git primitives.
- */
 export async function snapshotIsolatedWorktree(
   mainWorkspacePath: string,
   worktreePath: string,
@@ -818,14 +770,6 @@ export async function snapshotIsolatedWorktree(
   }
 }
 
-/**
- * Applies a winning worktree snapshot back to the main workspace.
- * When main workspace and winner both touched the same file(s) since `baseRef`,
- * attempts a clean Git 3-way merge (`git merge-tree --write-tree --merge-base=...`)
- * so non-overlapping edits in the same file merge cleanly, falling back safely
- * to conflict reporting on true line conflicts or unsupported Git versions.
- * Verifies every `checkout-index` exit code and rolls back on failure.
- */
 export async function applySnapshotToWorkspace(
   workspacePath: string,
   baseRef: string,
@@ -935,12 +879,6 @@ export function destroyIsolatedWorktree(worktreePath: string): void {
   rmSafeSync(worktreePath, true);
 }
 
-/**
- * Dual-mode rewind (`files_and_context` | `files_only`):
- * 1. Takes a `pre-rewind` protection snapshot.
- * 2. Restores workspace files cleanly to `targetCheckpointRef` without removing ignored items.
- * 3. When mode is `files_and_context`, marks target message and all subsequent messages as rewound.
- */
 export async function rewindWorkspace(params: {
   workspacePath: string;
   threadId: string;
@@ -980,11 +918,91 @@ export async function rewindWorkspace(params: {
   };
 }
 
-/**
- * Helper to verify a workspace file exists and matches expected content hash (for tests/debugging).
- */
 export function readWorkspaceFileSha256(workspacePath: string, relPath: string): string | null {
   const abs = path.join(workspacePath, relPath);
   if (!existsSync(abs)) return null;
   return createHash("sha256").update(readFileSync(abs)).digest("hex");
+}
+
+export interface VerifySandboxRequest {
+  readonly workspacePath: string;
+  readonly command: readonly string[];
+  readonly timeoutMs?: number;
+  readonly maxCaptureBytes?: number;
+  readonly signal?: AbortSignal;
+  readonly clock?: Clock;
+}
+
+export interface VerifySandboxResult {
+  readonly ok: boolean;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly blockedCode?: string;
+}
+
+const DEFAULT_SANDBOX_TIMEOUT_MS = 120_000;
+const DEFAULT_SANDBOX_MAX_CAPTURE_BYTES = 32 * 1024;
+
+export async function runVerifySandbox(req: VerifySandboxRequest): Promise<VerifySandboxResult> {
+  const [rawBin, ...explicitArgs] = req.command;
+  const parsed = resolveExecArgv(rawBin ?? "", explicitArgs);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      exitCode: -1,
+      stdout: "",
+      stderr: parsed.message,
+      timedOut: false,
+      blockedCode: parsed.code,
+    };
+  }
+  const cwd = path.resolve(req.workspacePath);
+  const timeoutMs = req.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS;
+  const maxCaptureBytes = req.maxCaptureBytes ?? DEFAULT_SANDBOX_MAX_CAPTURE_BYTES;
+  return captureProcess(
+    {
+      cwd,
+      command: parsed.rawBin,
+      args: parsed.argList,
+      signal: req.signal,
+      clock: req.clock ?? systemClock,
+      timeoutMs,
+    },
+    maxCaptureBytes,
+  );
+}
+
+export async function withIsolatedWorktreeSnapshot<T>(opts: {
+  readonly workspacePath: string;
+  readonly baseRef: string;
+  readonly scopeId: string;
+  readonly snapshotLabel?: string;
+  readonly targetRef?: string;
+  readonly clock?: Clock;
+  readonly run: (worktreePath: string) => Promise<T>;
+}): Promise<{
+  readonly result: T;
+  readonly snapshotRef: string;
+  readonly changedFiles: string[];
+  readonly diff: string;
+  readonly stats: { files: number; insertions: number; deletions: number };
+}> {
+  const worktreePath = await createIsolatedWorktree(opts.workspacePath, opts.baseRef);
+  try {
+    const result = await opts.run(worktreePath);
+    const snapshot = await snapshotIsolatedWorktree(
+      opts.workspacePath,
+      worktreePath,
+      opts.scopeId,
+      opts.snapshotLabel,
+      opts.targetRef,
+      opts.clock,
+    );
+    const diffRes = await diffRefs(opts.workspacePath, opts.baseRef, snapshot.commitSha);
+    return { result, snapshotRef: snapshot.commitSha, ...diffRes };
+  } finally {
+    destroyIsolatedWorktree(worktreePath);
+  }
 }

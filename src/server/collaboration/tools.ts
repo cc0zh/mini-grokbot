@@ -3,13 +3,6 @@ import type { ToolDefinition, ToolExecutionContext } from "../tools/types.js";
 import { isCompareCandidatesMeta, resolveCompareDecision } from "./delegation.js";
 
 export interface CollaborationToolHandlers {
-  readonly onDelegateTask?: (args: {
-    title: string;
-    prompt: string;
-    readOnly?: boolean;
-    timeoutMs?: number;
-    isolatedWorktree?: boolean;
-  }) => Promise<{ content: string; isError: boolean }>;
   readonly onCompareCandidates?: (args: {
     title: string;
     candidates: Array<{ id: string; label: string; prompt: string }>;
@@ -35,61 +28,6 @@ export function createCollaborationTools(
 ): readonly ToolDefinition[] {
   const getHandlers = (ctx: ToolExecutionContext): CollaborationToolHandlers | undefined =>
     typeof resolveHandlers === "function" ? resolveHandlers(ctx) : resolveHandlers;
-
-  const delegateTask: ToolDefinition = {
-    declaration: {
-      name: "delegate_task",
-      description:
-        "Run a delegated subtask on a child thread (optionally inside an isolated git worktree) with inherited/tightened policy.",
-      isDelegation: true,
-      parameters: {
-        type: "object",
-        properties: {
-          title: { type: "string" },
-          prompt: { type: "string" },
-          readOnly: { type: "boolean" },
-          timeoutMs: { type: "number" },
-          isolatedWorktree: { type: "boolean" },
-        },
-        required: ["prompt"],
-      },
-    },
-    policyGate(policy, args) {
-      if (policy.readOnly === true && args.readOnly !== true) {
-        return {
-          allowed: false,
-          code: "read_only_policy",
-          reason:
-            'Tool "delegate_task" must explicitly specify readOnly: true when RunPolicy.readOnly is true.',
-        };
-      }
-      return null;
-    },
-    async execute(args, ctx, { fail }) {
-      if ((ctx.delegationDepth ?? 0) >= 2) {
-        return fail(
-          "Maximum delegation depth (2) reached; do not spawn nested delegated tasks.",
-          "delegation_depth_exceeded",
-        );
-      }
-      const onDelegateTask = getHandlers(ctx)?.onDelegateTask;
-      if (!onDelegateTask) {
-        return fail("delegate_task is not wired in this runtime context.", "tool_unavailable");
-      }
-      const prompt = String(args.prompt ?? "").trim();
-      if (!prompt) return fail("delegate_task requires a non-empty prompt.", "invalid_args");
-      const title = String(args.title ?? "Delegated subtask").trim() || "Delegated subtask";
-      return await onDelegateTask({
-        title,
-        prompt,
-        ...(typeof args.readOnly === "boolean" ? { readOnly: args.readOnly } : {}),
-        ...(typeof args.timeoutMs === "number" ? { timeoutMs: args.timeoutMs } : {}),
-        ...(typeof args.isolatedWorktree === "boolean"
-          ? { isolatedWorktree: args.isolatedWorktree }
-          : {}),
-      });
-    },
-  };
 
   const compareCandidates: ToolDefinition = {
     declaration: {
@@ -276,12 +214,11 @@ export function createCollaborationTools(
     },
   };
 
-  return [delegateTask, compareCandidates, deriveCandidate];
+  return [compareCandidates, deriveCandidate];
 }
 
 const defaultCollaborationTools = createCollaborationTools();
-export const delegateTaskTool: ToolDefinition = defaultCollaborationTools[0]!;
-export const compareCandidatesTool: ToolDefinition = defaultCollaborationTools[1]!;
-export const deriveCandidateTool: ToolDefinition = defaultCollaborationTools[2]!;
+export const compareCandidatesTool: ToolDefinition = defaultCollaborationTools[0]!;
+export const deriveCandidateTool: ToolDefinition = defaultCollaborationTools[1]!;
 export const collaborationTools: readonly ToolDefinition[] = defaultCollaborationTools;
 export const delegationTools: readonly ToolDefinition[] = collaborationTools;

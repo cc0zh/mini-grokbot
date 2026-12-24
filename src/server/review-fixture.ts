@@ -1,4 +1,4 @@
-import type { DurableTurns } from "./core/durable-turns.js";
+import type { SpawnTurnCapability } from "./core/execution.js";
 import type { BusinessModule } from "./core/module.js";
 
 interface ReviewRepository {
@@ -9,9 +9,9 @@ interface ReviewRepository {
 }
 
 /** Acceptance fixture: no database handle, engine, decision writer or timers. */
-export function reviewModule(turns: DurableTurns, store: ReviewRepository) {
+export function reviewModule(spawnTurn: SpawnTurnCapability, store: ReviewRepository) {
   function refresh(id: string) {
-    const job = turns.inspect(id);
+    const job = spawnTurn.inspect(id);
     if (!job || job.finishedAt === null) return;
     store.finish(id, job.status, String(job.outcome?.replyText ?? ""));
   }
@@ -19,7 +19,7 @@ export function reviewModule(turns: DurableTurns, store: ReviewRepository) {
   return {
     id: "review",
     start() {
-      detach = turns.subscribe((job) => refresh(job.id));
+      detach = spawnTurn.subscribe((job) => refresh(job.id));
       for (const id of store.pending()) refresh(id);
     },
     close() {
@@ -27,17 +27,20 @@ export function reviewModule(turns: DurableTurns, store: ReviewRepository) {
     },
     request(threadId: string, key: string) {
       return store.atomic(() => {
-        const job = turns.submit(
-          key,
-          { threadId, inputText: "Review changes and ask before deciding." },
-          { key },
-        );
-        if (job) store.add(key, job);
-        return job;
+        const { jobId } = spawnTurn({
+          mode: "durable",
+          inTx: true,
+          idempotencyKey: key,
+          threadId,
+          inputText: "Review changes and ask before deciding.",
+          metadata: { key },
+        });
+        if (jobId) store.add(key, jobId);
+        return jobId;
       });
     },
-    inspect: turns.inspect,
-    wait: turns.wait,
-    cancel: turns.cancel,
+    inspect: spawnTurn.inspect,
+    wait: spawnTurn.wait,
+    cancel: spawnTurn.cancel,
   } satisfies BusinessModule & Record<string, unknown>;
 }

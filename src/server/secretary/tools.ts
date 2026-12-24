@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { RunPolicy, SseEvent, Thread } from "../../shared/protocol.js";
 import type { DecisionService } from "../core/decisions.js";
-import type { Dispatch } from "../core/dispatch.js";
+import type { SpawnTurnCapability } from "../core/execution.js";
 import { intersectRunPolicy } from "../core/policy.js";
 import type { KernelToolContext, KernelToolDefinition } from "../core/tools.js";
 import type { KernelDb } from "../db.js";
@@ -20,7 +20,7 @@ export type SecretaryData = Pick<
 >;
 export interface SecretaryToolsDeps {
   readonly db: SecretaryData;
-  readonly dispatch: Dispatch;
+  readonly spawnTurn: SpawnTurnCapability;
   readonly settleDecision: DecisionService["settle"];
   readonly clock?: Clock;
 
@@ -189,10 +189,17 @@ export function createSecretaryTools<TContext extends KernelToolContext = Kernel
         deps.emit?.({ type: "thread.upsert", thread: targetThread });
       }
 
-      const res = await deps.dispatch(ctx, {
+      if (!ctx.policy.orchestrator || targetThread.id === ctx.threadId) {
+        return fail("Project dispatch not permitted.", "orchestrator_only");
+      }
+      const res = await deps.spawnTurn({
+        mode: "scoped",
         threadId: targetThread.id,
         inputText: prompt,
         policy: childPolicy,
+        signal: ctx.signal,
+        ...(ctx.traceId ? { traceId: ctx.traceId } : {}),
+        ...(ctx.spanId ? { parentSpanId: ctx.spanId } : {}),
       });
       return {
         content: JSON.stringify({ topicId: topic.id, threadId: targetThread.id, ...res }),
