@@ -8,8 +8,8 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
-import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import type { DecisionCard } from "../shared/protocol.js";
 import { createKernelApp } from "./app.js";
@@ -384,12 +384,6 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(readServer("tools/types.ts")).not.toMatch(
       /globalDataDir|SkillContextOptions|onDelegateTask|onCompareCandidates|onDeriveCandidate/,
     );
-    expect(readServer("tools.ts")).not.toMatch(
-      /memory\/|skills\/|collaboration\/|schedules\/|workflow\/|secretary\/|attachments\//,
-    );
-    expect(readServer("workflow/store.ts")).not.toMatch(
-      /\bdb\.(?:upsertDecision|expireDecisions)\b/,
-    );
     expect(readServer("workflow/engine.ts")).not.toMatch(
       /new AbortController|runMutex|resumeFromAgentDecision/,
     );
@@ -397,53 +391,12 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
       /KernelDb|SessionEngine|JobRunner|node:sqlite|\.raw\b/,
     );
   });
-  it("vertical modules cannot construct a runtime, open storage or settle execution records", () => {
-    const modules = verticalModulesAt(import.meta.dirname);
-    for (const mod of modules) {
-      for (const file of walkProdFiles(path.join(import.meta.dirname, mod))) {
-        const ast = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
-        const forbidden = new Set([
-          "createKernelRuntime",
-          "JobRunner",
-          "createExecutionJobStore",
-          "createCoreRoutes",
-          "executeApprovedTool",
-          "DatabaseSync",
-          "createKeyedAsyncMutex",
-          "createTrackedContinueTurn",
-          "createJobRunner",
-          "runTurn",
-          "createDecisionService",
-          "CoreSessionEngine",
-          "SessionEngine",
-          "openKernelDb",
-          "DatabaseSync",
-        ]);
-        if (path.basename(file) !== "store.ts")
-          for (const name of [
-            "transitionDecisionStatus",
-            "updateRun",
-            "insertRun",
-            "upsertDecision",
-            "expireDecisions",
-          ])
-            forbidden.add(name);
-        const violations: string[] = [];
-        const visit = (node: ts.Node) => {
-          if (ts.isIdentifier(node) && forbidden.has(node.text)) violations.push(node.text);
-          if (
-            path.basename(file) !== "store.ts" &&
-            ts.isPropertyAccessExpression(node) &&
-            node.name.text === "raw" &&
-            node.expression.getText(ast).endsWith("db")
-          )
-            violations.push("db.raw");
-          ts.forEachChild(node, visit);
-        };
-        visit(ast);
-        expect(violations, file).toEqual([]);
-      }
-    }
+  it("vertical modules cannot construct a runtime, open storage or settle execution records", async () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const { scan } = (await import(
+      pathToFileURL(path.join(repoRoot, "scripts/architecture/scan.mjs")).href
+    )) as { scan: (root?: string) => { violations: unknown[] } };
+    expect(scan(repoRoot).violations).toEqual([]);
   });
 
   it("grants physically omit unrelated resources and scope tool writes to the caller", () => {
@@ -510,50 +463,18 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(coreSessionSrc).not.toMatch(/GLOBAL_THREAD_ID/);
   });
 
-  it("AC-15: vertical business modules have zero cross-module imports and tools/ has zero business imports", () => {
-    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
-    const verticalModules = verticalModulesAt(import.meta.dirname);
-
-    const violations: string[] = [];
-    for (const mod of verticalModules) {
-      const modDir = path.join(repoRoot, "src", "server", mod);
-      const others = verticalModules.filter((m) => m !== mod);
-      const otherRe = new RegExp(
-        `from\\s+["'](?:\\.\\./)+(?:${others.join("|")})(?:/|\\.js["']|["'])`,
-      );
-      for (const file of walkProdFiles(modDir)) {
-        const text = readFileSync(file, "utf8");
-        const match = text.match(otherRe);
-        if (match) {
-          const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
-          violations.push(`${rel} -> ${match[0]}`);
-        }
-      }
-    }
-
-    const toolsDir = path.join(repoRoot, "src", "server", "tools");
-    const anyModRe = new RegExp(
-      `from\\s+["'](?:\\.\\./)+(?:${verticalModules.join("|")})(?:/|\\.js["']|["'])`,
-    );
-    for (const file of walkProdFiles(toolsDir)) {
-      const text = readFileSync(file, "utf8");
-      const match = text.match(anyModRe);
-      if (match) {
-        const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
-        violations.push(`${rel} -> ${match[0]}`);
-      }
-    }
-
-    expect(violations).toEqual([]);
-  });
-
   it("AC-16: all 5 kernel expansion seams compose via BusinessModule with zero business leakage in src/server/core/", async () => {
     const repoRoot = path.resolve(import.meta.dirname, "..", "..");
     const coreDir = path.join(repoRoot, "src", "server", "core");
-    const forbiddenBusinessImports =
-      /from\s+["'](?:\.\.\/)+(?:memory|skills|schedules|collaboration|secretary|workflow|attachments|mcp|bunny|magpie)(?:\/|\.js["']|["'])/i;
-    const forbiddenBusinessRefs =
-      /\b(?:memory|skills|schedules|collaboration|secretary|workflow|mcp|bunny|magpie)\b|attachments\//i;
+    const verticalModules = verticalModulesAt(import.meta.dirname);
+    const forbiddenBusinessImports = new RegExp(
+      `from\\s+["'](?:\\.\\.\\/)+(?:${verticalModules.join("|")})(?:\\/|\\.js["']|["'])`,
+      "i",
+    );
+    const forbiddenBusinessRefs = new RegExp(
+      verticalModules.map((mod) => (mod === "attachments" ? `${mod}/` : `\\b${mod}\\b`)).join("|"),
+      "i",
+    );
 
     const coreViolations: string[] = [];
     for (const file of walkProdFiles(coreDir)) {

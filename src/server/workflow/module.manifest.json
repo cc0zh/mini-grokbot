@@ -11,6 +11,6 @@
     "transaction",
     "upsertThread"
   ],
-  "ports": ["createJobHandlers", "runVerifySandbox", "spawnTurn"],
+  "ports": ["createJobHandlers", "runAdvanceJob", "runVerifySandbox", "spawnTurn"],
   "tables": ["workflow_runs"]
 }

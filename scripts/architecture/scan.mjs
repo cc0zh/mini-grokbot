@@ -3,6 +3,8 @@ import path from "node:path";
 import ts from "typescript";
 
 const server = "src/server/";
+const shared = "src/shared/";
+const web = "src/web/";
 const platform = new Set(["core", "infra", "tools", "http"]);
 const hosts = new Set([
   "app.ts",
@@ -45,12 +47,26 @@ const writers = new Set([
   "expireDecisions",
   "applyModuleSchema",
 ]);
-const ports = new Set(["spawnTurn", "settleDecision", "runVerifySandbox", "createJobHandlers"]);
+const ports = new Set([
+  "spawnTurn",
+  "settleDecision",
+  "runVerifySandbox",
+  "createJobHandlers",
+  "runAdvanceJob",
+]);
 export const isSource = (file) =>
   /\.[cm]?[jt]sx?$/.test(file) &&
   !/(?:\.(?:test|spec)\.|(?:^|[-/])fixture\.|vitest-setup\.ts$|\.d\.ts$)/.test(file);
 const relative = (root, f) => path.relative(root, f).replaceAll("\\", "/");
 const group = (f) => f.slice(server.length).split("/")[0];
+const layer = (f) =>
+  f.startsWith(server)
+    ? "server"
+    : f.startsWith(shared)
+      ? "shared"
+      : f.startsWith(web)
+        ? "web"
+        : null;
 const unique = (a) => [...new Set(a)].sort();
 
 // Tarjan, on production files, including type-only and lazy edges. Collapse
@@ -89,12 +105,18 @@ export function cycles(graph) {
 
 export function scan(root = process.cwd()) {
   const dir = path.join(root, server);
-  const files = fs
-    .readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((f) => f.isFile())
-    .map((f) => relative(root, path.join(f.parentPath, f.name)))
-    .sort();
-  const code = files.filter(isSource);
+  const walk = (prefix) => {
+    const targetDir = path.join(root, prefix);
+    if (!fs.existsSync(targetDir)) return [];
+    return fs
+      .readdirSync(targetDir, { recursive: true, withFileTypes: true })
+      .filter((f) => f.isFile())
+      .map((f) => relative(root, path.join(f.parentPath, f.name)))
+      .sort();
+  };
+  const files = walk(server);
+  const allFiles = [...files, ...walk(shared), ...walk(web)].sort();
+  const code = allFiles.filter(isSource);
   const violations = [],
     signals = [],
     modules = new Map(),
@@ -174,9 +196,10 @@ export function scan(root = process.cwd()) {
     });
   }
   for (const file of code) {
-    const name = group(file),
-      mod = modules.get(name),
-      store = file === server + name + "/store.ts" && mod?.tables.length > 0;
+    const fileLayer = layer(file),
+      name = fileLayer === "server" ? group(file) : null,
+      mod = name ? modules.get(name) : undefined,
+      store = Boolean(mod && file === server + name + "/store.ts" && mod.tables.length > 0);
     const abs = path.join(root, file),
       ast = ts.createSourceFile(abs, fs.readFileSync(abs, "utf8"), ts.ScriptTarget.Latest, true);
     const bad = (rule, node, message) =>
@@ -190,7 +213,7 @@ export function scan(root = process.cwd()) {
     function link(spec, node, typeOnly) {
       if (spec === undefined) return;
       if (!ts.isStringLiteralLike(spec)) {
-        if (mod || name === "core" || name === "tools")
+        if (mod || name === "core" || name === "tools" || name === "tools.ts")
           bad("dynamic", node, "Computed module specifier cannot be checked");
         return;
       }
@@ -205,23 +228,47 @@ export function scan(root = process.cwd()) {
       if (mod && /^(?:node:)?(?:sqlite|child_process)$/.test(target)) bad("host", node, target);
       const resolved = ts.resolveModuleName(target, abs, options, ts.sys, cache).resolvedModule;
       if (!resolved) {
-        if (target.startsWith(".")) bad("resolve", node, target);
+        const isWebAsset =
+          fileLayer === "web" &&
+          target.startsWith(".") &&
+          /\.(?:css|svg|png|jpe?g|gif|webp|ico|woff2?)$/i.test(target) &&
+          fs.existsSync(path.resolve(path.dirname(abs), target));
+        if (target.startsWith(".") && !isWebAsset) bad("resolve", node, target);
         return;
       }
       const dest = relative(root, resolved.resolvedFileName);
-      if (!dest.startsWith(server)) return;
-      const other = group(dest);
+      const destLayer = layer(dest);
+      if (!destLayer) return;
       if (!isSource(dest)) {
         bad("fixture", node, dest);
         return;
       }
       graph.get(file).add(dest);
       edges.push({ from: file, to: dest, typeOnly });
+      if (fileLayer === "shared" && (destLayer === "server" || destLayer === "web")) {
+        bad("boundary", node, `shared → ${dest}`);
+        return;
+      }
+      if (fileLayer === "web" && destLayer === "server") {
+        bad("boundary", node, `web → ${dest}`);
+        return;
+      }
+      if (fileLayer === "server" && destLayer === "web") {
+        bad("boundary", node, `${name} → ${dest}`);
+        return;
+      }
+      if (fileLayer !== "server" || destLayer !== "server") return;
+      const other = group(dest);
       if (other === name) return;
       if (mod && !typeOnly && !store && dest.endsWith("/db.ts"))
         bad("host", node, "Database import must be type-only");
       if (mod) mod.imports.add(dest.slice(server.length));
-      if (modules.has(other) && (mod || ["core", "infra", "tools", "db.ts"].includes(name)))
+      if (
+        modules.has(other) &&
+        (mod || ["core", "infra", "tools", "tools.ts", "http", "db.ts"].includes(name))
+      )
+        bad("boundary", node, `${name} → ${dest}`);
+      if (name === "core" && (other === "tools" || other === "tools.ts"))
         bad("boundary", node, `${name} → ${dest}`);
       if (mod && ["app.ts", "module-storage.ts", "session.ts"].includes(other))
         bad("host", node, dest);
@@ -255,6 +302,14 @@ export function scan(root = process.cwd()) {
           (ts.isStringLiteralLike(n.arguments[1]) && !n.arguments[1].text.trim()))
       )
         bad("authority", n, "grant() requires a non-empty badge");
+      if (
+        ts.isCallExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === "grantModuleStorage" &&
+        (n.arguments.length < 3 ||
+          (ts.isStringLiteralLike(n.arguments[1]) && !n.arguments[1].text.trim()))
+      )
+        bad("authority", n, "grantModuleStorage() requires a non-empty badge and table list");
       if (mod) {
         const access = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
         const key = ts.isIdentifier(n)
@@ -288,21 +343,6 @@ export function scan(root = process.cwd()) {
           bad("syscall", n, "raw database destructuring is forbidden in modules");
         if (store && ts.isParameter(n) && n.type && /\bKernelDb\b/.test(n.type.getText(ast)))
           bad("authority", n, "store functions must not accept raw KernelDb parameter");
-        if (
-          store &&
-          access &&
-          ts.isPropertyAccessExpression(n) &&
-          [
-            "upsertDecision",
-            "expireDecisions",
-            "updateRun",
-            "transitionDecisionStatus",
-            "insertRun",
-          ].includes(n.name.text)
-        )
-          signals.push(
-            `${file}:${ast.getLineAndCharacterOfPosition(n.getStart(ast)).line + 1} 存储适配器调用 ${n.name.text}`,
-          );
         // A local variable named 'turns' is not evidence of a grant.
         if (
           key &&
@@ -320,7 +360,9 @@ export function scan(root = process.cwd()) {
           else bad("authority", n, "Computed database capability");
         }
         if (ts.isStringLiteralLike(n) || ts.isTemplateExpression(n)) {
-          const sql = ts.isTemplateExpression(n) ? n.head.text : n.text;
+          const sql = ts.isTemplateExpression(n)
+            ? n.head.text + n.templateSpans.map((s) => `__expr__${s.literal.text}`).join("")
+            : n.text;
           for (const m of sql.matchAll(
             /\b(?:create\s+table(?:\s+if\s+not\s+exists)?|alter\s+table|drop\s+table(?:\s+if\s+exists)?|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|delete\s+from|update(?=\s+\S+\s+set\b))\s+['"`[]?(\w+)/gi,
           )) {

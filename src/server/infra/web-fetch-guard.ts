@@ -55,6 +55,7 @@ type DnsResolvedAddress = {
 };
 
 export type WebFetchDnsLookup = (hostname: string) => Promise<readonly DnsResolvedAddress[]>;
+// biome-ignore lint/style/noRestrictedGlobals: type-only alias for injectable guarded fetch signature
 export type WebFetchFn = typeof fetch;
 
 interface WebFetchValidateOptions {
@@ -333,6 +334,7 @@ export async function guardedWebFetch(
   rawUrl: string,
   options: WebFetchGuardOptions = {},
 ): Promise<GuardedWebFetchResult> {
+  // biome-ignore lint/nursery/noJsRestrictedProperties: web-fetch-guard.ts is the guarded network boundary
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const maxRedirects = options.maxRedirects ?? MAX_WEB_FETCH_REDIRECTS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_GUARD_TIMEOUT_MS;

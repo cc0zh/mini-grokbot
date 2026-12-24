@@ -1,4 +1,6 @@
+// biome-ignore lint/style/noRestrictedImports: exec-argv.ts is the controlled child-process boundary
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+// biome-ignore lint/style/noRestrictedImports: timeout guard for controlled child-process execution
 import { setTimeout as nodeSetTimeout } from "node:timers";
 
 export type { ChildProcess };

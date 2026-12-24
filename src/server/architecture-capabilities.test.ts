@@ -213,17 +213,20 @@ it.each(declarations)(
 it("bound storage capabilities match their declared surface at runtime", () => {
   const db = openAppDb(":memory:", {});
   onTestFinished(() => db.close());
-  for (const [id, port] of [
-    [
-      "collaboration",
-      deriveCapability(
+  const lookup = grant(db, "lookup", "getTopic");
+  const surfaces: Record<string, { db: object; ports: readonly string[]; badge: string }> = {
+    attachments: { db: lookup, ports: [], badge: "lookup" },
+    collaboration: {
+      db: deriveCapability(
         grant(db, "collaboration", "clock", "getThread", "upsertThread", "updateThreadRefs"),
         { trace: Object.freeze({ record: db.trace.record }) },
       ),
-    ],
-    [
-      "schedules",
-      scheduleData(
+      ports: ["runVerifySandbox", "spawnTurn"],
+      badge: "collaboration",
+    },
+    memory: { db: lookup, ports: [], badge: "lookup" },
+    schedules: {
+      db: scheduleData(
         grantModuleStorage(
           db,
           "schedules",
@@ -235,10 +238,28 @@ it("bound storage capabilities match their declared surface at runtime", () => {
           "upsertThread",
         ),
       ),
-    ],
-    [
-      "workflow",
-      workflowData(
+      ports: ["spawnTurn"],
+      badge: "schedules",
+    },
+    secretary: {
+      db: grant(
+        db,
+        "secretary",
+        "getThread",
+        "upsertThread",
+        "getTopic",
+        "listTopics",
+        "listThreads",
+        "getActiveRunForThread",
+        "listPendingDecisions",
+        "getDecision",
+      ),
+      ports: ["settleDecision", "spawnTurn"],
+      badge: "secretary",
+    },
+    skills: { db: lookup, ports: [], badge: "lookup" },
+    workflow: {
+      db: workflowData(
         grantModuleStorage(
           db,
           "workflow",
@@ -251,16 +272,22 @@ it("bound storage capabilities match their declared surface at runtime", () => {
         ),
         { requestGate: (input) => openPendingDecision(db, input), cancelDecision: () => {} },
       ),
-    ],
-  ] as const) {
+      ports: ["createJobHandlers", "runAdvanceJob", "runVerifySandbox", "spawnTurn"],
+      badge: "workflow",
+    },
+  };
+  expect(Object.keys(surfaces).sort()).toEqual(declarations.map((d) => d.id).sort());
+  expect(surfaces.workflow?.ports).toContain("runAdvanceJob");
+  for (const [id, surface] of Object.entries(surfaces)) {
     const declaration = JSON.parse(
       readFileSync(path.join(import.meta.dirname, id, "module.manifest.json"), "utf8"),
-    ) as { db: string[] };
-    expect(Object.keys(port).sort(), id).toEqual([...declaration.db].sort());
-    expect(getCapabilityBadge(port), id).toBe(id);
-    expect(Object.isFrozen(port), id).toBe(true);
-    expect(port).not.toHaveProperty("raw");
-    expect(port).not.toHaveProperty("close");
+    ) as { db: string[]; ports: string[] };
+    expect(Object.keys(surface.db).sort(), `${id}.db`).toEqual([...declaration.db].sort());
+    expect([...surface.ports].sort(), `${id}.ports`).toEqual([...declaration.ports].sort());
+    expect(getCapabilityBadge(surface.db), `${id}.badge`).toBe(surface.badge);
+    expect(Object.isFrozen(surface.db), `${id}.frozen`).toBe(true);
+    expect(surface.db).not.toHaveProperty("raw");
+    expect(surface.db).not.toHaveProperty("close");
   }
 });
 

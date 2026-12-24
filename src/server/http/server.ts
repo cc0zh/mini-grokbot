@@ -19,6 +19,7 @@ const instance = createKernelApp({
   dbPath,
   accessToken,
   defaultWorkspacePath,
+  // biome-ignore lint/style/noRestrictedGlobals: HTTP entrypoint injects platform fetch as model transport
   llmFetch: (input, init) => fetch(input, init),
   ...(baseUrl ? { baseUrl } : {}),
   ...(apiKey ? { apiKey } : {}),

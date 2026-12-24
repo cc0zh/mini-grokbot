@@ -12,6 +12,7 @@ function unrefHandle(handle: unknown): void {
 }
 
 export function startUnrefTimer(callback: () => void, delayMs: number): UnrefTimer {
+  // biome-ignore lint/nursery/noJsRestrictedProperties: timers.ts is the canonical timer adapter
   const handle = globalThis.setTimeout(callback, delayMs);
   unrefHandle(handle);
   return {
@@ -22,6 +23,7 @@ export function startUnrefTimer(callback: () => void, delayMs: number): UnrefTim
 }
 
 function startUnrefInterval(callback: () => void, intervalMs: number): UnrefTimer {
+  // biome-ignore lint/nursery/noJsRestrictedProperties: timers.ts is the canonical interval adapter
   const handle = globalThis.setInterval(callback, intervalMs);
   unrefHandle(handle);
   return {
