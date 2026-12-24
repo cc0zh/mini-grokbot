@@ -11,11 +11,11 @@
   "scripts": {
     "check": "pnpm run lint && pnpm run typecheck && pnpm run arch:check",
     "arch:check": "node scripts/architecture/cli.mjs check",
-    "arch:contracts": "vitest run scripts/architecture src/server/architecture- src/server/review.protocol.test.ts src/server/execution.protocol.test.ts",
+    "arch:contracts": "node scripts/architecture/contracts.mjs",
     "arch:diff": "node scripts/architecture/cli.mjs diff",
     "arch:history": "node scripts/architecture/cli.mjs history",
     "arch:report": "node scripts/architecture/cli.mjs report",
-    "verify:ci": "pnpm run check && pnpm test && pnpm run test:formal && pnpm run build && pnpm run test:e2e:server",
+    "verify:ci": "pnpm run check && pnpm test && pnpm run test:formal && pnpm run build && node scripts/verify-e2e-server.mjs",
     "lint": "biome check --diagnostic-level=error --max-diagnostics=100 .",
     "typecheck": "tsc -b tsconfig.typecheck.json",
     "build:server": "tsc -b tsconfig.build.json --force",

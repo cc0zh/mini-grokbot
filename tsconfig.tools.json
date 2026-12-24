@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "allowJs": true,
+    "rootDir": ".",
+    "outDir": ".mgb-tmp/tsc-tools",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.tools.tsbuildinfo",
+    "lib": ["ES2023"],
+    "types": ["node"]
+  },
+  "include": [
+    "vitest.config.ts",
+    "vite.config.ts",
+    "scripts/test-changed.mjs",
+    "scripts/test-changed.test.ts",
+    "scripts/architecture/contracts.mjs",
+    "scripts/architecture/contracts.test.ts",
+    "scripts/architecture/scan.mjs"
+  ]
+}

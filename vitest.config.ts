@@ -5,10 +5,10 @@ const web = "src/web/**/*.{test,spec}.{ts,tsx}";
 const shared = {
   globals: false,
   setupFiles: ["./src/server/infra/vitest-setup.ts"],
-  pool: "threads",
+  pool: "threads" as const,
   isolate: false,
   testTimeout: process.env.FORMAL_FULL === "1" ? 120_000 : 30_000,
-} as const;
+};
 
 export default defineConfig({
   cacheDir: ".mgb-tmp/vitest",

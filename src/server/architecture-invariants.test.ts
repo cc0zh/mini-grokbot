@@ -730,6 +730,8 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(verifyCi).toContain("pnpm test");
     expect(verifyCi).toContain("pnpm run test:formal");
     expect(verifyCi).toContain("pnpm run build");
-    expect(verifyCi).toContain("pnpm run test:e2e:server");
+    expect(verifyCi).toContain("node scripts/verify-e2e-server.mjs");
+    expect(pkg.scripts?.["test:e2e:server"] ?? "").toContain("pnpm run build:server");
+    expect(pkg.scripts?.["test:e2e:server"] ?? "").toContain("node scripts/verify-e2e-server.mjs");
   });
 });
