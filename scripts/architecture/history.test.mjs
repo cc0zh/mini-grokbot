@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { diff, history, summarize } from "./history.mjs";
+import { scan } from "./scan.mjs";
 
 it("keeps directional denominators, separates broad changes and ignores test-only commits", () => {
   const ids = ["aa", "bb", "cc", "dd", "ee"];
@@ -64,4 +65,88 @@ it("includes unstaged, staged and untracked changes without changing the index o
   expect(git("diff", "--cached")).toEqual(stage);
   expect(history(dir, ["aa"], 1).sampleSize).toBe(1);
   expect(() => diff(dir, [base], "missing")).toThrow();
+});
+
+it("computes baseline metric deltas and tracks builtin-modules.ts as composition", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "fitness-metrics-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" });
+  git("init", "-q");
+  const write = (relPath, value) => {
+    const f = path.join(dir, relPath);
+    mkdirSync(path.dirname(f), { recursive: true });
+    writeFileSync(f, value);
+  };
+  write(
+    "tsconfig.json",
+    JSON.stringify({ compilerOptions: { module: "NodeNext", moduleResolution: "NodeNext" } }),
+  );
+  write("src/server/core/shared.ts", "export const s = 1;\n");
+  write(
+    "src/server/aa/module.manifest.json",
+    JSON.stringify({ id: "aa", ports: [], db: [], tables: [] }),
+  );
+  write("src/server/aa/module.ts", "export const aa = 1;\n");
+  write("src/server/app.ts", "export const app = 1;\n");
+  write("src/server/builtin-modules.ts", "export const reg = [];\n");
+  git("add", ".");
+  git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-m",
+    "base",
+  );
+
+  // Clean workspace: deltas are all zero
+  const cleanAudit = scan(dir);
+  const cleanDiff = diff(dir, cleanAudit.modules, "HEAD", cleanAudit);
+  expect(cleanDiff.metrics.deltas).toEqual({
+    files: 0,
+    edges: 0,
+    violations: 0,
+    signals: 0,
+    hardcodedModuleRefs: 0,
+    moduleExternalRefs: [],
+  });
+
+  // Add external ref in module aa, unused signal, hardcoded ref in app.ts, and touch builtin-modules.ts
+  write(
+    "src/server/aa/module.manifest.json",
+    JSON.stringify({ id: "aa", ports: [], db: ["getTopic"], tables: [] }),
+  );
+  write("src/server/aa/module.ts", 'import { s } from "../core/shared.js"; export const aa = s;\n');
+  write("src/server/app.ts", 'export const leaked = "aa";\n');
+  write(
+    "src/server/builtin-modules.ts",
+    'import { aa } from "./aa/module.js"; export const reg = [aa];\n',
+  );
+
+  const nextAudit = scan(dir);
+  const nextDiff = diff(dir, nextAudit.modules, "HEAD", nextAudit);
+  expect(nextDiff.composition).toEqual(
+    expect.arrayContaining(["src/server/app.ts", "src/server/builtin-modules.ts"]),
+  );
+  expect(nextDiff.metrics.base).toMatchObject({
+    violations: 0,
+    signals: 0,
+    hardcodedModuleRefs: 0,
+  });
+  expect(nextDiff.metrics.current).toMatchObject({
+    violations: 1,
+    signals: 1,
+    hardcodedModuleRefs: 1,
+  });
+  expect(nextDiff.metrics.deltas).toEqual({
+    files: 0,
+    edges: 2,
+    violations: 1,
+    signals: 1,
+    hardcodedModuleRefs: 1,
+    moduleExternalRefs: [{ id: "aa", before: 0, after: 1, delta: 1 }],
+  });
 });
