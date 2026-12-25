@@ -55,9 +55,19 @@ const ports = new Set([
   "createJobHandlers",
   "runAdvanceJob",
 ]);
+const webThreadShellFiles = new Set([
+  "src/web/store.ts",
+  "src/web/Sidebar.tsx",
+  "src/web/App.tsx",
+  "src/web/useWorkbench.ts",
+]);
+const traceCoreFiles = new Set(["src/shared/trace.ts", "src/server/core/trace.ts"]);
+const hostCompositionFiles = new Set(["app.ts", "module-storage.ts"]);
+const hostEntrypointFiles = new Set(["builtin-modules.ts", "session.ts"]);
 export const isSource = (file) =>
   /\.[cm]?[jt]sx?$/.test(file) &&
   !/(?:\.(?:test|spec)\.|(?:^|[-/])fixture\.|vitest-setup\.ts$|\.d\.ts$)/.test(file);
+const isTestFile = (file) => /\.(?:test|spec)\.(?:ts|tsx)$/.test(file);
 const relative = (root, f) => path.relative(root, f).replaceAll("\\", "/");
 const group = (f) => f.slice(server.length).split("/")[0];
 const layer = (f) =>
@@ -123,7 +133,8 @@ export function scan(root = process.cwd()) {
     modules = new Map(),
     owners = new Map(),
     edges = [],
-    graph = new Map();
+    graph = new Map(),
+    hardcodedRefs = { literals: 0, imports: 0, tableConstants: 0 };
   const config = ts.readConfigFile(path.join(root, "tsconfig.json"), ts.sys.readFile).config ?? {};
   const options = ts.convertCompilerOptionsFromJson(config.compilerOptions ?? {}, root).options;
   const cache = ts.createModuleResolutionCache(root, (s) => s, options);
@@ -291,8 +302,16 @@ export function scan(root = process.cwd()) {
       if (mod && dest === `${server}db.ts`)
         bad("boundary", node, `${name} → ${dest} (use core/capabilities.ts instead of db.ts)`);
       if (mod) mod.imports.add(dest.slice(server.length));
+      if (hostCompositionFiles.has(name) && modules.has(other)) {
+        hardcodedRefs.imports++;
+        bad(
+          "boundary",
+          node,
+          `${name} → ${dest} (host composition must not import vertical module ${other}; use builtin-modules.ts)`,
+        );
+      }
       if (
-        ["app.ts", "builtin-modules.ts", "session.ts", "module-storage.ts"].includes(name) &&
+        hostEntrypointFiles.has(name) &&
         modules.has(other) &&
         dest !== `${server}${other}/module.ts`
       )
@@ -347,6 +366,55 @@ export function scan(root = process.cwd()) {
           (ts.isStringLiteralLike(n.arguments[1]) && !n.arguments[1].text.trim()))
       )
         bad("authority", n, "grantModuleStorage() requires a non-empty badge and table list");
+      if (fileLayer === "server" && hostCompositionFiles.has(name)) {
+        if (ts.isStringLiteralLike(n) && modules.has(n.text)) {
+          hardcodedRefs.literals++;
+          bad(
+            "boundary",
+            n,
+            `${name} contains hardcoded module literal "${n.text}" (use builtin-modules.ts)`,
+          );
+        }
+        if (ts.isIdentifier(n) && /^[A-Z][A-Z0-9_]*_TABLES$/.test(n.text)) {
+          hardcodedRefs.tableConstants++;
+          bad(
+            "boundary",
+            n,
+            `${name} references hardcoded table constant ${n.text} (use builtin-modules.ts)`,
+          );
+        }
+      }
+      if (webThreadShellFiles.has(file) && ts.isStringLiteralLike(n) && n.text === "global") {
+        bad("boundary", n, `hardcoded "global" thread ID literal is forbidden in ${file}`);
+      }
+      if (file === "src/web/Timeline.tsx") {
+        if (ts.isPropertyAccessExpression(n) && n.name.text === "relPath") {
+          bad("boundary", n, "Timeline.tsx must not access .relPath");
+        }
+        if (
+          ts.isElementAccessExpression(n) &&
+          ts.isStringLiteralLike(n.argumentExpression) &&
+          n.argumentExpression.text === "relPath"
+        ) {
+          bad("boundary", n, "Timeline.tsx must not access ['relPath']");
+        }
+        if (
+          (ts.isStringLiteralLike(n) ||
+            ts.isTemplateHead(n) ||
+            ts.isTemplateMiddle(n) ||
+            ts.isTemplateTail(n)) &&
+          n.text.includes("/attachments/")
+        ) {
+          bad("boundary", n, "Timeline.tsx must not construct /attachments/ URLs");
+        }
+      }
+      if (
+        traceCoreFiles.has(file) &&
+        ts.isStringLiteralLike(n) &&
+        /^(?:step|delegation)\./.test(n.text)
+      ) {
+        bad("boundary", n, `${file} must not contain vertical trace literal "${n.text}"`);
+      }
       if (mod) {
         const access = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
         const key = ts.isIdentifier(n)
@@ -412,6 +480,77 @@ export function scan(root = process.cwd()) {
     }
     visit(ast);
   }
+  const testFiles = allFiles.filter(isTestFile);
+  for (const file of testFiles) {
+    const abs = path.join(root, file);
+    const ast = ts.createSourceFile(
+      abs,
+      fs.readFileSync(abs, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const bad = (rule, node, message) =>
+      report(rule, file, message, ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1);
+    const isDbTest = file === "src/server/db.test.ts";
+    const isServerTest = file.startsWith(server);
+    const isWebTest = file.startsWith(web);
+    const resolveTestRel = (specifier) => {
+      if (!specifier.startsWith(".")) return null;
+      return relative(root, path.resolve(path.dirname(abs), specifier));
+    };
+    const checkTestImport = (spec, node) => {
+      if (!spec || !ts.isStringLiteralLike(spec)) return;
+      const resolved = resolveTestRel(spec.text);
+      if (isServerTest && resolved && resolved.startsWith(web)) {
+        bad("test-boundary", node, `server test must not import ${spec.text}`);
+      }
+      if (isWebTest) {
+        if (spec.text === "node:sqlite") {
+          bad("test-boundary", node, `web test must not import ${spec.text}`);
+        } else if (resolved && (resolved.startsWith(server) || resolved === "src/server")) {
+          bad("test-boundary", node, `web test must not import ${spec.text}`);
+        }
+      }
+    };
+    const visitTest = (n) => {
+      if (!isDbTest) {
+        if (ts.isPropertyAccessExpression(n) && n.name.text === "raw") {
+          bad("test-boundary", n, "test files outside src/server/db.test.ts must not access .raw");
+        } else if (
+          ts.isElementAccessExpression(n) &&
+          ts.isStringLiteralLike(n.argumentExpression) &&
+          n.argumentExpression.text === "raw"
+        ) {
+          bad(
+            "test-boundary",
+            n,
+            "test files outside src/server/db.test.ts must not access ['raw']",
+          );
+        }
+      }
+      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
+        checkTestImport(n.moduleSpecifier, n);
+      } else if (
+        ts.isImportEqualsDeclaration(n) &&
+        ts.isExternalModuleReference(n.moduleReference)
+      ) {
+        checkTestImport(n.moduleReference.expression, n);
+      } else if (ts.isImportTypeNode(n) && ts.isLiteralTypeNode(n.argument)) {
+        checkTestImport(n.argument.literal, n);
+      } else if (
+        ts.isCallExpression(n) &&
+        (n.expression.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(n.expression) && n.expression.text === "require"))
+      ) {
+        checkTestImport(n.arguments[0], n);
+      }
+      if (isWebTest && ts.isIdentifier(n) && n.text === "createKernelApp") {
+        bad("test-boundary", n, "web test must not reference createKernelApp");
+      }
+      ts.forEachChild(n, visitTest);
+    };
+    visitTest(ast);
+  }
   const runtime = new Map(code.map((file) => [file, new Set()]));
   for (const edge of edges) if (!edge.typeOnly) runtime.get(edge.from).add(edge.to);
   const hard = cycles(runtime);
@@ -426,5 +565,15 @@ export function scan(root = process.cwd()) {
     if (unused.length) signals.push(`${m.id}: no direct reference to ${unused.join(", ")}`);
     return { ...m, uses: unique(m.uses), imports: unique(m.imports), nodes: unique(m.nodes) };
   });
-  return { files: code.length, modules: rows, edges, violations, signals };
+  const hardcodedModuleRefs =
+    hardcodedRefs.literals + hardcodedRefs.imports + hardcodedRefs.tableConstants;
+  return {
+    files: code.length,
+    modules: rows,
+    edges,
+    violations,
+    signals,
+    hardcodedModuleRefs,
+    hardcodedModuleRefBreakdown: { ...hardcodedRefs },
+  };
 }

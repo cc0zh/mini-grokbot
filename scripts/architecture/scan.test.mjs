@@ -228,18 +228,139 @@ it("enforces host entrypoint-only imports and bans direct db.ts imports from ver
     ]),
   );
 
-  // Importing module.ts from host files and removing db.ts imports from vertical modules passes
+  // builtin-modules.ts and session.ts may import module.ts, whereas app.ts and module-storage.ts
+  // must not directly import any vertical module directory (AC-21)
   add("demo/store.ts", `export const t = 1;`);
   add("demo/module.ts", `export const ok = 1;`);
-  add("app.ts", `import { ok } from './demo/module.js'; export const a = ok;`);
+  add("builtin-modules.ts", `import { ok } from './demo/module.js'; export const reg = ok;`);
   add("session.ts", `import { ok } from './demo/module.js'; export const s = ok;`);
-  add("module-storage.ts", `import { ok } from './demo/module.js'; export const m = ok;`);
+  add("app.ts", `import { reg } from './builtin-modules.js'; export const a = reg;`);
+  add("module-storage.ts", `import { reg } from './builtin-modules.js'; export const m = reg;`);
   expect(read().violations).toEqual([]);
+  expect(read().hardcodedModuleRefs).toBe(0);
+});
+
+it("enforces AC-21 host composition rules and tracks hardcodedModuleRefs breakdown", () => {
+  const { module, add, read } = fixture();
+  module("workflow", ["workflow_runs"]);
+  module("schedules", ["schedules"]);
+  add("workflow/module.ts", `export const WORKFLOW_TABLES = ["workflow_runs"];`);
+  add("schedules/module.ts", `export const SCHEDULES_TABLES = ["schedules"];`);
+  add(
+    "app.ts",
+    [
+      `import { WORKFLOW_TABLES } from './workflow/module.js';`,
+      `export const target = "schedules";`,
+      `export const tables = WORKFLOW_TABLES;`,
+    ].join("\n"),
+  );
+  add(
+    "module-storage.ts",
+    [
+      `import { SCHEDULES_TABLES } from './schedules/module.js';`,
+      `export const id = "workflow";`,
+      `export const all = SCHEDULES_TABLES;`,
+    ].join("\n"),
+  );
+  add(
+    "builtin-modules.ts",
+    [
+      `import { WORKFLOW_TABLES } from './workflow/module.js';`,
+      `export const reg = ["workflow", WORKFLOW_TABLES];`,
+    ].join("\n"),
+  );
+
+  const result = read();
+  expect(result.hardcodedModuleRefs).toBe(8);
+  expect(result.hardcodedModuleRefBreakdown).toEqual({
+    literals: 2,
+    imports: 2,
+    tableConstants: 4,
+  });
+  expect(result.violations.filter((v) => v.file === "src/server/builtin-modules.ts")).toEqual([]);
+  expect(result.violations.filter((v) => v.file === "src/server/app.ts")).toHaveLength(4);
+  expect(result.violations.filter((v) => v.file === "src/server/module-storage.ts")).toHaveLength(
+    4,
+  );
+});
+
+it("enforces AC-19 web shell and shared/core trace boundaries", () => {
+  const { add, addAt, read } = fixture();
+  addAt("src/web/store.ts", `export const defaultThread = "global";`);
+  addAt("src/web/Sidebar.tsx", `export const id = "global";`);
+  addAt(
+    "src/web/Timeline.tsx",
+    [
+      `export function url(a: { relPath: string }, id: string) {`,
+      `  const p1 = a.relPath;`,
+      `  const p2 = a["relPath"];`,
+      `  return \`/api/attachments/\${id}\` + "/attachments/raw" + p1 + p2;`,
+      `}`,
+    ].join("\n"),
+  );
+  addAt("src/shared/trace.ts", `export const ev = "step.started";`);
+  add("core/trace.ts", `export const ev = "delegation.done";`);
+
+  const result = read();
+  const byFile = (file) => result.violations.filter((v) => v.file === file);
+  expect(byFile("src/web/store.ts")).toHaveLength(1);
+  expect(byFile("src/web/Sidebar.tsx")).toHaveLength(1);
+  expect(byFile("src/web/Timeline.tsx")).toHaveLength(4);
+  expect(byFile("src/shared/trace.ts")).toHaveLength(1);
+  expect(byFile("src/server/core/trace.ts")).toHaveLength(1);
+});
+
+it("enforces AC-20 test boundary rules without polluting production file counts", () => {
+  const { add, addAt, read } = fixture();
+  add("db.ts", `export const db = { raw: {} };`);
+  add("db.test.ts", `import { db } from './db.js'; export const ok = db.raw;`);
+  add(
+    "other.test.ts",
+    [
+      `import { db } from './db.js';`,
+      `import { ui } from '../web/App.js';`,
+      `export const bad1 = db.raw;`,
+      `export const bad2 = db["raw"];`,
+      `export const bad3 = ui;`,
+    ].join("\n"),
+  );
+  addAt(
+    "src/web/view.test.tsx",
+    [
+      `import sqlite from 'node:sqlite';`,
+      `import { db } from '../server/db.js';`,
+      `declare function createKernelApp(): unknown;`,
+      `export const x = [sqlite, db, createKernelApp()];`,
+    ].join("\n"),
+  );
+
+  const result = read();
+  // Production files count excludes *.test.* files
+  expect(result.files).toBe(1);
+  const testViolations = result.violations.filter((v) => v.rule === "test-boundary");
+  expect(testViolations.filter((v) => v.file === "src/server/db.test.ts")).toEqual([]);
+  expect(testViolations.filter((v) => v.file === "src/server/other.test.ts")).toHaveLength(3);
+  expect(
+    testViolations.filter((v) => v.file === "src/web/view.test.tsx").map((v) => v.message),
+  ).toEqual(
+    expect.arrayContaining([
+      "web test must not import node:sqlite",
+      "web test must not import ../server/db.js",
+      "web test must not reference createKernelApp",
+    ]),
+  );
+  expect(testViolations.filter((v) => v.file === "src/web/view.test.tsx")).toHaveLength(4);
 });
 
 it("covers the complete current server tree", () => {
   const result = scan();
   expect(result.modules.length).toBeGreaterThan(0);
   expect(result.violations).toEqual([]);
-  expect(result.signals.filter((s) => /type-only|node:fs|fs\/promises/i.test(s))).toEqual([]);
+  expect(result.signals).toEqual([]);
+  expect(result.hardcodedModuleRefs).toBe(0);
+  expect(result.hardcodedModuleRefBreakdown).toEqual({
+    literals: 0,
+    imports: 0,
+    tableConstants: 0,
+  });
 });

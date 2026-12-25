@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 export const CONTRACT_TEST_FILES = Object.freeze([
   "scripts/architecture/scan.test.mjs",
   "scripts/architecture/history.test.mjs",
+  "scripts/architecture/cli.test.mjs",
   "scripts/architecture/contracts.test.ts",
   "src/server/architecture-invariants.test.ts",
   "src/server/architecture-capabilities.test.ts",

@@ -46,7 +46,7 @@ jobs:
           else
             BASE_SHA="$(git rev-parse HEAD)"
           fi
-          pnpm run arch:report --base "$BASE_SHA"
+          pnpm run arch:report --base "$BASE_SHA" --enforce-budgets
       - uses: actions/upload-artifact@v4
         if: always()
         with:
