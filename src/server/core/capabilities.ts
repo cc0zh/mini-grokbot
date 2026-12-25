@@ -15,6 +15,20 @@ const FORBIDDEN = new Set([
 
 export type { ModuleSql };
 
+export type ForbiddenDbKey =
+  | "raw"
+  | "close"
+  | "insertRun"
+  | "updateRun"
+  | "upsertDecision"
+  | "transitionDecisionStatus"
+  | "expireDecisions"
+  | "applyModuleSchema";
+
+export type GrantableDbKey = Exclude<keyof KernelDb, ForbiddenDbKey>;
+
+export type DirectGrantableDbKey = Exclude<GrantableDbKey, "trace">;
+
 export type BadgedDbCapability<K extends keyof KernelDb> = Readonly<Pick<KernelDb, K>>;
 
 export type TopicLookupCapability = BadgedDbCapability<"getTopic">;

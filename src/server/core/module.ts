@@ -1,5 +1,12 @@
 import type { Hono } from "hono";
-import type { MessageAttachmentRef } from "../../shared/core.js";
+import type { CoreSseEvent, MessageAttachmentRef, RunPolicy } from "../../shared/core.js";
+import type { Clock } from "../infra/timers.js";
+import type {
+  BadgedDbCapability,
+  GrantableDbKey,
+  ModuleStorageCapability,
+  TraceRecorderCapability,
+} from "./capabilities.js";
 import type {
   CompactionStrategy,
   ContextContributor,
@@ -8,8 +15,14 @@ import type {
   TurnLifecycleHook,
   TurnToolObserver,
 } from "./context.js";
-import type { DecisionContinuationHandler } from "./decisions.js";
-import type { JobHandler } from "./jobs.js";
+import type {
+  DecisionContinuationHandler,
+  ScopedDecisionGatePort,
+  SettleDecisionRequest,
+  SettleDecisionResult,
+} from "./decisions.js";
+import type { SpawnTurnCapability } from "./execution.js";
+import type { JobHandler, ScopedJobSubmissionPort } from "./jobs.js";
 import type { AttachmentDataUrlLoader } from "./session.js";
 import type {
   ApprovalEvaluator,
@@ -20,6 +33,101 @@ import type {
 } from "./tools.js";
 
 export type { AttachmentDataUrlLoader, DecisionContinuationHandler, DecisionResolver };
+
+export type HostPortName = "spawnTurn" | "settleDecision" | "decisionGate" | "jobPort";
+
+export interface BuiltinModulePortMap {
+  readonly spawnTurn: SpawnTurnCapability;
+  readonly settleDecision: (req: SettleDecisionRequest) => Promise<SettleDecisionResult>;
+  readonly decisionGate: ScopedDecisionGatePort;
+  readonly jobPort: ScopedJobSubmissionPort;
+}
+
+export type BuiltinModulePorts = Partial<BuiltinModulePortMap>;
+
+export type GrantedBuiltinPorts<TPorts extends readonly HostPortName[]> = Readonly<
+  Pick<BuiltinModulePortMap, TPorts[number]>
+>;
+
+export type GrantedBuiltinDb<
+  TKeys extends readonly GrantableDbKey[],
+  TTables extends readonly string[],
+> = TTables extends readonly []
+  ? "trace" extends TKeys[number]
+    ? BadgedDbCapability<Exclude<TKeys[number], "trace">> & {
+        readonly trace: TraceRecorderCapability;
+      }
+    : BadgedDbCapability<TKeys[number]>
+  : ModuleStorageCapability<Exclude<TKeys[number], "trace">>;
+
+export interface BuiltinModuleHostEnv<TEvent = CoreSseEvent> {
+  readonly defaultWorkspacePath: string;
+  readonly globalDataDir: string;
+  readonly builtinAssetsDir?: string;
+  readonly autoStartRunners: boolean;
+  readonly clock: Clock;
+  readonly emit: (event: TEvent) => void;
+  readonly trackInFlight: <T>(promise: Promise<T>) => Promise<T>;
+}
+
+export interface BuiltinModuleBindContext<
+  TDb extends object = Readonly<Record<string, unknown>>,
+  TPorts extends BuiltinModulePorts = BuiltinModulePorts,
+  // biome-ignore lint/suspicious/noExplicitAny: heterogeneous module event types are composed by the root
+  TEvent = any,
+> {
+  readonly db: TDb;
+  readonly ports: TPorts;
+  readonly env: BuiltinModuleHostEnv<TEvent>;
+}
+
+/**
+ * Self-describing registration contract for built-in vertical business modules.
+ * Declares identity, owned tables, required DB capabilities, and host ports so
+ * the composition root can wire all enabled modules uniformly.
+ */
+export interface BuiltinModuleRegistration {
+  readonly id: string;
+  readonly tables: readonly string[];
+  readonly db: readonly GrantableDbKey[];
+  readonly dbBadge?: string;
+  readonly ports: readonly HostPortName[];
+  readonly spawnPolicy?: RunPolicy;
+  // biome-ignore lint/suspicious/noExplicitAny: heterogeneous capability surfaces are erased at the registry boundary
+  bind(ctx: BuiltinModuleBindContext<any, any, any>): BusinessModule;
+}
+
+export function defineBuiltinModule<
+  const TKeys extends readonly GrantableDbKey[],
+  const TTables extends readonly string[],
+  const TPorts extends readonly HostPortName[],
+  // biome-ignore lint/suspicious/noExplicitAny: modules emit domain-specific SSE events composed by the root
+  TEvent = any,
+>(spec: {
+  readonly id: string;
+  readonly tables: TTables;
+  readonly db: TKeys;
+  readonly dbBadge?: string;
+  readonly ports: TPorts;
+  readonly spawnPolicy?: RunPolicy;
+  bind(
+    ctx: BuiltinModuleBindContext<
+      GrantedBuiltinDb<TKeys, TTables>,
+      GrantedBuiltinPorts<TPorts>,
+      TEvent
+    >,
+  ): BusinessModule;
+}): BuiltinModuleRegistration {
+  return Object.freeze({
+    id: spec.id,
+    tables: Object.freeze([...spec.tables]),
+    db: Object.freeze([...spec.db]),
+    ...(spec.dbBadge !== undefined ? { dbBadge: spec.dbBadge } : {}),
+    ports: Object.freeze([...spec.ports]),
+    ...(spec.spawnPolicy !== undefined ? { spawnPolicy: spec.spawnPolicy } : {}),
+    bind: spec.bind as BuiltinModuleRegistration["bind"],
+  });
+}
 
 export interface AttachmentValidationParams {
   readonly workspacePath: string;

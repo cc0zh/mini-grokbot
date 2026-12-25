@@ -8,6 +8,7 @@ const web = "src/web/";
 const platform = new Set(["core", "infra", "tools", "http"]);
 const hosts = new Set([
   "app.ts",
+  "builtin-modules.ts",
   "module-storage.ts",
   "tools.ts",
   "workspace.ts",
@@ -291,7 +292,7 @@ export function scan(root = process.cwd()) {
         bad("boundary", node, `${name} → ${dest} (use core/capabilities.ts instead of db.ts)`);
       if (mod) mod.imports.add(dest.slice(server.length));
       if (
-        ["app.ts", "session.ts", "module-storage.ts"].includes(name) &&
+        ["app.ts", "builtin-modules.ts", "session.ts", "module-storage.ts"].includes(name) &&
         modules.has(other) &&
         dest !== `${server}${other}/module.ts`
       )
@@ -303,7 +304,10 @@ export function scan(root = process.cwd()) {
         bad("boundary", node, `${name} → ${dest}`);
       if (name === "core" && (other === "tools" || other === "tools.ts"))
         bad("boundary", node, `${name} → ${dest}`);
-      if (mod && ["app.ts", "module-storage.ts", "session.ts"].includes(other))
+      if (
+        mod &&
+        ["app.ts", "builtin-modules.ts", "module-storage.ts", "session.ts"].includes(other)
+      )
         bad("host", node, dest);
       if (
         mod &&

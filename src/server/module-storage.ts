@@ -1,6 +1,5 @@
+import { getBuiltinModuleTables } from "./builtin-modules.js";
 import { type OpenKernelDbOptions, openKernelDb } from "./db.js";
-import { SCHEDULE_TABLES } from "./schedules/module.js";
-import { WORKFLOW_TABLES } from "./workflow/module.js";
 
 // Schema ownership is a composition decision. This is also the compatibility
 // list used before any module can open its repository on a v200 database.
@@ -24,10 +23,12 @@ export function openAppDb(
   options: Omit<OpenKernelDbOptions, "moduleTables">,
   extensions: Readonly<Record<string, readonly string[]>> = {},
 ) {
-  if ("schedules" in extensions || "workflow" in extensions) throw Error("Reserved module name");
+  const builtinTables = getBuiltinModuleTables();
+  for (const id of Object.keys(extensions)) {
+    if (Object.hasOwn(builtinTables, id)) throw Error("Reserved module name");
+  }
   const moduleTables = moduleTableNames({
-    schedules: SCHEDULE_TABLES,
-    workflow: WORKFLOW_TABLES,
+    ...builtinTables,
     ...extensions,
   });
   return openKernelDb(path, { ...options, moduleTables });

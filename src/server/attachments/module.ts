@@ -1,5 +1,5 @@
 import type { TopicLookupCapability } from "../core/capabilities.js";
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 import {
   buildAttachmentUrl,
   loadAttachmentDataUrl,
@@ -25,3 +25,14 @@ export function createAttachmentsModule(deps: AttachmentsModuleDeps): BusinessMo
     },
   };
 }
+
+export const attachmentsModuleRegistration = defineBuiltinModule({
+  id: "attachments",
+  tables: [],
+  db: ["getTopic"],
+  dbBadge: "lookup",
+  ports: [],
+  bind({ db }) {
+    return createAttachmentsModule({ db });
+  },
+});

@@ -14,6 +14,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import type { DecisionCard } from "../shared/protocol.js";
 import { createKernelApp } from "./app.js";
+import { BUILTIN_MODULE_REGISTRATIONS } from "./builtin-modules.js";
 import { grant, threadTools } from "./core/capabilities.js";
 import type { BusinessModule } from "./core/module.js";
 import { intersectRunPolicy } from "./core/policy.js";
@@ -1021,5 +1022,98 @@ describe("Architecture Invariants & Structural Guardrails (AC-1 ~ AC-16)", () =>
     expect(rawViolations).toEqual([]);
     expect(serverImportsWebViolations).toEqual([]);
     expect(webImportsServerAppViolations).toEqual([]);
+  });
+
+  it("AC-21: AST host composition guardrails forbid hardcoded business module IDs and table constants in app.ts and module-storage.ts", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..");
+    const verticalModules = verticalModulesAt(import.meta.dirname);
+    const forbiddenModuleIds = new Set(verticalModules);
+    const targetFiles = ["src/server/app.ts", "src/server/module-storage.ts"];
+
+    const resolveRelPath = (fromAbs: string, specifier: string): string | null => {
+      if (!specifier.startsWith(".")) return null;
+      const base = path.resolve(path.dirname(fromAbs), specifier);
+      return path.relative(repoRoot, base).replaceAll("\\", "/");
+    };
+
+    const literalViolations: string[] = [];
+    const importViolations: string[] = [];
+    const tableConstantViolations: string[] = [];
+
+    for (const rel of targetFiles) {
+      const abs = path.join(repoRoot, rel);
+      const source = ts.createSourceFile(
+        abs,
+        readFileSync(abs, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+
+      const checkImportSpecifier = (spec: ts.Expression | undefined, node: ts.Node) => {
+        if (!spec || !ts.isStringLiteralLike(spec)) return;
+        const resolved = resolveRelPath(abs, spec.text);
+        if (!resolved || !resolved.startsWith("src/server/")) return;
+        const modDir = resolved.slice("src/server/".length).split("/")[0];
+        if (modDir && forbiddenModuleIds.has(modDir)) {
+          const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+          importViolations.push(`${rel}:${line} imports ${spec.text}`);
+        }
+      };
+
+      const visit = (node: ts.Node) => {
+        // 1. Forbid business module ID string literals
+        if (ts.isStringLiteralLike(node) && forbiddenModuleIds.has(node.text)) {
+          const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+          literalViolations.push(`${rel}:${line} contains module literal "${node.text}"`);
+        }
+
+        // 2. Forbid direct imports of individual business module directories
+        if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+          checkImportSpecifier(node.moduleSpecifier, node);
+        } else if (
+          ts.isImportEqualsDeclaration(node) &&
+          ts.isExternalModuleReference(node.moduleReference)
+        ) {
+          checkImportSpecifier(node.moduleReference.expression, node);
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+          checkImportSpecifier(node.argument.literal, node);
+        } else if (
+          ts.isCallExpression(node) &&
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+        ) {
+          checkImportSpecifier(node.arguments[0], node);
+        }
+
+        // 3. Forbid static enumeration/import of individual business module *_TABLES constants
+        if (ts.isIdentifier(node) && /^[A-Z][A-Z0-9_]*_TABLES$/.test(node.text)) {
+          const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+          tableConstantViolations.push(`${rel}:${line} references ${node.text}`);
+        }
+
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+
+    expect(literalViolations).toEqual([]);
+    expect(importViolations).toEqual([]);
+    expect(tableConstantViolations).toEqual([]);
+
+    // 4. Built-in module registry must cover all discovered vertical modules and agree with manifests
+    const registeredIds = BUILTIN_MODULE_REGISTRATIONS.map((m) => m.id);
+    expect([...registeredIds].sort()).toEqual([...verticalModules].sort());
+    expect(new Set(registeredIds).size).toBe(registeredIds.length);
+
+    for (const reg of BUILTIN_MODULE_REGISTRATIONS) {
+      const manifest = JSON.parse(
+        readFileSync(path.join(import.meta.dirname, reg.id, "module.manifest.json"), "utf8"),
+      ) as { id: string; db: string[]; tables: string[] };
+      expect(reg.id).toBe(manifest.id);
+      expect([...reg.tables].sort()).toEqual([...manifest.tables].sort());
+      for (const dbKey of reg.db) {
+        expect(manifest.db, `${reg.id} db key ${dbKey}`).toContain(dbKey);
+      }
+    }
   });
 });

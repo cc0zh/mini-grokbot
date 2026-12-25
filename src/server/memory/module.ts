@@ -1,5 +1,5 @@
 import type { TopicLookupCapability } from "../core/capabilities.js";
-import type { BusinessModule } from "../core/module.js";
+import { type BusinessModule, defineBuiltinModule } from "../core/module.js";
 import type { ToolExecutionContext } from "../tools/types.js";
 import { createMemoryContextContributor } from "./context.js";
 import {
@@ -40,3 +40,18 @@ export function createMemoryModule(deps: MemoryModuleDeps): BusinessModule<ToolE
     },
   };
 }
+
+export const memoryModuleRegistration = defineBuiltinModule({
+  id: "memory",
+  tables: [],
+  db: ["getTopic"],
+  dbBadge: "lookup",
+  ports: [],
+  bind({ db, env }) {
+    return createMemoryModule({
+      db,
+      defaultWorkspacePath: env.defaultWorkspacePath,
+      globalDataDir: env.globalDataDir,
+    });
+  },
+});
